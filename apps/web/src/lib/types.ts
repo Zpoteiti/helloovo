@@ -177,6 +177,9 @@ export interface CatalogEntry {
   displayName?: string;
   contextWindow?: number;
   capabilities?: string[];
+  supportsReasoning?: boolean;
+  reasoningLevels?: ReasoningTier[];
+  defaultReasoningEffort?: string | null;
 }
 
 export interface TestConnectionResult {

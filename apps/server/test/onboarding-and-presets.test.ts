@@ -4,7 +4,7 @@ import {
   findProviderPresetForCredential,
   stripLitellmProviderPrefix,
 } from "@helloovo/shared";
-import { parseLitellmCatalog } from "../src/models/catalog.js";
+import { deriveReasoningLevels, parseLitellmCatalog } from "../src/models/catalog.js";
 import { buildSystemInstructions } from "../src/agent/message-mapping.js";
 import { pickDefaultModelIdForCredential } from "../src/agent/run-resources.js";
 
@@ -104,5 +104,34 @@ describe("provider presets & litellm catalog metadata", () => {
         modelIdsJson: [],
       }),
     ).toThrow(/No model selected/);
+  });
+
+  it("derives exact per-model reasoningLevels from LiteLLM flags", () => {
+    // Matches live gemini/gemini-helium flags in LiteLLM JSON
+    expect(
+      deriveReasoningLevels(
+        {
+          supports_reasoning: true,
+          supports_minimal_reasoning_effort: true,
+          supports_xhigh_reasoning_effort: true,
+        },
+        true,
+      ),
+    ).toEqual(["provider-default", "minimal", "low", "medium", "high", "xhigh"]);
+
+    // Non-reasoning model exposes no levels
+    expect(deriveReasoningLevels({ supports_reasoning: false }, false)).toEqual([]);
+
+    // Explicit reasoning_effort_levels overrides flag heuristics
+    expect(
+      deriveReasoningLevels(
+        {
+          supports_reasoning: true,
+          reasoning_effort_levels: ["none", "low", "high"],
+          thinking_always_on: true,
+        },
+        true,
+      ),
+    ).toEqual(["provider-default", "low", "high"]);
   });
 });

@@ -12,9 +12,12 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { api } from "../../lib/api";
 import { formatBytes } from "../../lib/format";
 import { useClickOutside } from "../../lib/hooks";
 import { useI18n } from "../../lib/i18n";
+import { stripLitellmProviderPrefix } from "@helloovo/shared";
 import type {
   Attachment,
   ModelRef,
@@ -259,7 +262,8 @@ export function Composer({
     if (!content && attachments.length === 0) return;
     setSubmitting(true);
     try {
-      const accepted = await onSend(content, attachments, model, permissionMode);
+      const safeModel = model ? { ...model, reasoning: safeReasoning } : null;
+      const accepted = await onSend(content, attachments, safeModel, permissionMode);
       if (accepted) {
         setText("");
         setAttachments([]);
@@ -323,9 +327,47 @@ export function Composer({
     }
   };
 
+  const catalogQuery = useQuery({
+    queryKey: ["catalog", "chat"],
+    queryFn: () => api.getCatalog("chat"),
+    staleTime: 10 * 60_000,
+    enabled: Boolean(model),
+    retry: false,
+  });
+
+  const availableReasoningTiers = useMemo(() => {
+    if (!model) return [];
+    const targetLower = model.modelId.toLowerCase();
+    const matched = (catalogQuery.data ?? []).find((entry) => {
+      const bare = stripLitellmProviderPrefix(entry.modelId, entry.litellmProvider);
+      return (
+        entry.modelId.toLowerCase() === targetLower ||
+        bare.toLowerCase() === targetLower
+      );
+    });
+    if (!matched) {
+      // Unknown custom model: expose safe baseline choices without none/xhigh/max guesses.
+      return REASONING_TIERS.filter((item) =>
+        ["provider-default", "low", "medium", "high"].includes(item.value),
+      );
+    }
+    if (matched.supportsReasoning === false) return [];
+    if (matched.reasoningLevels && matched.reasoningLevels.length > 0) {
+      return REASONING_TIERS.filter((item) =>
+        matched.reasoningLevels!.includes(item.value),
+      );
+    }
+    return REASONING_TIERS.filter((item) =>
+      ["provider-default", "low", "medium", "high"].includes(item.value),
+    );
+  }, [model, catalogQuery.data]);
+
   const currentReasoning = model?.reasoning ?? "provider-default";
+  const safeReasoning = availableReasoningTiers.some((item) => item.value === currentReasoning)
+    ? currentReasoning
+    : "provider-default";
   const reasoningItem =
-    REASONING_TIERS.find((item) => item.value === currentReasoning) ?? REASONING_TIERS[0]!;
+    availableReasoningTiers.find((item) => item.value === safeReasoning) ?? REASONING_TIERS[0]!;
   const permission = PERMISSIONS.find((item) => item.value === permissionMode) ?? PERMISSIONS[1]!;
   const PermissionIcon = permission.icon;
   const canSend = (text.trim().length > 0 || attachments.length > 0) && !disabled;
@@ -426,7 +468,7 @@ export function Composer({
             className="min-w-0"
           />
 
-          {model ? (
+          {model && availableReasoningTiers.length > 1 ? (
             <div ref={reasoningRef} className="relative">
               <button
                 type="button"
@@ -438,7 +480,7 @@ export function Composer({
                 <Brain
                   className={cn(
                     "h-3.5 w-3.5 shrink-0",
-                    currentReasoning !== "provider-default" && currentReasoning !== "none"
+                    safeReasoning !== "provider-default" && safeReasoning !== "none"
                       ? "text-accent"
                       : "text-muted",
                   )}
@@ -458,8 +500,8 @@ export function Composer({
                   <p className="px-2 py-1 text-[10px] font-semibold tracking-wider text-faint uppercase">
                     {t("chat.reasoningLabel")}
                   </p>
-                  {REASONING_TIERS.map((item) => {
-                    const active = item.value === currentReasoning;
+                  {availableReasoningTiers.map((item) => {
+                    const active = item.value === safeReasoning;
                     return (
                       <button
                         key={item.value}

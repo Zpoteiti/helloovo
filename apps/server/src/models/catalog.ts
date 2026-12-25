@@ -1,4 +1,4 @@
-import type { ModelCapability, ProviderKind } from "@helloovo/shared";
+import type { ModelCapability, ProviderKind, ReasoningTier } from "@helloovo/shared";
 import { safeFetch } from "../lib/safe-fetch.js";
 
 export interface CatalogEntry {
@@ -15,7 +15,51 @@ export interface CatalogEntry {
   supportsVision: boolean;
   supportsTools: boolean;
   supportsReasoning: boolean;
+  reasoningLevels?: ReasoningTier[];
+  defaultReasoningEffort?: string | null;
   source: "litellm" | "builtin";
+}
+
+const VALID_REASONING_TIERS = new Set<string>([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+/**
+ * Derive exact supported thinking levels from LiteLLM catalog metadata so the
+ * UI only offers levels the selected model actually supports.
+ */
+export function deriveReasoningLevels(
+  info: Record<string, unknown>,
+  supportsReasoning: boolean,
+): ReasoningTier[] {
+  if (!supportsReasoning) return [];
+  const alwaysOn = info.thinking_always_on === true;
+  const rawLevels = info.reasoning_effort_levels;
+  if (Array.isArray(rawLevels) && rawLevels.length > 0) {
+    const filtered = rawLevels
+      .map((item) => (typeof item === "string" ? item.toLowerCase().trim() : ""))
+      .filter(
+        (level): level is Exclude<ReasoningTier, "provider-default"> =>
+          VALID_REASONING_TIERS.has(level) && !(alwaysOn && level === "none"),
+      );
+    if (filtered.length > 0) {
+      return ["provider-default", ...Array.from(new Set(filtered))];
+    }
+  }
+  const levels: ReasoningTier[] = ["provider-default"];
+  if (!alwaysOn && info.supports_none_reasoning_effort === true) levels.push("none");
+  if (info.supports_minimal_reasoning_effort === true) levels.push("minimal");
+  if (info.supports_low_reasoning_effort !== false) levels.push("low");
+  levels.push("medium", "high");
+  if (info.supports_xhigh_reasoning_effort === true) levels.push("xhigh");
+  if (info.supports_max_reasoning_effort === true) levels.push("max");
+  return levels;
 }
 
 const LITELLM_CATALOG_URL =
@@ -253,6 +297,11 @@ export function parseLitellmCatalog(
         ? info.litellm_provider.toLowerCase()
         : undefined;
     const provider = mapLitellmProvider(rawLitellmProvider);
+    const supportsReasoning = Boolean(info.supports_reasoning);
+    const defaultReasoningEffort =
+      typeof info.default_reasoning_effort === "string"
+        ? info.default_reasoning_effort.toLowerCase().trim()
+        : null;
     entries.push(
       entry({
         modelId,
@@ -268,7 +317,9 @@ export function parseLitellmCatalog(
           cacheWrite !== undefined ? cacheWrite * 1_000_000 : null,
         supportsVision: Boolean(info.supports_vision),
         supportsTools: Boolean(info.supports_function_calling ?? true),
-        supportsReasoning: Boolean(info.supports_reasoning),
+        supportsReasoning,
+        reasoningLevels: deriveReasoningLevels(info, supportsReasoning),
+        defaultReasoningEffort,
         source: "litellm",
       }),
     );
