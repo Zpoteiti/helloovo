@@ -127,6 +127,7 @@ let securityAlert: SecurityAlert | null = null;
 let pendingDeepLink: string | null = null;
 let securityAlertDialogOpen = false;
 let showingOfflineScreen = false;
+let offlineFallbackPending = false;
 let dragBounds: CoBrowserBounds | null = null;
 
 function configFilePath(): string {
@@ -268,13 +269,19 @@ async function showOfflineConnectScreen(
   options: { serverUrl?: string; error?: string | null; pairingCode?: string | null } = {},
 ): Promise<void> {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (offlineFallbackPending) return;
+  offlineFallbackPending = true;
   showingOfflineScreen = true;
-  const dataUrl = buildOfflineConnectDataUrl({
-    serverUrl: options.serverUrl ?? activeServerUrl,
-    error: options.error ?? null,
-    pairingCode: options.pairingCode ?? null,
-  });
-  await mainWindow.loadURL(dataUrl).catch(() => undefined);
+  try {
+    const dataUrl = buildOfflineConnectDataUrl({
+      serverUrl: options.serverUrl ?? activeServerUrl,
+      error: options.error ?? null,
+      pairingCode: options.pairingCode ?? null,
+    });
+    await mainWindow.loadURL(dataUrl).catch(() => undefined);
+  } finally {
+    offlineFallbackPending = false;
+  }
 }
 
 async function handleOfflineConnectSubmit(rawUrl: string): Promise<void> {
@@ -308,12 +315,27 @@ async function handleOfflineConnectSubmit(rawUrl: string): Promise<void> {
 async function loadShellInWindow(): Promise<void> {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const target = shellUrl();
+  // Probe via Chromium's network stack (respects OS proxy/VPN/TLS) BEFORE
+  // calling mainWindow.loadURL(target): Electron 36 on Linux can SIGSEGV when
+  // an initial uncommitted load fails with ERR_CONNECTION_CLOSED and triggers
+  // an immediate data: URL reload inside did-fail-load.
+  const probe = await probeServer(target, 3500);
+  if (!probe.ok) {
+    await showOfflineConnectScreen({
+      serverUrl: target,
+      error: probe.error ?? `Unable to reach ${target}`,
+    });
+    return;
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) return;
   showingOfflineScreen = false;
   try {
     await mainWindow.loadURL(target);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    await showOfflineConnectScreen({ serverUrl: target, error: message });
+    setImmediate(() => {
+      void showOfflineConnectScreen({ serverUrl: target, error: message });
+    });
   }
 }
 
@@ -346,10 +368,11 @@ function createWindow(): void {
   });
   mainWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
     if (!isMainFrame || errorCode === -3 /* ERR_ABORTED */) return;
-    if (validatedURL.startsWith("data:")) return;
-    void showOfflineConnectScreen({
-      serverUrl: validatedURL || shellUrl(),
-      error: `${errorDescription || "Failed to load server"} (ERR ${errorCode})`,
+    if (showingOfflineScreen || validatedURL.startsWith("data:")) return;
+    const failedUrl = validatedURL || shellUrl();
+    const errorText = `${errorDescription || "Failed to load server"} (ERR ${errorCode})`;
+    setImmediate(() => {
+      void showOfflineConnectScreen({ serverUrl: failedUrl, error: errorText });
     });
   });
   mainWindow.webContents.on("will-navigate", (event, url) => {
@@ -877,7 +900,7 @@ async function setActiveServerUrl(raw: string): Promise<DeviceServerInfo> {
   return serverInfoOut();
 }
 
-async function probeServer(raw: string): Promise<DeviceProbeServerResult> {
+async function probeServer(raw: string, timeoutMs = 8000): Promise<DeviceProbeServerResult> {
   const validation = validateServerUrl(raw);
   if (!validation.ok) {
     let host = "";
@@ -892,7 +915,7 @@ async function probeServer(raw: string): Promise<DeviceProbeServerResult> {
     return { ok: false, normalizedUrl, host, error: validation.error };
   }
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const fetcher = typeof net?.fetch === "function" ? net.fetch.bind(net) : fetch;
     const response = await fetcher(`${validation.normalizedUrl}/health`, {
