@@ -1,0 +1,88 @@
+import { z } from "zod";
+import { ApprovalStatusSchema, RunStatusSchema } from "./enums.js";
+
+export const RunStreamEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    seq: z.number().int().nonnegative(),
+    runId: z.string(),
+    type: z.literal("step_start"),
+    stepIndex: z.number().int().nonnegative(),
+  }),
+  z.object({
+    seq: z.number().int().nonnegative(),
+    runId: z.string(),
+    type: z.literal("text_delta"),
+    text: z.string(),
+  }),
+  z.object({
+    seq: z.number().int().nonnegative(),
+    runId: z.string(),
+    type: z.literal("reasoning_delta"),
+    text: z.string(),
+  }),
+  z.object({
+    seq: z.number().int().nonnegative(),
+    runId: z.string(),
+    type: z.literal("tool_call"),
+    toolCallId: z.string(),
+    toolName: z.string(),
+    targetDevice: z.string().nullable(),
+    args: z.unknown(),
+  }),
+  z.object({
+    seq: z.number().int().nonnegative(),
+    runId: z.string(),
+    type: z.literal("tool_result"),
+    toolCallId: z.string(),
+    toolName: z.string(),
+    ok: z.boolean(),
+    durationMs: z.number().nonnegative().optional(),
+    summary: z.string(),
+  }),
+  z.object({
+    seq: z.number().int().nonnegative(),
+    runId: z.string(),
+    type: z.literal("approval_required"),
+    approvalId: z.string(),
+    toolCallId: z.string(),
+    toolName: z.string(),
+    targetDevice: z.string().nullable(),
+    argsSummary: z.record(z.string(), z.unknown()),
+    requiredApproverUserId: z.string(),
+    expiresAt: z.string(),
+  }),
+  z.object({
+    seq: z.number().int().nonnegative(),
+    runId: z.string(),
+    type: z.literal("approval_resolved"),
+    approvalId: z.string(),
+    status: ApprovalStatusSchema,
+    decidedByUserId: z.string().nullable(),
+  }),
+  z.object({
+    seq: z.number().int().nonnegative(),
+    runId: z.string(),
+    type: z.literal("usage"),
+    inputTokens: z.number().int().nonnegative(),
+    outputTokens: z.number().int().nonnegative(),
+    cacheReadTokens: z.number().int().nonnegative(),
+    cacheWriteTokens: z.number().int().nonnegative(),
+    costUsd: z.number().nonnegative(),
+    contextLimit: z.number().int().positive().nullable().optional(),
+  }),
+  z.object({
+    seq: z.number().int().nonnegative(),
+    runId: z.string(),
+    type: z.literal("error"),
+    code: z.string(),
+    message: z.string(),
+  }),
+  z.object({
+    seq: z.number().int().nonnegative(),
+    runId: z.string(),
+    type: z.literal("done"),
+    status: RunStatusSchema,
+  }),
+]);
+
+export type RunStreamEvent = z.infer<typeof RunStreamEventSchema>;
