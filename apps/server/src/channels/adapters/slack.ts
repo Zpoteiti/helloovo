@@ -91,8 +91,11 @@ function parseMessageEvent(
   const botUserId = getString(credentials, "bot_user_id");
   const text = asString(event.text);
   let mentionedBot = false;
-  if (botUserId && text.includes(`<@${botUserId}>`)) mentionedBot = true;
-  if (!mentionedBot && /<@[A-Z0-9]+>/.test(text)) mentionedBot = true;
+  if (botUserId) {
+    if (text.includes(`<@${botUserId}>`)) mentionedBot = true;
+  } else if (/<@[A-Z0-9]+>/.test(text)) {
+    mentionedBot = true;
+  }
   if (!mentionedBot && /@OvO\b/i.test(text)) mentionedBot = true;
   const channelType = asString(event.channel_type);
   const isGroup = channelType ? channelType !== "im" : !channelId.startsWith("D");

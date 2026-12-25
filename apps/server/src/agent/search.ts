@@ -115,8 +115,34 @@ export async function fetchWebPage(
   });
   const contentType = response.headers.get("content-type") ?? "";
   const maxBytes = options.maxBytes ?? 512 * 1024;
-  const buffer = Buffer.from(await response.arrayBuffer());
-  let text = buffer.subarray(0, maxBytes).toString("utf8");
+  let buffer: Buffer;
+  if (response.body) {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (total < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const remaining = maxBytes - total;
+        if (value.byteLength > remaining) {
+          chunks.push(value.subarray(0, remaining));
+          total += remaining;
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    buffer = Buffer.concat(chunks, total);
+  } else {
+    buffer = Buffer.from(await response.arrayBuffer()).subarray(0, maxBytes);
+  }
+  let text = buffer.toString("utf8");
   if (contentType.includes("text/html")) {
     text = text
       .replace(/<script[\s\S]*?<\/script>/gi, " ")

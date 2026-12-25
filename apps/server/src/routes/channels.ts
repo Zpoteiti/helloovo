@@ -14,7 +14,7 @@ import {
   type ChannelConnection as ChannelConnectionRow,
 } from "../db/schema.js";
 import { encryptAtRest } from "../lib/crypto.js";
-import { verifyBindToken } from "../channels/bind-token.js";
+import { consumeBindTokenNonce, verifyBindToken } from "../channels/bind-token.js";
 import { channelManager } from "../channels/manager.js";
 import {
   decryptConnectionCredentials,
@@ -688,6 +688,26 @@ channelRoutes.post("/api/channels/bind", async (c) => {
     if (!connection) {
       throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Channel connection not found");
     }
+    const requiredOrgId = connection.orgId ?? payload.orgId;
+    if (requiredOrgId) {
+      const [member] = await db
+        .select({ id: members.id })
+        .from(members)
+        .where(
+          and(
+            eq(members.userId, user.id),
+            eq(members.organizationId, requiredOrgId),
+          ),
+        )
+        .limit(1);
+      if (!member) {
+        throw new ApiHttpError(
+          403,
+          ErrorCodes.FORBIDDEN,
+          "You must be a member of this organization to bind this channel",
+        );
+      }
+    }
     const [existing] = await db
       .select()
       .from(channelIdentities)
@@ -698,6 +718,20 @@ channelRoutes.post("/api/channels/bind", async (c) => {
         ),
       )
       .limit(1);
+    if (existing && existing.userId !== user.id) {
+      throw new ApiHttpError(
+        409,
+        ErrorCodes.CONFLICT,
+        "This platform identity is already linked to another user",
+      );
+    }
+    if (!consumeBindTokenNonce(payload.nonce, payload.exp)) {
+      throw new ApiHttpError(
+        409,
+        ErrorCodes.CONFLICT,
+        "Bind link has already been used",
+      );
+    }
     if (existing) {
       await db
         .update(channelIdentities)

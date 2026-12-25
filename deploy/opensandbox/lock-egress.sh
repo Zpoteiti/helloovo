@@ -15,6 +15,7 @@ set -euo pipefail
 
 BRIDGE="${SANDBOX_BRIDGE_NAME:-br-ovosandbox}"
 CHAIN="OVO_SANDBOX_EGRESS"
+INPUT_CHAIN="OVO_SANDBOX_INPUT"
 MODE="${1:-apply}"
 
 IPV4_BLOCK_CIDRS=(
@@ -27,7 +28,12 @@ IPV4_BLOCK_CIDRS=(
 )
 
 IPV6_BLOCK_CIDRS=(
+  "::/128"
   "::1/128"
+  "::ffff:0:0/96"
+  "64:ff9b::/96"
+  "2002::/16"
+  "2001::/32"
   "fc00::/7"
   "fe80::/10"
 )
@@ -38,17 +44,31 @@ remove_rules() {
   if iptables -C DOCKER-USER -i "$BRIDGE" -j "$CHAIN" 2>/dev/null; then
     iptables -D DOCKER-USER -i "$BRIDGE" -j "$CHAIN"
   fi
+  if iptables -C INPUT -i "$BRIDGE" -j "$INPUT_CHAIN" 2>/dev/null; then
+    iptables -D INPUT -i "$BRIDGE" -j "$INPUT_CHAIN"
+  fi
   if iptables -L "$CHAIN" -n >/dev/null 2>&1; then
     iptables -F "$CHAIN"
     iptables -X "$CHAIN"
+  fi
+  if iptables -L "$INPUT_CHAIN" -n >/dev/null 2>&1; then
+    iptables -F "$INPUT_CHAIN"
+    iptables -X "$INPUT_CHAIN"
   fi
   if command -v ip6tables >/dev/null 2>&1; then
     if ip6tables -C DOCKER-USER -i "$BRIDGE" -j "$CHAIN" 2>/dev/null; then
       ip6tables -D DOCKER-USER -i "$BRIDGE" -j "$CHAIN"
     fi
+    if ip6tables -C INPUT -i "$BRIDGE" -j "$INPUT_CHAIN" 2>/dev/null; then
+      ip6tables -D INPUT -i "$BRIDGE" -j "$INPUT_CHAIN"
+    fi
     if ip6tables -L "$CHAIN" -n >/dev/null 2>&1; then
       ip6tables -F "$CHAIN"
       ip6tables -X "$CHAIN"
+    fi
+    if ip6tables -L "$INPUT_CHAIN" -n >/dev/null 2>&1; then
+      ip6tables -F "$INPUT_CHAIN"
+      ip6tables -X "$INPUT_CHAIN"
     fi
   fi
 }
@@ -77,6 +97,12 @@ done
 iptables -A "$CHAIN" -j RETURN
 iptables -I DOCKER-USER 1 -i "$BRIDGE" -j "$CHAIN"
 
+# Block sandbox containers from initiating new connections to host-local services on the bridge IP.
+iptables -N "$INPUT_CHAIN"
+iptables -A "$INPUT_CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+iptables -A "$INPUT_CHAIN" -j DROP
+iptables -I INPUT 1 -i "$BRIDGE" -j "$INPUT_CHAIN"
+
 if command -v ip6tables >/dev/null 2>&1; then
   ip6tables -N "$CHAIN"
   ip6tables -A "$CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
@@ -88,6 +114,11 @@ if command -v ip6tables >/dev/null 2>&1; then
   done
   ip6tables -A "$CHAIN" -j RETURN
   ip6tables -I DOCKER-USER 1 -i "$BRIDGE" -j "$CHAIN"
+
+  ip6tables -N "$INPUT_CHAIN"
+  ip6tables -A "$INPUT_CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+  ip6tables -A "$INPUT_CHAIN" -j DROP
+  ip6tables -I INPUT 1 -i "$BRIDGE" -j "$INPUT_CHAIN"
 fi
 
 echo "Applied $CHAIN egress isolation rules on bridge $BRIDGE."
