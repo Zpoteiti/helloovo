@@ -72,6 +72,7 @@ export function ApprovalCard({
         secretValues: extra?.secretValues,
         ...(extra?.alwaysAllow ? { alwaysAllow: true } : {}),
       });
+      setSecretValues({});
       setSecretOpen(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : t("common.error"));

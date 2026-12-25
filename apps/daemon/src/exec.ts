@@ -213,13 +213,13 @@ export class JobManager {
       child.once("close", () => clearTimeout(timer));
     }
     this.jobs.set(job.id, job);
-    // Bound retained jobs.
-    while (this.jobs.size > 100) {
-      const oldest = this.jobs.keys().next().value;
-      if (oldest === undefined) break;
-      const candidate = this.jobs.get(oldest);
-      if (candidate?.status === "running") break;
-      this.jobs.delete(oldest);
+    // Bound retained jobs by evicting oldest completed jobs first.
+    if (this.jobs.size > 100) {
+      for (const [id, candidate] of this.jobs) {
+        if (this.jobs.size <= 100) break;
+        if (candidate.status === "running") continue;
+        this.jobs.delete(id);
+      }
     }
     return { jobId: job.id };
   }

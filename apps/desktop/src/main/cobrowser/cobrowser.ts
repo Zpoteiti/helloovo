@@ -580,6 +580,20 @@ export class CobrowserManager {
       this._refreshTab(tab);
       this._emitState();
     });
+    wc.on("will-attach-webview", (event) => {
+      event.preventDefault();
+    });
+    wc.on("will-navigate", (event, navUrl) => {
+      if (navUrl === "about:blank") return;
+      try {
+        const parsed = new URL(navUrl);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          event.preventDefault();
+        }
+      } catch {
+        event.preventDefault();
+      }
+    });
     wc.on("page-title-updated", (_event, title) => {
       if (title) tab.title = title;
       this._refreshTab(tab);

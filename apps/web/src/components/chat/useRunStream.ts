@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { streamRun } from "../../lib/sse";
 import type {
   MessageError,
@@ -249,6 +249,13 @@ export function useRunStream(options: RunStreamOptions) {
     liveRef.current = null;
     setLiveState(null);
     setStreaming(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
   }, []);
 
   return { live, streaming, setLive, start, stop, clear };
