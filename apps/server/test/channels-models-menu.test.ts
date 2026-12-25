@@ -1,0 +1,252 @@
+import { describe, expect, it, vi } from "vitest";
+import type { ModelRef } from "@helloovo/shared";
+import {
+  ModelsMenuService,
+  NO_MODEL_VISIBLE_MESSAGE,
+  buildModelTree,
+  type ModelCandidate,
+} from "../src/channels/models-menu.js";
+import { resolveModelRef } from "../src/agent/run-resources.js";
+
+function candidate(overrides: Partial<ModelCandidate>): ModelCandidate {
+  return {
+    credentialId: "cred-personal",
+    credentialLabel: "OpenAI Personal",
+    modelId: "gpt-4.1",
+    provider: "openai",
+    providerLabel: "OpenAI Personal",
+    providerId: "openai personal",
+    scope: "personal",
+    orgId: null,
+    orgName: null,
+    sourceId: "personal",
+    sourceLabel: "Personal",
+    favorite: false,
+    isLast: false,
+    ...overrides,
+  };
+}
+
+const candidates: ModelCandidate[] = [
+  candidate({
+    credentialId: "cred-personal",
+    credentialLabel: "OpenAI Personal",
+    providerLabel: "OpenAI Personal",
+    providerId: "openai personal",
+    modelId: "gpt-4.1",
+    favorite: true,
+    isLast: true,
+  }),
+  candidate({
+    credentialId: "cred-personal",
+    modelId: "gpt-4.1-mini",
+  }),
+  candidate({
+    credentialId: "cred-org-a",
+    credentialLabel: "Anthropic OrgA",
+    provider: "anthropic",
+    providerLabel: "Anthropic OrgA",
+    providerId: "anthropic orga",
+    modelId: "claude-sonnet-4-5",
+    scope: "org",
+    orgId: "org-a",
+    orgName: "Org A",
+    sourceId: "org:org-a",
+    sourceLabel: "Org A",
+  }),
+  candidate({
+    credentialId: "cred-org-b",
+    credentialLabel: "DeepSeek OrgB",
+    provider: "openai_compatible",
+    providerLabel: "DeepSeek OrgB",
+    providerId: "deepseek orgb",
+    modelId: "deepseek-chat",
+    scope: "org",
+    orgId: "org-b",
+    orgName: "Org B",
+    sourceId: "org:org-b",
+    sourceLabel: "Org B",
+  }),
+  candidate({
+    credentialId: "cred-org-b",
+    credentialLabel: "DeepSeek OrgB",
+    provider: "openai_compatible",
+    providerLabel: "DeepSeek OrgB",
+    providerId: "deepseek orgb",
+    modelId: "deepseek-reasoner",
+    scope: "org",
+    orgId: "org-b",
+    orgName: "Org B",
+    sourceId: "org:org-b",
+    sourceLabel: "Org B",
+  }),
+];
+
+describe("3-tier /models menu", () => {
+  it("unions personal and ALL joined org sources (never skips org models for personal chats)", () => {
+    const tree = buildModelTree(candidates, "org-b");
+    expect(tree.favorites.map((c) => c.modelId)).toEqual(["gpt-4.1"]);
+    expect(tree.sources.map((s) => s.sourceLabel)).toEqual([
+      "Personal",
+      "Org B",
+      "Org A",
+    ]);
+    expect(tree.sources.reduce((sum, s) => sum + s.modelCount, 0)).toBe(5);
+    // Personal WeChat user sees org B's DeepSeek models too.
+    const personalUser = candidate({ modelId: "deepseek-chat", sourceId: "personal", sourceLabel: "Personal", scope: "personal" });
+    const personalTree = buildModelTree([personalUser, ...candidates.slice(2)]);
+    expect(
+      personalTree.sources.some((source) => source.sourceLabel === "Org B"),
+    ).toBe(true);
+  });
+
+  it("navigates Tier 1 Favorites+Sources -> Tier 2 Providers -> Tier 3 paginated models and sets default", async () => {
+    const setDefaultModel = vi.fn(async () => undefined);
+    let lastUsed: ModelRef | null = {
+      credentialId: "cred-personal",
+      modelId: "gpt-4.1",
+      reasoning: "provider-default",
+    };
+    const menu = new ModelsMenuService({
+      channelKind: "telegram",
+      pageSize: 1,
+      listCandidates: async () => candidates,
+      getLastUsedModel: async () => lastUsed,
+      setDefaultModel: async (userId, model) => {
+        await setDefaultModel(userId, model);
+        lastUsed = model;
+      },
+    });
+    const key = "conn:chat:user";
+
+    const root = await menu.handleSlashCommand({
+      key,
+      userId: "u-1",
+      text: "/models",
+    });
+    expect(root?.reply).toContain("Favorites");
+    expect(root?.reply).toContain("Sources");
+    expect(root?.reply).toContain("Personal");
+    expect(root?.reply).toContain("Org A");
+    expect(root?.reply).toContain("Org B");
+    // Favorite is #1, sources follow: Personal=2, Org A=3, Org B=4.
+    const providers = await menu.handlePendingInput({
+      key,
+      userId: "u-1",
+      text: "4",
+    });
+    expect(providers?.reply).toContain("Org B");
+    expect(providers?.reply).toContain("choose a provider");
+    expect(providers?.reply).toContain("DeepSeek OrgB");
+
+    const modelsPage1 = await menu.handlePendingInput({
+      key,
+      userId: "u-1",
+      text: "1",
+    });
+    expect(modelsPage1?.reply).toContain("page 1/2");
+    expect(modelsPage1?.reply).toContain("deepseek-chat");
+
+    const modelsPage2 = await menu.handlePendingInput({
+      key,
+      userId: "u-1",
+      text: "n",
+    });
+    expect(modelsPage2?.reply).toContain("page 2/2");
+    expect(modelsPage2?.reply).toContain("deepseek-reasoner");
+
+    const backPage = await menu.handlePendingInput({
+      key,
+      userId: "u-1",
+      text: "p",
+    });
+    expect(backPage?.reply).toContain("deepseek-chat");
+
+    const picked = await menu.handlePendingInput({
+      key,
+      userId: "u-1",
+      text: "1",
+    });
+    expect(picked?.selectedModel).toEqual({
+      credentialId: "cred-org-b",
+      modelId: "deepseek-chat",
+      reasoning: "provider-default",
+    });
+    expect(setDefaultModel).toHaveBeenCalledWith("u-1", picked?.selectedModel);
+    expect(picked?.reply).toContain("Switched model");
+  });
+
+  it("supports direct /models <query> search and back navigation", async () => {
+    const setDefaultModel = vi.fn(async () => undefined);
+    const menu = new ModelsMenuService({
+      channelKind: "discord",
+      listCandidates: async () => candidates,
+      getLastUsedModel: async () => null,
+      setDefaultModel,
+    });
+    const key = "conn:chat:user";
+    const search = await menu.handleSlashCommand({
+      key,
+      userId: "u-1",
+      text: "/models deepseek",
+    });
+    expect(search?.reply).toContain('Search "deepseek"');
+    expect(search?.reply).toContain("deepseek-chat");
+    expect(search?.reply).toContain("deepseek-reasoner");
+    expect(search?.reply).not.toContain("gpt-4.1");
+
+    const picked = await menu.handlePendingInput({
+      key,
+      userId: "u-1",
+      text: "2",
+    });
+    expect(picked?.selectedModel?.modelId).toBe("deepseek-reasoner");
+    expect(setDefaultModel).toHaveBeenCalledTimes(1);
+  });
+
+  it("reuses cross-channel default model via user preferences", () => {
+    const staleConversation = {
+      id: "c-old",
+      ownerUserId: "u-1",
+      kind: "channel_mirror",
+      lastUsedModelJson: {
+        credentialId: "cred-old",
+        modelId: "old-model",
+        reasoning: "provider-default",
+      },
+    } as never;
+    const newPreference: ModelRef = {
+      credentialId: "cred-org-b",
+      modelId: "deepseek-chat",
+      reasoning: "provider-default",
+    };
+    // A selection made on any IM channel updates userPreferences; runtime
+    // resolves the shared preference over a stale per-channel selection.
+    expect(
+      resolveModelRef({
+        requested: null,
+        conversation: staleConversation,
+        preference: newPreference,
+      }),
+    ).toEqual(newPreference);
+  });
+
+  it("never swallows the no-model state silently", async () => {
+    const setDefaultModel = vi.fn(async () => undefined);
+    const menu = new ModelsMenuService({
+      channelKind: "wechat_ilink",
+      listCandidates: async () => [],
+      setDefaultModel,
+    });
+    const result = await menu.handleSlashCommand({
+      key: "conn:chat:user",
+      userId: "u-1",
+      text: "/models",
+    });
+    expect(result).not.toBeNull();
+    expect(result?.handled).toBe(true);
+    expect(result?.reply).toBe(NO_MODEL_VISIBLE_MESSAGE);
+    expect(result?.reply.length).toBeGreaterThan(20);
+    expect(result?.reply.toLowerCase()).toContain("model");
+  });
+});

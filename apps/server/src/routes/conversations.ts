@@ -11,6 +11,7 @@ import {
 import { db } from "../db/index.js";
 import {
   agentRuns,
+  channelConversationBindings,
   conversations,
   messages,
   pendingApprovals,
@@ -96,11 +97,34 @@ conversationRoutes.get("/api/conversations", async (c) => {
     const automations = sorted.filter((row) => row.kind === "automation");
     const channelMirrors = sorted.filter((row) => row.kind === "channel_mirror");
     const unreadAutomations = automations.filter((row) => row.unread).length;
+    const mirrorIds = channelMirrors.map((row) => row.id);
+    const bindings =
+      mirrorIds.length > 0
+        ? await db
+            .select()
+            .from(channelConversationBindings)
+            .where(
+              inArray(channelConversationBindings.conversationId, mirrorIds),
+            )
+        : [];
+    const bindingByConversation = new Map(
+      bindings.map((binding) => [binding.conversationId, binding]),
+    );
+    const enrichedMirrors = channelMirrors.map((row) => {
+      const binding = bindingByConversation.get(row.id);
+      return {
+        ...row,
+        isGroup: (row.title ?? "").startsWith("Group: "),
+        groupPolicy: binding?.groupPolicy ?? null,
+        channelConnectionId: binding?.channelConnectionId ?? null,
+        platformConversationId: binding?.platformConversationId ?? null,
+      };
+    });
     return c.json({
       main,
       sideQuests,
       automations,
-      channelMirrors,
+      channelMirrors: enrichedMirrors,
       unreadAutomations,
     });
   } catch (error) {
@@ -156,6 +180,11 @@ conversationRoutes.get("/api/conversations/:id/messages", async (c) => {
         ),
       );
     const activeRun = await findActiveRun(id);
+    const [binding] = await db
+      .select()
+      .from(channelConversationBindings)
+      .where(eq(channelConversationBindings.conversationId, id))
+      .limit(1);
     return c.json({
       messages: rows,
       pendingApprovals: approvals,
@@ -163,6 +192,18 @@ conversationRoutes.get("/api/conversations/:id/messages", async (c) => {
       lastUsedModel: conversation.lastUsedModelJson ?? null,
       permissionMode: conversation.permissionMode,
       allowOthersPersonalResources: conversation.allowOthersPersonalResources,
+      kind: conversation.kind,
+      conversation,
+      channelBinding: binding
+        ? {
+            id: binding.id,
+            channelConnectionId: binding.channelConnectionId,
+            channelType: binding.channelType,
+            platformConversationId: binding.platformConversationId,
+            orgId: binding.orgId,
+            groupPolicy: binding.groupPolicy,
+          }
+        : null,
     });
   } catch (error) {
     return handleRouteError(c, error);
@@ -177,6 +218,7 @@ conversationRoutes.patch("/api/conversations/:id", async (c) => {
     if (!conversation) {
       return c.json({ error: { code: "not_found", message: "Conversation not found" } }, 404);
     }
+    assertConversationWritable(conversation);
     const body = await parseJsonBody(c, patchConversationSchema);
     const updates: Record<string, unknown> = { updatedAt: new Date() };
     if (body.permissionMode) updates.permissionMode = body.permissionMode;

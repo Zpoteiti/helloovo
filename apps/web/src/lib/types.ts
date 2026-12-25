@@ -365,6 +365,80 @@ export interface OrgChannel {
   enabled?: boolean;
 }
 
+export interface ChannelConnectionInfo {
+  id: string;
+  userId?: string | null;
+  orgId?: string | null;
+  channelType: "discord" | "telegram" | "slack" | "wecom" | "wechat_ilink" | string;
+  name: string;
+  status: string;
+  config?: Record<string, unknown>;
+  hasCredentials?: boolean;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface ChannelBindingInfo {
+  id: string;
+  conversationId: string;
+  conversationTitle?: string | null;
+  channelConnectionId: string;
+  channelType: string;
+  platformConversationId: string;
+  orgId?: string | null;
+  groupPolicy: "mention_only" | "smart_auto" | string;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface OrgChannelsResponse {
+  channels: ChannelConnectionInfo[];
+  bindings: ChannelBindingInfo[];
+}
+
+export interface ChannelIdentityInfo {
+  id: string;
+  channelConnectionId: string;
+  channelType?: string | null;
+  connectionName?: string | null;
+  platformUserId: string;
+  displayName?: string | null;
+  userId?: string | null;
+  linked?: boolean;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface PersonalChannelsResponse {
+  connections: ChannelConnectionInfo[];
+  identities: ChannelIdentityInfo[];
+}
+
+export interface WeChatQrStartResponse {
+  sessionId: string;
+  qrcodeDataUri: string;
+  qrcodeUrl: string;
+  expiresAt: string;
+}
+
+export interface WeChatQrPollResponse {
+  status: "wait" | "scaned" | "confirmed" | "expired" | string;
+  connectionId?: string | null;
+  connection?: (ChannelConnectionInfo & { config?: Record<string, unknown> }) | null;
+}
+
+export interface ChannelBindInfo {
+  valid: boolean;
+  channelConnectionId: string;
+  channelType: string;
+  connectionName: string;
+  orgId?: string | null;
+  orgName?: string | null;
+  platformUserId: string;
+  displayName?: string | null;
+  expiresAt: string;
+}
+
 export interface Organization {
   id: string;
   name: string;

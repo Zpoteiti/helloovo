@@ -72,6 +72,11 @@ import {
   buildSystemInstructions,
   hydrateModelMessages,
 } from "./message-mapping.js";
+import { isGroupChannelConversation } from "../channels/formatting.js";
+import {
+  READ_CHANNEL_ATTACHMENT_TOOL,
+  readChannelAttachment,
+} from "../channels/attachments.js";
 import {
   fetchPricingOverride,
   resolveChatCredential,
@@ -284,7 +289,10 @@ async function executeRun(runId: string): Promise<void> {
       .from(users)
       .where(eq(users.id, run.userId))
       .limit(1);
-    const memoryDocs = await getMemoryDocuments(run.userId).catch(() => null);
+    const isGroupChannel = isGroupChannelConversation(conversation);
+    const memoryDocs = isGroupChannel
+      ? null
+      : await getMemoryDocuments(run.userId).catch(() => null);
     const modelRef = resolveModelRef({
       requested: run.modelJson,
       conversation,
@@ -363,6 +371,7 @@ async function executeRun(runId: string): Promise<void> {
       storage: workspaceStorage,
       sandboxProvider,
       isVisionModel: supportsVision,
+      isGroupChannel,
       savedApprovals: savedApprovalRows.map((row) => ({
         toolPattern: row.toolPattern,
         commandPattern: row.commandPattern ?? undefined,
@@ -410,6 +419,31 @@ async function executeRun(runId: string): Promise<void> {
           requiredApproverUserId: run.userId,
           expiresAt: expiresAt.toISOString(),
         });
+        void (async () => {
+          try {
+            const { channelManager } = await import("../channels/manager.js");
+            await channelManager.notifyApproval({
+              id: approvalId,
+              runId,
+              conversationId: run.conversationId,
+              toolCallId: approvalInput.toolCallId,
+              toolName: approvalInput.toolName,
+              targetDevice: approvalInput.targetDevice ?? null,
+              argumentsJson: approvalInput.args,
+              requiredApproverUserId: run.userId,
+              hmacSignature: signature,
+              status: "pending",
+              decidedByUserId: null,
+              decisionReason: null,
+              secretValuesEncrypted: null,
+              expiresAt,
+              resolvedAt: null,
+              createdAt: new Date(),
+            });
+          } catch {
+            // IM approval dispatch is best-effort; Web approval always works.
+          }
+        })();
         const decision = await approvalManager.waitForDecision(
           approvalId,
           run.conversationId,
@@ -452,7 +486,25 @@ async function executeRun(runId: string): Promise<void> {
         const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
         const deviceTools = await listDeviceTools(query, targetDevice, allowedDeviceIds);
         const cloudTools = await searchCloudToolsForUser(run.userId, query);
+        const channelTools: Array<{
+          name: string;
+          description?: string;
+          inputSchema?: unknown;
+        }> = [];
+        if (conversation.kind === "channel_mirror") {
+          const needle = query.trim().toLowerCase();
+          const haystack =
+            `${READ_CHANNEL_ATTACHMENT_TOOL.name} ${READ_CHANNEL_ATTACHMENT_TOOL.description}`.toLowerCase();
+          if (!needle || haystack.includes(needle)) {
+            channelTools.push({
+              name: READ_CHANNEL_ATTACHMENT_TOOL.name,
+              description: READ_CHANNEL_ATTACHMENT_TOOL.description,
+              inputSchema: READ_CHANNEL_ATTACHMENT_TOOL.inputSchema,
+            });
+          }
+        }
         return [
+          ...channelTools,
           ...deviceTools.map((tool) => ({
             name: tool.qualifiedName,
             description: tool.description,
@@ -463,6 +515,40 @@ async function executeRun(runId: string): Promise<void> {
         ];
       },
       mcpCallTool: async (toolName, args, targetDevice) => {
+        if (toolName === READ_CHANNEL_ATTACHMENT_TOOL.name) {
+          const requestedConversationId =
+            typeof args.conversation_id === "string" && args.conversation_id
+              ? args.conversation_id
+              : run.conversationId;
+          if (requestedConversationId !== run.conversationId) {
+            const targetConv = await findConversationById(requestedConversationId);
+            if (!targetConv || targetConv.ownerUserId !== run.userId) {
+              return {
+                ok: false,
+                error: {
+                  code: "forbidden",
+                  message: "Conversation is not accessible from this run",
+                },
+              };
+            }
+          }
+          const messageId =
+            typeof args.message_id === "string" && args.message_id
+              ? args.message_id
+              : undefined;
+          const attachmentIndex =
+            typeof args.attachment_index === "number" &&
+            Number.isFinite(args.attachment_index)
+              ? args.attachment_index
+              : 0;
+          return readChannelAttachment({
+            conversationId: requestedConversationId,
+            messageId,
+            attachmentIndex,
+            storage: workspaceStorage,
+            userId: run.userId,
+          });
+        }
         const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
         if (targetDevice) {
           const device = findConnectedDevice(targetDevice, allowedDeviceIds);
@@ -512,8 +598,57 @@ async function executeRun(runId: string): Promise<void> {
       sendExternalMessage: async (message) => {
         const targetConversationId = message.conversationId ?? run.conversationId;
         const target = await findConversationById(targetConversationId);
-        if (!target || target.ownerUserId !== run.userId) {
+        if (!target) {
           return { ok: false, message: "Target conversation not found or forbidden" };
+        }
+        let allowedTarget = target.ownerUserId === run.userId;
+        if (!allowedTarget && target.kind === "channel_mirror") {
+          if (target.id === run.conversationId) {
+            allowedTarget = true;
+          } else if (target.orgId) {
+            const [member] = await db
+              .select({ id: members.id })
+              .from(members)
+              .where(
+                and(
+                  eq(members.userId, run.userId),
+                  eq(members.organizationId, target.orgId),
+                ),
+              )
+              .limit(1);
+            allowedTarget = Boolean(member);
+          }
+        }
+        if (!allowedTarget) {
+          return { ok: false, message: "Target conversation not found or forbidden" };
+        }
+        if (target.kind === "channel_mirror") {
+          const { channelManager } = await import("../channels/manager.js");
+          const { persistProactiveChannelMessage } = await import(
+            "../channels/outbound.js"
+          );
+          const result = await persistProactiveChannelMessage({
+            targetConversationId: target.id,
+            userId: run.userId,
+            channel: message.channel,
+            text: message.text,
+            appendMessage: async (input) =>
+              appendMessage({
+                conversationId: input.conversationId,
+                role: input.role,
+                partsJson: input.partsJson,
+                userId: input.userId,
+              }),
+            sendToConversation: async (conversationId, text, channel) => {
+              const sent = await channelManager.sendToConversation(
+                conversationId,
+                text,
+                channel,
+              );
+              return { ok: sent.ok, error: sent.error };
+            },
+          });
+          return { ok: result.ok, message: result.message };
         }
         await appendMessage({
           conversationId: target.id,
@@ -526,7 +661,9 @@ async function executeRun(runId: string): Promise<void> {
     };
 
     const tools = createFrozenTools(ctx);
-    const reasoningOption = resolveReasoningOption(modelRef?.reasoning);
+    const effectiveReasoning =
+      run.triggerSource === "im" ? undefined : modelRef?.reasoning;
+    const reasoningOption = resolveReasoningOption(effectiveReasoning);
     let totalSteps = 0;
 
     const agent = new ToolLoopAgent({
@@ -536,8 +673,9 @@ async function executeRun(runId: string): Promise<void> {
         userName: userRow?.name ?? null,
         timezone: preference?.timezone ?? "UTC",
         language: preference?.language ?? "en",
-        soul: memoryDocs?.soul?.content ?? null,
-        memory: memoryDocs?.memory?.content ?? null,
+        soul: isGroupChannel ? null : (memoryDocs?.soul?.content ?? null),
+        memory: isGroupChannel ? null : (memoryDocs?.memory?.content ?? null),
+        isGroup: isGroupChannel,
       }),
       tools,
       stopWhen: stepCountIs(50),
@@ -610,7 +748,7 @@ async function executeRun(runId: string): Promise<void> {
           sourceProvider: undefined,
           supportsVision,
           chatCompletions: credential.provider === "openai_compatible",
-          reasoning: modelRef?.reasoning,
+          reasoning: effectiveReasoning,
         }),
         ...(reasoningOption ? { reasoning: reasoningOption } : {}),
       }),
@@ -1036,6 +1174,39 @@ export async function startAutomationRun(input: {
     void executeRun(runId).catch(() => undefined);
   });
   return runId;
+}
+
+export async function startChannelRun(input: {
+  conversationId: string;
+  userId: string;
+  messageId?: string;
+  model?: ModelRef | null;
+  permissionMode?: PermissionMode;
+  triggerSource?: TriggerSource;
+}): Promise<{ runId: string }> {
+  const conversation = await findConversationById(input.conversationId);
+  if (!conversation) {
+    throw Object.assign(new Error("Conversation not found"), {
+      code: "not_found",
+    });
+  }
+  const runId = crypto.randomUUID();
+  const modelJson: ModelRef | null = input.model
+    ? { ...input.model, reasoning: "provider-default" }
+    : null;
+  await db.insert(agentRuns).values({
+    id: runId,
+    conversationId: input.conversationId,
+    userId: input.userId,
+    status: "queued",
+    triggerSource: input.triggerSource ?? "im",
+    modelJson,
+    permissionMode: input.permissionMode ?? conversation.permissionMode,
+  });
+  setImmediate(() => {
+    void executeRun(runId).catch(() => undefined);
+  });
+  return { runId };
 }
 
 export async function startApprovalResumeRun(input: {

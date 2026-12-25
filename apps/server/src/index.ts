@@ -8,6 +8,7 @@ import { initLangfuse, shutdownLangfuse } from "./observability/langfuse.js";
 import { startCatalogRefreshTimer, stopCatalogRefreshTimer } from "./models/catalog.js";
 import { startScheduler, stopScheduler } from "./scheduler/boss.js";
 import { cloudMcpHub } from "./mcp/cloud-hub.js";
+import { channelManager } from "./channels/manager.js";
 
 const nodeMajor = Number.parseInt(process.versions.node.split(".")[0] ?? "0", 10);
 if (nodeMajor < 24) {
@@ -48,6 +49,10 @@ void startScheduler().then((result) => {
   else console.warn(`[scheduler] disabled: ${result.reason ?? "unknown"}`);
 });
 
+void channelManager.start().catch((error) => {
+  console.warn("[channels] startup skipped", error instanceof Error ? error.name : "error");
+});
+
 let shuttingDown = false;
 async function shutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
@@ -61,6 +66,7 @@ async function shutdown(signal: string): Promise<void> {
     });
     await stopScheduler();
     stopCatalogRefreshTimer();
+    await channelManager.stop();
     await cloudMcpHub.closeAll();
     await closeDb();
     await shutdownLangfuse();

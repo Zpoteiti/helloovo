@@ -9,6 +9,7 @@ import { db } from "../db/index.js";
 import {
   agentRuns,
   mcpServers,
+  members,
   pendingApprovals,
   savedApprovals,
   type PendingApproval,
@@ -289,8 +290,57 @@ async function executeApprovedTool(
     sendExternalMessage: async (message) => {
       const targetConversationId = message.conversationId ?? approval.conversationId;
       const target = await findConversationById(targetConversationId);
-      if (!target || target.ownerUserId !== run.userId) {
+      if (!target) {
         return { ok: false, message: "Target conversation not found or forbidden" };
+      }
+      let allowedTarget = target.ownerUserId === run.userId;
+      if (!allowedTarget && target.kind === "channel_mirror") {
+        if (target.id === approval.conversationId) {
+          allowedTarget = true;
+        } else if (target.orgId) {
+          const [member] = await db
+            .select({ id: members.id })
+            .from(members)
+            .where(
+              and(
+                eq(members.userId, run.userId),
+                eq(members.organizationId, target.orgId),
+              ),
+            )
+            .limit(1);
+          allowedTarget = Boolean(member);
+        }
+      }
+      if (!allowedTarget) {
+        return { ok: false, message: "Target conversation not found or forbidden" };
+      }
+      if (target.kind === "channel_mirror") {
+        const { channelManager } = await import("../channels/manager.js");
+        const { persistProactiveChannelMessage } = await import(
+          "../channels/outbound.js"
+        );
+        const result = await persistProactiveChannelMessage({
+          targetConversationId: target.id,
+          userId: run.userId,
+          channel: message.channel,
+          text: message.text,
+          appendMessage: async (input) =>
+            appendMessage({
+              conversationId: input.conversationId,
+              role: input.role,
+              partsJson: input.partsJson,
+              userId: input.userId,
+            }),
+          sendToConversation: async (conversationId, text, channel) => {
+            const sent = await channelManager.sendToConversation(
+              conversationId,
+              text,
+              channel,
+            );
+            return { ok: sent.ok, error: sent.error };
+          },
+        });
+        return { ok: result.ok, message: result.message };
       }
       await appendMessage({
         conversationId: target.id,

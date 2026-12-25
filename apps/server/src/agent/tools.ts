@@ -20,6 +20,8 @@ import {
   updateMemoryDocument,
 } from "../memory/service.js";
 
+export { READ_CHANNEL_ATTACHMENT_TOOL } from "../channels/attachments.js";
+
 export const OFFLOAD_THRESHOLD_BYTES = 48 * 1024;
 
 export const FROZEN_TOOL_NAMES = [
@@ -82,6 +84,8 @@ export interface ToolContext {
     toolCallId: string;
   }) => Promise<{ ok: boolean; message: string }>;
   isVisionModel?: boolean;
+  /** True for group-chat channel mirrors: personal memory is hard-forbidden. */
+  isGroupChannel?: boolean;
   /** Tool call IDs already approved (used by durable approval resume). */
   preApprovedToolCallIds?: Set<string>;
 }
@@ -697,6 +701,12 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       additionalProperties: false,
     },
     async (input) => {
+      if (ctx.isGroupChannel) {
+        return errorResult(
+          "group_memory_forbidden",
+          "Personal memory is unavailable in group chats.",
+        );
+      }
       const args = asRecord(input);
       const chunks = await searchMemoryChunks(
         ctx.userId,
@@ -718,6 +728,12 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       additionalProperties: false,
     },
     async (input) => {
+      if (ctx.isGroupChannel) {
+        return errorResult(
+          "group_memory_forbidden",
+          "Personal memory is unavailable in group chats.",
+        );
+      }
       const args = asRecord(input);
       const content = String(args.content ?? "").trim();
       if (!content) return errorResult("validation_error", "content is required");
@@ -740,6 +756,12 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       additionalProperties: false,
     },
     async (input) => {
+      if (ctx.isGroupChannel) {
+        return errorResult(
+          "group_memory_forbidden",
+          "Personal memory is unavailable in group chats.",
+        );
+      }
       const args = asRecord(input);
       const doc = String(args.doc ?? "MEMORY.md");
       if (doc.trim().toLowerCase().startsWith("soul")) {

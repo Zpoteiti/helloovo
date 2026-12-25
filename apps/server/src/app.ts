@@ -19,6 +19,7 @@ import { workspaceRoutes } from "./routes/workspaces.js";
 import { mcpRoutes } from "./routes/mcp.js";
 import { automationRoutes } from "./routes/automations.js";
 import { organizationRoutes } from "./routes/organizations.js";
+import { channelRoutes } from "./routes/channels.js";
 import { skillRoutes } from "./routes/skills.js";
 import { errorResponse } from "./routes/helpers.js";
 
@@ -73,6 +74,7 @@ export function createApp(): Hono {
   app.route("/", mcpRoutes);
   app.route("/", automationRoutes);
   app.route("/", organizationRoutes);
+  app.route("/", channelRoutes);
   app.route("/", skillRoutes);
 
   const webDistDir = resolveWebDistDir();
