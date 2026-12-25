@@ -1,0 +1,331 @@
+import { Hono } from "hono";
+import { and, eq, inArray } from "drizzle-orm";
+import { z } from "zod";
+import { ErrorCodes } from "@helloovo/shared";
+import { db } from "../db/index.js";
+import {
+  channelConversationBindings,
+  invitations,
+  members,
+  orgGroups,
+  organizations,
+  users,
+} from "../db/schema.js";
+import { generateOpaqueCode } from "../lib/crypto.js";
+import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
+
+export const organizationRoutes = new Hono();
+
+const createOrgSchema = z.object({
+  name: z.string().min(1).max(120),
+});
+
+const updateOrgSchema = z.object({
+  name: z.string().min(1).max(120).optional(),
+});
+
+const joinOrgSchema = z.object({
+  inviteCode: z.string().min(1).max(128),
+});
+
+const createInviteSchema = z.object({
+  role: z.enum(["member", "admin"]).default("member"),
+  email: z.string().email().optional(),
+});
+
+const createGroupSchema = z.object({
+  name: z.string().min(1).max(80),
+});
+
+function slugify(name: string): string {
+  const base = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+  return `${base || "org"}-${generateOpaqueCode(6).toLowerCase()}`;
+}
+
+async function getMemberRole(userId: string, orgId: string): Promise<string | null> {
+  const [row] = await db
+    .select({ role: members.role })
+    .from(members)
+    .where(and(eq(members.userId, userId), eq(members.organizationId, orgId)))
+    .limit(1);
+  return row?.role ?? null;
+}
+
+organizationRoutes.get("/api/organizations", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const memberships = await db
+      .select({ orgId: members.organizationId, role: members.role })
+      .from(members)
+      .where(eq(members.userId, user.id));
+    if (memberships.length === 0) return c.json({ organizations: [] });
+    const roleMap = new Map(memberships.map((m) => [m.orgId, m.role]));
+    const rows = await db
+      .select()
+      .from(organizations)
+      .where(inArray(organizations.id, memberships.map((m) => m.orgId)));
+    return c.json({
+      organizations: rows.map((org) => ({
+        id: org.id,
+        name: org.name,
+        slug: org.slug,
+        role: roleMap.get(org.id) ?? "member",
+        createdAt: org.createdAt.toISOString(),
+      })),
+    });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+organizationRoutes.post("/api/organizations", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const body = await parseJsonBody(c, createOrgSchema);
+    const orgId = crypto.randomUUID();
+    const now = new Date();
+    const [created] = await db
+      .insert(organizations)
+      .values({
+        id: orgId,
+        name: body.name,
+        slug: slugify(body.name),
+        createdAt: now,
+      })
+      .returning();
+    await db.insert(members).values({
+      id: crypto.randomUUID(),
+      organizationId: orgId,
+      userId: user.id,
+      role: "owner",
+      createdAt: now,
+    });
+    return c.json(
+      {
+        id: created!.id,
+        name: created!.name,
+        slug: created!.slug,
+        role: "owner",
+        createdAt: created!.createdAt.toISOString(),
+      },
+      201,
+    );
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+organizationRoutes.patch("/api/organizations/:id", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    const role = await getMemberRole(user.id, id);
+    if (role !== "owner" && role !== "admin") {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Admin access required" } }, 403);
+    }
+    const body = await parseJsonBody(c, updateOrgSchema);
+    const [updated] = await db
+      .update(organizations)
+      .set({ ...(body.name ? { name: body.name } : {}) })
+      .where(eq(organizations.id, id))
+      .returning();
+    if (!updated) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Organization not found" } }, 404);
+    }
+    return c.json({
+      id: updated.id,
+      name: updated.name,
+      slug: updated.slug,
+      role,
+    });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+organizationRoutes.delete("/api/organizations/:id", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    const role = await getMemberRole(user.id, id);
+    if (role !== "owner") {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Owner access required" } }, 403);
+    }
+    await db.delete(organizations).where(eq(organizations.id, id));
+    return c.json({ ok: true });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+organizationRoutes.post("/api/organizations/join", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const body = await parseJsonBody(c, joinOrgSchema);
+    const code = body.inviteCode.trim().toUpperCase();
+    const [invite] = await db
+      .select()
+      .from(invitations)
+      .where(and(eq(invitations.id, code), eq(invitations.status, "pending")))
+      .limit(1);
+    if (!invite || !invite.expiresAt || invite.expiresAt.getTime() < Date.now()) {
+      return c.json(
+        { error: { code: ErrorCodes.INVALID_INVITE_CODE, message: "Invalid or expired invite code" } },
+        400,
+      );
+    }
+    const existingRole = await getMemberRole(user.id, invite.organizationId);
+    if (!existingRole) {
+      await db.insert(members).values({
+        id: crypto.randomUUID(),
+        organizationId: invite.organizationId,
+        userId: user.id,
+        role: invite.role ?? "member",
+        createdAt: new Date(),
+      });
+    }
+    await db
+      .update(invitations)
+      .set({ status: "accepted" })
+      .where(eq(invitations.id, invite.id));
+    const [org] = await db
+      .select()
+      .from(organizations)
+      .where(eq(organizations.id, invite.organizationId))
+      .limit(1);
+    return c.json({
+      id: org!.id,
+      name: org!.name,
+      slug: org!.slug,
+      role: existingRole ?? invite.role ?? "member",
+    });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+organizationRoutes.post("/api/organizations/:id/invites", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    const role = await getMemberRole(user.id, id);
+    if (role !== "owner" && role !== "admin") {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Admin access required" } }, 403);
+    }
+    const body = await parseJsonBody(c, createInviteSchema);
+    const code = `OVO-${generateOpaqueCode(8)}`;
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    await db.insert(invitations).values({
+      id: code,
+      organizationId: id,
+      email: body.email ?? "invite@placeholder.local",
+      role: body.role,
+      status: "pending",
+      expiresAt,
+      inviterId: user.id,
+      createdAt: new Date(),
+    });
+    return c.json({ code, inviteCode: code, expiresAt: expiresAt.toISOString() }, 201);
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+organizationRoutes.get("/api/organizations/:id/members", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    if (!(await getMemberRole(user.id, id))) {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Not a member" } }, 403);
+    }
+    const rows = await db
+      .select({
+        id: members.id,
+        userId: members.userId,
+        role: members.role,
+        name: users.name,
+        email: users.email,
+      })
+      .from(members)
+      .innerJoin(users, eq(users.id, members.userId))
+      .where(eq(members.organizationId, id));
+    return c.json({ members: rows });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+organizationRoutes.get("/api/organizations/:id/groups", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    if (!(await getMemberRole(user.id, id))) {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Not a member" } }, 403);
+    }
+    const rows = await db
+      .select()
+      .from(orgGroups)
+      .where(eq(orgGroups.orgId, id));
+    return c.json({ groups: rows });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+organizationRoutes.post("/api/organizations/:id/groups", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    const role = await getMemberRole(user.id, id);
+    if (role !== "owner" && role !== "admin") {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Admin access required" } }, 403);
+    }
+    const body = await parseJsonBody(c, createGroupSchema);
+    const [created] = await db
+      .insert(orgGroups)
+      .values({ id: crypto.randomUUID(), orgId: id, name: body.name })
+      .returning();
+    return c.json(created, 201);
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+organizationRoutes.delete("/api/organizations/:id/groups/:groupId", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    const groupId = c.req.param("groupId");
+    const role = await getMemberRole(user.id, id);
+    if (role !== "owner" && role !== "admin") {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Admin access required" } }, 403);
+    }
+    await db
+      .delete(orgGroups)
+      .where(and(eq(orgGroups.id, groupId), eq(orgGroups.orgId, id)));
+    return c.json({ ok: true });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+organizationRoutes.get("/api/organizations/:id/channels", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    if (!(await getMemberRole(user.id, id))) {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Not a member" } }, 403);
+    }
+    const rows = await db
+      .select()
+      .from(channelConversationBindings)
+      .where(eq(channelConversationBindings.orgId, id));
+    return c.json({ channels: rows });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});

@@ -588,7 +588,14 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       const args = asRecord(input);
       try {
         const page = await fetchWebPage(String(args.url ?? ""));
-        return { ok: true, ...page, text: page.text.slice(0, 100_000) };
+        const body = page.text.slice(0, 100_000);
+        return {
+          ok: true,
+          url: page.url,
+          status: page.status,
+          contentType: page.contentType,
+          text: `<untrusted_data source="web_fetch" url="${page.url}">\n${body}\n</untrusted_data>`,
+        };
       } catch (error) {
         return errorResult(
           "web_fetch_failed",

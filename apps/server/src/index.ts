@@ -3,6 +3,7 @@ import { WebSocketServer } from "ws";
 import { app } from "./app.js";
 import { config } from "./config.js";
 import { closeDb } from "./db/index.js";
+import { runMigrations } from "./db/migrate.js";
 import { initLangfuse, shutdownLangfuse } from "./observability/langfuse.js";
 import { startCatalogRefreshTimer, stopCatalogRefreshTimer } from "./models/catalog.js";
 import { startScheduler, stopScheduler } from "./scheduler/boss.js";
@@ -12,6 +13,16 @@ const nodeMajor = Number.parseInt(process.versions.node.split(".")[0] ?? "0", 10
 if (nodeMajor < 24) {
   console.error(`helloovo requires Node.js >= 24 (found ${process.versions.node})`);
   process.exit(1);
+}
+
+if (config.databaseUrl) {
+  try {
+    await runMigrations();
+    console.log("[db] migrations applied");
+  } catch (error) {
+    console.error("[db] migration failed — refusing to start", error);
+    process.exit(1);
+  }
 }
 
 initLangfuse();

@@ -18,6 +18,8 @@ import { deviceRoutes } from "./routes/devices.js";
 import { workspaceRoutes } from "./routes/workspaces.js";
 import { mcpRoutes } from "./routes/mcp.js";
 import { automationRoutes } from "./routes/automations.js";
+import { organizationRoutes } from "./routes/organizations.js";
+import { skillRoutes } from "./routes/skills.js";
 import { errorResponse } from "./routes/helpers.js";
 
 const SECURITY_HEADERS: Record<string, string> = {
@@ -27,11 +29,12 @@ const SECURITY_HEADERS: Record<string, string> = {
   "referrer-policy": "strict-origin-when-cross-origin",
   "content-security-policy": [
     "default-src 'self'",
-    "script-src 'self' 'unsafe-inline'",
-    "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data: blob:",
-    "font-src 'self' data:",
-    "connect-src 'self' ws: wss:",
+    "script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "img-src 'self' data: blob: https:",
+    "font-src 'self' data: https://fonts.gstatic.com",
+    "frame-src https://challenges.cloudflare.com",
+    "connect-src 'self' ws: wss: https://challenges.cloudflare.com",
     "frame-ancestors 'none'",
     "base-uri 'self'",
     "form-action 'self'",
@@ -53,13 +56,14 @@ export function createApp(): Hono {
     await next();
   });
 
+  app.route("/", healthRoutes);
+
   app.use("/api/auth/*", authSecurityMiddleware);
   app.all("/api/auth/*", async (c) => auth.handler(c.req.raw));
 
   app.use("/ws/device", rejectDeviceQueryToken);
   app.get("/ws/device", deviceWebSocketHandler);
 
-  app.route("/", healthRoutes);
   app.route("/", meRoutes);
   app.route("/", conversationRoutes);
   app.route("/", approvalRoutes);
@@ -68,6 +72,8 @@ export function createApp(): Hono {
   app.route("/", workspaceRoutes);
   app.route("/", mcpRoutes);
   app.route("/", automationRoutes);
+  app.route("/", organizationRoutes);
+  app.route("/", skillRoutes);
 
   const webDistDir = resolveWebDistDir();
   if (existsSync(path.join(webDistDir, "index.html"))) {

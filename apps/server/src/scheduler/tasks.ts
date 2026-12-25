@@ -86,8 +86,13 @@ export async function runDreamTask(userId: string): Promise<void> {
     userId,
     triggerSource: "cron",
     sourceRef: "dream",
-    prompt:
-      "Daily dream: review recent conversations and consolidate durable facts into MEMORY.md using memory_save. Do not modify SOUL.md. Use NO_ACTION if nothing needs updating.",
+    prompt: [
+      "Daily dream: review recent conversations and consolidate durable facts into MEMORY.md using memory_update_doc.",
+      "Organize MEMORY.md cleanly under these headings:",
+      "## Profile\n## Preferences\n## Areas & Projects\n## People\n## Topics & Decisions",
+      "Preserve accurate prior notes, prune stale ephemera, and never modify SOUL.md.",
+      "Call message with channel NO_ACTION if nothing needs updating.",
+    ].join("\n"),
     model: (dream.model as never) ?? null,
     permissionMode: "read_only",
   });

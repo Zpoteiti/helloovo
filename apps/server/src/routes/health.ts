@@ -78,7 +78,7 @@ else
 fi
 echo ""
 echo "Run the daemon from apps/daemon with:"
-echo "  OVO_SERVER_URL=\${OVO_SERVER_URL} OVO_PAIRING_CODE=\${PAIRING_CODE} node apps/daemon/dist/index.js"
+echo "  node apps/daemon/dist/cli.js pair --server \${OVO_SERVER_URL} --code \${PAIRING_CODE}"
 `;
   return new Response(script, {
     headers: {

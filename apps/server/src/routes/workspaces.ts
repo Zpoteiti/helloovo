@@ -20,6 +20,35 @@ const createWorkspaceSchema = z.object({
 });
 
 const PARSED_EXTS = new Set(["xlsx", "pdf", "docx"]);
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+
+async function readBoundedBody(request: Request, maxBytes: number): Promise<Buffer> {
+  const declared = Number(request.headers.get("content-length") ?? "0");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw Object.assign(new Error(`Upload exceeds ${maxBytes} bytes limit`), {
+      status: 413,
+      code: "payload_too_large",
+    });
+  }
+  const reader = request.body?.getReader();
+  if (!reader) return Buffer.alloc(0);
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw Object.assign(new Error(`Upload exceeds ${maxBytes} bytes limit`), {
+        status: 413,
+        code: "payload_too_large",
+      });
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks);
+}
 
 function workspacePrefix(row: typeof workspaces.$inferSelect): string {
   return row.storagePrefix;
@@ -29,10 +58,23 @@ workspaceRoutes.get("/api/workspaces", async (c) => {
   try {
     const user = await requireUser(c);
     const ctx = await loadAccessContext(user.id);
+    const targetConditions = [
+      and(eq(resourceShares.targetType, "user"), eq(resourceShares.targetId, user.id)),
+    ];
+    if (ctx.orgIds.length > 0) {
+      targetConditions.push(
+        and(eq(resourceShares.targetType, "org"), inArray(resourceShares.targetId, ctx.orgIds)),
+      );
+    }
+    if (ctx.groupIds.length > 0) {
+      targetConditions.push(
+        and(eq(resourceShares.targetType, "org_group"), inArray(resourceShares.targetId, ctx.groupIds)),
+      );
+    }
     const shares = await db
       .select({ resourceId: resourceShares.resourceId })
       .from(resourceShares)
-      .where(eq(resourceShares.resourceType, "workspace"));
+      .where(and(eq(resourceShares.resourceType, "workspace"), or(...targetConditions)));
     const sharedIds = shares.map((row) => row.resourceId);
     const conditions = [eq(workspaces.ownerUserId, user.id)];
     if (ctx.orgIds.length > 0) conditions.push(inArray(workspaces.orgId, ctx.orgIds));
@@ -166,7 +208,7 @@ workspaceRoutes.put("/api/workspaces/:id/files/content", async (c) => {
       return c.json({ error: { code: ErrorCodes.VALIDATION_ERROR, message: "path is required" } }, 400);
     }
     const contentType = c.req.header("content-type") ?? "application/octet-stream";
-    const buffer = Buffer.from(await c.req.arrayBuffer());
+    const buffer = await readBoundedBody(c.req.raw, MAX_UPLOAD_BYTES);
     const key = `${workspace.storagePrefix}/${relPath}`;
     await workspaceStorage.write(key, buffer, contentType);
     return c.json({ ok: true, path: relPath, size: buffer.byteLength });
