@@ -4,6 +4,7 @@ import type { Device } from "../../lib/types";
 import { OvOLogo } from "../Logo";
 import { Badge, Switch } from "../ui";
 import { DevicesPopover } from "./DevicesPopover";
+import { VoiceCallPopover } from "./VoiceCallPopover";
 
 export function ChatHeader({
   streaming,
@@ -14,6 +15,8 @@ export function ChatHeader({
   onAllowOthers,
   devices,
   devicesLoading,
+  voiceRealtimeReady,
+  fastDecisionReady,
 }: {
   streaming: boolean;
   isChannelMirror: boolean;
@@ -23,6 +26,8 @@ export function ChatHeader({
   onAllowOthers: (next: boolean) => void;
   devices: Device[];
   devicesLoading: boolean;
+  voiceRealtimeReady?: boolean;
+  fastDecisionReady?: boolean;
 }) {
   const { t } = useI18n();
   const statusLabel = streaming ? t("chat.activeRun") : t("chat.statusReady");
@@ -53,7 +58,13 @@ export function ChatHeader({
             </Badge>
           ) : null}
         </div>
-        <DevicesPopover devices={devices} loading={devicesLoading} />
+        <div className="flex shrink-0 items-center gap-2">
+          <VoiceCallPopover
+            voiceRealtimeReady={voiceRealtimeReady}
+            fastDecisionReady={fastDecisionReady}
+          />
+          <DevicesPopover devices={devices} loading={devicesLoading} />
+        </div>
       </header>
 
       {isChannelMirror ? (

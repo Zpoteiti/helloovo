@@ -99,5 +99,14 @@ export function mergeCatalogModels(
       contextWindow: entry.contextWindow,
     });
   }
-  return options;
+  const rank = (id: string): number => {
+    const lower = id.toLowerCase();
+    if (/(robotics|deep-research|tts|embedding|whisper|imagen|veo|audio)/.test(lower)) return 4;
+    if (/(preview|exp|experimental|beta)/.test(lower)) return 3;
+    if (/(gemini-2\.5|gpt-4\.1|gpt-4o|claude-sonnet|claude-opus|claude-haiku|deepseek-chat|deepseek-reasoner)/.test(lower)) {
+      return 0;
+    }
+    return 1;
+  };
+  return options.sort((a, b) => rank(a.modelId) - rank(b.modelId) || a.modelId.localeCompare(b.modelId));
 }

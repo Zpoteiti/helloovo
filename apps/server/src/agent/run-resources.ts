@@ -7,7 +7,12 @@ import {
   providerCredentials,
   type Conversation,
 } from "../db/schema.js";
-import type { ModelRef } from "@helloovo/shared";
+import {
+  findProviderPresetForCredential,
+  stripLitellmProviderPrefix,
+  type ModelRef,
+} from "@helloovo/shared";
+import { getModelCatalog } from "../models/catalog.js";
 import { CapabilityMismatchError } from "../models/registry.js";
 import { decryptAtRest } from "../lib/crypto.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
@@ -18,6 +23,73 @@ export function resolveModelRef(input: {
   preference?: ModelRef | null;
 }): ModelRef | null {
   return input.requested ?? input.conversation.lastUsedModelJson ?? input.preference ?? null;
+}
+
+const PREFERRED_DEFAULT_MODELS: Record<string, readonly string[]> = {
+  openai: ["gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini", "gpt-4o"],
+  anthropic: ["claude-sonnet-4-5", "claude-haiku-4-5", "claude-3-5-sonnet-latest"],
+  google: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+  deepseek: ["deepseek-chat", "deepseek-reasoner"],
+  xai: ["grok-3-mini", "grok-3"],
+  groq: ["llama-3.3-70b-versatile"],
+  mistral: ["mistral-large-latest"],
+  moonshot: ["kimi-k2", "moonshot-v1-auto"],
+  zhipu: ["glm-4.5", "glm-4.5-air"],
+  minimax: ["MiniMax-M1"],
+  dashscope: ["qwen-max", "qwen-plus"],
+};
+
+export function pickDefaultModelIdForCredential(credential: {
+  provider: string;
+  baseUrl?: string | null;
+  modelIdsJson?: string[] | null;
+}): string {
+  const configured = credential.modelIdsJson?.find((id) => Boolean(id?.trim()));
+  if (configured) return configured.trim();
+
+  const preset = findProviderPresetForCredential(
+    credential.provider,
+    credential.baseUrl,
+  );
+  if (preset?.isCustom) {
+    throw Object.assign(
+      new Error(
+        `No model selected for custom provider "${credential.baseUrl ?? credential.provider}". Please choose a model in the chat picker or configure Model IDs in Settings → Models.`,
+      ),
+      { code: "no_model_configured" },
+    );
+  }
+  const catalog = getModelCatalog("chat");
+  const matchingIds: string[] = [];
+  for (const entry of catalog) {
+    const matchesPreset =
+      preset && preset.litellmProviders.length > 0
+        ? entry.litellmProvider
+          ? preset.litellmProviders.includes(entry.litellmProvider.toLowerCase())
+          : entry.provider === preset.provider
+        : entry.provider === credential.provider;
+    if (!matchesPreset) continue;
+    matchingIds.push(stripLitellmProviderPrefix(entry.modelId, entry.litellmProvider));
+  }
+
+  const preferred = (preset && PREFERRED_DEFAULT_MODELS[preset.id]) ?? [];
+  for (const candidate of preferred) {
+    const exact = matchingIds.find((id) => id.toLowerCase() === candidate.toLowerCase());
+    if (exact) return exact;
+  }
+  const cleanFirst = matchingIds.find(
+    (id) => !/(robotics|deep-research|tts|embedding|whisper|imagen|veo)/i.test(id),
+  );
+  if (cleanFirst) return cleanFirst;
+  if (matchingIds[0]) return matchingIds[0];
+  if (preferred[0]) return preferred[0];
+
+  throw Object.assign(
+    new Error(
+      `No model selected for "${credential.provider}". Please choose a model in the chat picker or configure Model IDs in Settings → Models.`,
+    ),
+    { code: "no_model_configured" },
+  );
 }
 
 export async function resolveChatCredential(
@@ -67,7 +139,7 @@ export async function resolveChatCredential(
   if (personal) {
     return {
       credential: personal,
-      modelId: personal.modelIdsJson[0] ?? "gpt-4o-mini",
+      modelId: pickDefaultModelIdForCredential(personal),
     };
   }
   const orgRows = await db
@@ -90,7 +162,7 @@ export async function resolveChatCredential(
     if (shared) {
       return {
         credential: shared,
-        modelId: shared.modelIdsJson[0] ?? "gpt-4o-mini",
+        modelId: pickDefaultModelIdForCredential(shared),
       };
     }
   }

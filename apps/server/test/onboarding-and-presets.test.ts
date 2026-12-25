@@ -6,6 +6,7 @@ import {
 } from "@helloovo/shared";
 import { parseLitellmCatalog } from "../src/models/catalog.js";
 import { buildSystemInstructions } from "../src/agent/message-mapping.js";
+import { pickDefaultModelIdForCredential } from "../src/agent/run-resources.js";
 
 describe("provider presets & litellm catalog metadata", () => {
   it("resolves built-in presets by provider or baseUrl and strips provider prefixes", () => {
@@ -74,5 +75,34 @@ describe("provider presets & litellm catalog metadata", () => {
     expect(instructions).toContain("User timezone: Asia/Shanghai");
     expect(instructions).toContain("<soul>\nName: Mimi\nBe direct.\n</soul>");
     expect(instructions).toContain("<memory>\n# OvO Onboarding Notes\n- Cloud workspace ready.\n</memory>");
+  });
+
+  it("picks provider-appropriate default models and never falls back to gpt-4o-mini for Google", () => {
+    expect(
+      pickDefaultModelIdForCredential({ provider: "google", modelIdsJson: [] }),
+    ).toBe("gemini-2.5-flash");
+    expect(
+      pickDefaultModelIdForCredential({ provider: "anthropic", modelIdsJson: [] }),
+    ).toBe("claude-sonnet-4-5");
+    expect(
+      pickDefaultModelIdForCredential({
+        provider: "openai_compatible",
+        baseUrl: "https://api.deepseek.com/v1",
+        modelIdsJson: [],
+      }),
+    ).toBe("deepseek-chat");
+    expect(
+      pickDefaultModelIdForCredential({
+        provider: "google",
+        modelIdsJson: ["gemini-2.5-pro"],
+      }),
+    ).toBe("gemini-2.5-pro");
+    expect(() =>
+      pickDefaultModelIdForCredential({
+        provider: "openai_compatible",
+        baseUrl: "https://custom.example/v1",
+        modelIdsJson: [],
+      }),
+    ).toThrow(/No model selected/);
   });
 });

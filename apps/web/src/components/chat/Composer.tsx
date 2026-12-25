@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import {
+  Brain,
   ChevronDown,
   Eye,
   FileText,
@@ -14,7 +15,13 @@ import {
 import { formatBytes } from "../../lib/format";
 import { useClickOutside } from "../../lib/hooks";
 import { useI18n } from "../../lib/i18n";
-import type { Attachment, ModelRef, PermissionMode, Skill } from "../../lib/types";
+import type {
+  Attachment,
+  ModelRef,
+  PermissionMode,
+  ReasoningTier,
+  Skill,
+} from "../../lib/types";
 import { ModelPicker } from "../ModelPicker";
 import { SlashMenu } from "../SlashMenu";
 import type { SlashItem } from "../SlashMenu";
@@ -48,6 +55,28 @@ const PERMISSIONS: Array<{
     titleKey: "chat.permissionTurbo",
     descKey: "chat.permissionTurboDesc",
   },
+];
+
+const REASONING_TIERS: Array<{
+  value: ReasoningTier;
+  labelKey:
+    | "chat.reasoningDefault"
+    | "chat.reasoningNone"
+    | "chat.reasoningMinimal"
+    | "chat.reasoningLow"
+    | "chat.reasoningMedium"
+    | "chat.reasoningHigh"
+    | "chat.reasoningXhigh"
+    | "chat.reasoningMax";
+}> = [
+  { value: "provider-default", labelKey: "chat.reasoningDefault" },
+  { value: "none", labelKey: "chat.reasoningNone" },
+  { value: "minimal", labelKey: "chat.reasoningMinimal" },
+  { value: "low", labelKey: "chat.reasoningLow" },
+  { value: "medium", labelKey: "chat.reasoningMedium" },
+  { value: "high", labelKey: "chat.reasoningHigh" },
+  { value: "xhigh", labelKey: "chat.reasoningXhigh" },
+  { value: "max", labelKey: "chat.reasoningMax" },
 ];
 
 function slugifySkill(name: string): string {
@@ -105,10 +134,15 @@ export function Composer({
   const [submitting, setSubmitting] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashClosed, setSlashClosed] = useState(false);
+  const [reasoningOpen, setReasoningOpen] = useState(false);
   const [permissionOpen, setPermissionOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composingRef = useRef(false);
+  const reasoningRef = useClickOutside<HTMLDivElement>(
+    () => setReasoningOpen(false),
+    reasoningOpen,
+  );
   const permissionRef = useClickOutside<HTMLDivElement>(
     () => setPermissionOpen(false),
     permissionOpen,
@@ -289,6 +323,9 @@ export function Composer({
     }
   };
 
+  const currentReasoning = model?.reasoning ?? "provider-default";
+  const reasoningItem =
+    REASONING_TIERS.find((item) => item.value === currentReasoning) ?? REASONING_TIERS[0]!;
   const permission = PERMISSIONS.find((item) => item.value === permissionMode) ?? PERMISSIONS[1]!;
   const PermissionIcon = permission.icon;
   const canSend = (text.trim().length > 0 || attachments.length > 0) && !disabled;
@@ -385,9 +422,67 @@ export function Composer({
             onChange={onModelChange}
             placement="top"
             align="left"
-            showCapabilityFilter
+            showCapabilityFilter={false}
             className="min-w-0"
           />
+
+          {model ? (
+            <div ref={reasoningRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setReasoningOpen((prev) => !prev)}
+                disabled={disabled}
+                title={t("chat.reasoningLabel")}
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-surface2 px-2 text-xs text-muted transition-colors hover:border-border-strong hover:text-text disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Brain
+                  className={cn(
+                    "h-3.5 w-3.5 shrink-0",
+                    currentReasoning !== "provider-default" && currentReasoning !== "none"
+                      ? "text-accent"
+                      : "text-muted",
+                  )}
+                />
+                <span className="hidden whitespace-nowrap sm:inline">
+                  {t(reasoningItem.labelKey)}
+                </span>
+                <ChevronDown
+                  className={cn(
+                    "h-3 w-3 text-faint transition-transform",
+                    reasoningOpen && "rotate-180",
+                  )}
+                />
+              </button>
+              {reasoningOpen ? (
+                <div className="animate-fade-up absolute bottom-full left-0 z-50 mb-2 w-44 rounded-xl border border-border bg-surface p-1.5 shadow-2xl shadow-black/40">
+                  <p className="px-2 py-1 text-[10px] font-semibold tracking-wider text-faint uppercase">
+                    {t("chat.reasoningLabel")}
+                  </p>
+                  {REASONING_TIERS.map((item) => {
+                    const active = item.value === currentReasoning;
+                    return (
+                      <button
+                        key={item.value}
+                        type="button"
+                        onClick={() => {
+                          onModelChange({ ...model, reasoning: item.value });
+                          setReasoningOpen(false);
+                        }}
+                        className={cn(
+                          "flex w-full cursor-pointer items-center rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
+                          active
+                            ? "bg-accent/10 font-medium text-accent"
+                            : "text-text hover:bg-surface2",
+                        )}
+                      >
+                        {t(item.labelKey)}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
 
           <div ref={permissionRef} className="relative">
             <button

@@ -523,6 +523,8 @@ export function ChatPage() {
         onAllowOthers={(next) => void handleAllowOthers(next)}
         devices={devicesQuery.data?.devices ?? []}
         devicesLoading={devicesQuery.isLoading}
+        voiceRealtimeReady={devicesQuery.data?.capabilitiesAvailable?.voiceRealtime}
+        fastDecisionReady={devicesQuery.data?.capabilitiesAvailable?.fastDecision}
       />
       <ChatThread
         currentUserName={currentUserName}
