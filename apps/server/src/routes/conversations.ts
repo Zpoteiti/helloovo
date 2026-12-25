@@ -492,7 +492,8 @@ conversationRoutes.get("/api/runs/:runId/stream", async (c) => {
           c.req.raw.signal,
         );
         if (stream.aborted) break;
-        if (!batch) {
+        if (!batch || batch.events.length === 0) {
+          if (eventBus.isDone(runId)) break;
           await stream.write(": ping\n\n");
           continue;
         }

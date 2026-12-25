@@ -48,7 +48,8 @@ function NavItem({
       title={collapsed ? label : undefined}
       className={({ isActive }) =>
         cn(
-          "relative mx-2 flex h-10 items-center gap-3 rounded-lg px-2 text-sm font-medium transition-colors",
+          "relative mx-2 flex h-10 items-center rounded-lg text-sm font-medium transition-colors",
+          collapsed ? "justify-center px-0" : "gap-3 px-2",
           isActive
             ? "bg-accent/10 text-accent"
             : "text-muted hover:bg-surface2 hover:text-text",
@@ -141,7 +142,10 @@ function CollapsibleList({
           if (collapsed) onRequestExpand();
           else onToggle();
         }}
-        className="mx-2 flex h-9 w-[calc(100%_-_1rem)] cursor-pointer items-center gap-3 rounded-lg px-2 text-sm font-medium text-muted transition-colors hover:bg-surface2 hover:text-text"
+        className={cn(
+          "mx-2 flex h-9 w-[calc(100%_-_1rem)] cursor-pointer items-center rounded-lg text-sm font-medium text-muted transition-colors hover:bg-surface2 hover:text-text",
+          collapsed ? "justify-center px-0" : "gap-3 px-2",
+        )}
       >
         <span className="flex h-5 w-5 shrink-0 items-center justify-center [&>svg]:h-5 [&>svg]:w-5">
           {icon}
@@ -234,7 +238,10 @@ export function Layout({ children }: { children: ReactNode }) {
           type="button"
           onClick={() => navigate("/")}
           title="helloovo"
-          className="flex h-16 w-full shrink-0 cursor-pointer items-center gap-3 px-4 transition-colors hover:bg-surface2/40"
+          className={cn(
+            "flex h-16 w-full shrink-0 cursor-pointer items-center transition-colors hover:bg-surface2/40",
+            collapsed ? "justify-center px-0" : "gap-3 px-4",
+          )}
         >
           <OvOLogo size={32} />
           {!collapsed ? (
@@ -342,7 +349,10 @@ export function Layout({ children }: { children: ReactNode }) {
           type="button"
           onClick={() => navigate("/settings")}
           title={collapsed ? userName : undefined}
-          className="flex h-14 w-full shrink-0 cursor-pointer items-center gap-3 border-t border-border px-4 text-left transition-colors hover:bg-surface2/60"
+          className={cn(
+            "flex h-14 w-full shrink-0 cursor-pointer items-center border-t border-border text-left transition-colors hover:bg-surface2/60",
+            collapsed ? "justify-center px-0" : "gap-3 px-4",
+          )}
         >
           <Avatar name={me?.user?.name} email={me?.user?.email} size="md" />
           {!collapsed ? (

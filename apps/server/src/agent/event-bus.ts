@@ -102,7 +102,7 @@ export class RunEventBus {
     signal?: AbortSignal,
   ): Promise<BufferedEvents | null> {
     const existing = this.getSince(runId, afterSeq);
-    if (existing.events.length > 0 || existing.latestSeq === 0 || this.isDone(runId)) {
+    if (existing.events.length > 0 || this.isDone(runId)) {
       return existing;
     }
     return new Promise((resolve) => {

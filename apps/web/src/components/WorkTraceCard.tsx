@@ -106,6 +106,7 @@ export function WorkTraceCard({
   if (!items || items.length === 0) return null;
   const hasError = failed || items.some((item) => traceStatus(item) === "error");
   const hasRunning = running || items.some((item) => traceStatus(item) === "running");
+  const activeTool = items.find((item) => traceStatus(item) === "running");
   const errorCount = items.filter((item) => traceStatus(item) === "error").length;
   return (
     <div
@@ -128,9 +129,11 @@ export function WorkTraceCard({
           {items.length} {t("chat.toolCalls")}
         </span>
         {hasRunning ? (
-          <span className="inline-flex items-center gap-1 text-[11px] text-accent">
-            <Loader2 className="h-3 w-3 animate-spin" />
-            {t("chat.workTraceRunning")}
+          <span className="inline-flex min-w-0 items-center gap-1 text-[11px] text-accent">
+            <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+            <span className="truncate font-mono">
+              {activeTool ? activeTool.toolName : t("chat.workTraceRunning")}
+            </span>
           </span>
         ) : null}
         {errorCount > 0 ? (
