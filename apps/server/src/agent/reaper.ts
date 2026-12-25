@@ -73,6 +73,7 @@ export function collectDanglingToolCalls(
  */
 export async function reapStaleRuns(): Promise<number> {
   const now = new Date();
+  const cutoff = new Date(now.getTime() - LEASE_DURATION_MS);
   const stale = await db
     .select()
     .from(agentRuns)
@@ -83,13 +84,19 @@ export async function reapStaleRuns(): Promise<number> {
           lt(agentRuns.leaseExpiresAt, now),
           and(
             isNull(agentRuns.leaseExpiresAt),
-            lt(agentRuns.startedAt, new Date(now.getTime() - LEASE_DURATION_MS)),
+            lt(agentRuns.startedAt, cutoff),
+          ),
+          and(
+            eq(agentRuns.status, "queued"),
+            isNull(agentRuns.startedAt),
+            lt(agentRuns.createdAt, cutoff),
           ),
         ),
       ),
     );
+  let reapedCount = 0;
   for (const run of stale) {
-    await db
+    const [reaped] = await db
       .update(agentRuns)
       .set({
         status: "interrupted",
@@ -100,7 +107,15 @@ export async function reapStaleRuns(): Promise<number> {
         errorMessage: "Run lease expired; marked interrupted without automatic retry",
         updatedAt: now,
       })
-      .where(eq(agentRuns.id, run.id));
+      .where(
+        and(
+          eq(agentRuns.id, run.id),
+          inArray(agentRuns.status, [...REAPABLE_RUN_STATUSES]),
+        ),
+      )
+      .returning({ id: agentRuns.id });
+    if (!reaped) continue;
+    reapedCount += 1;
     const handle = getActiveRunHandle(run.id);
     if (handle) {
       handle.abort.abort(new Error("reaped"));
@@ -148,23 +163,26 @@ export async function reapStaleRuns(): Promise<number> {
               "Tool execution was interrupted after a crash/restart. No automatic retry was attempted; verify workspace and external state before retrying.",
           },
         })),
-      {
-        type: "tool-result",
-        toolCallId: `reaper_${run.id}`,
-        toolName: "run_reaper",
-        output: {
-          type: "text",
-          value:
-            "Previous run was interrupted. Verify state before issuing new exec/write commands.",
-        },
-      },
     ];
-    await appendMessage({
-      conversationId: run.conversationId,
-      role: "tool",
-      partsJson: parts,
-    });
+    if (parts.length > 0) {
+      await appendMessage({
+        conversationId: run.conversationId,
+        role: "tool",
+        partsJson: parts,
+      });
+    } else {
+      await appendMessage({
+        conversationId: run.conversationId,
+        role: "assistant",
+        partsJson: [
+          {
+            type: "text",
+            text: "Previous run was interrupted after a crash/restart. Verify workspace and external state before issuing new commands.",
+          },
+        ],
+      });
+    }
     eventBus.appendDone(run.id, "interrupted");
   }
-  return stale.length;
+  return reapedCount;
 }

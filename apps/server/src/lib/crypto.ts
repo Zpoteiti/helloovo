@@ -95,6 +95,9 @@ export function decryptAtRest(payload: string, key?: string): string {
     const iv = Buffer.from(ivPart, "base64url");
     const tag = Buffer.from(tagPart, "base64url");
     const data = Buffer.from(dataPart, "base64url");
+    if (iv.length !== IV_LENGTH || tag.length !== TAG_LENGTH) {
+      throw new DecryptionError("Malformed encrypted payload");
+    }
     const decipher = createDecipheriv(AES_ALGO, keyBytes, iv, {
       authTagLength: TAG_LENGTH,
     });

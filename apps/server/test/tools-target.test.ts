@@ -110,6 +110,40 @@ describe("ovo_target_device routing", () => {
     );
   });
 
+  it("resolves qualified device tool names before permission evaluation in call_tool", async () => {
+    const requestApproval = vi.fn(async () => ({ approved: true }));
+    const mcpCallTool = vi.fn(async () => ({ ok: true }));
+    const resolveMcpTool = vi.fn(async (toolName: string) =>
+      toolName === "MacBook__exec"
+        ? { toolName: "exec", targetDevice: "mac-1" }
+        : null,
+    );
+    const ctx = baseCtx({
+      requestApproval,
+      mcpCallTool,
+      resolveMcpTool,
+    });
+    await executeFrozenTool(
+      ctx,
+      "call_tool",
+      {
+        tool_name: "MacBook__exec",
+        arguments: { command: "echo hi" },
+      },
+      "call-qualified-1",
+    );
+    expect(resolveMcpTool).toHaveBeenCalledWith("MacBook__exec", undefined);
+    expect(requestApproval).toHaveBeenCalledWith(
+      expect.objectContaining({
+        toolCallId: "call-qualified-1",
+        toolName: "exec",
+        targetDevice: "mac-1",
+        args: { command: "echo hi" },
+      }),
+    );
+    expect(mcpCallTool).toHaveBeenCalledWith("exec", { command: "echo hi" }, "mac-1");
+  });
+
   it("treats reserved cloud targets as cloud (no device routing)", async () => {
     const callDeviceBuiltin = vi.fn(async () => ({ ok: true }));
     const requestApproval = vi.fn(async () => ({ approved: false, reason: "denied" }));

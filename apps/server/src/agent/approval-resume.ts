@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull, lt, or } from "drizzle-orm";
 import {
   OVO_TARGET_DEVICE_PARAM,
   type ModelRef,
@@ -172,6 +172,7 @@ async function executeApprovedTool(
 
   const sandboxProvider = createSandboxProvider();
   let sandbox: SandboxInstance | null = null;
+  let sandboxPromise: Promise<SandboxInstance> | null = null;
   const cleanupSandbox = async () => {
     if (!sandbox) return;
     try {
@@ -202,13 +203,23 @@ async function executeApprovedTool(
     storage: workspaceStorage,
     sandboxProvider,
     getSandbox: async () => {
-      if (!sandbox) {
-        sandbox = await sandboxProvider.create({
-          workspaceId: workspacePrefix,
-          env: { OVO_WORKSPACE: "/workspace" },
-        });
+      if (sandbox) return sandbox;
+      if (!sandboxPromise) {
+        sandboxPromise = sandboxProvider
+          .create({
+            workspaceId: workspacePrefix,
+            env: { OVO_WORKSPACE: "/workspace" },
+          })
+          .then((instance) => {
+            sandbox = instance;
+            return instance;
+          })
+          .catch((error) => {
+            sandboxPromise = null;
+            throw error;
+          });
       }
-      return sandbox;
+      return sandboxPromise;
     },
     emit: (payload) => eventBus.append(run.id, payload),
     requestApproval: async () => ({
@@ -241,6 +252,34 @@ async function executeApprovedTool(
         inputSchema: tool.inputSchema,
         deviceId: tool.deviceId,
       }));
+    },
+    resolveMcpTool: async (toolName, targetDevice) => {
+      const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
+      if (targetDevice) {
+        const device = findConnectedDevice(targetDevice, allowedDeviceIds);
+        if (device) {
+          const deviceTools = await listDeviceTools(
+            undefined,
+            device.deviceId,
+            allowedDeviceIds,
+          );
+          const match = deviceTools.find(
+            (tool) => tool.qualifiedName === toolName || tool.name === toolName,
+          );
+          if (match) {
+            return { toolName: match.name, targetDevice: device.deviceId };
+          }
+        }
+        return { toolName, targetDevice };
+      }
+      const deviceTools = await listDeviceTools(undefined, undefined, allowedDeviceIds);
+      const deviceMatch = deviceTools.find(
+        (tool) => tool.qualifiedName === toolName || tool.name === toolName,
+      );
+      if (deviceMatch) {
+        return { toolName: deviceMatch.name, targetDevice: deviceMatch.deviceId };
+      }
+      return null;
     },
     mcpCallTool: async (toolName, args, targetDevice) => {
       const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
@@ -430,6 +469,13 @@ export async function processApprovalResume(
       );
   }
 
+  if (
+    status === "approved" &&
+    approval.decidedByUserId !== approval.requiredApproverUserId
+  ) {
+    return "skipped";
+  }
+
   const [run] = await db
     .select()
     .from(agentRuns)
@@ -442,17 +488,98 @@ export async function processApprovalResume(
     return "skipped";
   }
 
-  const messages = await listMessages(approval.conversationId);
-  const superseded =
-    isApprovalSupersededByNewerMessage(approval.createdAt, messages) ||
-    run.status === "cancelled" ||
-    run.status === "interrupted";
-  if (superseded) {
-    if (run.status === "waiting_approval" || run.status === "running" || run.status === "queued") {
+  // Atomically claim the run lease before executing side-effectful tools so
+  // concurrent workers or pg-boss retries cannot execute the same approval twice.
+  const now = new Date();
+  const resumeLeaseOwner = `approval_resume:${approval.id}:${crypto.randomUUID()}`;
+  const resumeLeaseUntil = new Date(now.getTime() + 5 * 60_000);
+  const [claimedRun] = await db
+    .update(agentRuns)
+    .set({
+      leaseOwner: resumeLeaseOwner,
+      leaseExpiresAt: resumeLeaseUntil,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(agentRuns.id, run.id),
+        or(
+          isNull(agentRuns.leaseOwner),
+          lt(agentRuns.leaseExpiresAt, now),
+        ),
+      ),
+    )
+    .returning({ id: agentRuns.id });
+  if (!claimedRun) return "skipped";
+
+  try {
+    if (await hasToolResultForCall(approval.conversationId, approval.toolCallId)) {
+      return "skipped";
+    }
+
+    const messages = await listMessages(approval.conversationId);
+    const superseded =
+      isApprovalSupersededByNewerMessage(approval.createdAt, messages) ||
+      run.status === "cancelled" ||
+      run.status === "interrupted";
+    if (superseded) {
+      if (run.status === "waiting_approval" || run.status === "running" || run.status === "queued") {
+        await db
+          .update(agentRuns)
+          .set({
+            status: "cancelled",
+            finishedAt: new Date(),
+            leaseOwner: null,
+            leaseExpiresAt: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(agentRuns.id, run.id));
+      }
+      await ensureAssistantToolCallMessage(approval, run.userId, messages);
+      await appendMessage({
+        conversationId: approval.conversationId,
+        role: "tool",
+        partsJson: [
+          buildSyntheticApprovalToolResult(
+            approval,
+            "Approval resume cancelled because a newer message arrived; no action was taken.",
+          ),
+        ],
+        userId: run.userId,
+      });
+      return "cancelled";
+    }
+
+    let resultPart: Record<string, unknown>;
+    if (status === "approved") {
+      const result = await executeApprovedTool(approval, run);
+      resultPart = {
+        type: "tool-result",
+        toolCallId: approval.toolCallId,
+        toolName: approval.toolName,
+        output: toolResultOutput(result),
+      };
+    } else {
+      const reason = approval.decisionReason ? ` (${approval.decisionReason})` : "";
+      resultPart = buildSyntheticApprovalToolResult(
+        approval,
+        `Approval ${status}${reason}; no action was taken.`,
+      );
+    }
+
+    await ensureAssistantToolCallMessage(approval, run.userId, messages);
+    await appendMessage({
+      conversationId: approval.conversationId,
+      role: "tool",
+      partsJson: [resultPart],
+      userId: run.userId,
+    });
+
+    if (["waiting_approval", "running", "queued"].includes(run.status)) {
       await db
         .update(agentRuns)
         .set({
-          status: "cancelled",
+          status: "completed",
           finishedAt: new Date(),
           leaseOwner: null,
           leaseExpiresAt: null,
@@ -460,70 +587,34 @@ export async function processApprovalResume(
         })
         .where(eq(agentRuns.id, run.id));
     }
-    await ensureAssistantToolCallMessage(approval, run.userId, messages);
-    await appendMessage({
-      conversationId: approval.conversationId,
-      role: "tool",
-      partsJson: [
-        buildSyntheticApprovalToolResult(
-          approval,
-          "Approval resume cancelled because a newer message arrived; no action was taken.",
-        ),
-      ],
-      userId: run.userId,
-    });
-    return "cancelled";
-  }
+    eventBus.appendDone(run.id, "completed");
 
-  let resultPart: Record<string, unknown>;
-  if (status === "approved") {
-    const result = await executeApprovedTool(approval, run);
-    resultPart = {
-      type: "tool-result",
-      toolCallId: approval.toolCallId,
-      toolName: approval.toolName,
-      output: toolResultOutput(result),
-    };
-  } else {
-    const reason = approval.decisionReason ? ` (${approval.decisionReason})` : "";
-    resultPart = buildSyntheticApprovalToolResult(
-      approval,
-      `Approval ${status}${reason}; no action was taken.`,
-    );
-  }
-
-  await ensureAssistantToolCallMessage(approval, run.userId, messages);
-  await appendMessage({
-    conversationId: approval.conversationId,
-    role: "tool",
-    partsJson: [resultPart],
-    userId: run.userId,
-  });
-
-  if (["waiting_approval", "running", "queued"].includes(run.status)) {
+    const active = await findActiveRun(approval.conversationId);
+    if (!active) {
+      await startApprovalResumeRun({
+        conversationId: approval.conversationId,
+        userId: run.userId,
+        model: (run.modelJson as ModelRef | null) ?? conversation.lastUsedModelJson,
+        permissionMode: run.permissionMode ?? conversation.permissionMode,
+      });
+    }
+    return status === "approved" ? "executed" : "rejected";
+  } finally {
     await db
       .update(agentRuns)
       .set({
-        status: "completed",
-        finishedAt: new Date(),
         leaseOwner: null,
         leaseExpiresAt: null,
         updatedAt: new Date(),
       })
-      .where(eq(agentRuns.id, run.id));
+      .where(
+        and(
+          eq(agentRuns.id, run.id),
+          eq(agentRuns.leaseOwner, resumeLeaseOwner),
+        ),
+      )
+      .catch(() => undefined);
   }
-  eventBus.appendDone(run.id, "completed");
-
-  const active = await findActiveRun(approval.conversationId);
-  if (!active) {
-    await startApprovalResumeRun({
-      conversationId: approval.conversationId,
-      userId: run.userId,
-      model: (run.modelJson as ModelRef | null) ?? conversation.lastUsedModelJson,
-      permissionMode: run.permissionMode ?? conversation.permissionMode,
-    });
-  }
-  return status === "approved" ? "executed" : "rejected";
 }
 
 /**

@@ -18,9 +18,9 @@ import {
   users,
 } from "../db/schema.js";
 import { encryptAtRest } from "../lib/crypto.js";
+import { assertSafeOutboundUrl } from "../lib/safe-fetch.js";
 import { findCatalogEntry, getModelCatalog, getCatalogUpdatedAt } from "../models/catalog.js";
 import { testModelConnection } from "../models/connection-test.js";
-import { assertResourceAccess } from "../security/access.js";
 import { handleRouteError, parseJsonBody, parseQueryInt, requireUser } from "./helpers.js";
 
 export const modelRoutes = new Hono();
@@ -190,6 +190,9 @@ modelRoutes.post("/api/models/credentials", async (c) => {
         return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Not a member of that organization" } }, 403);
       }
     }
+    if (body.baseUrl) {
+      assertSafeOutboundUrl(body.baseUrl);
+    }
     const encryptedApiKey = encryptAtRest(body.apiKey);
     const [created] = await db
       .insert(providerCredentials)
@@ -237,8 +240,31 @@ modelRoutes.patch("/api/models/credentials/:id", async (c) => {
   try {
     const user = await requireUser(c);
     const id = c.req.param("id");
-    await assertResourceAccess(user.id, "provider_credential", id, "editor");
+    const [existing] = await db
+      .select()
+      .from(providerCredentials)
+      .where(eq(providerCredentials.id, id))
+      .limit(1);
+    if (!existing) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Credential not found" } }, 404);
+    }
+    if (existing.userId !== user.id) {
+      if (!existing.orgId) {
+        return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Forbidden" } }, 403);
+      }
+      const [member] = await db
+        .select({ role: members.role })
+        .from(members)
+        .where(and(eq(members.userId, user.id), eq(members.organizationId, existing.orgId)))
+        .limit(1);
+      if (!member || !["owner", "admin"].includes(member.role)) {
+        return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Organization admin required" } }, 403);
+      }
+    }
     const body = await parseJsonBody(c, patchCredentialSchema);
+    if (body.baseUrl) {
+      assertSafeOutboundUrl(body.baseUrl);
+    }
     const updates: Record<string, unknown> = { updatedAt: new Date() };
     if (body.label !== undefined) updates.label = body.label;
     if (body.provider !== undefined) updates.provider = body.provider;

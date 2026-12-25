@@ -23,6 +23,13 @@ const decisionSchema = z.object({
   alwaysAllow: z.boolean().optional(),
 });
 
+function sanitizeApproval<
+  T extends { hmacSignature?: unknown; secretValuesEncrypted?: unknown },
+>(row: T) {
+  const { hmacSignature: _hmac, secretValuesEncrypted: _secrets, ...rest } = row;
+  return rest;
+}
+
 approvalRoutes.get("/api/approvals", async (c) => {
   try {
     const user = await requireUser(c);
@@ -35,7 +42,7 @@ approvalRoutes.get("/api/approvals", async (c) => {
           eq(pendingApprovals.status, "pending"),
         ),
       );
-    return c.json({ approvals: rows });
+    return c.json({ approvals: rows.map(sanitizeApproval) });
   } catch (error) {
     return handleRouteError(c, error);
   }
@@ -125,7 +132,7 @@ approvalRoutes.post("/api/approvals/:id/decision", async (c) => {
       : body.decision === "approved"
         ? ("approved" as const)
         : ("rejected" as const);
-    await db
+    const [claimed] = await db
       .update(pendingApprovals)
       .set({
         status,
@@ -136,7 +143,19 @@ approvalRoutes.post("/api/approvals/:id/decision", async (c) => {
           : null,
         resolvedAt: now,
       })
-      .where(eq(pendingApprovals.id, id));
+      .where(
+        and(
+          eq(pendingApprovals.id, id),
+          eq(pendingApprovals.status, "pending"),
+        ),
+      )
+      .returning({ id: pendingApprovals.id });
+    if (!claimed) {
+      return c.json(
+        { error: { code: ErrorCodes.CONFLICT, message: "Approval already decided" } },
+        409,
+      );
+    }
     if (status === "approved" && body.alwaysAllow) {
       const rawCommand =
         approval.toolName === "exec" &&

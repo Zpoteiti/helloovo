@@ -187,7 +187,9 @@ conversationRoutes.get("/api/conversations/:id/messages", async (c) => {
       .limit(1);
     return c.json({
       messages: rows,
-      pendingApprovals: approvals,
+      pendingApprovals: approvals.map(
+        ({ hmacSignature: _hmac, secretValuesEncrypted: _secrets, ...rest }) => rest,
+      ),
       activeRunId: activeRun?.id ?? null,
       lastUsedModel: conversation.lastUsedModelJson ?? null,
       permissionMode: conversation.permissionMode,
