@@ -1,0 +1,340 @@
+import { Hono } from "hono";
+import { and, desc, eq, gte, inArray } from "drizzle-orm";
+import { z } from "zod";
+import {
+  CreateProviderCredentialSchema,
+  ErrorCodes,
+  ModelCapabilitySchema,
+  TestConnectionSchema,
+} from "@helloovo/shared";
+import { db } from "../db/index.js";
+import {
+  members,
+  modelEndpoints,
+  organizations,
+  providerCredentials,
+  usageLedger,
+} from "../db/schema.js";
+import { encryptAtRest } from "../lib/crypto.js";
+import { findCatalogEntry, getModelCatalog, getCatalogUpdatedAt } from "../models/catalog.js";
+import { testModelConnection } from "../models/connection-test.js";
+import { assertResourceAccess } from "../security/access.js";
+import { handleRouteError, parseJsonBody, parseQueryInt, requireUser } from "./helpers.js";
+
+export const modelRoutes = new Hono();
+
+const patchCredentialSchema = z.object({
+  label: z.string().min(1).max(120).optional(),
+  provider: z.enum(["openai", "anthropic", "google", "openai_compatible"]).optional(),
+  baseUrl: z.string().url().nullable().optional(),
+  apiKey: z.string().min(1).optional(),
+  capability: ModelCapabilitySchema.optional(),
+  modelIds: z.array(z.string().min(1)).optional(),
+  monthlyBudgetUsd: z.number().nullable().optional(),
+});
+
+function sanitizeCredential(row: typeof providerCredentials.$inferSelect) {
+  return {
+    id: row.id,
+    label: row.label,
+    provider: row.provider,
+    baseUrl: row.baseUrl,
+    capability: row.capability,
+    modelIds: row.modelIdsJson,
+    monthlyBudgetUsd: row.monthlyBudgetUsd,
+    userId: row.userId,
+    orgId: row.orgId,
+    hasApiKey: true,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+async function requireOrgMember(userId: string, orgId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: members.id })
+    .from(members)
+    .where(and(eq(members.userId, userId), eq(members.organizationId, orgId)))
+    .limit(1);
+  return Boolean(row);
+}
+
+modelRoutes.get("/api/models/catalog", async (c) => {
+  try {
+    await requireUser(c);
+    const capabilityRaw = c.req.query("capability");
+    let capability: z.infer<typeof ModelCapabilitySchema> | undefined;
+    if (capabilityRaw) {
+      const parsed = ModelCapabilitySchema.safeParse(capabilityRaw);
+      if (!parsed.success) {
+        return c.json(
+          { error: { code: ErrorCodes.VALIDATION_ERROR, message: "Invalid capability" } },
+          400,
+        );
+      }
+      capability = parsed.data;
+    }
+    return c.json({
+      models: getModelCatalog(capability),
+      updatedAt: getCatalogUpdatedAt(),
+    });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+modelRoutes.get("/api/models/credentials", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const personalRows = await db
+      .select()
+      .from(providerCredentials)
+      .where(eq(providerCredentials.userId, user.id))
+      .orderBy(desc(providerCredentials.createdAt));
+    const orgMemberships = await db
+      .select({
+        orgId: organizations.id,
+        orgName: organizations.name,
+      })
+      .from(members)
+      .innerJoin(organizations, eq(organizations.id, members.organizationId))
+      .where(eq(members.userId, user.id));
+    const orgIds = orgMemberships.map((row) => row.orgId);
+    const orgCredentialRows =
+      orgIds.length > 0
+        ? await db
+            .select()
+            .from(providerCredentials)
+            .where(inArray(providerCredentials.orgId, orgIds))
+            .orderBy(desc(providerCredentials.createdAt))
+        : [];
+    const orgs = orgMemberships.map((org) => ({
+      orgId: org.orgId,
+      orgName: org.orgName,
+      credentials: orgCredentialRows
+        .filter((row) => row.orgId === org.orgId)
+        .map(sanitizeCredential),
+    }));
+    return c.json({
+      personal: personalRows.map(sanitizeCredential),
+      orgs,
+    });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+modelRoutes.post("/api/models/credentials", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const body = await parseJsonBody(c, CreateProviderCredentialSchema);
+    if (body.orgId) {
+      const isMember = await requireOrgMember(user.id, body.orgId);
+      if (!isMember) {
+        return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Not a member of that organization" } }, 403);
+      }
+    }
+    const encryptedApiKey = encryptAtRest(body.apiKey);
+    const [created] = await db
+      .insert(providerCredentials)
+      .values({
+        userId: body.orgId ? null : user.id,
+        orgId: body.orgId ?? null,
+        label: body.label,
+        provider: body.provider,
+        baseUrl: body.baseUrl ?? null,
+        encryptedApiKey,
+        capability: body.capability,
+        modelIdsJson: body.modelIds,
+        monthlyBudgetUsd: body.monthlyBudgetUsd,
+        createdByUserId: user.id,
+      })
+      .returning();
+    for (const modelId of body.modelIds) {
+      const catalog = findCatalogEntry(modelId);
+      await db
+        .insert(modelEndpoints)
+        .values({
+          credentialId: created!.id,
+          modelId,
+          capability: body.capability,
+          contextWindow: catalog?.contextWindow ?? null,
+          maxOutputTokens: catalog?.maxOutputTokens ?? null,
+          supportsVision: catalog?.supportsVision ?? false,
+          supportsTools: catalog?.supportsTools ?? true,
+          supportsReasoning: catalog?.supportsReasoning ?? false,
+          inputCostPerMillion: catalog?.inputCostPerMillion ?? null,
+          outputCostPerMillion: catalog?.outputCostPerMillion ?? null,
+          cacheReadCostPerMillion: catalog?.cacheReadCostPerMillion ?? null,
+          cacheWriteCostPerMillion: catalog?.cacheWriteCostPerMillion ?? null,
+        })
+        .onConflictDoNothing();
+    }
+    return c.json(sanitizeCredential(created!), 201);
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+modelRoutes.patch("/api/models/credentials/:id", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    await assertResourceAccess(user.id, "provider_credential", id, "editor");
+    const body = await parseJsonBody(c, patchCredentialSchema);
+    const updates: Record<string, unknown> = { updatedAt: new Date() };
+    if (body.label !== undefined) updates.label = body.label;
+    if (body.provider !== undefined) updates.provider = body.provider;
+    if (body.baseUrl !== undefined) updates.baseUrl = body.baseUrl;
+    if (body.capability !== undefined) updates.capability = body.capability;
+    if (body.modelIds !== undefined) updates.modelIdsJson = body.modelIds;
+    if (body.monthlyBudgetUsd !== undefined) updates.monthlyBudgetUsd = body.monthlyBudgetUsd;
+    if (body.apiKey !== undefined) updates.encryptedApiKey = encryptAtRest(body.apiKey);
+    const [updated] = await db
+      .update(providerCredentials)
+      .set(updates)
+      .where(eq(providerCredentials.id, id))
+      .returning();
+    return c.json(sanitizeCredential(updated!));
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+modelRoutes.delete("/api/models/credentials/:id", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    const [row] = await db
+      .select()
+      .from(providerCredentials)
+      .where(eq(providerCredentials.id, id))
+      .limit(1);
+    if (!row) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Credential not found" } }, 404);
+    }
+    if (row.userId !== user.id) {
+      if (!row.orgId) {
+        return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Forbidden" } }, 403);
+      }
+      const [member] = await db
+        .select({ role: members.role })
+        .from(members)
+        .where(and(eq(members.userId, user.id), eq(members.organizationId, row.orgId)))
+        .limit(1);
+      if (!member || !["owner", "admin"].includes(member.role)) {
+        return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Organization admin required" } }, 403);
+      }
+    }
+    await db.delete(providerCredentials).where(eq(providerCredentials.id, id));
+    return c.json({ ok: true });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+modelRoutes.post("/api/models/test-connection", async (c) => {
+  try {
+    await requireUser(c);
+    const body = await parseJsonBody(c, TestConnectionSchema);
+    const result = await testModelConnection(body);
+    return c.json(result);
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+modelRoutes.get("/api/usage", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const days = Math.min(365, Math.max(1, parseQueryInt(c.req.query("days"), 30)));
+    const orgId = c.req.query("orgId");
+    if (orgId) {
+      const isMember = await requireOrgMember(user.id, orgId);
+      if (!isMember) {
+        return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Not a member of that organization" } }, 403);
+      }
+    }
+    const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+    const rows = await db
+      .select()
+      .from(usageLedger)
+      .where(
+        and(
+          gte(usageLedger.createdAt, since),
+          orgId ? eq(usageLedger.orgId, orgId) : eq(usageLedger.userId, user.id),
+        ),
+      );
+
+    const totals = {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      costUsd: 0,
+      requests: rows.length,
+    };
+    const daily = new Map<string, { date: string; inputTokens: number; outputTokens: number; costUsd: number; requests: number }>();
+    const byModelMap = new Map<string, { modelId: string; provider: string; inputTokens: number; outputTokens: number; costUsd: number; requests: number }>();
+    const byUserMap = new Map<string, { userId: string; inputTokens: number; outputTokens: number; costUsd: number; requests: number }>();
+
+    for (const row of rows) {
+      totals.inputTokens += row.inputTokens;
+      totals.outputTokens += row.outputTokens;
+      totals.cacheReadTokens += row.cacheReadTokens;
+      totals.cacheWriteTokens += row.cacheWriteTokens;
+      totals.costUsd += row.costUsd;
+
+      const day = row.createdAt.toISOString().slice(0, 10);
+      const dayEntry = daily.get(day) ?? {
+        date: day,
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        requests: 0,
+      };
+      dayEntry.inputTokens += row.inputTokens;
+      dayEntry.outputTokens += row.outputTokens;
+      dayEntry.costUsd += row.costUsd;
+      dayEntry.requests += 1;
+      daily.set(day, dayEntry);
+
+      const modelKey = `${row.provider}:${row.modelId}`;
+      const modelEntry = byModelMap.get(modelKey) ?? {
+        modelId: row.modelId,
+        provider: row.provider,
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        requests: 0,
+      };
+      modelEntry.inputTokens += row.inputTokens;
+      modelEntry.outputTokens += row.outputTokens;
+      modelEntry.costUsd += row.costUsd;
+      modelEntry.requests += 1;
+      byModelMap.set(modelKey, modelEntry);
+
+      const userEntry = byUserMap.get(row.userId) ?? {
+        userId: row.userId,
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        requests: 0,
+      };
+      userEntry.inputTokens += row.inputTokens;
+      userEntry.outputTokens += row.outputTokens;
+      userEntry.costUsd += row.costUsd;
+      userEntry.requests += 1;
+      byUserMap.set(row.userId, userEntry);
+    }
+
+    return c.json({
+      totals,
+      dailyHeatmap: [...daily.values()].sort((a, b) => a.date.localeCompare(b.date)),
+      byModel: [...byModelMap.values()].sort((a, b) => b.costUsd - a.costUsd),
+      byUser: [...byUserMap.values()].sort((a, b) => b.costUsd - a.costUsd),
+    });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});

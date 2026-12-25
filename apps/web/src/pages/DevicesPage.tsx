@@ -1,0 +1,425 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import { Link } from "react-router";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  Apple,
+  AudioLines,
+  Check,
+  Clock,
+  Copy,
+  Download,
+  ExternalLink,
+  Monitor,
+  RefreshCw,
+  Server,
+  Terminal,
+  TriangleAlert,
+  Zap,
+} from "lucide-react";
+import { api, ApiError } from "../lib/api";
+import { detectPlatform } from "../lib/format";
+import { useI18n } from "../lib/i18n";
+import type { PairingCodeResponse } from "../lib/types";
+import {
+  Badge,
+  Button,
+  Card,
+  CopyButton,
+  InlineAlert,
+  PageHeader,
+  Spinner,
+  cn,
+} from "../components/ui";
+import { DeviceList } from "../components/devices/DeviceList";
+
+const RELEASES_URL = "https://github.com/Zpoteiti/helloovo/releases/latest";
+
+function formatCountdown(ms: number): string {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+export function DevicesPage() {
+  const { t } = useI18n();
+  const queryClient = useQueryClient();
+  const devicesQuery = useQuery({
+    queryKey: ["devices"],
+    queryFn: api.getDevices,
+    retry: false,
+  });
+  const [pairing, setPairing] = useState<PairingCodeResponse | null>(null);
+  const [generating, setGenerating] = useState(false);
+  const [pairError, setPairError] = useState<string | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  const generatedRef = useRef(false);
+
+  const generateCode = useCallback(async () => {
+    setGenerating(true);
+    setPairError(null);
+    try {
+      const res = await api.createPairingCode();
+      setPairing(res);
+      setNow(Date.now());
+    } catch (err) {
+      setPairError(err instanceof ApiError ? err.message : t("common.error"));
+    } finally {
+      setGenerating(false);
+    }
+  }, [t]);
+
+  useEffect(() => {
+    if (generatedRef.current) return;
+    generatedRef.current = true;
+    void generateCode();
+  }, [generateCode]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const rawServerUrl =
+    devicesQuery.data?.serverUrl ||
+    (typeof window !== "undefined" ? window.location.origin : "https://app.helloovo.com");
+  const serverUrl = rawServerUrl.replace(/\/+$/, "");
+  const installCommand = `curl -fsSL ${serverUrl}/install.sh | bash`;
+  const expiresMs = pairing?.expiresAt ? new Date(pairing.expiresAt).getTime() : 0;
+  const remaining = expiresMs - now;
+  const expired = pairing ? remaining <= 0 : false;
+  const capabilities = devicesQuery.data?.capabilitiesAvailable ?? {};
+  const missingVoice = capabilities.voiceRealtime === false;
+  const missingFast = capabilities.fastDecision === false;
+  const detected = detectPlatform();
+  const detectedLabel =
+    detected === "win32"
+      ? t("devices.windows")
+      : detected === "darwin"
+        ? t("devices.macos")
+        : t("devices.linux");
+
+  const desktopArtifacts: Array<{
+    os: "win32" | "darwin" | "linux";
+    label: string;
+    files: string;
+    icon: ReactNode;
+  }> = [
+    {
+      os: "win32",
+      label: t("devices.windows"),
+      files: t("devices.exe"),
+      icon: <Monitor className="h-4 w-4" />,
+    },
+    {
+      os: "linux",
+      label: t("devices.linux"),
+      files: `${t("devices.appImage")} / ${t("devices.deb")}`,
+      icon: <Terminal className="h-4 w-4" />,
+    },
+    {
+      os: "darwin",
+      label: t("devices.macos"),
+      files: t("devices.dmg"),
+      icon: <Apple className="h-4 w-4" />,
+    },
+  ];
+  const detectedArtifact = desktopArtifacts.find((item) => item.os === detected);
+
+  return (
+    <div className="h-full overflow-y-auto">
+      <div className="mx-auto w-full max-w-5xl space-y-6 px-4 py-6 sm:px-6">
+        <PageHeader
+          title={t("devices.title")}
+          subtitle={t("devices.subtitle")}
+          actions={
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => void queryClient.invalidateQueries({ queryKey: ["devices"] })}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              {t("common.refresh")}
+            </Button>
+          }
+        />
+
+        {missingVoice || missingFast ? (
+          <div className="rounded-xl border border-dashed border-border bg-surface2/40 p-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-2.5">
+                {missingVoice ? (
+                  <div className="flex items-start gap-2.5 text-muted opacity-80">
+                    <AudioLines className="mt-0.5 h-4 w-4 shrink-0 text-faint" />
+                    <div>
+                      <p className="text-xs font-medium text-text">
+                        {t("devices.voiceUnavailableTitle")}
+                      </p>
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-faint">
+                        {t("devices.voiceUnavailableDesc")}
+                      </p>
+                    </div>
+                  </div>
+                ) : null}
+                {missingFast ? (
+                  <div className="flex items-start gap-2.5 text-muted opacity-80">
+                    <Zap className="mt-0.5 h-4 w-4 shrink-0 text-faint" />
+                    <div>
+                      <p className="text-xs font-medium text-text">
+                        {t("devices.fastUnavailableTitle")}
+                      </p>
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-faint">
+                        {t("devices.fastUnavailableDesc")}
+                      </p>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+              <Link to="/settings">
+                <Button variant="secondary" size="sm">
+                  <TriangleAlert className="h-3.5 w-3.5" />
+                  {t("devices.configureModels")}
+                </Button>
+              </Link>
+            </div>
+          </div>
+        ) : null}
+
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Card className="flex flex-col p-5">
+            <div className="flex items-start gap-3">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-accent/25 bg-accent/10 text-accent">
+                <Terminal className="h-5 w-5" />
+              </span>
+              <div>
+                <h2 className="text-base font-semibold text-text">{t("devices.cliTitle")}</h2>
+                <p className="mt-1 text-xs leading-relaxed text-muted">{t("devices.cliDesc")}</p>
+              </div>
+            </div>
+
+            <div className="mt-4 space-y-3">
+              <div>
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="text-[11px] font-medium tracking-wide text-muted uppercase">
+                    {t("devices.installOneLiner")}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 rounded-lg border border-border bg-bg/70 px-3 py-2">
+                  <code className="min-w-0 flex-1 overflow-x-auto font-mono text-[11px] whitespace-nowrap text-accent">
+                    {installCommand}
+                  </code>
+                  <CopyButton text={installCommand} />
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-border bg-surface2/40 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-medium text-text">{t("devices.pairingCode")}</p>
+                    <p className="mt-0.5 text-[11px] text-faint">{t("devices.pairingDesc")}</p>
+                  </div>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void generateCode()}
+                    disabled={generating}
+                  >
+                    {generating ? (
+                      <Spinner className="h-3.5 w-3.5" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    )}
+                    {generating ? t("devices.generating") : t("devices.refreshCode")}
+                  </Button>
+                </div>
+
+                {pairError ? (
+                  <div className="mt-3">
+                    <InlineAlert tone="error">{pairError}</InlineAlert>
+                  </div>
+                ) : null}
+
+                {pairing ? (
+                  <div className="mt-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={cn(
+                          "rounded-lg border px-3 py-1.5 font-mono text-lg font-semibold tracking-[0.18em]",
+                          expired
+                            ? "border-border bg-surface2 text-faint line-through"
+                            : "border-accent/30 bg-accent/10 text-accent",
+                        )}
+                      >
+                        {pairing.code}
+                      </span>
+                      <CopyButton text={pairing.code} label={t("devices.copyCode")} />
+                      <span
+                        className={cn(
+                          "inline-flex items-center gap-1 text-[11px]",
+                          expired ? "text-danger" : "text-muted",
+                        )}
+                      >
+                        <Clock className="h-3.5 w-3.5" />
+                        {expired
+                          ? t("devices.expired")
+                          : t("devices.expiresIn", { time: formatCountdown(remaining) })}
+                      </span>
+                    </div>
+                    {pairing.command ? (
+                      <div className="mt-2 flex items-center gap-2 rounded-lg border border-border bg-bg/60 px-2.5 py-1.5">
+                        <code className="min-w-0 flex-1 overflow-x-auto font-mono text-[11px] whitespace-nowrap text-muted">
+                          {pairing.command}
+                        </code>
+                        <CopyButton text={pairing.command} />
+                      </div>
+                    ) : null}
+                  </div>
+                ) : generating ? (
+                  <div className="mt-3 flex items-center gap-2 text-xs text-muted">
+                    <Spinner className="h-3.5 w-3.5" />
+                    {t("devices.generating")}
+                  </div>
+                ) : null}
+                <p className="mt-2.5 text-[11px] leading-relaxed text-faint">
+                  {t("devices.pairingHint")}
+                </p>
+              </div>
+
+              <div>
+                <p className="mb-1.5 text-[11px] font-medium tracking-wide text-muted uppercase">
+                  {t("devices.serverUrl")}
+                </p>
+                <div className="flex items-center gap-2 rounded-lg border border-border bg-bg/60 px-3 py-2">
+                  <Server className="h-3.5 w-3.5 shrink-0 text-faint" />
+                  <code className="min-w-0 flex-1 overflow-x-auto font-mono text-[11px] whitespace-nowrap text-muted">
+                    {serverUrl}
+                  </code>
+                  <CopyButton text={serverUrl} />
+                </div>
+              </div>
+            </div>
+          </Card>
+
+          <Card className="flex flex-col p-5">
+            <div className="flex items-start gap-3">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-accent/25 bg-accent/10 text-accent">
+                <Monitor className="h-5 w-5" />
+              </span>
+              <div>
+                <h2 className="text-base font-semibold text-text">{t("devices.desktopTitle")}</h2>
+                <p className="mt-1 text-xs leading-relaxed text-muted">
+                  {t("devices.desktopDesc")}
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-4 rounded-xl border border-accent/25 bg-accent/[0.04] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <span className="flex h-9 w-9 items-center justify-center rounded-lg border border-border bg-surface text-accent">
+                    {detectedArtifact?.icon}
+                  </span>
+                  <div>
+                    <p className="text-[11px] text-faint">{t("devices.detectedFor")}</p>
+                    <p className="text-sm font-semibold text-text">
+                      {detectedLabel}{" "}
+                      <span className="font-normal text-muted">· {detectedArtifact?.files}</span>
+                    </p>
+                  </div>
+                </div>
+                <a href={RELEASES_URL} target="_blank" rel="noreferrer noopener">
+                  <Button variant="primary" size="sm">
+                    <Download className="h-3.5 w-3.5" />
+                    {t("devices.downloadFor", { os: detectedLabel })}
+                  </Button>
+                </a>
+              </div>
+            </div>
+
+            <div className="mt-3 space-y-1.5">
+              {desktopArtifacts.map((artifact) => (
+                <a
+                  key={artifact.os}
+                  href={RELEASES_URL}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                  className={cn(
+                    "flex items-center justify-between gap-3 rounded-lg border px-3 py-2 text-xs transition-colors",
+                    artifact.os === detected
+                      ? "border-accent/25 bg-accent/[0.04] text-text"
+                      : "border-border bg-surface2/30 text-muted hover:border-border-strong hover:text-text",
+                  )}
+                >
+                  <span className="flex items-center gap-2.5">
+                    {artifact.icon}
+                    <span className="font-medium">{artifact.label}</span>
+                    <span className="font-mono text-[10px] text-faint">{artifact.files}</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-[11px] text-accent">
+                    {artifact.os === detected ? (
+                      <Badge tone="accent">
+                        <Check className="h-3 w-3" />
+                        {t("devices.detectedFor")}
+                      </Badge>
+                    ) : (
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    )}
+                  </span>
+                </a>
+              ))}
+            </div>
+
+            <a
+              href={RELEASES_URL}
+              target="_blank"
+              rel="noreferrer noopener"
+              className="mt-3 inline-flex items-center gap-1.5 text-xs font-medium text-accent hover:underline"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              {t("devices.allReleases")}
+            </a>
+
+            <div className="mt-auto pt-4">
+              <p className="flex items-start gap-2 rounded-lg border border-border bg-surface2/40 px-3 py-2 text-[11px] leading-relaxed text-muted">
+                <Copy className="mt-0.5 h-3.5 w-3.5 shrink-0 text-faint" />
+                {t("devices.deepLinkNote")}
+              </p>
+            </div>
+          </Card>
+        </div>
+
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-end justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold text-text">{t("devices.connectedTitle")}</h2>
+              <p className="mt-0.5 text-xs text-muted">{t("devices.connectedDesc")}</p>
+              <p className="mt-0.5 text-[11px] text-faint">{t("devices.reservedNames")}</p>
+            </div>
+            {devicesQuery.data?.serverFingerprint ? (
+              <span
+                className="max-w-full truncate font-mono text-[10px] text-faint"
+                title={devicesQuery.data.serverFingerprint}
+              >
+                {t("settings.fingerprint")}: {devicesQuery.data.serverFingerprint}
+              </span>
+            ) : null}
+          </div>
+          {devicesQuery.isLoading ? (
+            <div className="flex items-center gap-2 py-6 text-sm text-muted">
+              <Spinner className="h-4 w-4" />
+              {t("common.loading")}
+            </div>
+          ) : devicesQuery.isError ? (
+            <InlineAlert tone="error">{t("common.networkError")}</InlineAlert>
+          ) : (
+            <DeviceList
+              devices={devicesQuery.data?.devices ?? []}
+              capabilitiesAvailable={capabilities}
+            />
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}

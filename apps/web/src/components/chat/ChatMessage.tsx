@@ -1,0 +1,195 @@
+import { AlertCircle, CreditCard } from "lucide-react";
+import { formatTime } from "../../lib/format";
+import { useI18n } from "../../lib/i18n";
+import type { MessageError, ToolCallRecord } from "../../lib/types";
+import { Markdown } from "../Markdown";
+import { WorkTraceCard } from "../WorkTraceCard";
+import { OvOLogo } from "../Logo";
+import { ThinkingBlock } from "./ThinkingBlock";
+import { cn } from "../ui";
+
+function errorInfo(error: MessageError | string | null | undefined): MessageError {
+  if (!error) return {};
+  if (typeof error === "string") {
+    const parsed = /^(\d{3})\s*[:\-]?\s*(.*)$/.exec(error.trim());
+    if (parsed) return { code: parsed[1], message: parsed[2] || error };
+    return { message: error };
+  }
+  return error;
+}
+
+function isPaymentError(error: MessageError): boolean {
+  const code = (error.code || "").toLowerCase();
+  const message = (error.message || "").toLowerCase();
+  return (
+    code === "402" ||
+    code.includes("payment") ||
+    code.includes("insufficient") ||
+    message.includes("402") ||
+    message.includes("insufficient") ||
+    message.includes("payment required")
+  );
+}
+
+function ErrorBanner({ error }: { error: MessageError }) {
+  const { t } = useI18n();
+  const payment = isPaymentError(error);
+  return (
+    <div
+      className={cn(
+        "mt-2 flex items-start gap-3 rounded-xl border px-3.5 py-3",
+        payment
+          ? "border-warning/30 bg-warning/[0.06]"
+          : "border-danger/30 bg-danger/[0.06]",
+      )}
+      role="alert"
+    >
+      <span
+        className={cn(
+          "mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border",
+          payment
+            ? "border-warning/30 bg-warning/10 text-warning"
+            : "border-danger/30 bg-danger/10 text-danger",
+        )}
+      >
+        {payment ? <CreditCard className="h-3.5 w-3.5" /> : <AlertCircle className="h-3.5 w-3.5" />}
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-sm font-semibold text-text">
+            {payment ? t("chat.error402Title") : t("chat.errorGenericTitle")}
+          </span>
+          {error.code ? (
+            <span className="rounded-md border border-border bg-surface2 px-1.5 py-0.5 font-mono text-[10px] text-muted">
+              {error.code}
+            </span>
+          ) : null}
+        </div>
+        <p className="mt-1 text-xs leading-relaxed text-muted">
+          {payment ? t("chat.error402Body") : error.message || t("chat.errorTitle")}
+        </p>
+        <p className="mt-1 text-[11px] text-faint">{t("chat.retryHint")}</p>
+      </div>
+    </div>
+  );
+}
+
+export interface ChatMessageViewProps {
+  role: string;
+  userName: string;
+  content: string;
+  thinking?: string;
+  toolCalls?: ToolCallRecord[];
+  error?: MessageError | string | null;
+  failed?: boolean;
+  streaming?: boolean;
+  thinkingActive?: boolean;
+  timestamp?: string | null;
+  timezone?: string | null;
+}
+
+export function ChatMessageView({
+  role,
+  userName,
+  content,
+  thinking,
+  toolCalls,
+  error,
+  failed,
+  streaming,
+  thinkingActive,
+  timestamp,
+  timezone,
+}: ChatMessageViewProps) {
+  const { t, lang } = useI18n();
+
+  if (role === "system_divider" || role === "tool") {
+    if (!content) return null;
+    return (
+      <div className="my-4 flex items-center gap-3 text-[11px] text-faint">
+        <span className="h-px flex-1 bg-border" />
+        <span className="max-w-[70%] truncate">{content}</span>
+        <span className="h-px flex-1 bg-border" />
+      </div>
+    );
+  }
+
+  if (role === "user") {
+    return (
+      <div className="flex flex-col items-end gap-1.5">
+        <div className="flex items-center gap-2 pr-1 text-[11px] text-faint">
+          <span className="font-medium text-muted">{userName}</span>
+          {timestamp ? <span>{formatTime(timestamp, timezone, lang)}</span> : null}
+        </div>
+        <div className="max-w-[88%] rounded-2xl rounded-br-md border border-border bg-surface2 px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap text-text">
+          {content}
+        </div>
+      </div>
+    );
+  }
+
+  const errorObj = errorInfo(error);
+  const hasError = Boolean(errorObj.code || errorObj.message) || Boolean(failed);
+  const showTrace = (toolCalls?.length ?? 0) > 0;
+  const showEmptyStreaming = streaming && !content && !thinking && !showTrace;
+
+  return (
+    <div className="flex gap-3">
+      <div className="mt-0.5 shrink-0">
+        <OvOLogo size={26} />
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="mb-1.5 flex items-center gap-2 text-[11px] text-faint">
+          <span className="font-medium text-muted">{t("chat.assistantName")}</span>
+          {timestamp ? <span>{formatTime(timestamp, timezone, lang)}</span> : null}
+          {streaming ? (
+            <span className="inline-flex items-center gap-1 text-accent">
+              <span className="h-1.5 w-1.5 animate-pulse-dot rounded-full bg-accent" />
+              {t("chat.activeRun")}
+            </span>
+          ) : null}
+        </div>
+
+        {thinking ? <ThinkingBlock content={thinking} active={thinkingActive} /> : null}
+
+        {showEmptyStreaming ? (
+          <div className="flex items-center gap-2 py-1 text-sm text-muted">
+            <span className="flex gap-1">
+              <span className="h-1.5 w-1.5 animate-pulse-dot rounded-full bg-accent" />
+              <span
+                className="h-1.5 w-1.5 animate-pulse-dot rounded-full bg-accent"
+                style={{ animationDelay: "0.15s" }}
+              />
+              <span
+                className="h-1.5 w-1.5 animate-pulse-dot rounded-full bg-accent"
+                style={{ animationDelay: "0.3s" }}
+              />
+            </span>
+            <span className="text-xs text-muted">{t("chat.thinking")}</span>
+          </div>
+        ) : null}
+
+        {content ? (
+          <div className={streaming ? "stream-caret" : undefined}>
+            <Markdown content={content} />
+          </div>
+        ) : null}
+
+        {showTrace ? (
+          <div className="mt-3">
+            <WorkTraceCard items={toolCalls ?? []} failed={failed || hasError} running={streaming} />
+          </div>
+        ) : null}
+
+        {hasError ? (
+          <ErrorBanner
+            error={{
+              code: errorObj.code,
+              message: errorObj.message || (failed ? t("chat.failedRun") : undefined),
+            }}
+          />
+        ) : null}
+      </div>
+    </div>
+  );
+}

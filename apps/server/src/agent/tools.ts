@@ -1,0 +1,788 @@
+import { jsonSchema, tool, type ToolSet } from "ai";
+import {
+  isNoActionChannel,
+  isReservedCloudTarget,
+  type PermissionMode,
+  type RunStreamEvent,
+  type TriggerSource,
+} from "@helloovo/shared";
+import { permissionEngine, type PolicyRule, type SavedApproval } from "../security/permission-engine.js";
+import type { WorkspaceStorage } from "../storage/index.js";
+import { fetchWebPage, searxngSearch, type SearchResult } from "./search.js";
+import type { SandboxInstance, SandboxProvider } from "./sandbox.js";
+import type { RunEventInput } from "./event-bus.js";
+import {
+  appendToMemory,
+  searchMemoryChunks,
+  updateMemoryDocument,
+} from "../memory/service.js";
+
+export const OFFLOAD_THRESHOLD_BYTES = 48 * 1024;
+
+export const FROZEN_TOOL_NAMES = [
+  "read_file",
+  "write_file",
+  "edit_file",
+  "glob",
+  "grep",
+  "exec",
+  "web_search",
+  "web_fetch",
+  "message",
+  "memory_search",
+  "memory_save",
+  "memory_update_doc",
+  "tool_search",
+  "call_tool",
+] as const;
+
+export interface ToolContext {
+  runId: string;
+  conversationId: string;
+  userId: string;
+  permissionMode: PermissionMode;
+  unattended: boolean;
+  triggerSource: TriggerSource;
+  workspaceId?: string;
+  workspacePrefix: string;
+  storage: WorkspaceStorage;
+  sandboxProvider: SandboxProvider;
+  getSandbox: () => Promise<SandboxInstance>;
+  emit: (payload: RunEventInput) => RunStreamEvent;
+  requestApproval: (input: {
+    toolCallId: string;
+    toolName: string;
+    targetDevice?: string | null;
+    args: Record<string, unknown>;
+  }) => Promise<{ approved: boolean; reason?: string }>;
+  managedRules?: PolicyRule[];
+  savedApprovals?: Array<SavedApproval | string>;
+  searchFn?: typeof searxngSearch;
+  mcpSearchTools?: (
+    query: string,
+    targetDevice?: string,
+  ) => Promise<Array<{ name: string; description?: string; inputSchema?: unknown; deviceId?: string }>>;
+  mcpCallTool?: (
+    toolName: string,
+    args: Record<string, unknown>,
+    targetDevice?: string,
+  ) => Promise<unknown>;
+  callDeviceBuiltin?: (
+    targetDevice: string,
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => Promise<unknown>;
+  sendExternalMessage?: (input: {
+    channel: string;
+    text: string;
+    conversationId?: string;
+    toolCallId: string;
+  }) => Promise<{ ok: boolean; message: string }>;
+  isVisionModel?: boolean;
+}
+
+function asRecord(input: unknown): Record<string, unknown> {
+  return input && typeof input === "object" ? (input as Record<string, unknown>) : {};
+}
+
+function errorResult(code: string, message: string) {
+  return { ok: false, error: { code, message } };
+}
+
+function isOkResult(result: unknown): boolean {
+  if (result && typeof result === "object") {
+    const record = result as Record<string, unknown>;
+    if (record.ok === false) return false;
+    if (record.error) return false;
+  }
+  return true;
+}
+
+export async function offloadToolResult(
+  ctx: Pick<ToolContext, "workspacePrefix" | "storage">,
+  toolCallId: string,
+  toolName: string,
+  result: unknown,
+): Promise<unknown> {
+  if (toolName === "read_file") return result;
+  const serialized =
+    typeof result === "string" ? result : JSON.stringify(result ?? null);
+  const bytes = Buffer.byteLength(serialized, "utf8");
+  if (bytes <= OFFLOAD_THRESHOLD_BYTES) return result;
+  const safeId = toolCallId.replace(/[^A-Za-z0-9_-]/g, "_");
+  const key = `${ctx.workspacePrefix}/.offload/${safeId}.txt`;
+  await ctx.storage.write(key, serialized, "text/plain");
+  return {
+    offloaded: true,
+    path: `/workspace/.offload/${safeId}.txt`,
+    bytes,
+    preview: serialized.slice(0, 2048),
+  };
+}
+
+function summaryOf(result: unknown): string {
+  try {
+    const text = typeof result === "string" ? result : JSON.stringify(result);
+    return text.slice(0, 500);
+  } catch {
+    return "[unserializable result]";
+  }
+}
+
+function globToRegExp(glob: string): RegExp {
+  const escaped = glob.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  const withGlob = escaped
+    .replace(/\*\*/g, "§§")
+    .replace(/\*/g, "[^/]*")
+    .replace(/\?/g, "[^/]")
+    .replace(/§§/g, ".*");
+  return new RegExp(`^${withGlob}$`);
+}
+
+function workspaceKey(ctx: Pick<ToolContext, "workspacePrefix">, path: string): string {
+  const clean = path.replace(/\\/g, "/").replace(/^\.?\//, "").replace(/^\/+/, "");
+  if (!clean || clean.includes("..")) {
+    throw Object.assign(new Error("Invalid workspace path"), { code: "invalid_path" });
+  }
+  return `${ctx.workspacePrefix}/${clean}`;
+}
+
+function relativeToPrefix(ctx: Pick<ToolContext, "workspacePrefix">, key: string): string {
+  const prefix = `${ctx.workspacePrefix}/`;
+  return key.startsWith(prefix) ? key.slice(prefix.length) : key;
+}
+
+type ToolExecute = (
+  input: unknown,
+  opts: { toolCallId: string; signal?: AbortSignal },
+) => Promise<unknown>;
+
+function finalizeAndEmit(
+  ctx: ToolContext,
+  toolCallId: string,
+  toolName: string,
+  result: unknown,
+  startedAt: number,
+): Promise<unknown> {
+  return (async () => {
+    const offloaded = await offloadToolResult(ctx, toolCallId, toolName, result);
+    ctx.emit({
+      type: "tool_result",
+      toolCallId,
+      toolName,
+      ok: isOkResult(result),
+      durationMs: Date.now() - startedAt,
+      summary: summaryOf(offloaded),
+    });
+    return offloaded;
+  })();
+}
+
+async function executeWithPolicy(
+  ctx: ToolContext,
+  toolCallId: string,
+  toolName: string,
+  args: Record<string, unknown>,
+  handler: ToolExecute,
+  opts: { unwrappedName?: string; unwrappedArgs?: Record<string, unknown> } = {},
+): Promise<unknown> {
+  const started = Date.now();
+  const policyName = opts.unwrappedName ?? toolName;
+  const policyArgs = opts.unwrappedArgs ?? args;
+  const decision = permissionEngine.evaluate({
+    mode: ctx.permissionMode,
+    toolName: policyName,
+    args: policyArgs,
+    unattended: ctx.unattended,
+    managedRules: ctx.managedRules,
+    savedApprovals: ctx.savedApprovals,
+  });
+  if (decision.verdict === "deny") {
+    return finalizeAndEmit(
+      ctx,
+      toolCallId,
+      toolName,
+      errorResult("forbidden", decision.reason),
+      started,
+    );
+  }
+  if (decision.verdict === "ask") {
+    const targetDevice =
+      typeof policyArgs.target_device === "string" ? policyArgs.target_device : null;
+    const approval = await ctx.requestApproval({
+      toolCallId,
+      toolName: policyName,
+      targetDevice,
+      args: policyArgs,
+    });
+    if (!approval.approved) {
+      return finalizeAndEmit(
+        ctx,
+        toolCallId,
+        toolName,
+        errorResult("approval_denied", approval.reason ?? "Rejected by user"),
+        started,
+      );
+    }
+  }
+  try {
+    const result = await handler(args, {
+      toolCallId,
+      signal: undefined,
+    });
+    return finalizeAndEmit(ctx, toolCallId, toolName, result, started);
+  } catch (error) {
+    const code =
+      error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
+        ? (error as { code: string }).code
+        : "tool_error";
+    const message = error instanceof Error ? error.message : String(error);
+    return finalizeAndEmit(
+      ctx,
+      toolCallId,
+      toolName,
+      errorResult(code, message),
+      started,
+    );
+  }
+}
+
+function frozenTool(
+  ctx: ToolContext,
+  name: string,
+  description: string,
+  inputSchema: Record<string, unknown>,
+  handler: ToolExecute,
+) {
+  return tool({
+    description,
+    inputSchema: jsonSchema(inputSchema as never),
+    execute: async (input, execOpts) => {
+      return executeWithPolicy(
+        ctx,
+        execOpts.toolCallId,
+        name,
+        asRecord(input),
+        handler,
+      );
+    },
+  });
+}
+
+function extractRoutedTarget(input: Record<string, unknown>): {
+  targetDevice: string | null;
+  args: Record<string, unknown>;
+} {
+  const raw =
+    typeof input.target_device === "string" ? input.target_device.trim() : "";
+  const rest = { ...input };
+  delete rest.target_device;
+  if (!raw || isReservedCloudTarget(raw)) {
+    return { targetDevice: null, args: rest };
+  }
+  return { targetDevice: raw, args: rest };
+}
+
+const TARGET_DEVICE_PROP = {
+  type: "string",
+  description:
+    'Target machine name or ID. Leave empty or pass "server" (reserved: server/cloud/sandbox) to run in the cloud.',
+};
+
+function createRoutedHandler(
+  ctx: ToolContext,
+  toolName: string,
+  cloudHandler: ToolExecute,
+  deviceArgMapper?: (args: Record<string, unknown>) => Record<string, unknown>,
+): ToolExecute {
+  return async (input, opts) => {
+    const { targetDevice, args } = extractRoutedTarget(asRecord(input));
+    if (!targetDevice) {
+      return cloudHandler(args, opts);
+    }
+    if (!ctx.callDeviceBuiltin) {
+      return errorResult(
+        "device_offline",
+        `Device routing is unavailable for target_device "${targetDevice}"`,
+      );
+    }
+    const mapped = deviceArgMapper ? deviceArgMapper(args) : args;
+    return ctx.callDeviceBuiltin(targetDevice, toolName, mapped);
+  };
+}
+
+export function createFrozenTools(ctx: ToolContext): ToolSet {
+  const readFile = frozenTool(
+    ctx,
+    "read_file",
+    "Read a text file from the workspace or a paired device. Supports pagination via offset/limit lines.",
+    {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        offset: { type: "number" },
+        limit: { type: "number" },
+        target_device: TARGET_DEVICE_PROP,
+      },
+      required: ["path"],
+      additionalProperties: false,
+    },
+    createRoutedHandler(ctx, "read_file", async (input) => {
+      const args = asRecord(input);
+      const path = String(args.path ?? "");
+      const data = await ctx.storage.read(workspaceKey(ctx, path));
+      if (!data) return errorResult("not_found", `File not found: ${path}`);
+      const lines = data.toString("utf8").split("\n");
+      const offset = Math.max(0, Number(args.offset ?? 0));
+      const limit = Math.min(2000, Math.max(1, Number(args.limit ?? 500)));
+      const slice = lines.slice(offset, offset + limit);
+      return {
+        path,
+        totalLines: lines.length,
+        offset,
+        content: slice.join("\n"),
+        truncated: offset + limit < lines.length,
+      };
+    }),
+  );
+
+  const writeFile = frozenTool(
+    ctx,
+    "write_file",
+    "Write or overwrite a text file in the workspace or on a paired device.",
+    {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        content: { type: "string" },
+        target_device: TARGET_DEVICE_PROP,
+      },
+      required: ["path", "content"],
+      additionalProperties: false,
+    },
+    createRoutedHandler(ctx, "write_file", async (input) => {
+      const args = asRecord(input);
+      const path = String(args.path ?? "");
+      const content = String(args.content ?? "");
+      await ctx.storage.write(workspaceKey(ctx, path), content, "text/plain");
+      return { ok: true, path, bytes: Buffer.byteLength(content) };
+    }),
+  );
+
+  const editFile = frozenTool(
+    ctx,
+    "edit_file",
+    "Replace the first occurrence of old_text with new_text in a workspace or paired-device file.",
+    {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        old_text: { type: "string" },
+        new_text: { type: "string" },
+        target_device: TARGET_DEVICE_PROP,
+      },
+      required: ["path", "old_text", "new_text"],
+      additionalProperties: false,
+    },
+    createRoutedHandler(
+      ctx,
+      "edit_file",
+      async (input) => {
+        const args = asRecord(input);
+        const path = String(args.path ?? "");
+        const oldText = String(args.old_text ?? "");
+        const newText = String(args.new_text ?? "");
+        const key = workspaceKey(ctx, path);
+        const data = await ctx.storage.read(key);
+        if (!data) return errorResult("not_found", `File not found: ${path}`);
+        const current = data.toString("utf8");
+        if (!current.includes(oldText)) {
+          return errorResult("text_not_found", "old_text was not found in file");
+        }
+        const updated = current.replace(oldText, newText);
+        await ctx.storage.write(key, updated, "text/plain");
+        return { ok: true, path, replaced: true };
+      },
+      (args) => ({
+        path: args.path,
+        oldString: args.old_text,
+        newString: args.new_text,
+      }),
+    ),
+  );
+
+  const globTool = frozenTool(
+    ctx,
+    "glob",
+    "Find files matching a glob pattern in the workspace or on a paired device.",
+    {
+      type: "object",
+      properties: {
+        pattern: { type: "string" },
+        path: { type: "string" },
+        target_device: TARGET_DEVICE_PROP,
+      },
+      required: ["pattern"],
+      additionalProperties: false,
+    },
+    createRoutedHandler(ctx, "glob", async (input) => {
+      const args = asRecord(input);
+      const pattern = String(args.pattern ?? "**/*");
+      const subPath = String(args.path ?? "").replace(/^\/+|\/+$/g, "");
+      const prefix = subPath ? `${ctx.workspacePrefix}/${subPath}` : ctx.workspacePrefix;
+      const objects = await ctx.storage.list(prefix, { limit: 2000 });
+      const matcher = globToRegExp(pattern.replace(/^\.?\//, ""));
+      const matches = objects
+        .map((object) => {
+          const relative = relativeToPrefix(ctx, object.key);
+          const scoped = subPath && relative.startsWith(`${subPath}/`)
+            ? relative.slice(subPath.length + 1)
+            : relative;
+          return { path: relative, size: object.size, scoped };
+        })
+        .filter((item) => matcher.test(item.scoped) || matcher.test(item.path))
+        .map(({ path, size }) => ({ path, size }));
+      return { pattern, count: matches.length, files: matches };
+    }),
+  );
+
+  const grepTool = frozenTool(
+    ctx,
+    "grep",
+    "Search text files with a regular expression or substring in the workspace or on a paired device.",
+    {
+      type: "object",
+      properties: {
+        pattern: { type: "string" },
+        path: { type: "string" },
+        max_results: { type: "number" },
+        target_device: TARGET_DEVICE_PROP,
+      },
+      required: ["pattern"],
+      additionalProperties: false,
+    },
+    createRoutedHandler(
+      ctx,
+      "grep",
+      async (input) => {
+        const args = asRecord(input);
+        const pattern = String(args.pattern ?? "");
+        const subPath = String(args.path ?? "").replace(/^\/+|\/+$/g, "");
+        const maxResults = Math.min(200, Math.max(1, Number(args.max_results ?? 50)));
+        let regex: RegExp;
+        try {
+          regex = new RegExp(pattern, "i");
+        } catch {
+          regex = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+        }
+        const prefix = subPath ? `${ctx.workspacePrefix}/${subPath}` : ctx.workspacePrefix;
+        const objects = await ctx.storage.list(prefix, { limit: 500 });
+        const matches: Array<{ path: string; line: number; text: string }> = [];
+        for (const object of objects) {
+          if (/\.(png|jpe?g|gif|webp|pdf|zip|bin|wasm|mp4|mp3)$/i.test(object.key)) continue;
+          const data = await ctx.storage.read(object.key);
+          if (!data) continue;
+          const lines = data.toString("utf8").split("\n");
+          for (let i = 0; i < lines.length; i += 1) {
+            if (regex.test(lines[i]!)) {
+              matches.push({
+                path: relativeToPrefix(ctx, object.key),
+                line: i + 1,
+                text: lines[i]!.slice(0, 500),
+              });
+              if (matches.length >= maxResults) break;
+            }
+          }
+          if (matches.length >= maxResults) break;
+        }
+        return { pattern, count: matches.length, matches };
+      },
+      (args) => ({
+        pattern: args.pattern,
+        ...(args.path ? { path: args.path } : {}),
+        ...(args.max_results ? { maxResults: args.max_results } : {}),
+      }),
+    ),
+  );
+
+  const execTool = frozenTool(
+    ctx,
+    "exec",
+    "Execute a shell command in the cloud sandbox (target_device empty or \"server\") or on a paired device.",
+    {
+      type: "object",
+      properties: {
+        command: { type: "string" },
+        cwd: { type: "string" },
+        timeout_seconds: { type: "number" },
+        target_device: TARGET_DEVICE_PROP,
+      },
+      required: ["command"],
+      additionalProperties: false,
+    },
+    createRoutedHandler(
+      ctx,
+      "exec",
+      async (input) => {
+        const args = asRecord(input);
+        if (!ctx.sandboxProvider.enabled) {
+          return errorResult(
+            "sandbox_disabled",
+            "Cloud sandbox is not configured; pass target_device for a paired device.",
+          );
+        }
+        const sandbox = await ctx.getSandbox();
+        await sandbox.renew(600);
+        const result = await sandbox.exec(String(args.command ?? ""), {
+          workingDirectory: args.cwd ? String(args.cwd) : "/workspace",
+          timeoutSeconds: Math.min(600, Math.max(1, Number(args.timeout_seconds ?? 120))),
+        });
+        return result;
+      },
+      (args) => ({
+        command: args.command,
+        ...(args.cwd ? { cwd: args.cwd } : {}),
+        ...(args.timeout_seconds ? { timeoutMs: Math.min(600, Math.max(1, Number(args.timeout_seconds))) * 1000 } : {}),
+      }),
+    ),
+  );
+
+  const webSearchTool = frozenTool(
+    ctx,
+    "web_search",
+    "Search the web via the configured SearXNG instance.",
+    {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        limit: { type: "number" },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+    async (input) => {
+      const args = asRecord(input);
+      const search = ctx.searchFn ?? searxngSearch;
+      const response = await search(String(args.query ?? ""), {
+        limit: Math.min(20, Math.max(1, Number(args.limit ?? 8))),
+      });
+      if (!response.enabled) {
+        return errorResult("search_disabled", "SearXNG search is disabled");
+      }
+      const results: SearchResult[] = response.results;
+      return { ok: !response.error, results, error: response.error };
+    },
+  );
+
+  const webFetchTool = frozenTool(
+    ctx,
+    "web_fetch",
+    "Fetch a public web page through the pinned-IP SSRF guard.",
+    {
+      type: "object",
+      properties: { url: { type: "string" } },
+      required: ["url"],
+      additionalProperties: false,
+    },
+    async (input) => {
+      const args = asRecord(input);
+      try {
+        const page = await fetchWebPage(String(args.url ?? ""));
+        return { ok: true, ...page, text: page.text.slice(0, 100_000) };
+      } catch (error) {
+        return errorResult(
+          "web_fetch_failed",
+          error instanceof Error ? error.message : "Fetch failed",
+        );
+      }
+    },
+  );
+
+  const messageTool = frozenTool(
+    ctx,
+    "message",
+    "Proactively send a message to a channel/conversation. Use channel NO_ACTION or no_reply to stop Heartbeat/Cron silently.",
+    {
+      type: "object",
+      properties: {
+        channel: { type: "string" },
+        text: { type: "string" },
+        conversation_id: { type: "string" },
+      },
+      required: ["channel", "text"],
+      additionalProperties: false,
+    },
+    async (input, opts) => {
+      const args = asRecord(input);
+      const channel = String(args.channel ?? "").trim();
+      const text = String(args.text ?? "");
+      if (isNoActionChannel(channel) || isNoActionChannel(text.trim())) {
+        return { ok: true, skipped: true, reason: "no_action" };
+      }
+      if (!ctx.sendExternalMessage) {
+        return errorResult("channel_unavailable", "No outbound channel adapter configured");
+      }
+      const result = await ctx.sendExternalMessage({
+        channel,
+        text,
+        conversationId: typeof args.conversation_id === "string" ? args.conversation_id : undefined,
+        toolCallId: opts.toolCallId,
+      });
+      return result;
+    },
+  );
+
+  const memorySearchTool = frozenTool(
+    ctx,
+    "memory_search",
+    "Search the user's long-term memory.",
+    {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        limit: { type: "number" },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+    async (input) => {
+      const args = asRecord(input);
+      const chunks = await searchMemoryChunks(
+        ctx.userId,
+        String(args.query ?? ""),
+        Math.min(20, Math.max(1, Number(args.limit ?? 5))),
+      );
+      return { ok: true, results: chunks };
+    },
+  );
+
+  const memorySaveTool = frozenTool(
+    ctx,
+    "memory_save",
+    "Append a note to the user's MEMORY.md (creates a version snapshot).",
+    {
+      type: "object",
+      properties: { content: { type: "string" } },
+      required: ["content"],
+      additionalProperties: false,
+    },
+    async (input) => {
+      const args = asRecord(input);
+      const content = String(args.content ?? "").trim();
+      if (!content) return errorResult("validation_error", "content is required");
+      const updated = await appendToMemory(ctx.userId, content, "agent");
+      return { ok: true, doc: "MEMORY.md", version: updated.version };
+    },
+  );
+
+  const memoryUpdateDocTool = frozenTool(
+    ctx,
+    "memory_update_doc",
+    "Replace the content of MEMORY.md. SOUL.md is user-only and always rejected.",
+    {
+      type: "object",
+      properties: {
+        doc: { type: "string" },
+        content: { type: "string" },
+      },
+      required: ["doc", "content"],
+      additionalProperties: false,
+    },
+    async (input) => {
+      const args = asRecord(input);
+      const doc = String(args.doc ?? "MEMORY.md");
+      if (doc.trim().toLowerCase().startsWith("soul")) {
+        return errorResult("soul_md_is_user_only", "SOUL.md can only be edited by the user");
+      }
+      const updated = await updateMemoryDocument({
+        userId: ctx.userId,
+        docKey: "MEMORY.md",
+        content: String(args.content ?? ""),
+        createdBy: "agent",
+      });
+      return { ok: true, doc: "MEMORY.md", version: updated.version };
+    },
+  );
+
+  const toolSearchTool = frozenTool(
+    ctx,
+    "tool_search",
+    "Search external MCP/device tools by name or description.",
+    {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        target_device: { type: "string" },
+        limit: { type: "number" },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+    async (input) => {
+      const args = asRecord(input);
+      const tools = ctx.mcpSearchTools
+        ? await ctx.mcpSearchTools(
+            String(args.query ?? ""),
+            typeof args.target_device === "string" ? args.target_device : undefined,
+          )
+        : [];
+      const limit = Math.min(20, Math.max(1, Number(args.limit ?? 8)));
+      return { ok: true, count: Math.min(tools.length, limit), tools: tools.slice(0, limit) };
+    },
+  );
+
+  const callTool = tool({
+    description:
+      "Call an external MCP/device tool. Pre-unwraps tool_name and arguments before permission checks; no tool_search is required first.",
+    inputSchema: jsonSchema({
+      type: "object",
+      properties: {
+        tool_name: { type: "string" },
+        target_device: { type: "string" },
+        arguments: { type: "object" },
+      },
+      required: ["tool_name"],
+      additionalProperties: false,
+    } as never),
+    execute: async (input, execOpts) => {
+      const raw = asRecord(input);
+      const toolName = String(raw.tool_name ?? "");
+      const targetDevice =
+        typeof raw.target_device === "string" ? raw.target_device : undefined;
+      const unwrappedArgs = asRecord(raw.arguments);
+      return executeWithPolicy(
+        ctx,
+        execOpts.toolCallId,
+        "call_tool",
+        raw,
+        async () => {
+          if (!toolName) return errorResult("validation_error", "tool_name is required");
+          if (!ctx.mcpCallTool) {
+            return errorResult("tool_unavailable", "MCP hub is not available");
+          }
+          const result = await ctx.mcpCallTool(toolName, unwrappedArgs, targetDevice);
+          return { ok: true, result };
+        },
+        { unwrappedName: toolName, unwrappedArgs },
+      );
+    },
+  });
+
+  // Frozen top-level tool set: order is fixed per session for prompt-cache stability.
+  return {
+    read_file: readFile,
+    write_file: writeFile,
+    edit_file: editFile,
+    glob: globTool,
+    grep: grepTool,
+    exec: execTool,
+    web_search: webSearchTool,
+    web_fetch: webFetchTool,
+    message: messageTool,
+    memory_search: memorySearchTool,
+    memory_save: memorySaveTool,
+    memory_update_doc: memoryUpdateDocTool,
+    tool_search: toolSearchTool,
+    call_tool: callTool,
+  } as const;
+}

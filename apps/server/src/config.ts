@@ -1,0 +1,237 @@
+import { z } from "zod";
+
+const emptyToUndefined = <T extends z.ZodTypeAny>(schema: T) =>
+  z.preprocess((value) => {
+    if (typeof value === "string" && value.trim() === "") return undefined;
+    return value;
+  }, schema);
+
+const booleanFromEnv = z.preprocess((value) => {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "") return undefined;
+    return ["1", "true", "yes", "on"].includes(normalized);
+  }
+  return value;
+}, z.boolean());
+
+const numberFromEnv = (fallback: number) =>
+  z.preprocess((value) => {
+    if (typeof value === "string" && value.trim() === "") return undefined;
+    if (typeof value === "string") return Number(value);
+    return value;
+  }, z.number().finite().default(fallback));
+
+const optionalString = emptyToUndefined(z.string().optional());
+
+const envSchema = z.object({
+  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  PORT: numberFromEnv(8080).pipe(z.number().int().min(1).max(65535)),
+  HOST: z.string().min(1).default("0.0.0.0"),
+  OVO_PUBLIC_BASE_URL: optionalString,
+  OVO_LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
+  OVO_TRUST_PROXY: booleanFromEnv.default(false),
+
+  DATABASE_URL: z
+    .string()
+    .min(1)
+    .default("postgres://ovo:ovo@localhost:5432/helloovo"),
+
+  BETTER_AUTH_SECRET: optionalString,
+  OVO_ENCRYPTION_KEY: optionalString,
+  OVO_SERVER_SIGNING_KEY_PEM: optionalString,
+
+  OVO_SIGNUP_INVITE_CODE: optionalString,
+  OVO_TURNSTILE_SITE_KEY: optionalString,
+  OVO_TURNSTILE_SECRET_KEY: optionalString,
+
+  OVO_RESEND_API_KEY: optionalString,
+  OVO_EMAIL_FROM: z.string().min(1).default("OvO <hello@localhost>"),
+
+  GOOGLE_CLIENT_ID: optionalString,
+  GOOGLE_CLIENT_SECRET: optionalString,
+  DISCORD_CLIENT_ID: optionalString,
+  DISCORD_CLIENT_SECRET: optionalString,
+
+  S3_ENDPOINT: optionalString,
+  S3_REGION: z.string().min(1).default("auto"),
+  S3_BUCKET: optionalString,
+  S3_ACCESS_KEY_ID: optionalString,
+  S3_SECRET_ACCESS_KEY: optionalString,
+  S3_FORCE_PATH_STYLE: booleanFromEnv.default(false),
+  OVO_LOCAL_STORAGE_DIR: z.string().min(1).default("/data/storage"),
+
+  LANGFUSE_PUBLIC_KEY: optionalString,
+  LANGFUSE_SECRET_KEY: optionalString,
+  LANGFUSE_BASE_URL: optionalString,
+  OVO_LANGFUSE_ENVIRONMENT: optionalString,
+
+  OVO_SEARXNG_ENABLED: booleanFromEnv.default(false),
+  OVO_SEARXNG_URL: optionalString,
+
+  OVO_OPENSANDBOX_DOMAIN: optionalString,
+  OVO_OPENSANDBOX_API_KEY: optionalString,
+  OVO_OPENSANDBOX_IMAGE: optionalString,
+  OVO_OPENSANDBOX_MAX_ACTIVE: numberFromEnv(1).pipe(z.number().int().min(0)),
+  OVO_OPENSANDBOX_TIMEOUT_SECONDS: numberFromEnv(600).pipe(z.number().int().min(30)),
+
+  REDIS_URL: optionalString,
+  OVO_DESKTOP_SERVER_URL: optionalString,
+});
+
+export type RawEnv = z.infer<typeof envSchema>;
+
+export interface AppConfig {
+  nodeEnv: "development" | "test" | "production";
+  isProduction: boolean;
+  port: number;
+  host: string;
+  publicBaseUrl: string;
+  logLevel: "debug" | "info" | "warn" | "error";
+  trustProxy: boolean;
+  databaseUrl: string;
+  betterAuthSecret: string;
+  encryptionKey?: string;
+  serverSigningKeyPem?: string;
+  signupInviteCode?: string;
+  turnstileSiteKey?: string;
+  turnstileSecretKey?: string;
+  resendApiKey?: string;
+  emailFrom: string;
+  oauth: {
+    google?: { clientId: string; clientSecret: string };
+    discord?: { clientId: string; clientSecret: string };
+  };
+  s3: {
+    endpoint?: string;
+    region: string;
+    bucket?: string;
+    accessKeyId?: string;
+    secretAccessKey?: string;
+    forcePathStyle: boolean;
+  };
+  localStorageDir: string;
+  langfuse?: {
+    publicKey: string;
+    secretKey: string;
+    baseUrl?: string;
+    environment: string;
+  };
+  searxng: {
+    enabled: boolean;
+    url?: string;
+  };
+  openSandbox?: {
+    domain: string;
+    apiKey?: string;
+    image: string;
+    maxActive: number;
+    timeoutSeconds: number;
+  };
+  redisUrl?: string;
+  desktopServerUrl: string;
+}
+
+function parseBaseUrl(value: string | undefined, port: number): string {
+  const fallback = `http://localhost:${port}`;
+  if (!value) return fallback;
+  const parsed = new URL(value);
+  return parsed.toString().replace(/\/$/, "");
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const parsed = envSchema.safeParse(env);
+  if (!parsed.success) {
+    const details = parsed.error.issues
+      .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
+      .join("; ");
+    throw new Error(`Invalid server configuration: ${details}`);
+  }
+  const raw = parsed.data;
+  const publicBaseUrl = parseBaseUrl(raw.OVO_PUBLIC_BASE_URL, raw.PORT);
+  const isProduction = raw.NODE_ENV === "production";
+
+  const betterAuthSecret =
+    raw.BETTER_AUTH_SECRET ??
+    "dev-only-insecure-better-auth-secret-change-me-0000000000";
+
+  const langfuse =
+    raw.LANGFUSE_PUBLIC_KEY && raw.LANGFUSE_SECRET_KEY
+      ? {
+          publicKey: raw.LANGFUSE_PUBLIC_KEY,
+          secretKey: raw.LANGFUSE_SECRET_KEY,
+          baseUrl: raw.LANGFUSE_BASE_URL,
+          environment:
+            raw.OVO_LANGFUSE_ENVIRONMENT ??
+            (isProduction ? "production" : "development"),
+        }
+      : undefined;
+
+  const openSandbox = raw.OVO_OPENSANDBOX_DOMAIN
+    ? {
+        domain: raw.OVO_OPENSANDBOX_DOMAIN,
+        apiKey: raw.OVO_OPENSANDBOX_API_KEY,
+        image: raw.OVO_OPENSANDBOX_IMAGE ?? "ubuntu:24.04",
+        maxActive: raw.OVO_OPENSANDBOX_MAX_ACTIVE,
+        timeoutSeconds: raw.OVO_OPENSANDBOX_TIMEOUT_SECONDS,
+      }
+    : undefined;
+
+  const google =
+    raw.GOOGLE_CLIENT_ID && raw.GOOGLE_CLIENT_SECRET
+      ? {
+          clientId: raw.GOOGLE_CLIENT_ID,
+          clientSecret: raw.GOOGLE_CLIENT_SECRET,
+        }
+      : undefined;
+  const discord =
+    raw.DISCORD_CLIENT_ID && raw.DISCORD_CLIENT_SECRET
+      ? {
+          clientId: raw.DISCORD_CLIENT_ID,
+          clientSecret: raw.DISCORD_CLIENT_SECRET,
+        }
+      : undefined;
+
+  return {
+    nodeEnv: raw.NODE_ENV,
+    isProduction,
+    port: raw.PORT,
+    host: raw.HOST,
+    publicBaseUrl,
+    logLevel: raw.OVO_LOG_LEVEL,
+    trustProxy: raw.OVO_TRUST_PROXY,
+    databaseUrl: raw.DATABASE_URL,
+    betterAuthSecret,
+    encryptionKey: raw.OVO_ENCRYPTION_KEY,
+    serverSigningKeyPem: raw.OVO_SERVER_SIGNING_KEY_PEM,
+    signupInviteCode: raw.OVO_SIGNUP_INVITE_CODE,
+    turnstileSiteKey: raw.OVO_TURNSTILE_SITE_KEY,
+    turnstileSecretKey: raw.OVO_TURNSTILE_SECRET_KEY,
+    resendApiKey: raw.OVO_RESEND_API_KEY,
+    emailFrom: raw.OVO_EMAIL_FROM,
+    oauth: { google, discord },
+    s3: {
+      endpoint: raw.S3_ENDPOINT,
+      region: raw.S3_REGION,
+      bucket: raw.S3_BUCKET,
+      accessKeyId: raw.S3_ACCESS_KEY_ID,
+      secretAccessKey: raw.S3_SECRET_ACCESS_KEY,
+      forcePathStyle: raw.S3_FORCE_PATH_STYLE,
+    },
+    localStorageDir: raw.OVO_LOCAL_STORAGE_DIR,
+    langfuse,
+    searxng: {
+      enabled: raw.OVO_SEARXNG_ENABLED,
+      url: raw.OVO_SEARXNG_URL,
+    },
+    openSandbox,
+    redisUrl: raw.REDIS_URL,
+    desktopServerUrl: parseBaseUrl(
+      raw.OVO_DESKTOP_SERVER_URL ?? raw.OVO_PUBLIC_BASE_URL,
+      raw.PORT,
+    ),
+  };
+}
+
+export const config: AppConfig = loadConfig();

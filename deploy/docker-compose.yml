@@ -26,7 +26,8 @@ services:
       postgres:
         condition: service_healthy
     env_file:
-      - ../.env
+      - path: ../.env
+        required: false
     environment:
       PORT: "8080"
       HOST: "0.0.0.0"

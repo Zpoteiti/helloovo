@@ -1,0 +1,379 @@
+import { isNoActionChannel, type PermissionMode, type PermissionVerdict } from "@helloovo/shared";
+
+export interface ShellScanResult {
+  blocked: boolean;
+  reason?: string;
+  subcommands: string[];
+}
+
+/**
+ * Static shell subcommand scanner. Splits `&&`, `||`, `;`, `|` and newlines
+ * (quote-aware) and hard-blocks dangerous constructs: `eval`, `$(...)`,
+ * backticks, and shell `-c` invocations.
+ */
+export function scanShellCommand(command: string): ShellScanResult {
+  const subcommands: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+
+  const flush = () => {
+    const trimmed = current.trim();
+    if (trimmed) subcommands.push(trimmed);
+    current = "";
+  };
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      current += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "&" && command[i + 1] === "&") {
+      flush();
+      i += 1;
+      continue;
+    }
+    if (ch === "|" && command[i + 1] === "|") {
+      flush();
+      i += 1;
+      continue;
+    }
+    if (ch === ";" || ch === "|" || ch === "\n" || ch === "\r") {
+      if (ch === "\r" && command[i + 1] === "\n") i += 1;
+      flush();
+      continue;
+    }
+    current += ch;
+  }
+  flush();
+
+  if (command.includes("$(")) {
+    return {
+      blocked: true,
+      reason: "Command substitution $(...) is blocked",
+      subcommands,
+    };
+  }
+  if (command.includes("`")) {
+    return {
+      blocked: true,
+      reason: "Backtick command substitution is blocked",
+      subcommands,
+    };
+  }
+
+  const shellNames = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
+  for (const sub of subcommands) {
+    const tokens = tokenizeShellWord(sub);
+    let index = 0;
+    // Skip leading VAR=value env assignments.
+    while (index < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index]!)) {
+      index += 1;
+    }
+    const commandToken = tokens[index];
+    if (!commandToken) continue;
+    const baseName = commandToken.split("/").pop() ?? commandToken;
+    if (baseName === "eval") {
+      return {
+        blocked: true,
+        reason: "eval is blocked",
+        subcommands,
+      };
+    }
+    if (shellNames.has(baseName)) {
+      const args = tokens.slice(index + 1);
+      if (args.some((arg) => /^-[A-Za-z]*c[A-Za-z]*$/.test(arg) || arg === "-c")) {
+        return {
+          blocked: true,
+          reason: `${baseName} -c is blocked`,
+          subcommands,
+        };
+      }
+    }
+  }
+
+  return { blocked: false, subcommands };
+}
+
+function tokenizeShellWord(input: string): string[] {
+  const tokens: string[] = [];
+  let token = "";
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  let hasToken = false;
+  for (const ch of input) {
+    if (escaped) {
+      token += ch;
+      escaped = false;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else token += ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(token);
+        token = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    token += ch;
+    hasToken = true;
+  }
+  if (hasToken) tokens.push(token);
+  return tokens;
+}
+
+export type ToolRiskClass = "read" | "write" | "exec" | "network" | "message" | "external";
+
+export function classifyTool(toolName: string): ToolRiskClass {
+  if (
+    [
+      "read_file",
+      "glob",
+      "grep",
+      "memory_search",
+      "tool_search",
+    ].includes(toolName)
+  ) {
+    return "read";
+  }
+  if (["web_search", "web_fetch"].includes(toolName)) return "network";
+  if (["write_file", "edit_file", "memory_save", "memory_update_doc"].includes(toolName)) {
+    return "write";
+  }
+  if (toolName === "exec") return "exec";
+  if (toolName === "message") return "message";
+  return "external";
+}
+
+export interface PolicyRule {
+  tool?: string;
+  toolPattern?: string;
+  commandPattern?: string;
+  verdict: PermissionVerdict;
+  reason?: string;
+}
+
+export interface SavedApproval {
+  tool?: string;
+  toolPattern?: string;
+  commandPattern?: string;
+}
+
+export interface PermissionRequest {
+  mode: PermissionMode;
+  toolName: string;
+  args?: unknown;
+  command?: string;
+  unattended?: boolean;
+  managedRules?: PolicyRule[];
+  savedApprovals?: Array<SavedApproval | string>;
+}
+
+export interface PermissionDecision {
+  verdict: PermissionVerdict;
+  layer: "base" | "managed" | "saved" | "unattended";
+  reason: string;
+  shellScan?: ShellScanResult;
+}
+
+function globToRegExp(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  const withWildcards = escaped.replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${withWildcards}$`, "i");
+}
+
+function matchesPattern(value: string | undefined, pattern: string | undefined): boolean {
+  if (!pattern) return true;
+  if (!value) return false;
+  if (pattern === "*") return true;
+  if (pattern.startsWith("/") && pattern.lastIndexOf("/") > 0) {
+    const last = pattern.lastIndexOf("/");
+    try {
+      const regex = new RegExp(pattern.slice(1, last), pattern.slice(last + 1));
+      return regex.test(value);
+    } catch {
+      return false;
+    }
+  }
+  return globToRegExp(pattern).test(value);
+}
+
+function extractCommand(toolName: string, args: unknown, explicit?: string): string | undefined {
+  if (explicit) return explicit;
+  if (toolName !== "exec") return undefined;
+  if (args && typeof args === "object" && "command" in args) {
+    const command = (args as { command?: unknown }).command;
+    if (typeof command === "string") return command;
+  }
+  return undefined;
+}
+
+interface LayerOutcome {
+  verdict: PermissionVerdict;
+  layer: PermissionDecision["layer"];
+  reason: string;
+}
+
+function evaluateBase(
+  request: PermissionRequest,
+  shellScan: ShellScanResult | undefined,
+): LayerOutcome {
+  if (shellScan?.blocked) {
+    return {
+      verdict: "deny",
+      layer: "base",
+      reason: shellScan.reason ?? "Blocked shell construct",
+    };
+  }
+  const risk = classifyTool(request.toolName);
+  if (request.mode === "read_only") {
+    if (risk === "read" || risk === "network") {
+      return { verdict: "allow", layer: "base", reason: "read_only allows read operations" };
+    }
+    if (risk === "message") {
+      const ch =
+        request.args && typeof request.args === "object" && "channel" in request.args
+          ? String((request.args as { channel?: unknown }).channel ?? "")
+          : "";
+      if (isNoActionChannel(ch)) {
+        return { verdict: "allow", layer: "base", reason: "read_only allows NO_ACTION sentinel" };
+      }
+      return { verdict: "deny", layer: "base", reason: "read_only mode denies outbound message sends" };
+    }
+    return {
+      verdict: "deny",
+      layer: "base",
+      reason: `read_only mode denies ${risk} tool ${request.toolName}`,
+    };
+  }
+  if (request.mode === "turbo") {
+    return { verdict: "allow", layer: "base", reason: "turbo mode allows tool" };
+  }
+  if (risk === "read" || risk === "network" || risk === "message") {
+    return { verdict: "allow", layer: "base", reason: "ask mode allows read operations" };
+  }
+  return {
+    verdict: "ask",
+    layer: "base",
+    reason: `ask mode requires approval for ${request.toolName}`,
+  };
+}
+
+function evaluateManaged(
+  request: PermissionRequest,
+  command: string | undefined,
+): LayerOutcome | null {
+  const rules = request.managedRules ?? [];
+  let outcome: LayerOutcome | null = null;
+  const precedence: Record<PermissionVerdict, number> = { allow: 0, ask: 1, deny: 2 };
+  for (const rule of rules) {
+    const toolPattern = rule.toolPattern ?? rule.tool;
+    if (!matchesPattern(request.toolName, toolPattern)) continue;
+    if (!matchesPattern(command, rule.commandPattern)) continue;
+    const next: LayerOutcome = {
+      verdict: rule.verdict,
+      layer: "managed",
+      reason: rule.reason ?? `Managed policy ${rule.verdict}`,
+    };
+    if (!outcome || precedence[next.verdict] > precedence[outcome.verdict]) {
+      outcome = next;
+    }
+  }
+  return outcome;
+}
+
+function evaluateSaved(request: PermissionRequest, command: string | undefined): LayerOutcome | null {
+  for (const approval of request.savedApprovals ?? []) {
+    if (typeof approval === "string") {
+      if (matchesPattern(request.toolName, approval)) {
+        return { verdict: "allow", layer: "saved", reason: "Matched saved approval" };
+      }
+      continue;
+    }
+    const toolPattern = approval.toolPattern ?? approval.tool;
+    if (!matchesPattern(request.toolName, toolPattern)) continue;
+    if (!matchesPattern(command, approval.commandPattern)) continue;
+    return { verdict: "allow", layer: "saved", reason: "Matched saved approval" };
+  }
+  return null;
+}
+
+export class PermissionEngine {
+  evaluate(request: PermissionRequest): PermissionDecision {
+    const command = extractCommand(request.toolName, request.args, request.command);
+    const shellScan =
+      request.toolName === "exec" && command
+        ? scanShellCommand(command)
+        : undefined;
+
+    const outcomes: LayerOutcome[] = [evaluateBase(request, shellScan)];
+    const managed = evaluateManaged(request, command);
+    const precedence: Record<PermissionVerdict, number> = { allow: 0, ask: 1, deny: 2 };
+
+    // Base -> ManagedPolicy: any deny wins, ask escalates above allow.
+    let combined = outcomes[0]!;
+    if (managed && precedence[managed.verdict] > precedence[combined.verdict]) {
+      combined = managed;
+    }
+
+    // SavedApprovals: explicit saved approvals downgrade `ask` to `allow`,
+    // but can never override a `deny`.
+    const saved = evaluateSaved(request, command);
+    if (saved && combined.verdict !== "deny") {
+      combined = saved;
+    }
+
+    // Unattended layer: no human is present to answer an `ask`.
+    if (request.unattended && combined.verdict === "ask") {
+      combined = {
+        verdict: "deny",
+        layer: "unattended",
+        reason: "Approval required but run is unattended",
+      };
+    }
+
+    return {
+      ...combined,
+      shellScan,
+    };
+  }
+}
+
+export const permissionEngine = new PermissionEngine();
+
+export function evaluatePermission(request: PermissionRequest): PermissionDecision {
+  return permissionEngine.evaluate(request);
+}

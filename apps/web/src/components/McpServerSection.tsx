@@ -1,0 +1,252 @@
+import { useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { KeyRound, Plug, Plus, Trash2, X } from "lucide-react";
+import { api, ApiError } from "../lib/api";
+import { useI18n } from "../lib/i18n";
+import type { McpServer } from "../lib/types";
+import {
+  Badge,
+  Button,
+  Field,
+  InlineAlert,
+  Input,
+  Select,
+  Spinner,
+} from "./ui";
+
+export function McpServerSection({
+  scope,
+  orgId,
+}: {
+  scope: string;
+  orgId?: string | null;
+}) {
+  const { t } = useI18n();
+  const queryClient = useQueryClient();
+  const [name, setName] = useState("");
+  const [url, setUrl] = useState("");
+  const [transport, setTransport] = useState<"http" | "sse">("http");
+  const [authType, setAuthType] = useState<"none" | "bearer" | "oauth">("none");
+  const [secret, setSecret] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [confirmId, setConfirmId] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const serversQuery = useQuery({
+    queryKey: ["mcp", scope],
+    queryFn: () => api.getMcpServers(scope),
+    retry: false,
+  });
+  const servers = serversQuery.data ?? [];
+
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ["mcp", scope] });
+  };
+
+  const handleAdd = async () => {
+    setError(null);
+    setNotice(null);
+    if (!name.trim() || !url.trim()) {
+      setError(t("auth.fillFields"));
+      return;
+    }
+    setSaving(true);
+    try {
+      await api.createMcpServer({
+        name: name.trim(),
+        url: url.trim(),
+        transport,
+        authType,
+        secret: authType === "bearer" && secret.trim() ? secret.trim() : undefined,
+        orgId: orgId ?? undefined,
+      });
+      setName("");
+      setUrl("");
+      setSecret("");
+      setTransport("http");
+      setAuthType("none");
+      setNotice(t("mcp.serverAdded"));
+      refresh();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t("common.error"));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    setBusyId(id);
+    setError(null);
+    try {
+      await api.deleteMcpServer(id);
+      setConfirmId(null);
+      setNotice(t("mcp.serverDeleted"));
+      refresh();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t("common.error"));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
+      {error ? <InlineAlert tone="error">{error}</InlineAlert> : null}
+
+      <div className="rounded-xl border border-border bg-surface2/40 p-3.5">
+        <div className="mb-3 flex items-center gap-2">
+          <Plus className="h-4 w-4 text-accent" />
+          <h3 className="text-xs font-semibold tracking-wide text-text">{t("mcp.addServer")}</h3>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label={t("mcp.serverName")}>
+            <Input
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              placeholder={t("mcp.serverNamePlaceholder")}
+            />
+          </Field>
+          <Field label={t("mcp.serverUrl")}>
+            <Input
+              value={url}
+              onChange={(event) => setUrl(event.target.value)}
+              placeholder={t("mcp.serverUrlPlaceholder")}
+              className="font-mono text-xs"
+            />
+          </Field>
+          <Field label={t("mcp.transport")}>
+            <Select
+              value={transport}
+              onChange={(event) => setTransport(event.target.value as "http" | "sse")}
+            >
+              <option value="http">{t("mcp.transportHttp")}</option>
+              <option value="sse">{t("mcp.transportSse")}</option>
+            </Select>
+          </Field>
+          <Field label={t("mcp.authType")}>
+            <Select
+              value={authType}
+              onChange={(event) =>
+                setAuthType(event.target.value as "none" | "bearer" | "oauth")
+              }
+            >
+              <option value="none">{t("mcp.authNone")}</option>
+              <option value="bearer">{t("mcp.authBearer")}</option>
+              <option value="oauth">{t("mcp.authOauth")}</option>
+            </Select>
+          </Field>
+          {authType === "bearer" ? (
+            <Field
+              label={t("mcp.secret")}
+              hint={t("mcp.authBearerHint")}
+              className="sm:col-span-2"
+            >
+              <Input
+                type="password"
+                autoComplete="off"
+                value={secret}
+                onChange={(event) => setSecret(event.target.value)}
+                placeholder={t("mcp.secretPlaceholder")}
+              />
+            </Field>
+          ) : authType === "oauth" ? (
+            <p className="flex items-center gap-2 text-[11px] text-faint sm:col-span-2">
+              <KeyRound className="h-3.5 w-3.5" />
+              {t("mcp.oauthHint")}
+            </p>
+          ) : null}
+        </div>
+        <div className="mt-3 flex justify-end">
+          <Button variant="primary" size="sm" onClick={() => void handleAdd()} disabled={saving}>
+            {saving ? <Spinner className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+            {saving ? t("mcp.saving") : t("mcp.saveServer")}
+          </Button>
+        </div>
+      </div>
+
+      {serversQuery.isLoading ? (
+        <div className="flex items-center gap-2 py-6 text-xs text-muted">
+          <Spinner className="h-3.5 w-3.5" />
+          {t("common.loading")}
+        </div>
+      ) : servers.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-border px-4 py-7 text-center">
+          <p className="text-sm font-medium text-text">{t("mcp.noServers")}</p>
+          <p className="mt-1 text-xs text-muted">{t("mcp.noServersHint")}</p>
+        </div>
+      ) : (
+        <div className="space-y-2">
+          {servers.map((server: McpServer) => (
+            <div
+              key={server.id}
+              className="rounded-xl border border-border bg-surface p-3.5 transition-colors hover:border-border-strong"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex min-w-0 items-start gap-2.5">
+                  <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border bg-surface2 text-accent">
+                    <Plug className="h-4 w-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="truncate text-sm font-medium text-text">
+                        {server.name}
+                      </span>
+                      <Badge tone="default">
+                        {server.transport === "sse"
+                          ? t("mcp.transportSse")
+                          : t("mcp.transportHttp")}
+                      </Badge>
+                      <Badge tone="default">
+                        {server.authType === "bearer"
+                          ? t("mcp.authBearer")
+                          : server.authType === "oauth"
+                            ? t("mcp.authOauth")
+                            : t("mcp.authNone")}
+                      </Badge>
+                    </div>
+                    <p className="mt-1 truncate font-mono text-[11px] text-faint">{server.url}</p>
+                  </div>
+                </div>
+                {confirmId === server.id ? (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      onClick={() => void handleDelete(server.id)}
+                      disabled={busyId === server.id}
+                    >
+                      {busyId === server.id ? (
+                        <Spinner className="h-3.5 w-3.5" />
+                      ) : (
+                        <Trash2 className="h-3.5 w-3.5" />
+                      )}
+                      {t("common.confirm")}
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => setConfirmId(null)}>
+                      <X className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                ) : (
+                  <Button
+                    size="iconSm"
+                    variant="ghost"
+                    onClick={() => setConfirmId(server.id)}
+                    title={t("mcp.deleteServer")}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </Button>
+                )}
+              </div>
+              {confirmId === server.id ? (
+                <p className="mt-2 text-[11px] text-danger">{t("mcp.deleteConfirm")}</p>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

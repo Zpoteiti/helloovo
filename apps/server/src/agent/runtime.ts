@@ -1,0 +1,825 @@
+import { and, desc, eq } from "drizzle-orm";
+import { ToolLoopAgent, stepCountIs } from "ai";
+import type {
+  ModelRef,
+  PermissionMode,
+  RunStreamEvent,
+  SendMessageInput,
+  TriggerSource,
+} from "@helloovo/shared";
+import { db } from "../db/index.js";
+import {
+  agentRuns,
+  conversations,
+  mcpServers,
+  pendingApprovals,
+  pendingMessages,
+  userPreferences,
+  usageLedger,
+} from "../db/schema.js";
+import {
+  appendMessage,
+  findActiveRun,
+  findConversationById,
+  listMessages,
+} from "../db/conversation-repo.js";
+import {
+  approvalManager,
+  cancelPendingApprovalsForConversation,
+} from "./approvals.js";
+import { eventBus, type RunEventInput } from "./event-bus.js";
+import { createFrozenTools, type ToolContext } from "./tools.js";
+import { createSandboxProvider, type SandboxInstance } from "./sandbox.js";
+import { normalizeMessagesForProvider, resolveReasoningOption } from "./message-normalizer.js";
+import { computeUsageCost, findCatalogEntry } from "../models/catalog.js";
+import { createLanguageModel } from "../models/registry.js";
+import { workspaceStorage } from "../storage/index.js";
+import { decryptAtRest, signApprovalPayload } from "../lib/crypto.js";
+import { findConnectedDevice, listDeviceTools, callDeviceTool } from "../mcp/device-gateway.js";
+import { listAccessibleDeviceIds } from "../security/access.js";
+import { cloudMcpHub } from "../mcp/cloud-hub.js";
+import { withLangfuseTrace } from "../observability/langfuse.js";
+import {
+  activeRunCount as countActiveRuns,
+  getActiveRunHandle,
+  hasActiveRunHandle,
+  registerActiveRun,
+  unregisterActiveRun,
+} from "./active-runs.js";
+import {
+  buildSystemInstructions,
+  partsToModelMessages,
+} from "./message-mapping.js";
+import {
+  fetchPricingOverride,
+  resolveChatCredential,
+  resolveModelRef,
+  searchCloudToolsForUser,
+} from "./run-resources.js";
+import { reapStaleRuns } from "./reaper.js";
+
+const REPLICA_ID = `replica_${crypto.randomUUID()}`;
+const LEASE_DURATION_MS = 60_000;
+const LEASE_HEARTBEAT_MS = 20_000;
+const APPROVAL_TIMEOUT_MS = 10 * 60_000;
+
+function emit(runId: string, payload: RunEventInput): RunStreamEvent {
+  return eventBus.append(runId, payload);
+}
+
+async function executeRun(runId: string): Promise<void> {
+  const [run] = await db
+    .select()
+    .from(agentRuns)
+    .where(eq(agentRuns.id, runId))
+    .limit(1);
+  if (!run) return;
+  if (run.status === "cancelled" || run.status === "interrupted") return;
+  const conversation = await findConversationById(run.conversationId);
+  if (!conversation) return;
+
+  const abort = new AbortController();
+  const leaseTimer = setInterval(() => {
+    void db
+      .update(agentRuns)
+      .set({ leaseExpiresAt: new Date(Date.now() + LEASE_DURATION_MS), updatedAt: new Date() })
+      .where(and(eq(agentRuns.id, runId), eq(agentRuns.leaseOwner, REPLICA_ID)))
+      .catch(() => undefined);
+  }, LEASE_HEARTBEAT_MS);
+  leaseTimer.unref?.();
+
+  let sandbox: SandboxInstance | null = null;
+  const sandboxProvider = createSandboxProvider();
+  registerActiveRun(runId, {
+    abort,
+    leaseTimer,
+    killSandbox: async () => {
+      if (!sandbox) return;
+      try {
+        await sandbox.kill();
+      } catch {
+        // best effort
+      }
+      try {
+        await sandbox.close();
+      } catch {
+        // best effort
+      }
+      sandbox = null;
+    },
+  });
+
+  const finish = async (
+    status: "completed" | "failed" | "cancelled" | "interrupted",
+    error?: { code: string; message: string },
+  ) => {
+    unregisterActiveRun(runId);
+    if (sandbox) {
+      try {
+        await sandbox.kill();
+      } catch {
+        // best effort
+      }
+      try {
+        await sandbox.close();
+      } catch {
+        // best effort
+      }
+      sandbox = null;
+    }
+    await db
+      .update(agentRuns)
+      .set({
+        status,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        finishedAt: new Date(),
+        errorCode: error?.code ?? null,
+        errorMessage: error?.message ?? null,
+        updatedAt: new Date(),
+      })
+      .where(eq(agentRuns.id, runId))
+      .catch(() => undefined);
+    if (error) {
+      emit(runId, { type: "error", code: error.code, message: error.message });
+    }
+    eventBus.appendDone(runId, status);
+  };
+
+  try {
+    await db
+      .update(agentRuns)
+      .set({
+        status: "running",
+        leaseOwner: REPLICA_ID,
+        leaseExpiresAt: new Date(Date.now() + LEASE_DURATION_MS),
+        startedAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .where(eq(agentRuns.id, runId));
+
+    const [preference] = await db
+      .select()
+      .from(userPreferences)
+      .where(eq(userPreferences.userId, run.userId))
+      .limit(1);
+    const modelRef = resolveModelRef({
+      requested: run.modelJson,
+      conversation,
+      preference: preference?.lastUsedModelJson ?? null,
+    });
+    const { credential, modelId } = await resolveChatCredential(run.userId, modelRef);
+    const languageModel = createLanguageModel(
+      {
+        id: credential.id,
+        provider: credential.provider,
+        capability: credential.capability,
+        baseUrl: credential.baseUrl,
+        encryptedApiKey: credential.encryptedApiKey,
+      },
+      modelId,
+      { capability: "chat" },
+    );
+    const catalogEntry = findCatalogEntry(modelId);
+    const supportsVision = catalogEntry?.supportsVision ?? true;
+    const override = await fetchPricingOverride(modelId);
+
+    const history = partsToModelMessages(await listMessages(run.conversationId));
+    const workspacePrefix = `users/${run.userId}/workspace`;
+    const ctx: ToolContext = {
+      runId,
+      conversationId: run.conversationId,
+      userId: run.userId,
+      permissionMode: run.permissionMode,
+      unattended: run.triggerSource !== "web" && run.triggerSource !== "im",
+      triggerSource: run.triggerSource,
+      workspacePrefix,
+      storage: workspaceStorage,
+      sandboxProvider,
+      isVisionModel: supportsVision,
+      getSandbox: async () => {
+        if (!sandbox) {
+          sandbox = await sandboxProvider.create({
+            workspaceId: workspacePrefix,
+            env: { OVO_WORKSPACE: "/workspace" },
+          });
+        }
+        return sandbox;
+      },
+      emit: (payload) => emit(runId, payload),
+      requestApproval: async (approvalInput) => {
+        const approvalId = crypto.randomUUID();
+        const expiresAt = new Date(Date.now() + APPROVAL_TIMEOUT_MS);
+        const payload = `${runId}:${approvalInput.toolCallId}:${run.userId}:${expiresAt.toISOString()}`;
+        const signature = signApprovalPayload(payload);
+        await db.insert(pendingApprovals).values({
+          id: approvalId,
+          runId,
+          conversationId: run.conversationId,
+          toolCallId: approvalInput.toolCallId,
+          toolName: approvalInput.toolName,
+          targetDevice: approvalInput.targetDevice ?? null,
+          argumentsJson: approvalInput.args,
+          requiredApproverUserId: run.userId,
+          hmacSignature: signature,
+          status: "pending",
+          expiresAt,
+        });
+        await db
+          .update(agentRuns)
+          .set({ status: "waiting_approval", updatedAt: new Date() })
+          .where(eq(agentRuns.id, runId));
+        emit(runId, {
+          type: "approval_required",
+          approvalId,
+          toolCallId: approvalInput.toolCallId,
+          toolName: approvalInput.toolName,
+          targetDevice: approvalInput.targetDevice ?? null,
+          argsSummary: approvalInput.args,
+          requiredApproverUserId: run.userId,
+          expiresAt: expiresAt.toISOString(),
+        });
+        const decision = await approvalManager.waitForDecision(
+          approvalId,
+          run.conversationId,
+          APPROVAL_TIMEOUT_MS,
+          abort.signal,
+        );
+        const status = decision.approved ? "approved" : decision.reason === "approval_timeout" ? "expired" : "rejected";
+        await db
+          .update(pendingApprovals)
+          .set({
+            status,
+            decisionReason: decision.reason ?? null,
+            resolvedAt: new Date(),
+          })
+          .where(and(eq(pendingApprovals.id, approvalId), eq(pendingApprovals.status, "pending")));
+        await db
+          .update(agentRuns)
+          .set({ status: "running", updatedAt: new Date() })
+          .where(eq(agentRuns.id, runId));
+        emit(runId, {
+          type: "approval_resolved",
+          approvalId,
+          status,
+          decidedByUserId: decision.approved ? run.userId : null,
+        });
+        return { approved: decision.approved, reason: decision.reason };
+      },
+      callDeviceBuiltin: async (targetDevice, toolName, args) => {
+        const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
+        const device = findConnectedDevice(targetDevice, allowedDeviceIds);
+        if (!device) {
+          throw Object.assign(
+            new Error(`Device "${targetDevice}" is offline or not accessible`),
+            { code: "device_offline" },
+          );
+        }
+        return callDeviceTool(device.deviceId, toolName, args);
+      },
+      mcpSearchTools: async (query, targetDevice) => {
+        const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
+        const deviceTools = await listDeviceTools(query, targetDevice, allowedDeviceIds);
+        const cloudTools = await searchCloudToolsForUser(run.userId, query);
+        return [
+          ...deviceTools.map((tool) => ({
+            name: tool.qualifiedName,
+            description: tool.description,
+            inputSchema: tool.inputSchema,
+            deviceId: tool.deviceId,
+          })),
+          ...cloudTools,
+        ];
+      },
+      mcpCallTool: async (toolName, args, targetDevice) => {
+        const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
+        if (targetDevice) {
+          const device = findConnectedDevice(targetDevice, allowedDeviceIds);
+          if (!device) {
+            throw Object.assign(
+              new Error(`Device "${targetDevice}" is offline or not accessible`),
+              { code: "device_offline" },
+            );
+          }
+          return callDeviceTool(device.deviceId, toolName, args);
+        }
+        const deviceTools = await listDeviceTools(undefined, undefined, allowedDeviceIds);
+        const deviceMatch = deviceTools.find(
+          (tool) =>
+            tool.qualifiedName === toolName ||
+            tool.name === toolName,
+        );
+        if (deviceMatch) {
+          return callDeviceTool(deviceMatch.deviceId, deviceMatch.name, args);
+        }
+        const servers = await db
+          .select()
+          .from(mcpServers)
+          .where(and(eq(mcpServers.ownerUserId, run.userId), eq(mcpServers.enabled, true)));
+        for (const server of servers) {
+          const prefix = `${server.name}__`;
+          if (!toolName.startsWith(prefix)) continue;
+          const bearerToken = server.encryptedSecret
+            ? decryptAtRest(server.encryptedSecret)
+            : undefined;
+          return cloudMcpHub.callTool(
+            {
+              userId: run.userId,
+              serverId: server.id,
+              url: server.url,
+              transport: server.transport === "sse" ? "sse" : "http",
+              bearerToken,
+            },
+            toolName.slice(prefix.length),
+            args,
+          );
+        }
+        throw Object.assign(new Error(`Tool not found: ${toolName}`), {
+          code: "tool_not_found",
+        });
+      },
+      sendExternalMessage: async (message) => {
+        const targetConversationId = message.conversationId ?? run.conversationId;
+        const target = await findConversationById(targetConversationId);
+        if (!target || target.ownerUserId !== run.userId) {
+          return { ok: false, message: "Target conversation not found or forbidden" };
+        }
+        await appendMessage({
+          conversationId: target.id,
+          role: "assistant",
+          partsJson: [{ type: "text", text: message.text }],
+          userId: run.userId,
+        });
+        return { ok: true, message: `Delivered via ${message.channel}` };
+      },
+    };
+
+    const tools = createFrozenTools(ctx);
+    const reasoningOption = resolveReasoningOption(modelRef?.reasoning);
+    let totalSteps = 0;
+
+    const agent = new ToolLoopAgent({
+      id: `ovo-${run.conversationId}`,
+      model: languageModel,
+      instructions: buildSystemInstructions(conversation),
+      tools,
+      stopWhen: stepCountIs(50),
+      onStepFinish: async (step) => {
+        const usage = step.usage;
+        const inputTokens = usage.inputTokens ?? 0;
+        const outputTokens = usage.outputTokens ?? 0;
+        const cacheReadTokens = usage.inputTokenDetails?.cacheReadTokens ?? 0;
+        const cacheWriteTokens = usage.inputTokenDetails?.cacheWriteTokens ?? 0;
+        const reasoningTokens = usage.outputTokenDetails?.reasoningTokens ?? 0;
+        let costUsd: number;
+        if (override) {
+          const inputCost = override.inputCostPerMillion ?? catalogEntry?.inputCostPerMillion ?? 0;
+          const outputCost = override.outputCostPerMillion ?? catalogEntry?.outputCostPerMillion ?? 0;
+          const cacheReadCost = override.cacheReadCostPerMillion ?? inputCost;
+          const cacheWriteCost = override.cacheWriteCostPerMillion ?? inputCost;
+          const uncached = Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens);
+          costUsd =
+            (uncached * inputCost +
+              cacheReadTokens * cacheReadCost +
+              cacheWriteTokens * cacheWriteCost +
+              outputTokens * outputCost) /
+            1_000_000;
+        } else {
+          costUsd = computeUsageCost({
+            modelId,
+            inputTokens,
+            outputTokens,
+            cacheReadTokens,
+            cacheWriteTokens,
+          });
+        }
+        totalSteps += 1;
+        await db.insert(usageLedger).values({
+          userId: run.userId,
+          conversationId: run.conversationId,
+          runId,
+          credentialId: credential.id,
+          stepIndex: step.stepNumber,
+          provider: step.model.provider,
+          modelId: step.model.modelId,
+          capability: "chat",
+          source: run.triggerSource === "web" || run.triggerSource === "im" ? "chat" : run.triggerSource,
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+          reasoningTokens,
+          costUsd,
+        });
+        await db
+          .update(agentRuns)
+          .set({ stepCount: totalSteps, updatedAt: new Date() })
+          .where(eq(agentRuns.id, runId));
+        emit(runId, {
+          type: "usage",
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+          costUsd,
+          contextLimit: catalogEntry?.contextWindow ?? null,
+        });
+      },
+      prepareStep: async ({ messages: stepMessages }) => ({
+        messages: normalizeMessagesForProvider(stepMessages, {
+          targetProvider: credential.provider,
+          sourceProvider: undefined,
+          supportsVision,
+          chatCompletions: credential.provider === "openai_compatible",
+          reasoning: modelRef?.reasoning,
+        }),
+        ...(reasoningOption ? { reasoning: reasoningOption } : {}),
+      }),
+    });
+
+    const result = await withLangfuseTrace(
+      {
+        userId: run.userId,
+        sessionId: run.conversationId,
+        traceName: `run:${runId}`,
+        tags: [run.triggerSource],
+      },
+      async () => {
+        const stream = await agent.stream({
+          messages: history,
+          abortSignal: abort.signal,
+        });
+        let stepIndex = 0;
+        const assistantParts: unknown[] = [];
+        const toolResultParts: unknown[] = [];
+        let assistantText = "";
+
+        for await (const part of stream.fullStream) {
+          switch (part.type) {
+            case "start-step":
+              emit(runId, { type: "step_start", stepIndex });
+              stepIndex += 1;
+              break;
+            case "text-delta":
+              assistantText += part.text;
+              emit(runId, { type: "text_delta", text: part.text });
+              break;
+            case "reasoning-delta":
+              emit(runId, { type: "reasoning_delta", text: part.text });
+              break;
+            case "tool-call": {
+              const toolCall = part as unknown as {
+                toolCallId: string;
+                toolName: string;
+                input?: unknown;
+              };
+              const targetDevice =
+                toolCall.input &&
+                typeof toolCall.input === "object" &&
+                "target_device" in toolCall.input &&
+                typeof (toolCall.input as { target_device?: unknown }).target_device === "string"
+                  ? (toolCall.input as { target_device: string }).target_device
+                  : null;
+              assistantParts.push({
+                type: "tool-call",
+                toolCallId: toolCall.toolCallId,
+                toolName: toolCall.toolName,
+                input: toolCall.input ?? {},
+              });
+              emit(runId, {
+                type: "tool_call",
+                toolCallId: toolCall.toolCallId,
+                toolName: toolCall.toolName,
+                targetDevice,
+                args: toolCall.input ?? {},
+              });
+              break;
+            }
+            case "tool-result": {
+              const toolResult = part as unknown as {
+                toolCallId: string;
+                toolName: string;
+                output?: unknown;
+              };
+              toolResultParts.push({
+                type: "tool-result",
+                toolCallId: toolResult.toolCallId,
+                toolName: toolResult.toolName,
+                output:
+                  toolResult.output && typeof toolResult.output === "object" && "type" in (toolResult.output as object)
+                    ? toolResult.output
+                    : { type: "json", value: toolResult.output ?? null },
+              });
+              break;
+            }
+            case "tool-error": {
+              const toolError = part as unknown as {
+                toolCallId: string;
+                toolName: string;
+                error?: unknown;
+              };
+              toolResultParts.push({
+                type: "tool-result",
+                toolCallId: toolError.toolCallId,
+                toolName: toolError.toolName,
+                output: {
+                  type: "error-text",
+                  value: toolError.error instanceof Error ? toolError.error.message : String(toolError.error),
+                },
+              });
+              break;
+            }
+            case "error": {
+              const message =
+                part.error instanceof Error ? part.error.message : String(part.error);
+              emit(runId, { type: "error", code: "model_error", message });
+              break;
+            }
+            default:
+              break;
+          }
+        }
+        await Promise.resolve(stream.text).catch(() => assistantText);
+        return { assistantText, assistantParts, toolResultParts };
+      },
+    );
+
+    if (result.assistantText.trim() || result.assistantParts.length > 0) {
+      const parts: unknown[] = [];
+      if (result.assistantText.trim()) {
+        parts.push({ type: "text", text: result.assistantText });
+      }
+      parts.push(...result.assistantParts);
+      await appendMessage({
+        conversationId: run.conversationId,
+        role: "assistant",
+        partsJson: parts,
+        userId: run.userId,
+      });
+    }
+    if (result.toolResultParts.length > 0) {
+      await appendMessage({
+        conversationId: run.conversationId,
+        role: "tool",
+        partsJson: result.toolResultParts,
+        userId: run.userId,
+      });
+    }
+
+    if (run.cancelRequested || abort.signal.aborted) {
+      await finish("cancelled");
+    } else {
+      await finish("completed");
+    }
+  } catch (error) {
+    if (abort.signal.aborted || (error as { name?: string })?.name === "AbortError") {
+      await finish("cancelled");
+    } else {
+      const code =
+        error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
+          ? (error as { code: string }).code
+          : "internal_error";
+      await finish("failed", {
+        code,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  } finally {
+    await drainPendingAndContinue(run.conversationId).catch(() => undefined);
+  }
+}
+
+async function drainPendingAndContinue(conversationId: string): Promise<void> {
+  const [nextPending] = await db
+    .select()
+    .from(pendingMessages)
+    .where(
+      and(
+        eq(pendingMessages.conversationId, conversationId),
+        eq(pendingMessages.status, "pending"),
+      ),
+    )
+    .orderBy(pendingMessages.createdAt)
+    .limit(1);
+  if (!nextPending) return;
+  await db
+    .update(pendingMessages)
+    .set({ status: "delivered", updatedAt: new Date() })
+    .where(eq(pendingMessages.conversationId, conversationId));
+  const conversation = await findConversationById(conversationId);
+  if (!conversation) return;
+  const runId = crypto.randomUUID();
+  await db.insert(agentRuns).values({
+    id: runId,
+    conversationId,
+    userId: nextPending.userId,
+    status: "queued",
+    triggerSource: conversation.kind === "automation" ? "heartbeat" : "web",
+    modelJson: nextPending.modelJson ?? conversation.lastUsedModelJson,
+    permissionMode: conversation.permissionMode,
+  });
+  setImmediate(() => {
+    void executeRun(runId).catch(() => undefined);
+  });
+}
+
+export interface DispatchMessageResult {
+  runId: string;
+  messageId: string;
+  queued: boolean;
+}
+
+export async function dispatchUserMessage(input: {
+  conversationId: string;
+  userId: string;
+  content: string;
+  attachments?: SendMessageInput["attachments"];
+  model?: ModelRef;
+  permissionMode?: PermissionMode;
+  triggerSource?: TriggerSource;
+  steer?: boolean;
+  interrupt?: boolean;
+}): Promise<DispatchMessageResult> {
+  const conversation = await findConversationById(input.conversationId);
+  if (!conversation) {
+    throw Object.assign(new Error("Conversation not found"), { code: "not_found" });
+  }
+  if (conversation.kind === "channel_mirror") {
+    throw Object.assign(new Error("channel_mirror is read-only"), {
+      code: "channel_mirror_readonly",
+    });
+  }
+
+  const userParts: unknown[] = [];
+  if (input.content.trim()) userParts.push({ type: "text", text: input.content });
+  for (const attachment of input.attachments ?? []) {
+    if (attachment.mimeType.startsWith("image/")) {
+      userParts.push({
+        type: "text",
+        text: `[Image attachment: /workspace/attachments/${attachment.filename} (${attachment.mimeType})]`,
+      });
+    } else {
+      userParts.push({
+        type: "text",
+        text: `[File attachment: /workspace/attachments/${attachment.filename} (${attachment.mimeType})]`,
+      });
+    }
+  }
+  const userMessage = await appendMessage({
+    conversationId: input.conversationId,
+    role: "user",
+    partsJson: userParts,
+    userId: input.userId,
+  });
+
+  const updates: Record<string, unknown> = { updatedAt: new Date() };
+  if (input.permissionMode) updates.permissionMode = input.permissionMode;
+  if (input.model) updates.lastUsedModelJson = input.model;
+  await db
+    .update(conversations)
+    .set(updates)
+    .where(eq(conversations.id, input.conversationId));
+  if (input.model) {
+    await db
+      .insert(userPreferences)
+      .values({ userId: input.userId, lastUsedModelJson: input.model })
+      .onConflictDoUpdate({
+        target: userPreferences.userId,
+        set: { lastUsedModelJson: input.model, updatedAt: new Date() },
+      });
+  }
+
+  let active = await findActiveRun(input.conversationId);
+  if (active?.status === "waiting_approval") {
+    await cancelPendingApprovalsForConversation(
+      input.conversationId,
+      "superseded_by_new_message",
+    );
+    await db
+      .update(agentRuns)
+      .set({
+        status: "cancelled",
+        finishedAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .where(eq(agentRuns.id, active.id));
+    getActiveRunHandle(active.id)?.abort.abort(new Error("superseded"));
+    active = null;
+  }
+
+  if (active) {
+    const [lastPending] = await db
+      .select()
+      .from(pendingMessages)
+      .where(
+        and(
+          eq(pendingMessages.conversationId, input.conversationId),
+          eq(pendingMessages.status, "pending"),
+          eq(pendingMessages.userId, input.userId),
+        ),
+      )
+      .orderBy(desc(pendingMessages.createdAt))
+      .limit(1);
+    if (lastPending && !input.interrupt) {
+      await db
+        .update(pendingMessages)
+        .set({
+          content: `${lastPending.content}\n${input.content}`.trim(),
+          updatedAt: new Date(),
+        })
+        .where(eq(pendingMessages.id, lastPending.id));
+    } else {
+      await db.insert(pendingMessages).values({
+        conversationId: input.conversationId,
+        runId: active.id,
+        userId: input.userId,
+        content: input.content,
+        attachmentsJson: input.attachments ?? [],
+        modelJson: input.model ?? null,
+        steer: input.steer ?? false,
+        interrupt: input.interrupt ?? false,
+      });
+    }
+    return { runId: active.id, messageId: userMessage.id, queued: true };
+  }
+
+  const runId = crypto.randomUUID();
+  await db.insert(agentRuns).values({
+    id: runId,
+    conversationId: input.conversationId,
+    userId: input.userId,
+    status: "queued",
+    triggerSource: input.triggerSource ?? "web",
+    modelJson: input.model ?? conversation.lastUsedModelJson,
+    permissionMode: input.permissionMode ?? conversation.permissionMode,
+  });
+  setImmediate(() => {
+    void executeRun(runId).catch(() => undefined);
+  });
+  return { runId, messageId: userMessage.id, queued: false };
+}
+
+export async function startAutomationRun(input: {
+  conversationId: string;
+  userId: string;
+  triggerSource: TriggerSource;
+  sourceRef?: string;
+  prompt?: string;
+  model?: ModelRef | null;
+  permissionMode?: PermissionMode;
+}): Promise<string> {
+  if (input.prompt) {
+    await appendMessage({
+      conversationId: input.conversationId,
+      role: "user",
+      partsJson: [{ type: "text", text: input.prompt }],
+      userId: input.userId,
+    });
+  }
+  const runId = crypto.randomUUID();
+  await db.insert(agentRuns).values({
+    id: runId,
+    conversationId: input.conversationId,
+    userId: input.userId,
+    status: "queued",
+    triggerSource: input.triggerSource,
+    sourceRef: input.sourceRef ?? null,
+    modelJson: input.model ?? null,
+    permissionMode: input.permissionMode ?? "read_only",
+  });
+  setImmediate(() => {
+    void executeRun(runId).catch(() => undefined);
+  });
+  return runId;
+}
+
+export async function cancelRun(runId: string): Promise<boolean> {
+  const [run] = await db
+    .select()
+    .from(agentRuns)
+    .where(eq(agentRuns.id, runId))
+    .limit(1);
+  if (!run) return false;
+  await db
+    .update(agentRuns)
+    .set({ cancelRequested: true, updatedAt: new Date() })
+    .where(eq(agentRuns.id, runId));
+  if (run.status === "waiting_approval") {
+    await cancelPendingApprovalsForConversation(run.conversationId, "run_cancelled");
+  }
+  getActiveRunHandle(runId)?.abort.abort(new Error("cancelled"));
+  if (!hasActiveRunHandle(runId) && ["queued", "running", "waiting_approval"].includes(run.status)) {
+    await db
+      .update(agentRuns)
+      .set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date() })
+      .where(eq(agentRuns.id, runId));
+    eventBus.appendDone(runId, "cancelled");
+  }
+  return true;
+}
+
+export async function activeRunCount(): Promise<number> {
+  return countActiveRuns();
+}
+
+export { reapStaleRuns };

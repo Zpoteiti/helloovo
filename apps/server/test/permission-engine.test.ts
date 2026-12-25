@@ -1,0 +1,103 @@
+import { describe, expect, it } from "vitest";
+import {
+  PermissionEngine,
+  scanShellCommand,
+} from "../src/security/permission-engine.js";
+
+describe("permission engine", () => {
+  const engine = new PermissionEngine();
+
+  it("scans and hard-blocks eval, $(...), backticks, sh -c", () => {
+    expect(scanShellCommand("echo hello && ls -la").blocked).toBe(false);
+    expect(scanShellCommand("echo a; echo b | grep a").subcommands).toEqual([
+      "echo a",
+      "echo b",
+      "grep a",
+    ]);
+    expect(scanShellCommand("echo a || echo b").subcommands).toEqual([
+      "echo a",
+      "echo b",
+    ]);
+
+    for (const command of [
+      "eval rm -rf /",
+      "echo $(whoami)",
+      "echo `whoami`",
+      "sh -c 'echo hi'",
+      "/bin/bash -c 'cat /etc/passwd'",
+      "FOO=1 eval echo hi",
+    ]) {
+      const result = scanShellCommand(command);
+      expect(result.blocked, command).toBe(true);
+    }
+  });
+
+  it("blocks shell scanner even in turbo mode", () => {
+    const decision = engine.evaluate({
+      mode: "turbo",
+      toolName: "exec",
+      args: { command: "echo $(id)" },
+    });
+    expect(decision.verdict).toBe("deny");
+  });
+
+  it("applies base policy by permission mode", () => {
+    expect(engine.evaluate({ mode: "read_only", toolName: "read_file" }).verdict).toBe("allow");
+    expect(engine.evaluate({ mode: "read_only", toolName: "write_file" }).verdict).toBe("deny");
+    expect(engine.evaluate({ mode: "read_only", toolName: "exec", args: { command: "ls" } }).verdict).toBe("deny");
+    expect(engine.evaluate({ mode: "ask", toolName: "write_file" }).verdict).toBe("ask");
+    expect(engine.evaluate({ mode: "turbo", toolName: "write_file" }).verdict).toBe("allow");
+  });
+
+  it("enforces 4-layer precedence: deny > ask > allow", () => {
+    // Managed deny beats base allow and saved approvals.
+    const denied = engine.evaluate({
+      mode: "turbo",
+      toolName: "write_file",
+      managedRules: [{ toolPattern: "write_*", verdict: "deny", reason: "no writes" }],
+      savedApprovals: ["write_*"],
+    });
+    expect(denied.verdict).toBe("deny");
+    expect(denied.layer).toBe("managed");
+
+    // Managed ask escalates base allow.
+    const managedAsk = engine.evaluate({
+      mode: "turbo",
+      toolName: "exec",
+      args: { command: "ls" },
+      managedRules: [{ toolPattern: "exec", verdict: "ask" }],
+    });
+    expect(managedAsk.verdict).toBe("ask");
+    expect(managedAsk.layer).toBe("managed");
+
+    // Saved approvals downgrade base ask to allow.
+    const saved = engine.evaluate({
+      mode: "ask",
+      toolName: "write_file",
+      savedApprovals: [{ toolPattern: "write_file" }],
+    });
+    expect(saved.verdict).toBe("allow");
+    expect(saved.layer).toBe("saved");
+
+    // Unattended escalates ask into deny.
+    const unattended = engine.evaluate({
+      mode: "ask",
+      toolName: "write_file",
+      unattended: true,
+    });
+    expect(unattended.verdict).toBe("deny");
+    expect(unattended.layer).toBe("unattended");
+  });
+
+  it("matches managed command patterns", () => {
+    const decision = engine.evaluate({
+      mode: "turbo",
+      toolName: "exec",
+      args: { command: "rm -rf /tmp/test" },
+      managedRules: [
+        { toolPattern: "exec", commandPattern: "/^rm\\s/", verdict: "deny", reason: "rm blocked" },
+      ],
+    });
+    expect(decision.verdict).toBe("deny");
+  });
+});

@@ -1,0 +1,197 @@
+import { Hono } from "hono";
+import { and, eq, inArray, or } from "drizzle-orm";
+import { z } from "zod";
+import { parseDocument } from "@helloovo/doc-parser";
+import { ErrorCodes } from "@helloovo/shared";
+import { db } from "../db/index.js";
+import { members, resourceShares, workspaces } from "../db/schema.js";
+import {
+  assertResourceAccess,
+  loadAccessContext,
+} from "../security/access.js";
+import { workspaceStorage } from "../storage/index.js";
+import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
+
+export const workspaceRoutes = new Hono();
+
+const createWorkspaceSchema = z.object({
+  name: z.string().min(1).max(120),
+  orgId: z.string().min(1).optional(),
+});
+
+const PARSED_EXTS = new Set(["xlsx", "pdf", "docx"]);
+
+function workspacePrefix(row: typeof workspaces.$inferSelect): string {
+  return row.storagePrefix;
+}
+
+workspaceRoutes.get("/api/workspaces", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const ctx = await loadAccessContext(user.id);
+    const shares = await db
+      .select({ resourceId: resourceShares.resourceId })
+      .from(resourceShares)
+      .where(eq(resourceShares.resourceType, "workspace"));
+    const sharedIds = shares.map((row) => row.resourceId);
+    const conditions = [eq(workspaces.ownerUserId, user.id)];
+    if (ctx.orgIds.length > 0) conditions.push(inArray(workspaces.orgId, ctx.orgIds));
+    if (sharedIds.length > 0) conditions.push(inArray(workspaces.id, sharedIds));
+    const rows = await db
+      .select()
+      .from(workspaces)
+      .where(conditions.length === 1 ? conditions[0] : or(...conditions));
+    return c.json({ workspaces: rows });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+workspaceRoutes.post("/api/workspaces", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const body = await parseJsonBody(c, createWorkspaceSchema);
+    if (body.orgId) {
+      const [member] = await db
+        .select({ id: members.id })
+        .from(members)
+        .where(and(eq(members.userId, user.id), eq(members.organizationId, body.orgId)))
+        .limit(1);
+      if (!member) {
+        return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Not a member of that organization" } }, 403);
+      }
+    }
+    const id = crypto.randomUUID();
+    const [created] = await db
+      .insert(workspaces)
+      .values({
+        id,
+        ownerUserId: body.orgId ? null : user.id,
+        orgId: body.orgId ?? null,
+        name: body.name,
+        storagePrefix: `workspaces/${id}`,
+      })
+      .returning();
+    return c.json(created, 201);
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+workspaceRoutes.get("/api/workspaces/:id/files", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    await assertResourceAccess(user.id, "workspace", id, "viewer");
+    const [workspace] = await db
+      .select()
+      .from(workspaces)
+      .where(eq(workspaces.id, id))
+      .limit(1);
+    if (!workspace) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Workspace not found" } }, 404);
+    }
+    const subPath = (c.req.query("path") ?? "").replace(/^\/+|\/+$/g, "");
+    const query = c.req.query("q")?.trim().toLowerCase() || undefined;
+    const prefix = subPath
+      ? `${workspacePrefix(workspace)}/${subPath}`
+      : workspacePrefix(workspace);
+    const objects = await workspaceStorage.list(prefix, { query, limit: 500 });
+    const rootPrefix = `${workspacePrefix(workspace)}/`;
+    const files = objects.map((object) => ({
+      path: object.key.startsWith(rootPrefix) ? object.key.slice(rootPrefix.length) : object.key,
+      key: object.key,
+      size: object.size,
+      lastModified: object.lastModified,
+    }));
+    return c.json({ path: subPath, files });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+workspaceRoutes.get("/api/workspaces/:id/files/content", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    await assertResourceAccess(user.id, "workspace", id, "viewer");
+    const [workspace] = await db
+      .select()
+      .from(workspaces)
+      .where(eq(workspaces.id, id))
+      .limit(1);
+    const relPath = (c.req.query("path") ?? "").replace(/^\/+/, "");
+    if (!workspace || !relPath) {
+      return c.json({ error: { code: ErrorCodes.VALIDATION_ERROR, message: "path is required" } }, 400);
+    }
+    const key = `${workspace.storagePrefix}/${relPath}`;
+    const data = await workspaceStorage.read(key);
+    if (!data) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "File not found" } }, 404);
+    }
+    const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
+    if (PARSED_EXTS.has(ext)) {
+      const parsed = await parseDocument(data, relPath);
+      return c.json({
+        path: relPath,
+        size: data.byteLength,
+        format: parsed.format,
+        content: parsed.text,
+        metadata: parsed.metadata,
+        truncated: parsed.truncated,
+      });
+    }
+    return c.json({
+      path: relPath,
+      size: data.byteLength,
+      content: data.toString("utf8"),
+    });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+workspaceRoutes.put("/api/workspaces/:id/files/content", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    await assertResourceAccess(user.id, "workspace", id, "editor");
+    const [workspace] = await db
+      .select()
+      .from(workspaces)
+      .where(eq(workspaces.id, id))
+      .limit(1);
+    const relPath = (c.req.query("path") ?? "").replace(/^\/+/, "");
+    if (!workspace || !relPath) {
+      return c.json({ error: { code: ErrorCodes.VALIDATION_ERROR, message: "path is required" } }, 400);
+    }
+    const contentType = c.req.header("content-type") ?? "application/octet-stream";
+    const buffer = Buffer.from(await c.req.arrayBuffer());
+    const key = `${workspace.storagePrefix}/${relPath}`;
+    await workspaceStorage.write(key, buffer, contentType);
+    return c.json({ ok: true, path: relPath, size: buffer.byteLength });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+workspaceRoutes.delete("/api/workspaces/:id/files", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    await assertResourceAccess(user.id, "workspace", id, "editor");
+    const [workspace] = await db
+      .select()
+      .from(workspaces)
+      .where(eq(workspaces.id, id))
+      .limit(1);
+    const relPath = (c.req.query("path") ?? "").replace(/^\/+/, "");
+    if (!workspace || !relPath) {
+      return c.json({ error: { code: ErrorCodes.VALIDATION_ERROR, message: "path is required" } }, 400);
+    }
+    await workspaceStorage.delete(`${workspace.storagePrefix}/${relPath}`);
+    return c.json({ ok: true });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});

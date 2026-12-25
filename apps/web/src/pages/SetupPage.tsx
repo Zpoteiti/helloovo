@@ -1,0 +1,205 @@
+import { useState } from "react";
+import { useNavigate } from "react-router";
+import { useQueryClient } from "@tanstack/react-query";
+import { ArrowLeft, ArrowRight, Building2, Check, Cpu, Sparkles } from "lucide-react";
+import { api, ApiError } from "../lib/api";
+import { useAuth } from "../lib/auth";
+import { useI18n } from "../lib/i18n";
+import { OvOLogo } from "../components/Logo";
+import { ModelProviderPanel } from "../components/ModelProviderPanel";
+import { Button, Card, Field, InlineAlert, Input, Spinner, cn } from "../components/ui";
+
+export function SetupPage() {
+  const { t } = useI18n();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const { me, refetch } = useAuth();
+  const [step, setStep] = useState<1 | 2>(1);
+  const [inviteCode, setInviteCode] = useState("");
+  const [joining, setJoining] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [joinedName, setJoinedName] = useState<string | null>(null);
+
+  const handleJoin = async () => {
+    setError(null);
+    if (!inviteCode.trim()) {
+      setError(t("auth.fillFields"));
+      return;
+    }
+    setJoining(true);
+    try {
+      const org = await api.joinOrganization(inviteCode.trim());
+      setJoinedName(org?.name || inviteCode.trim());
+      await refetch();
+      setStep(2);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t("common.error"));
+    } finally {
+      setJoining(false);
+    }
+  };
+
+  const handleProviderSaved = async () => {
+    await refetch();
+    navigate("/", { replace: true });
+  };
+
+  const handleFinish = async () => {
+    await queryClient.invalidateQueries({ queryKey: ["me"] });
+    navigate("/", { replace: true });
+  };
+
+  return (
+    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-bg px-4 py-10 text-text">
+      <div className="pointer-events-none absolute -top-40 left-1/2 h-[400px] w-[640px] -translate-x-1/2 rounded-full bg-accent/10 blur-[110px]" />
+      <div className="relative w-full max-w-2xl">
+        <div className="mb-6 flex flex-col items-center text-center">
+          <OvOLogo size={48} />
+          <h1 className="mt-3 font-serif text-2xl font-medium tracking-tight text-text">
+            {t("setup.title")}
+          </h1>
+          <p className="mt-1.5 text-sm text-muted">{t("setup.subtitle")}</p>
+        </div>
+
+        <Card className="overflow-hidden shadow-2xl shadow-black/30">
+          <div className="flex items-center justify-between gap-4 border-b border-border px-5 py-4">
+            <div className="flex items-center gap-3">
+              {[1, 2].map((number, index) => (
+                <div key={number} className="flex items-center gap-3">
+                  <span
+                    className={cn(
+                      "flex h-7 w-7 items-center justify-center rounded-full border text-xs font-semibold transition-colors",
+                      step > number
+                        ? "border-accent/40 bg-accent/15 text-accent"
+                        : step === number
+                          ? "border-accent bg-accent text-bg"
+                          : "border-border bg-surface2 text-faint",
+                    )}
+                  >
+                    {step > number ? <Check className="h-3.5 w-3.5" /> : number}
+                  </span>
+                  {index === 0 ? (
+                    <span
+                      className={cn(
+                        "h-px w-10 sm:w-16",
+                        step > 1 ? "bg-accent/50" : "bg-border",
+                      )}
+                    />
+                  ) : null}
+                </div>
+              ))}
+            </div>
+            <span className="text-xs text-muted">
+              {t("setup.stepOf", { step, total: 2 })}
+            </span>
+          </div>
+
+          <div className="p-5 sm:p-6">
+            {step === 1 ? (
+              <div className="space-y-5">
+                <div className="flex items-start gap-3">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-accent/25 bg-accent/10 text-accent">
+                    <Building2 className="h-4 w-4" />
+                  </span>
+                  <div>
+                    <h2 className="text-base font-semibold text-text">{t("setup.step1Title")}</h2>
+                    <p className="mt-1 text-sm leading-relaxed text-muted">
+                      {t("setup.step1Desc")}
+                    </p>
+                  </div>
+                </div>
+
+                {joinedName ? (
+                  <InlineAlert tone="success">
+                    {t("setup.joinedOrg", { name: joinedName })}
+                  </InlineAlert>
+                ) : null}
+                {error ? <InlineAlert tone="error">{error}</InlineAlert> : null}
+
+                <Field label={t("setup.inviteCode")}>
+                  <Input
+                    value={inviteCode}
+                    onChange={(event) => setInviteCode(event.target.value)}
+                    placeholder={t("setup.invitePlaceholder")}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") void handleJoin();
+                    }}
+                  />
+                </Field>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="primary"
+                    onClick={() => void handleJoin()}
+                    disabled={joining || !inviteCode.trim()}
+                  >
+                    {joining ? <Spinner className="h-3.5 w-3.5" /> : null}
+                    {joining ? t("setup.joining") : t("setup.joinBtn")}
+                  </Button>
+                  <Button variant="ghost" onClick={() => setStep(2)} disabled={joining}>
+                    {t("setup.skipStep")}
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-5">
+                <div className="flex items-start gap-3">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-accent/25 bg-accent/10 text-accent">
+                    <Cpu className="h-4 w-4" />
+                  </span>
+                  <div>
+                    <h2 className="text-base font-semibold text-text">{t("setup.step2Title")}</h2>
+                    <p className="mt-1 text-sm leading-relaxed text-muted">
+                      {t("setup.step2Desc")}
+                    </p>
+                  </div>
+                </div>
+
+                {joinedName ? (
+                  <InlineAlert tone="success">
+                    {t("setup.joinedOrg", { name: joinedName })}
+                  </InlineAlert>
+                ) : null}
+
+                <ModelProviderPanel
+                  capability="chat"
+                  orgId={null}
+                  credentials={[]}
+                  defaultOpen
+                  startWithFormOpen
+                  onSaved={() => void handleProviderSaved()}
+                />
+
+                <p className="flex items-start gap-2 rounded-lg border border-border bg-surface2/40 px-3 py-2 text-xs leading-relaxed text-muted">
+                  <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" />
+                  {t("setup.addModelDesc")}
+                </p>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4">
+                  <Button variant="ghost" size="sm" onClick={() => setStep(1)}>
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    {t("setup.back")}
+                  </Button>
+                  <div className="flex items-center gap-2">
+                    <Button variant="secondary" size="sm" onClick={() => void handleFinish()}>
+                      {t("setup.skipToChat")}
+                    </Button>
+                    <Button variant="primary" size="sm" onClick={() => void handleFinish()}>
+                      {t("setup.finish")}
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </Card>
+
+        {me?.user?.email ? (
+          <p className="mt-4 text-center text-xs text-faint">{me.user.email}</p>
+        ) : null}
+      </div>
+    </div>
+  );
+}

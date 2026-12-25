@@ -63,6 +63,8 @@ export const PairDeviceHandshakeSchema = z.object({
   platform: z.enum(["linux", "darwin", "win32"]),
   capabilities: z.array(DeviceCapabilitySlotSchema).default(["fs_exec"]),
   appVersion: z.string().default("0.1.0"),
+  /** Client-generated random nonce for anti-replay Ed25519 server challenge signing. */
+  nonce: z.string().min(16).max(128).optional(),
 });
 export type PairDeviceHandshake = z.infer<typeof PairDeviceHandshakeSchema>;
 
@@ -70,6 +72,7 @@ export const ServerHandshakeAckSchema = z.object({
   type: z.literal("welcome"),
   deviceId: z.string(),
   deviceToken: z.string().optional(),
+  serverPublicKey: z.string().min(1).optional(),
   serverFingerprint: z.string(),
   serverSignature: z.string(),
   nonce: z.string(),

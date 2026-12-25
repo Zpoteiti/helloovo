@@ -1,0 +1,425 @@
+import type {
+  CreateProviderCredentialInput,
+  DreamConfig,
+  HeartbeatConfig,
+  HeartbeatInterval,
+  ModelCapability,
+  ModelRef,
+  PermissionMode,
+  ProviderKind,
+  ReasoningTier,
+  RunStreamEvent,
+  SendMessageInput,
+  TestConnectionInput,
+} from "@helloovo/shared";
+
+export type {
+  CreateProviderCredentialInput,
+  DreamConfig,
+  HeartbeatConfig,
+  HeartbeatInterval,
+  ModelCapability,
+  ModelRef,
+  PermissionMode,
+  ProviderKind,
+  ReasoningTier,
+  RunStreamEvent,
+  SendMessageInput,
+  TestConnectionInput,
+};
+
+export interface User {
+  id: string;
+  name?: string | null;
+  email?: string | null;
+  image?: string | null;
+  createdAt?: string;
+}
+
+export interface MeResponse {
+  user: User;
+  timezone?: string | null;
+  lastUsedModel?: ModelRef | null;
+  hasAnyModel?: boolean;
+  hasAnyOrg?: boolean;
+  needsSetup?: boolean;
+  serverFingerprint?: string | null;
+  language?: "en" | "zh" | null;
+}
+
+export interface AuthConfig {
+  inviteRequired: boolean;
+  turnstileSiteKey: string | null;
+  oauthProviders: string[];
+  publicBaseUrl: string;
+}
+
+export interface Conversation {
+  id: string;
+  kind?: string;
+  title?: string | null;
+  preview?: string | null;
+  orgId?: string | null;
+  channelType?: string | null;
+  channelName?: string | null;
+  isGroup?: boolean;
+  groupPolicy?: string | null;
+  updatedAt?: string | null;
+  createdAt?: string | null;
+  unreadCount?: number;
+}
+
+export interface ConversationsResponse {
+  main: Conversation | null;
+  sideQuests?: Conversation[];
+  automations?: Conversation[];
+  channelMirrors?: Conversation[];
+  unreadAutomations?: number;
+}
+
+export interface ToolCallRecord {
+  toolCallId: string;
+  toolName: string;
+  targetDevice?: string | null;
+  args?: unknown;
+  ok?: boolean | null;
+  durationMs?: number | null;
+  summary?: string | null;
+  status?: "running" | "ok" | "error" | "pending_approval" | "interrupted";
+}
+
+export interface MessageError {
+  code?: string;
+  message?: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant" | "tool" | "system_divider" | string;
+  content?: string | null;
+  text?: string | null;
+  createdAt?: string | null;
+  authorName?: string | null;
+  userId?: string | null;
+  thinking?: string | null;
+  reasoning?: string | null;
+  toolCalls?: ToolCallRecord[];
+  error?: MessageError | string | null;
+  runId?: string | null;
+  status?: string | null;
+  model?: string | null;
+}
+
+export interface PendingApproval {
+  id: string;
+  toolCallId?: string;
+  toolName?: string;
+  targetDevice?: string | null;
+  argsSummary?: Record<string, unknown>;
+  status?: string;
+  requiredApproverUserId?: string;
+  expiresAt?: string | null;
+  createdAt?: string | null;
+  requiresSecret?: boolean;
+  secretFields?: string[];
+  secretKeys?: string[];
+  secretPrompt?: string | null;
+}
+
+export interface MessagesResponse {
+  messages: ChatMessage[];
+  pendingApprovals?: PendingApproval[];
+  activeRunId?: string | null;
+  lastUsedModel?: ModelRef | null;
+  permissionMode?: PermissionMode;
+  allowOthersPersonalResources?: boolean;
+  kind?: string;
+  conversation?: Conversation;
+}
+
+export interface Attachment {
+  storageKey: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+}
+
+export interface ProviderCredential {
+  id: string;
+  label: string;
+  orgId?: string | null;
+  orgName?: string | null;
+  provider: ProviderKind;
+  baseUrl?: string | null;
+  capability: ModelCapability;
+  modelIds?: string[];
+  monthlyBudgetUsd?: number | null;
+  apiKeyMasked?: string | null;
+  createdAt?: string | null;
+}
+
+export interface OrgCredentials {
+  orgId: string;
+  orgName: string;
+  credentials: ProviderCredential[];
+}
+
+export interface CredentialsResponse {
+  personal: ProviderCredential[];
+  orgs: OrgCredentials[];
+}
+
+export interface CatalogEntry {
+  provider?: string;
+  modelId: string;
+  name?: string;
+  displayName?: string;
+  contextWindow?: number;
+  capabilities?: string[];
+}
+
+export interface TestConnectionResult {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+}
+
+export interface Device {
+  id: string;
+  name: string;
+  platform?: string | null;
+  online?: boolean;
+  status?: string | null;
+  capabilities?: string[];
+  sharedShares?: unknown;
+  lastSeenAt?: string | null;
+  createdAt?: string | null;
+  appVersion?: string | null;
+}
+
+export interface DevicesResponse {
+  devices: Device[];
+  serverUrl?: string | null;
+  serverFingerprint?: string | null;
+  capabilitiesAvailable?: {
+    voiceRealtime?: boolean;
+    fastDecision?: boolean;
+  };
+}
+
+export interface PairingCodeResponse {
+  code: string;
+  expiresAt: string;
+  command?: string;
+}
+
+export interface Workspace {
+  id: string;
+  name: string;
+  orgId?: string | null;
+  orgName?: string | null;
+  role?: string | null;
+  readOnly?: boolean;
+  updatedAt?: string | null;
+  createdAt?: string | null;
+}
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  type: "file" | "folder" | string;
+  size?: number | null;
+  updatedAt?: string | null;
+  mimeType?: string | null;
+}
+
+export interface FilesResponse {
+  entries: FileEntry[];
+  path?: string;
+}
+
+export interface FileContentResponse {
+  content: string;
+  mimeType?: string | null;
+  parsed?: boolean;
+  truncated?: boolean;
+  size?: number | null;
+}
+
+export interface CronTask {
+  id: string;
+  name?: string | null;
+  schedule?: string | null;
+  cron?: string | null;
+  expression?: string | null;
+  prompt?: string | null;
+  enabled?: boolean;
+  nextRunAt?: string | null;
+  model?: ModelRef | null;
+}
+
+export interface WebhookTask {
+  id: string;
+  name?: string | null;
+  enabled?: boolean;
+  url?: string | null;
+  token?: string | null;
+  prompt?: string | null;
+  lastRunAt?: string | null;
+}
+
+export interface AutomationRun {
+  id: string;
+  conversationId?: string | null;
+  kind?: string | null;
+  title?: string | null;
+  status?: string | null;
+  triggerSource?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  unread?: boolean;
+  preview?: string | null;
+}
+
+export interface AutomationsResponse {
+  heartbeat?: HeartbeatConfig | null;
+  dream?: DreamConfig | null;
+  crons?: CronTask[];
+  webhooks?: WebhookTask[];
+  runs?: AutomationRun[];
+}
+
+export interface McpServer {
+  id: string;
+  name: string;
+  url: string;
+  transport: string;
+  authType?: string | null;
+  orgId?: string | null;
+  createdAt?: string | null;
+}
+
+export interface Skill {
+  id?: string;
+  name: string;
+  description?: string | null;
+  category?: string | null;
+  source?: string | null;
+}
+
+export interface OrgMember {
+  id?: string;
+  userId?: string;
+  name?: string | null;
+  email?: string | null;
+  role?: string | null;
+  image?: string | null;
+  groups?: string[];
+}
+
+export interface OrgGroup {
+  id: string;
+  name: string;
+  memberCount?: number;
+  members?: string[];
+}
+
+export interface OrgChannel {
+  id: string;
+  platform?: string | null;
+  name?: string | null;
+  groupName?: string | null;
+  groupPolicy?: string | null;
+  conversationId?: string | null;
+  enabled?: boolean;
+}
+
+export interface Organization {
+  id: string;
+  name: string;
+  slug?: string | null;
+  role?: string | null;
+  memberCount?: number;
+  createdAt?: string | null;
+  inviteCode?: string | null;
+  members?: OrgMember[];
+  groups?: OrgGroup[];
+  channels?: OrgChannel[];
+}
+
+export interface UsageTotals {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  costUsd?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  requests?: number;
+  runs?: number;
+}
+
+export interface HeatmapDay {
+  date: string;
+  tokens?: number;
+  costUsd?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  count?: number;
+  value?: number;
+}
+
+export interface UsageByModel {
+  model?: string;
+  modelId?: string;
+  provider?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  costUsd?: number;
+  requests?: number;
+}
+
+export interface UsageByUser {
+  userId?: string;
+  user?: string;
+  name?: string;
+  email?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  costUsd?: number;
+  requests?: number;
+}
+
+export interface UsageResponse {
+  totals?: UsageTotals;
+  dailyHeatmap?: HeatmapDay[];
+  byModel?: UsageByModel[];
+  byUser?: UsageByUser[];
+}
+
+export interface MemoryVersion {
+  id?: string;
+  doc?: string;
+  version: number;
+  createdAt?: string | null;
+  preview?: string | null;
+  content?: string | null;
+  createdBy?: string | null;
+}
+
+export interface MemoryResponse {
+  soul: { content: string; version: number };
+  memory: { content: string; version: number };
+  versions?: MemoryVersion[];
+}
+
+export interface PersonalAccessToken {
+  id: string;
+  name?: string | null;
+  prefix?: string | null;
+  start?: string | null;
+  createdAt?: string | null;
+  expiresAt?: string | null;
+  lastUsedAt?: string | null;
+}

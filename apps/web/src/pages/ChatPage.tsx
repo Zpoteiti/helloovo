@@ -1,0 +1,497 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate, useParams } from "react-router";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { RefreshCw } from "lucide-react";
+import { api, ApiError } from "../lib/api";
+import { useAuth } from "../lib/auth";
+import { useI18n } from "../lib/i18n";
+import { buildBuiltinSkills } from "../lib/skills";
+import type {
+  Attachment,
+  ChatMessage,
+  ModelRef,
+  PendingApproval,
+  PermissionMode,
+  Skill,
+  Workspace,
+} from "../lib/types";
+import { OvOLogo } from "../components/Logo";
+import { Button, Spinner } from "../components/ui";
+import { SoulNamingModal } from "../components/chat/Onboarding";
+import { ChatComposerBar } from "../components/chat/ChatComposerBar";
+import { ChatHeader } from "../components/chat/ChatHeader";
+import { ChatThread } from "../components/chat/ChatThread";
+import { useRunStream } from "../components/chat/useRunStream";
+
+const SOUL_PROMPTED_KEY = "ovo:soul-prompted";
+const COMMANDS = ["/new", "/compact", "/undo", "/help"] as const;
+
+function errorText(error: unknown, fallback: string): string {
+  if (error instanceof ApiError) return error.message || fallback;
+  if (error instanceof Error) return error.message || fallback;
+  return fallback;
+}
+
+export function ChatPage() {
+  const { conversationId: paramId } = useParams<{ conversationId?: string }>();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const { t } = useI18n();
+  const { me } = useAuth();
+
+  const conversationsQuery = useQuery({
+    queryKey: ["conversations"],
+    queryFn: api.getConversations,
+    staleTime: 15_000,
+    retry: false,
+  });
+  const mainConversation = conversationsQuery.data?.main ?? null;
+  const conversationId = paramId ?? mainConversation?.id ?? null;
+  const isMain = !paramId || (Boolean(mainConversation?.id) && paramId === mainConversation?.id);
+
+  const devicesQuery = useQuery({
+    queryKey: ["devices"],
+    queryFn: api.getDevices,
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  const messagesQuery = useQuery({
+    queryKey: ["messages", conversationId],
+    queryFn: () => api.getMessages(conversationId as string),
+    enabled: Boolean(conversationId),
+    staleTime: 5_000,
+    retry: false,
+  });
+
+  const skillsQuery = useQuery({
+    queryKey: ["skills"],
+    queryFn: api.getSkills,
+    staleTime: 5 * 60_000,
+    retry: false,
+  });
+
+  const [optimistic, setOptimistic] = useState<ChatMessage[]>([]);
+  const [approvals, setApprovals] = useState<PendingApproval[]>([]);
+  const [model, setModel] = useState<ModelRef | null>(null);
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>("ask");
+  const [allowOthers, setAllowOthers] = useState(false);
+  const [usage, setUsage] = useState<{ used: number | null; limit: number | null }>({
+    used: null,
+    limit: null,
+  });
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [composerInitial, setComposerInitial] = useState("");
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [soulOpen, setSoulOpen] = useState(false);
+  const [soulSaving, setSoulSaving] = useState(false);
+  const resumedRef = useRef<string | null>(null);
+  const soulCheckedRef = useRef(false);
+
+  const currentUserName = me?.user?.name || me?.user?.email || t("common.you");
+
+  const refreshMessages = useCallback(async (): Promise<ChatMessage[]> => {
+    if (!conversationId) return [];
+    try {
+      const res = await api.getMessages(conversationId);
+      queryClient.setQueryData(["messages", conversationId], res);
+      if (res.pendingApprovals) setApprovals(res.pendingApprovals);
+      void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+      return res.messages;
+    } catch {
+      return [];
+    }
+  }, [conversationId, queryClient]);
+
+  const { live, streaming, start, stop, clear } = useRunStream({
+    onApprovalRequired: (approval) => {
+      setApprovals((prev) =>
+        prev.some((item) => item.id === approval.id) ? prev : [...prev, approval],
+      );
+    },
+    onApprovalResolved: (approvalId) => {
+      setApprovals((prev) => prev.filter((item) => item.id !== approvalId));
+    },
+    onUsage: (next) => {
+      setUsage({ used: next.used, limit: next.limit });
+    },
+    onDone: (runId, _status, finalLive) => {
+      setActiveRunId(null);
+      void (async () => {
+        const persisted = await refreshMessages();
+        setOptimistic([]);
+        const hasRun = persisted.some((message) => message.runId === runId);
+        const startedMs = new Date(finalLive.startedAt).getTime() - 1200;
+        const hasAssistant = persisted.some(
+          (message) =>
+            message.role === "assistant" &&
+            message.createdAt != null &&
+            new Date(message.createdAt).getTime() >= startedMs,
+        );
+        if (hasRun || hasAssistant) clear();
+      })();
+    },
+  });
+
+  const persisted = messagesQuery.data?.messages ?? [];
+  const showOnboarding =
+    isMain &&
+    Boolean(conversationId) &&
+    !messagesQuery.isLoading &&
+    !messagesQuery.isError &&
+    persisted.length === 0 &&
+    optimistic.length === 0 &&
+    !live &&
+    approvals.length === 0;
+
+  const memoryQuery = useQuery({
+    queryKey: ["memory"],
+    queryFn: api.getMemory,
+    enabled: showOnboarding,
+    retry: false,
+  });
+
+  const mirrorConversation = conversationsQuery.data?.channelMirrors?.find(
+    (item) => item.id === conversationId,
+  );
+  const queryKind =
+    messagesQuery.data?.kind ||
+    messagesQuery.data?.conversation?.kind ||
+    mirrorConversation?.kind ||
+    null;
+  const isChannelMirror = queryKind === "channel_mirror" || Boolean(mirrorConversation);
+  const isSideQuest =
+    queryKind === "side_quest" ||
+    Boolean(conversationsQuery.data?.sideQuests?.some((item) => item.id === conversationId));
+  const isGroupMirror =
+    isChannelMirror &&
+    Boolean(
+      mirrorConversation?.isGroup ||
+        mirrorConversation?.groupPolicy ||
+        /group/i.test(mirrorConversation?.channelType ?? ""),
+    );
+  const timezone = me?.timezone || null;
+
+  const builtinSkills = useMemo(() => buildBuiltinSkills(t), [t]);
+  const skills = useMemo<Skill[]>(() => {
+    const seen = new Set<string>();
+    const list: Skill[] = [];
+    for (const skill of [...builtinSkills, ...(skillsQuery.data ?? [])]) {
+      const key = skill.name.trim().toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      list.push(skill);
+    }
+    return list;
+  }, [builtinSkills, skillsQuery.data]);
+
+  // Reset transient state when switching conversations.
+  useEffect(() => {
+    clear();
+    setOptimistic([]);
+    setApprovals([]);
+    setNotice(null);
+    setSendError(null);
+    setUsage({ used: null, limit: null });
+    resumedRef.current = null;
+    soulCheckedRef.current = false;
+    setSoulOpen(false);
+  }, [conversationId, clear]);
+
+  // Sync server state into local UI state when a conversation snapshot arrives.
+  useEffect(() => {
+    const data = messagesQuery.data;
+    if (!data) return;
+    setApprovals(data.pendingApprovals ?? []);
+    if (data.permissionMode) setPermissionMode(data.permissionMode);
+    setAllowOthers(Boolean(data.allowOthersPersonalResources));
+  }, [messagesQuery.data]);
+
+  useEffect(() => {
+    setModel((prev) => prev ?? messagesQuery.data?.lastUsedModel ?? me?.lastUsedModel ?? null);
+  }, [messagesQuery.data?.lastUsedModel, me?.lastUsedModel]);
+
+  // Resume an in-flight run after reload or approval resume.
+  useEffect(() => {
+    const active = messagesQuery.data?.activeRunId;
+    if (!active || streaming || resumedRef.current === active) return;
+    resumedRef.current = active;
+    setActiveRunId(active);
+    start(active, 0);
+  }, [messagesQuery.data?.activeRunId, streaming, start]);
+
+  // Optional soul naming prompt on first open.
+  useEffect(() => {
+    if (!showOnboarding || soulCheckedRef.current) return;
+    if (memoryQuery.isLoading) return;
+    soulCheckedRef.current = true;
+    let prompted = false;
+    try {
+      prompted = localStorage.getItem(SOUL_PROMPTED_KEY) === "1";
+    } catch {
+      prompted = false;
+    }
+    if (prompted) return;
+    if (memoryQuery.data?.soul?.content?.trim()) return;
+    setSoulOpen(true);
+  }, [showOnboarding, memoryQuery.isLoading, memoryQuery.data]);
+
+  const markSoulPrompted = () => {
+    try {
+      localStorage.setItem(SOUL_PROMPTED_KEY, "1");
+    } catch {
+      // Ignore storage failures.
+    }
+  };
+
+  const handleSoulSave = async (content: string) => {
+    setSoulSaving(true);
+    try {
+      if (content) {
+        await api.putSoul(content);
+        await queryClient.invalidateQueries({ queryKey: ["memory"] });
+        setNotice(t("chat.soulSaved"));
+      }
+      markSoulPrompted();
+      setSoulOpen(false);
+    } finally {
+      setSoulSaving(false);
+    }
+  };
+
+  const handleSoulSkip = () => {
+    markSoulPrompted();
+    setSoulOpen(false);
+  };
+
+  const handleModelChange = (next: ModelRef | null) => {
+    setModel(next);
+    void api
+      .patchMe({ lastUsedModel: next })
+      .then(() => queryClient.invalidateQueries({ queryKey: ["me"] }))
+      .catch(() => undefined);
+  };
+
+  const handlePermissionChange = (next: PermissionMode) => {
+    setPermissionMode(next);
+    if (conversationId) {
+      void api.patchConversation(conversationId, { permissionMode: next }).catch(() => undefined);
+    }
+  };
+
+  const handleAllowOthers = async (next: boolean) => {
+    if (!conversationId) return;
+    const prev = allowOthers;
+    setAllowOthers(next);
+    try {
+      await api.patchConversation(conversationId, { allowOthersPersonalResources: next });
+    } catch (error) {
+      setAllowOthers(prev);
+      setSendError(errorText(error, t("common.error")));
+    }
+  };
+
+  const handleSend = async (
+    content: string,
+    attachments: Attachment[],
+    selectedModel: ModelRef | null,
+    mode: PermissionMode,
+  ): Promise<boolean> => {
+    if (!conversationId) return false;
+    setSendError(null);
+    setNotice(null);
+    clear();
+    setPermissionMode(mode);
+    const now = new Date().toISOString();
+    const optimisticId = `optimistic-${Date.now()}`;
+    setOptimistic([
+      {
+        id: optimisticId,
+        role: "user",
+        content,
+        createdAt: now,
+        authorName: currentUserName,
+      },
+    ]);
+    try {
+      const res = await api.sendMessage(conversationId, {
+        content,
+        attachments,
+        ...(selectedModel ? { model: selectedModel } : {}),
+        permissionMode: mode,
+        steer: false,
+        interrupt: false,
+      });
+      if (res.runId) {
+        setActiveRunId(res.runId);
+        resumedRef.current = res.runId;
+        start(res.runId, 0);
+      } else {
+        await refreshMessages();
+      }
+      return true;
+    } catch (error) {
+      setOptimistic([]);
+      setSendError(errorText(error, t("common.error")));
+      return false;
+    }
+  };
+
+  const handleStop = async () => {
+    const runId = live?.runId ?? activeRunId;
+    if (runId) {
+      try {
+        await api.cancelRun(runId);
+      } catch {
+        // Still stop local streaming.
+      }
+    }
+    stop();
+    setActiveRunId(null);
+    setNotice(t("chat.runCancelled"));
+  };
+
+  const handleCommand = async (command: string) => {
+    if (!conversationId) return;
+    setSendError(null);
+    if (command === "/btw") {
+      try {
+        const res = await api.createSideQuest({ parentConversationId: conversationId });
+        const newId = res.id ?? res.conversationId;
+        void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+        if (newId) navigate(`/c/${newId}`);
+      } catch (error) {
+        setSendError(errorText(error, t("common.error")));
+      }
+      return;
+    }
+    if (!COMMANDS.includes(command as (typeof COMMANDS)[number])) return;
+    try {
+      const res = await api.sendCommand(
+        conversationId,
+        command as (typeof COMMANDS)[number],
+      );
+      if (command === "/help") {
+        setNotice(res.content || res.message || t("chat.slashHelpTitle"));
+        return;
+      }
+      if (res.message) setNotice(res.message);
+      if (command === "/new" || command === "/undo") {
+        clear();
+        setOptimistic([]);
+      }
+      await refreshMessages();
+    } catch (error) {
+      setSendError(errorText(error, t("common.error")));
+    }
+  };
+
+  const handleAttach = async (file: File): Promise<Attachment> => {
+    let workspaces = queryClient.getQueryData<Workspace[]>(["workspaces"]);
+    if (!workspaces) {
+      workspaces = await api.getWorkspaces();
+      queryClient.setQueryData(["workspaces"], workspaces);
+    }
+    let workspace = workspaces[0];
+    if (!workspace) {
+      workspace = await api.createWorkspace({ name: "Personal" });
+      workspaces = [workspace];
+      queryClient.setQueryData(["workspaces"], workspaces);
+    }
+    return api.uploadAttachment(workspace.id, file);
+  };
+
+  const handleDecision = async (
+    approvalId: string,
+    input: {
+      decision: "approved" | "rejected";
+      reason?: string;
+      secretValues?: Record<string, string>;
+    },
+  ) => {
+    await api.decideApproval(approvalId, input);
+    setApprovals((prev) => prev.filter((item) => item.id !== approvalId));
+    if (conversationId) {
+      void queryClient.invalidateQueries({ queryKey: ["messages", conversationId] });
+      void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+    }
+  };
+
+  const starterPrompt = (prompt: string) => setComposerInitial(prompt);
+
+  if (!paramId && conversationsQuery.isLoading && !conversationId) {
+    return (
+      <div className="flex h-full items-center justify-center text-sm text-muted">
+        <Spinner className="mr-2 h-4 w-4" />
+        {t("common.loading")}
+      </div>
+    );
+  }
+
+  if (!conversationId) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-3 px-4 text-center">
+        <OvOLogo size={48} />
+        <p className="text-sm text-muted">{t("common.error")}</p>
+        <Button variant="secondary" size="sm" onClick={() => void conversationsQuery.refetch()}>
+          <RefreshCw className="h-3.5 w-3.5" />
+          {t("common.retry")}
+        </Button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <ChatHeader
+        streaming={streaming}
+        isChannelMirror={isChannelMirror}
+        isGroupMirror={isGroupMirror}
+        isSideQuest={isSideQuest}
+        allowOthers={allowOthers}
+        onAllowOthers={(next) => void handleAllowOthers(next)}
+        devices={devicesQuery.data?.devices ?? []}
+        devicesLoading={devicesQuery.isLoading}
+      />
+      <ChatThread
+        showOnboarding={showOnboarding}
+        currentUserName={currentUserName}
+        onStarter={starterPrompt}
+        onPairDevice={() => navigate("/devices")}
+        loading={messagesQuery.isLoading}
+        isError={messagesQuery.isError}
+        onRetry={() => void messagesQuery.refetch()}
+        persisted={persisted}
+        optimistic={optimistic}
+        live={live}
+        streaming={streaming}
+        approvals={approvals}
+        notice={notice}
+        sendError={sendError}
+        timezone={timezone}
+        onDecision={handleDecision}
+      />
+      <ChatComposerBar
+        readOnly={isChannelMirror}
+        hasNoModel={me?.hasAnyModel === false}
+        onSend={handleSend}
+        onStop={() => void handleStop()}
+        streaming={streaming}
+        model={model}
+        onModelChange={handleModelChange}
+        permissionMode={permissionMode}
+        onPermissionModeChange={handlePermissionChange}
+        contextUsed={usage.used ?? undefined}
+        contextLimit={usage.limit}
+        onCommand={(command) => void handleCommand(command)}
+        skills={skills}
+        onAttach={handleAttach}
+        initialText={composerInitial}
+        onInitialTextConsumed={() => setComposerInitial("")}
+      />
+
+      <SoulNamingModal open={soulOpen} onClose={handleSoulSkip} onSave={handleSoulSave} saving={soulSaving} />
+    </div>
+  );
+}

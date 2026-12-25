@@ -1,0 +1,182 @@
+export function formatNumber(value: number | null | undefined): string {
+  if (value == null || Number.isNaN(value)) return "0";
+  if (Math.abs(value) >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(1)}B`;
+  if (Math.abs(value) >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+  if (Math.abs(value) >= 10_000) return `${(value / 1_000).toFixed(1)}K`;
+  return new Intl.NumberFormat().format(Math.round(value));
+}
+
+export function formatCompactNumber(value: number | null | undefined): string {
+  if (value == null || Number.isNaN(value)) return "0";
+  if (Math.abs(value) >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+  if (Math.abs(value) >= 1_000) return `${(value / 1_000).toFixed(1)}K`;
+  return String(Math.round(value));
+}
+
+export function formatCost(value: number | null | undefined): string {
+  if (value == null || Number.isNaN(value)) return "$0.00";
+  if (value > 0 && value < 0.01) return `$${value.toFixed(4)}`;
+  return `$${value.toFixed(2)}`;
+}
+
+export function formatBytes(bytes: number | null | undefined): string {
+  if (bytes == null || Number.isNaN(bytes)) return "—";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
+
+function safeDate(value: string | number | Date | null | undefined): Date | null {
+  if (value == null || value === "") return null;
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+export function formatTime(
+  value: string | number | Date | null | undefined,
+  timezone?: string | null,
+  locale = "en",
+): string {
+  const date = safeDate(value);
+  if (!date) return "";
+  try {
+    return new Intl.DateTimeFormat(locale === "zh" ? "zh-CN" : "en-US", {
+      hour: "2-digit",
+      minute: "2-digit",
+      timeZone: timezone || undefined,
+    }).format(date);
+  } catch {
+    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+}
+
+export function formatDateTime(
+  value: string | number | Date | null | undefined,
+  timezone?: string | null,
+  locale = "en",
+): string {
+  const date = safeDate(value);
+  if (!date) return "—";
+  try {
+    return new Intl.DateTimeFormat(locale === "zh" ? "zh-CN" : "en-US", {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      timeZone: timezone || undefined,
+    }).format(date);
+  } catch {
+    return date.toLocaleString();
+  }
+}
+
+export function formatDate(
+  value: string | number | Date | null | undefined,
+  timezone?: string | null,
+  locale = "en",
+): string {
+  const date = safeDate(value);
+  if (!date) return "—";
+  try {
+    return new Intl.DateTimeFormat(locale === "zh" ? "zh-CN" : "en-US", {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      timeZone: timezone || undefined,
+    }).format(date);
+  } catch {
+    return date.toLocaleDateString();
+  }
+}
+
+export function relativeTime(
+  value: string | number | Date | null | undefined,
+  locale = "en",
+): string {
+  const date = safeDate(value);
+  if (!date) return "";
+  const diffMs = date.getTime() - Date.now();
+  const abs = Math.abs(diffMs);
+  const rtf = new Intl.RelativeTimeFormat(locale === "zh" ? "zh-CN" : "en-US", {
+    numeric: "auto",
+  });
+  if (abs < 60_000) return rtf.format(Math.round(diffMs / 1000), "second");
+  if (abs < 3_600_000) return rtf.format(Math.round(diffMs / 60_000), "minute");
+  if (abs < 86_400_000) return rtf.format(Math.round(diffMs / 3_600_000), "hour");
+  return rtf.format(Math.round(diffMs / 86_400_000), "day");
+}
+
+export function maskEmail(email: string | null | undefined): string {
+  if (!email) return "";
+  return email;
+}
+
+export function initials(name: string | null | undefined, email?: string | null): string {
+  const source = (name || email || "O").trim();
+  const parts = source.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0]?.[0] ?? ""}${parts[1]?.[0] ?? ""}`.toUpperCase();
+  }
+  return source.slice(0, 2).toUpperCase();
+}
+
+export function parseModelIds(raw: string): string[] {
+  return raw
+    .split(/[\n,]+/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .filter((item, index, arr) => arr.indexOf(item) === index);
+}
+
+export function getBrowserTimezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
+export function detectPlatform(): "win32" | "darwin" | "linux" {
+  const ua = navigator.userAgent.toLowerCase();
+  const platform = (navigator.platform || "").toLowerCase();
+  if (ua.includes("win") || platform.includes("win")) return "win32";
+  if (ua.includes("mac") || platform.includes("mac")) return "darwin";
+  return "linux";
+}
+
+export interface MemorySection {
+  title: string;
+  body: string;
+}
+
+export function parseMemorySections(markdown: string): MemorySection[] {
+  const lines = (markdown || "").split(/\r?\n/);
+  const sections: MemorySection[] = [];
+  let currentTitle = "";
+  let buffer: string[] = [];
+  const flush = () => {
+    const body = buffer.join("\n").trim();
+    if (currentTitle || body) {
+      sections.push({ title: currentTitle || "Notes", body });
+    }
+    buffer = [];
+  };
+  for (const line of lines) {
+    const match = /^(#{1,4})\s+(.+)$/.exec(line.trim());
+    if (match) {
+      flush();
+      currentTitle = (match[2] ?? "").trim();
+    } else {
+      buffer.push(line);
+    }
+  }
+  flush();
+  return sections.filter((s) => s.title !== "Notes" || s.body.length > 0);
+}
+
+export function appendMemoryLine(markdown: string, line: string): string {
+  const trimmed = (markdown || "").trimEnd();
+  if (!trimmed) return `## Remembered\n- ${line}\n`;
+  return `${trimmed}\n- ${line}\n`;
+}

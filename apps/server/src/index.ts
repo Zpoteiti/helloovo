@@ -1,0 +1,65 @@
+import { serve } from "@hono/node-server";
+import { WebSocketServer } from "ws";
+import { app } from "./app.js";
+import { config } from "./config.js";
+import { closeDb } from "./db/index.js";
+import { initLangfuse, shutdownLangfuse } from "./observability/langfuse.js";
+import { startCatalogRefreshTimer, stopCatalogRefreshTimer } from "./models/catalog.js";
+import { startScheduler, stopScheduler } from "./scheduler/boss.js";
+import { cloudMcpHub } from "./mcp/cloud-hub.js";
+
+const nodeMajor = Number.parseInt(process.versions.node.split(".")[0] ?? "0", 10);
+if (nodeMajor < 24) {
+  console.error(`helloovo requires Node.js >= 24 (found ${process.versions.node})`);
+  process.exit(1);
+}
+
+initLangfuse();
+startCatalogRefreshTimer();
+
+const wss = new WebSocketServer({ noServer: true });
+const server = serve(
+  {
+    fetch: app.fetch,
+    port: config.port,
+    hostname: config.host,
+    websocket: { server: wss },
+  },
+  (info) => {
+    console.log(
+      `[server] listening on http://${info.address}:${info.port} (${config.nodeEnv})`,
+    );
+  },
+);
+
+void startScheduler().then((result) => {
+  if (result.started) console.log("[scheduler] pg-boss started");
+  else console.warn(`[scheduler] disabled: ${result.reason ?? "unknown"}`);
+});
+
+let shuttingDown = false;
+async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[server] ${signal} received, shutting down`);
+  const forceTimer = setTimeout(() => process.exit(1), 10_000);
+  forceTimer.unref();
+  try {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+    await stopScheduler();
+    stopCatalogRefreshTimer();
+    await cloudMcpHub.closeAll();
+    await closeDb();
+    await shutdownLangfuse();
+  } catch (error) {
+    console.error("[server] shutdown error", error);
+  } finally {
+    clearTimeout(forceTimer);
+    process.exit(0);
+  }
+}
+
+process.on("SIGINT", () => void shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutdown("SIGTERM"));

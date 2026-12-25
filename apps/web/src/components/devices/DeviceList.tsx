@@ -1,0 +1,315 @@
+import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  Laptop,
+  Monitor,
+  Pencil,
+  Server,
+  Trash2,
+  Wifi,
+  WifiOff,
+  X,
+} from "lucide-react";
+import { api, ApiError } from "../../lib/api";
+import { formatDateTime } from "../../lib/format";
+import { useI18n } from "../../lib/i18n";
+import type { Device } from "../../lib/types";
+import { Badge, Button, EmptyState, InlineAlert, Input, Select, Spinner, cn } from "../ui";
+
+const RESERVED_NAMES = new Set(["server", "cloud", "sandbox"]);
+
+function platformIcon(platform: string | null | undefined) {
+  const value = (platform || "").toLowerCase();
+  if (value.includes("win")) return <Monitor className="h-4 w-4" />;
+  if (value.includes("darwin") || value.includes("mac")) return <Laptop className="h-4 w-4" />;
+  return <Server className="h-4 w-4" />;
+}
+
+function shareModeOf(device: Device): "personal" | "orgs" {
+  const shares = device.sharedShares;
+  if (Array.isArray(shares)) return shares.length > 0 ? "orgs" : "personal";
+  if (shares && typeof shares === "object") {
+    const mode = (shares as { mode?: string }).mode;
+    if (mode === "orgs" || mode === "shared") return "orgs";
+    const keys = Object.keys(shares as Record<string, unknown>);
+    return keys.length > 0 ? "orgs" : "personal";
+  }
+  if (typeof shares === "string") return shares === "orgs" || shares === "shared" ? "orgs" : "personal";
+  return "personal";
+}
+
+export function DeviceList({
+  devices,
+  capabilitiesAvailable,
+}: {
+  devices: Device[];
+  capabilitiesAvailable?: { voiceRealtime?: boolean; fastDecision?: boolean };
+}) {
+  const { t, lang } = useI18n();
+  const queryClient = useQueryClient();
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draftName, setDraftName] = useState("");
+  const [confirmId, setConfirmId] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ["devices"] });
+    void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+  };
+
+  const startRename = (device: Device) => {
+    setEditingId(device.id);
+    setDraftName(device.name);
+    setError(null);
+    setNotice(null);
+  };
+
+  const saveRename = async (device: Device) => {
+    const name = draftName.trim();
+    setError(null);
+    setNotice(null);
+    if (!name) return;
+    if (RESERVED_NAMES.has(name.toLowerCase())) {
+      setError(t("devices.reservedHint"));
+      return;
+    }
+    setBusyId(device.id);
+    try {
+      await api.updateDevice(device.id, { name });
+      setEditingId(null);
+      setNotice(t("devices.deviceUpdated"));
+      refresh();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t("common.error"));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const updateShare = async (device: Device, mode: "personal" | "orgs") => {
+    setError(null);
+    setNotice(null);
+    setBusyId(device.id);
+    try {
+      await api.updateDevice(device.id, {
+        sharedShares: mode === "orgs" ? ["orgs"] : [],
+      });
+      setNotice(t("devices.deviceUpdated"));
+      refresh();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t("common.error"));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const removeDevice = async (device: Device) => {
+    setError(null);
+    setBusyId(device.id);
+    try {
+      await api.deleteDevice(device.id);
+      setConfirmId(null);
+      setNotice(t("devices.deviceRemoved"));
+      refresh();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t("common.error"));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  if (devices.length === 0) {
+    return (
+      <EmptyState
+        icon={<Monitor className="h-8 w-8" />}
+        title={t("devices.noDevices")}
+        description={t("devices.pairingHint")}
+      />
+    );
+  }
+
+  return (
+    <div className="space-y-3">
+      {error ? <InlineAlert tone="error">{error}</InlineAlert> : null}
+      {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
+      {devices.map((device) => {
+        const isOnline = Boolean(device.online || device.status === "online");
+        const isEditing = editingId === device.id;
+        const mode = shareModeOf(device);
+        const isBusy = busyId === device.id;
+        return (
+          <div
+            key={device.id}
+            className="rounded-xl border border-border bg-surface p-4 transition-colors hover:border-border-strong"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex min-w-0 items-start gap-3">
+                <span
+                  className={cn(
+                    "flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border",
+                    isOnline
+                      ? "border-accent/25 bg-accent/10 text-accent"
+                      : "border-border bg-surface2 text-muted",
+                  )}
+                >
+                  {platformIcon(device.platform)}
+                </span>
+                <div className="min-w-0">
+                  {isEditing ? (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-1.5">
+                        <Input
+                          value={draftName}
+                          onChange={(event) => setDraftName(event.target.value)}
+                          placeholder={t("devices.deviceNamePlaceholder")}
+                          className="h-8 w-52 text-xs"
+                          autoFocus
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") void saveRename(device);
+                            if (event.key === "Escape") setEditingId(null);
+                          }}
+                        />
+                        <Button
+                          size="iconSm"
+                          variant="primary"
+                          onClick={() => void saveRename(device)}
+                          disabled={isBusy}
+                          title={t("devices.saveName")}
+                        >
+                          {isBusy ? <Spinner className="h-3.5 w-3.5" /> : "✓"}
+                        </Button>
+                        <Button
+                          size="iconSm"
+                          variant="ghost"
+                          onClick={() => setEditingId(null)}
+                          title={t("common.cancel")}
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                      <p className="text-[11px] text-faint">{t("devices.reservedHint")}</p>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="truncate text-sm font-semibold text-text">{device.name}</h3>
+                      <Badge tone={isOnline ? "success" : "default"}>
+                        {isOnline ? (
+                          <Wifi className="h-3 w-3" />
+                        ) : (
+                          <WifiOff className="h-3 w-3" />
+                        )}
+                        {isOnline ? t("devices.online") : t("devices.offline")}
+                      </Badge>
+                      {device.appVersion ? (
+                        <span className="font-mono text-[10px] text-faint">{device.appVersion}</span>
+                      ) : null}
+                    </div>
+                  )}
+                  <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-faint">
+                    <span>{device.platform || t("common.unknown")}</span>
+                    <span>
+                      {device.lastSeenAt
+                        ? t("devices.lastSeen", {
+                            time: formatDateTime(device.lastSeenAt, null, lang),
+                          })
+                        : t("devices.neverConnected")}
+                    </span>
+                  </div>
+                  {!isEditing && (device.capabilities?.length ?? 0) > 0 ? (
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      {(device.capabilities ?? []).map((cap) => {
+                        const voiceMissing =
+                          cap === "desktop" && capabilitiesAvailable?.voiceRealtime === false;
+                        return (
+                          <span
+                            key={cap}
+                            className={cn(
+                              "rounded-md border px-1.5 py-0.5 font-mono text-[10px]",
+                              voiceMissing
+                                ? "border-border bg-surface2 text-faint opacity-60"
+                                : "border-border bg-surface2 text-muted",
+                            )}
+                            title={voiceMissing ? t("devices.voiceUnavailableTitle") : undefined}
+                          >
+                            {cap}
+                          </span>
+                        );
+                      })}
+                      {capabilitiesAvailable?.voiceRealtime === false &&
+                      device.capabilities?.includes("desktop") ? (
+                        <Badge tone="default" className="opacity-60">
+                          {t("devices.voiceBadge")}
+                        </Badge>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                {!isEditing ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => startRename(device)}
+                    title={t("devices.rename")}
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">{t("devices.rename")}</span>
+                  </Button>
+                ) : null}
+                {confirmId === device.id ? (
+                  <>
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      onClick={() => void removeDevice(device)}
+                      disabled={isBusy}
+                    >
+                      {isBusy ? <Spinner className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
+                      {t("common.confirm")}
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => setConfirmId(null)}>
+                      {t("common.cancel")}
+                    </Button>
+                  </>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setConfirmId(device.id)}
+                    title={t("devices.removeDevice")}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {confirmId === device.id ? (
+              <p className="mt-2 text-xs text-danger">{t("devices.removeConfirm")}</p>
+            ) : null}
+
+            <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/70 pt-3">
+              <span className="text-[11px] font-medium text-muted">{t("devices.shareTitle")}</span>
+              <Select
+                value={mode}
+                onChange={(event) =>
+                  void updateShare(device, event.target.value as "personal" | "orgs")
+                }
+                disabled={isBusy}
+                className="h-8 w-auto min-w-[160px] text-xs"
+              >
+                <option value="personal">{t("devices.sharePersonal")}</option>
+                <option value="orgs">{t("devices.shareOrgs")}</option>
+              </Select>
+              <span className="text-[11px] text-faint">{t("devices.shareHint")}</span>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}

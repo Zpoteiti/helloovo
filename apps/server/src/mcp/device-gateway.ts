@@ -1,0 +1,378 @@
+import { and, eq, gt, isNull } from "drizzle-orm";
+import type { MiddlewareHandler } from "hono";
+import { upgradeWebSocket } from "@hono/node-server";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { McpWebSocketTransport, type WebSocketLike } from "@helloovo/mcp-ws-transport";
+import {
+  PairDeviceHandshakeSchema,
+  ServerHandshakeAckSchema,
+  isReservedCloudTarget,
+} from "@helloovo/shared";
+import { db } from "../db/index.js";
+import { devicePairingCodes, devices } from "../db/schema.js";
+import {
+  buildDeviceHandshakePayload,
+  generateToken,
+  sha256Hex,
+} from "../lib/crypto.js";
+import {
+  getServerIdentity,
+  signServerChallenge,
+} from "../security/server-identity.js";
+
+export interface DeviceToolInfo {
+  name: string;
+  description?: string;
+  inputSchema?: unknown;
+}
+
+interface DeviceConnection {
+  deviceId: string;
+  userId: string;
+  name: string;
+  client: Client;
+  transport: McpWebSocketTransport;
+  tools: DeviceToolInfo[];
+  close: () => void;
+}
+
+const connections = new Map<string, DeviceConnection>();
+
+export function getDeviceConnections(): Map<string, DeviceConnection> {
+  return connections;
+}
+
+export function closeDeviceConnection(deviceId: string): boolean {
+  const conn = connections.get(deviceId);
+  if (!conn) return false;
+  connections.delete(deviceId);
+  try {
+    conn.close();
+  } catch {
+    // best effort
+  }
+  void conn.client.close().catch(() => undefined);
+  return true;
+}
+
+export async function listDeviceTools(
+  query?: string,
+  targetDevice?: string,
+  allowedDeviceIds?: Set<string>,
+): Promise<Array<DeviceToolInfo & { deviceId: string; deviceName: string; qualifiedName: string }>> {
+  const needle = query?.trim().toLowerCase();
+  const out: Array<DeviceToolInfo & { deviceId: string; deviceName: string; qualifiedName: string }> = [];
+  for (const conn of connections.values()) {
+    if (allowedDeviceIds && !allowedDeviceIds.has(conn.deviceId)) continue;
+    if (targetDevice && conn.deviceId !== targetDevice && conn.name !== targetDevice) {
+      continue;
+    }
+    for (const tool of conn.tools) {
+      const haystack = `${tool.name} ${tool.description ?? ""}`.toLowerCase();
+      if (needle && !haystack.includes(needle)) continue;
+      out.push({
+        ...tool,
+        deviceId: conn.deviceId,
+        deviceName: conn.name,
+        qualifiedName: `${conn.name}__${tool.name}`,
+      });
+    }
+  }
+  return out;
+}
+
+export function findConnectedDevice(
+  deviceIdOrName: string,
+  allowedDeviceIds?: Set<string>,
+): { deviceId: string; name: string } | null {
+  const needle = deviceIdOrName.trim();
+  for (const conn of connections.values()) {
+    if (allowedDeviceIds && !allowedDeviceIds.has(conn.deviceId)) continue;
+    if (conn.deviceId === needle || conn.name.toLowerCase() === needle.toLowerCase()) {
+      return { deviceId: conn.deviceId, name: conn.name };
+    }
+  }
+  return null;
+}
+
+export async function refreshDeviceTools(deviceId: string): Promise<DeviceToolInfo[]> {
+  const conn = connections.get(deviceId);
+  if (!conn) return [];
+  const result = await conn.client.listTools();
+  conn.tools = (result.tools ?? []).map((tool) => ({
+    name: tool.name,
+    description: tool.description,
+    inputSchema: tool.inputSchema,
+  }));
+  return conn.tools;
+}
+
+export async function callDeviceTool(
+  deviceId: string,
+  toolName: string,
+  args: Record<string, unknown>,
+): Promise<unknown> {
+  const conn = connections.get(deviceId);
+  if (!conn) {
+    throw Object.assign(new Error("Device offline"), { code: "device_offline" });
+  }
+  return conn.client.callTool({ name: toolName, arguments: args });
+}
+
+/**
+ * WebSocket adapter bridging Hono's WSContext to the shared McpWebSocketTransport
+ * `WebSocketLike` contract.
+ */
+class HonoWsLike implements WebSocketLike {
+  readonly readyState = 1;
+  private messageListeners = new Set<(data: Buffer | string | ArrayBuffer | Buffer[]) => void>();
+  private closeListeners = new Set<(code: number, reason: Buffer) => void>();
+  private errorListeners = new Set<(err: Error) => void>();
+
+  constructor(private readonly ws: { send(data: string): void; close(code?: number, reason?: string): void }) {}
+
+  send(data: string): void {
+    this.ws.send(data);
+  }
+
+  close(code?: number, reason?: string): void {
+    this.ws.close(code, reason);
+  }
+
+  on(event: string, listener: (...args: any[]) => void): unknown {
+    if (event === "message") this.messageListeners.add(listener);
+    else if (event === "close") this.closeListeners.add(listener);
+    else if (event === "error") this.errorListeners.add(listener);
+    return this;
+  }
+
+  off(event: string, listener: (...args: any[]) => void): unknown {
+    if (event === "message") this.messageListeners.delete(listener);
+    else if (event === "close") this.closeListeners.delete(listener);
+    else if (event === "error") this.errorListeners.delete(listener);
+    return this;
+  }
+
+  dispatchMessage(data: string): void {
+    for (const listener of this.messageListeners) listener(data);
+  }
+
+  dispatchClose(code: number, reason: string): void {
+    const buf = Buffer.from(reason, "utf8");
+    for (const listener of this.closeListeners) listener(code, buf);
+  }
+
+  dispatchError(err: Error): void {
+    for (const listener of this.errorListeners) listener(err);
+  }
+}
+
+function frameToText(data: unknown): string {
+  if (typeof data === "string") return data;
+  if (data instanceof ArrayBuffer) return Buffer.from(data).toString("utf8");
+  if (ArrayBuffer.isView(data)) {
+    return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("utf8");
+  }
+  if (Array.isArray(data)) return Buffer.concat(data as Buffer[]).toString("utf8");
+  return String(data);
+}
+
+/** Reject ?token= query auth explicitly; WSS auth is first-frame only. */
+export const rejectDeviceQueryToken: MiddlewareHandler = async (c, next) => {
+  if (new URL(c.req.url).searchParams.has("token")) {
+    return c.json(
+      {
+        error: {
+          code: "query_token_not_allowed",
+          message: "WebSocket authentication must use the first-frame handshake, not ?token=",
+        },
+      },
+      400,
+    );
+  }
+  await next();
+};
+
+export const deviceWebSocketHandler = upgradeWebSocket(() => {
+  let wsLike: HonoWsLike | null = null;
+  let handshakeStarted = false;
+  let transport: McpWebSocketTransport | null = null;
+  let deviceId: string | null = null;
+  let closed = false;
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (deviceId && connections.get(deviceId)?.transport === transport) {
+      connections.delete(deviceId);
+    }
+    transport?.close().catch(() => undefined);
+  };
+
+  return {
+    onOpen(_evt, ws) {
+      wsLike = new HonoWsLike(ws);
+    },
+
+    async onMessage(evt, ws) {
+      const text = frameToText(evt.data);
+      if (transport && wsLike) {
+        wsLike.dispatchMessage(text);
+        return;
+      }
+      if (handshakeStarted) return;
+      handshakeStarted = true;
+      try {
+        const parsed = PairDeviceHandshakeSchema.safeParse(JSON.parse(text));
+        if (!parsed.success) {
+          ws.close(4000, "invalid_handshake");
+          return;
+        }
+        const hello = parsed.data;
+        if (isReservedCloudTarget(hello.deviceName)) {
+          ws.close(4003, "reserved_device_name");
+          return;
+        }
+        let ownerUserId: string;
+        let resolvedDeviceId: string;
+        let issuedToken: string | undefined;
+
+        if (hello.pairingCode) {
+          const codeHash = sha256Hex(hello.pairingCode);
+          const now = new Date();
+          const [codeRow] = await db
+            .select()
+            .from(devicePairingCodes)
+            .where(
+              and(
+                eq(devicePairingCodes.codeHash, codeHash),
+                isNull(devicePairingCodes.usedAt),
+                gt(devicePairingCodes.expiresAt, now),
+              ),
+            )
+            .limit(1);
+          if (!codeRow) {
+            ws.close(4001, "invalid_pairing_code");
+            return;
+          }
+          ownerUserId = codeRow.userId;
+          resolvedDeviceId = crypto.randomUUID();
+          issuedToken = `ovo_dev_${generateToken(24)}`;
+          await db.insert(devices).values({
+            id: resolvedDeviceId,
+            ownerUserId,
+            name: hello.deviceName,
+            platform: hello.platform,
+            capabilitiesJson: hello.capabilities,
+            appVersion: hello.appVersion,
+            deviceTokenHash: sha256Hex(issuedToken),
+            lastSeenAt: now,
+          });
+          await db
+            .update(devicePairingCodes)
+            .set({ usedAt: now })
+            .where(eq(devicePairingCodes.id, codeRow.id));
+        } else if (hello.deviceToken) {
+          const tokenHash = sha256Hex(hello.deviceToken);
+          const [deviceRow] = await db
+            .select()
+            .from(devices)
+            .where(
+              and(
+                eq(devices.deviceTokenHash, tokenHash),
+                isNull(devices.revokedAt),
+              ),
+            )
+            .limit(1);
+          if (!deviceRow) {
+            ws.close(4001, "invalid_device_token");
+            return;
+          }
+          ownerUserId = deviceRow.ownerUserId;
+          resolvedDeviceId = deviceRow.id;
+          await db
+            .update(devices)
+            .set({
+              name: hello.deviceName,
+              platform: hello.platform,
+              capabilitiesJson: hello.capabilities,
+              appVersion: hello.appVersion,
+              lastSeenAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(eq(devices.id, resolvedDeviceId));
+        } else {
+          ws.close(4001, "missing_credentials");
+          return;
+        }
+
+        const identity = await getServerIdentity();
+        const nonce = hello.nonce ?? generateToken(16);
+        const payload = buildDeviceHandshakePayload({
+          deviceId: resolvedDeviceId,
+          nonce,
+          serverFingerprint: identity.fingerprint,
+        });
+        const ack = ServerHandshakeAckSchema.parse({
+          type: "welcome",
+          deviceId: resolvedDeviceId,
+          deviceToken: issuedToken,
+          serverPublicKey: identity.publicKeyPem,
+          serverFingerprint: identity.fingerprint,
+          serverSignature: signServerChallenge(identity, payload),
+          nonce,
+        });
+        ws.send(JSON.stringify(ack));
+
+        const adapter = wsLike ?? new HonoWsLike(ws);
+        transport = new McpWebSocketTransport(adapter, {
+          onControlFrame: (frame) => {
+            if (frame && typeof frame === "object" && "type" in frame) {
+              const type = (frame as { type?: unknown }).type;
+              return typeof type === "string" && !["request", "notification", "response"].includes(type);
+            }
+            return false;
+          },
+        });
+        const client = new Client({ name: "helloovo-cloud", version: "1.0.0" });
+        await client.connect(transport);
+        const toolsResult = await client.listTools();
+        const tools: DeviceToolInfo[] = (toolsResult.tools ?? []).map((tool) => ({
+          name: tool.name,
+          description: tool.description,
+          inputSchema: tool.inputSchema,
+        }));
+        deviceId = resolvedDeviceId;
+        connections.set(resolvedDeviceId, {
+          deviceId: resolvedDeviceId,
+          userId: ownerUserId,
+          name: hello.deviceName,
+          client,
+          transport,
+          tools,
+          close: () => {
+            ws.close(1000, "server_closed");
+          },
+        });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : "handshake_failed";
+        ws.close(4002, reason.slice(0, 120));
+        cleanup();
+      }
+    },
+
+    onClose() {
+      cleanup();
+      wsLike?.dispatchClose(1000, "closed");
+    },
+
+    onError(evt) {
+      const error =
+        "error" in evt && evt.error instanceof Error
+          ? evt.error
+          : new Error("websocket error");
+      wsLike?.dispatchError(error);
+      cleanup();
+    },
+  };
+});

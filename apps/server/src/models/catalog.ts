@@ -1,0 +1,327 @@
+import type { ModelCapability, ProviderKind } from "@helloovo/shared";
+import { safeFetch } from "../lib/safe-fetch.js";
+
+export interface CatalogEntry {
+  modelId: string;
+  provider: ProviderKind;
+  capabilities: ModelCapability[];
+  contextWindow: number | null;
+  maxOutputTokens: number | null;
+  inputCostPerMillion: number;
+  outputCostPerMillion: number;
+  cacheReadCostPerMillion: number | null;
+  cacheWriteCostPerMillion: number | null;
+  supportsVision: boolean;
+  supportsTools: boolean;
+  supportsReasoning: boolean;
+  source: "litellm" | "builtin";
+}
+
+const LITELLM_CATALOG_URL =
+  "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
+
+function entry(input: Omit<CatalogEntry, "capabilities" | "source"> & { source?: CatalogEntry["source"] }): CatalogEntry {
+  return {
+    ...input,
+    capabilities: inferCapabilities(input.modelId, {
+      supportsVision: input.supportsVision,
+      inputCostPerMillion: input.inputCostPerMillion,
+    }),
+    source: input.source ?? "builtin",
+  };
+}
+
+const BUILTIN_SNAPSHOT: CatalogEntry[] = [
+  entry({
+    modelId: "gpt-4.1",
+    provider: "openai",
+    contextWindow: 1_047_576,
+    maxOutputTokens: 32_768,
+    inputCostPerMillion: 2,
+    outputCostPerMillion: 8,
+    cacheReadCostPerMillion: 0.5,
+    cacheWriteCostPerMillion: null,
+    supportsVision: true,
+    supportsTools: true,
+    supportsReasoning: false,
+  }),
+  entry({
+    modelId: "gpt-4.1-mini",
+    provider: "openai",
+    contextWindow: 1_047_576,
+    maxOutputTokens: 32_768,
+    inputCostPerMillion: 0.4,
+    outputCostPerMillion: 1.6,
+    cacheReadCostPerMillion: 0.1,
+    cacheWriteCostPerMillion: null,
+    supportsVision: true,
+    supportsTools: true,
+    supportsReasoning: false,
+  }),
+  entry({
+    modelId: "gpt-4o",
+    provider: "openai",
+    contextWindow: 128_000,
+    maxOutputTokens: 16_384,
+    inputCostPerMillion: 2.5,
+    outputCostPerMillion: 10,
+    cacheReadCostPerMillion: 1.25,
+    cacheWriteCostPerMillion: null,
+    supportsVision: true,
+    supportsTools: true,
+    supportsReasoning: false,
+  }),
+  entry({
+    modelId: "gpt-4o-mini",
+    provider: "openai",
+    contextWindow: 128_000,
+    maxOutputTokens: 16_384,
+    inputCostPerMillion: 0.15,
+    outputCostPerMillion: 0.6,
+    cacheReadCostPerMillion: 0.075,
+    cacheWriteCostPerMillion: null,
+    supportsVision: true,
+    supportsTools: true,
+    supportsReasoning: false,
+  }),
+  entry({
+    modelId: "gpt-4o-realtime-preview",
+    provider: "openai",
+    contextWindow: 32_000,
+    maxOutputTokens: 4_096,
+    inputCostPerMillion: 40,
+    outputCostPerMillion: 80,
+    cacheReadCostPerMillion: 2.5,
+    cacheWriteCostPerMillion: null,
+    supportsVision: false,
+    supportsTools: true,
+    supportsReasoning: false,
+  }),
+  entry({
+    modelId: "claude-sonnet-4-5",
+    provider: "anthropic",
+    contextWindow: 200_000,
+    maxOutputTokens: 64_000,
+    inputCostPerMillion: 3,
+    outputCostPerMillion: 15,
+    cacheReadCostPerMillion: 0.3,
+    cacheWriteCostPerMillion: 3.75,
+    supportsVision: true,
+    supportsTools: true,
+    supportsReasoning: true,
+  }),
+  entry({
+    modelId: "claude-haiku-4-5",
+    provider: "anthropic",
+    contextWindow: 200_000,
+    maxOutputTokens: 64_000,
+    inputCostPerMillion: 1,
+    outputCostPerMillion: 5,
+    cacheReadCostPerMillion: 0.1,
+    cacheWriteCostPerMillion: 1.25,
+    supportsVision: true,
+    supportsTools: true,
+    supportsReasoning: true,
+  }),
+  entry({
+    modelId: "gemini-2.5-flash",
+    provider: "google",
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    inputCostPerMillion: 0.3,
+    outputCostPerMillion: 2.5,
+    cacheReadCostPerMillion: 0.075,
+    cacheWriteCostPerMillion: null,
+    supportsVision: true,
+    supportsTools: true,
+    supportsReasoning: true,
+  }),
+  entry({
+    modelId: "gemini-2.5-pro",
+    provider: "google",
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    inputCostPerMillion: 1.25,
+    outputCostPerMillion: 10,
+    cacheReadCostPerMillion: 0.3125,
+    cacheWriteCostPerMillion: null,
+    supportsVision: true,
+    supportsTools: true,
+    supportsReasoning: true,
+  }),
+  entry({
+    modelId: "gemini-2.0-flash-live-001",
+    provider: "google",
+    contextWindow: 32_768,
+    maxOutputTokens: 8_192,
+    inputCostPerMillion: 0.7,
+    outputCostPerMillion: 2.8,
+    cacheReadCostPerMillion: null,
+    cacheWriteCostPerMillion: null,
+    supportsVision: false,
+    supportsTools: true,
+    supportsReasoning: false,
+  }),
+];
+
+/**
+ * Capability inference strictly separates voice_realtime from chat and
+ * fast_decision. Realtime/live models never advertise chat capability.
+ */
+export function inferCapabilities(
+  modelId: string,
+  hints: { supportsVision?: boolean; inputCostPerMillion?: number } = {},
+): ModelCapability[] {
+  const lower = modelId.toLowerCase();
+  const isRealtime =
+    /(realtime|native-audio|live-0|live-1|-live$|audio-preview)/.test(lower);
+  if (isRealtime) return ["voice_realtime"];
+  const capabilities: ModelCapability[] = ["chat"];
+  const looksFast =
+    /(mini|nano|flash|haiku|small|instant|fast|lite)/.test(lower) ||
+    (hints.inputCostPerMillion !== undefined && hints.inputCostPerMillion <= 0.5);
+  if (looksFast) capabilities.push("fast_decision");
+  return capabilities;
+}
+
+export function mapLitellmProvider(provider: string | undefined): ProviderKind {
+  const lower = (provider ?? "").toLowerCase();
+  if (lower.includes("anthropic")) return "anthropic";
+  if (lower.includes("gemini") || lower.includes("vertex") || lower.includes("google")) {
+    return "google";
+  }
+  if (lower === "openai" || lower.startsWith("openai/")) return "openai";
+  return "openai_compatible";
+}
+
+export function parseLitellmCatalog(
+  raw: Record<string, unknown>,
+): CatalogEntry[] {
+  const entries: CatalogEntry[] = [];
+  for (const [modelId, value] of Object.entries(raw)) {
+    if (!value || typeof value !== "object") continue;
+    const info = value as Record<string, unknown>;
+    const mode = typeof info.mode === "string" ? info.mode : "chat";
+    const lower = modelId.toLowerCase();
+    const isRealtime = /(realtime|native-audio|live-0|live-1)/.test(lower);
+    if (!["chat", "responses", "realtime"].includes(mode) && !isRealtime) continue;
+    const inputPerToken = numberOrUndefined(info.input_cost_per_token);
+    const outputPerToken = numberOrUndefined(info.output_cost_per_token);
+    const cacheRead = numberOrUndefined(info.cache_read_input_token_cost);
+    const cacheWrite = numberOrUndefined(info.cache_creation_input_token_cost);
+    const provider = mapLitellmProvider(
+      typeof info.litellm_provider === "string" ? info.litellm_provider : undefined,
+    );
+    entries.push(
+      entry({
+        modelId,
+        provider,
+        contextWindow: numberOrUndefined(info.max_input_tokens) ?? numberOrUndefined(info.max_tokens) ?? null,
+        maxOutputTokens: numberOrUndefined(info.max_output_tokens) ?? null,
+        inputCostPerMillion: (inputPerToken ?? 0) * 1_000_000,
+        outputCostPerMillion: (outputPerToken ?? 0) * 1_000_000,
+        cacheReadCostPerMillion:
+          cacheRead !== undefined ? cacheRead * 1_000_000 : null,
+        cacheWriteCostPerMillion:
+          cacheWrite !== undefined ? cacheWrite * 1_000_000 : null,
+        supportsVision: Boolean(info.supports_vision),
+        supportsTools: Boolean(info.supports_function_calling ?? true),
+        supportsReasoning: Boolean(info.supports_reasoning),
+        source: "litellm",
+      }),
+    );
+  }
+  return entries;
+}
+
+function numberOrUndefined(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+let catalogCache: CatalogEntry[] = BUILTIN_SNAPSHOT;
+let catalogUpdatedAt = 0;
+let refreshTimer: NodeJS.Timeout | null = null;
+let refreshInFlight: Promise<boolean> | null = null;
+
+export function getModelCatalog(capability?: ModelCapability): CatalogEntry[] {
+  if (!capability) return catalogCache.slice();
+  return catalogCache.filter((item) => item.capabilities.includes(capability));
+}
+
+export function getCatalogUpdatedAt(): number {
+  return catalogUpdatedAt;
+}
+
+export function findCatalogEntry(modelId: string): CatalogEntry | undefined {
+  const lower = modelId.toLowerCase();
+  return (
+    catalogCache.find((item) => item.modelId.toLowerCase() === lower) ??
+    catalogCache.find((item) => item.modelId.toLowerCase().endsWith(`/${lower}`))
+  );
+}
+
+export async function refreshModelCatalog(
+  options: { timeoutMs?: number } = {},
+): Promise<boolean> {
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
+    try {
+      const response = await safeFetch(LITELLM_CATALOG_URL, {
+        timeoutMs: options.timeoutMs ?? 15_000,
+        headers: { accept: "application/json" },
+      });
+      if (!response.ok) return false;
+      const raw = (await response.json()) as Record<string, unknown>;
+      const entries = parseLitellmCatalog(raw);
+      if (entries.length > 0) {
+        catalogCache = entries;
+        catalogUpdatedAt = Date.now();
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+  return refreshInFlight;
+}
+
+export function startCatalogRefreshTimer(intervalMs = 24 * 60 * 60 * 1000): void {
+  if (refreshTimer) return;
+  refreshTimer = setInterval(() => {
+    void refreshModelCatalog();
+  }, intervalMs);
+  refreshTimer.unref?.();
+  void refreshModelCatalog();
+}
+
+export function stopCatalogRefreshTimer(): void {
+  if (refreshTimer) clearInterval(refreshTimer);
+  refreshTimer = null;
+}
+
+export function computeUsageCost(input: {
+  modelId: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+}): number {
+  const pricing = findCatalogEntry(input.modelId);
+  const inputCost = pricing?.inputCostPerMillion ?? 0;
+  const outputCost = pricing?.outputCostPerMillion ?? 0;
+  const cacheReadCost = pricing?.cacheReadCostPerMillion ?? inputCost;
+  const cacheWriteCost = pricing?.cacheWriteCostPerMillion ?? inputCost;
+  const cacheRead = input.cacheReadTokens ?? 0;
+  const cacheWrite = input.cacheWriteTokens ?? 0;
+  const uncachedInput = Math.max(0, input.inputTokens - cacheRead - cacheWrite);
+  return (
+    (uncachedInput * inputCost +
+      cacheRead * cacheReadCost +
+      cacheWrite * cacheWriteCost +
+      input.outputTokens * outputCost) /
+    1_000_000
+  );
+}

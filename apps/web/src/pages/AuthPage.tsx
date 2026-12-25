@@ -1,0 +1,466 @@
+import { useEffect, useState } from "react";
+import { useNavigate, useSearchParams } from "react-router";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ArrowLeft, KeyRound, Mail, ShieldCheck } from "lucide-react";
+import { api, ApiError } from "../lib/api";
+import { useAuth } from "../lib/auth";
+import { useI18n } from "../lib/i18n";
+import { OvOLogo } from "../components/Logo";
+import { TurnstileWidget } from "../components/TurnstileWidget";
+import { OAuthButtons, oauthLabel } from "../components/auth/OAuthButtons";
+import { AuthFooter } from "../components/auth/AuthFooter";
+import { Button, Field, InlineAlert, Input, Spinner, cn } from "../components/ui";
+
+type AuthTab = "login" | "signup" | "verify" | "forgot";
+
+function errorText(error: unknown, fallback: string): string {
+  if (error instanceof ApiError) return error.message || fallback;
+  if (error instanceof Error) return error.message || fallback;
+  return fallback;
+}
+
+export function AuthPage() {
+  const { t } = useI18n();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const { me, isLoading } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialTab = searchParams.get("tab");
+  const [tab, setTab] = useState<AuthTab>(
+    initialTab === "signup" || initialTab === "verify" || initialTab === "forgot"
+      ? initialTab
+      : "login",
+  );
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [inviteCode, setInviteCode] = useState("");
+  const [otp, setOtp] = useState("");
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const configQuery = useQuery({
+    queryKey: ["authConfig"],
+    queryFn: api.getAuthConfig,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const config = configQuery.data;
+  const inviteRequired = Boolean(config?.inviteRequired);
+  const turnstileSiteKey = config?.turnstileSiteKey || null;
+  const oauthProviders = config?.oauthProviders ?? [];
+
+  useEffect(() => {
+    if (!isLoading && me) {
+      navigate(me.needsSetup ? "/setup" : "/", { replace: true });
+    }
+  }, [me, isLoading, navigate]);
+
+  const switchTab = (next: AuthTab) => {
+    setTab(next);
+    setError(null);
+    setNotice(null);
+    setSearchParams(next === "login" ? {} : { tab: next }, { replace: true });
+  };
+
+  const finishLogin = async () => {
+    try {
+      const nextMe = await api.getMe();
+      queryClient.setQueryData(["me"], nextMe);
+      navigate(nextMe.needsSetup ? "/setup" : "/", { replace: true });
+    } catch {
+      await queryClient.invalidateQueries({ queryKey: ["me"] });
+      navigate("/", { replace: true });
+    }
+  };
+
+  const handleLogin = async () => {
+    setError(null);
+    setNotice(null);
+    if (!email.trim() || !password) {
+      setError(t("auth.fillFields"));
+      return;
+    }
+    setBusy("login");
+    try {
+      await api.signInEmail(email.trim(), password);
+      await finishLogin();
+    } catch (err) {
+      setError(errorText(err, t("common.error")));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleSignup = async () => {
+    setError(null);
+    setNotice(null);
+    if (!name.trim() || !email.trim() || !password) {
+      setError(t("auth.fillFields"));
+      return;
+    }
+    if (password.length < 8) {
+      setError(t("auth.passwordTooShort"));
+      return;
+    }
+    if (inviteRequired && !inviteCode.trim()) {
+      setError(t("auth.fillFields"));
+      return;
+    }
+    setBusy("signup");
+    try {
+      await api.signUpEmail({
+        email: email.trim(),
+        password,
+        name: name.trim(),
+        inviteCode: inviteRequired ? inviteCode.trim() : undefined,
+        turnstileToken: turnstileToken ?? undefined,
+      });
+      setNotice(t("auth.signupSuccess"));
+      setTab("verify");
+      setSearchParams({ tab: "verify" }, { replace: true });
+    } catch (err) {
+      setError(errorText(err, t("common.error")));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleVerify = async () => {
+    setError(null);
+    setNotice(null);
+    if (!email.trim() || !otp.trim()) {
+      setError(t("auth.fillFields"));
+      return;
+    }
+    setBusy("verify");
+    try {
+      await api.verifyEmailOtp(email.trim(), otp.trim());
+      setNotice(t("auth.verifySuccess"));
+      await finishLogin();
+    } catch (err) {
+      setError(errorText(err, t("common.error")));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleResend = async () => {
+    setError(null);
+    setNotice(null);
+    if (!email.trim()) {
+      setError(t("auth.fillFields"));
+      return;
+    }
+    setBusy("resend");
+    try {
+      await api.sendVerificationOtp(email.trim(), turnstileToken ?? undefined);
+      setNotice(t("auth.verifySendSuccess"));
+    } catch (err) {
+      setError(errorText(err, t("common.error")));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleForgot = async () => {
+    setError(null);
+    setNotice(null);
+    if (!email.trim()) {
+      setError(t("auth.fillFields"));
+      return;
+    }
+    setBusy("forgot");
+    try {
+      await api.requestPasswordReset(email.trim(), turnstileToken ?? undefined);
+      setNotice(t("auth.resetSent"));
+    } catch (err) {
+      setError(errorText(err, t("common.error")));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleOAuth = async (provider: string) => {
+    setError(null);
+    setBusy(`oauth-${provider}`);
+    try {
+      const res = await api.oauthSignIn(provider, "/");
+      if (res?.url) {
+        window.location.href = res.url;
+        return;
+      }
+      window.location.href = `/api/auth/sign-in/social?provider=${encodeURIComponent(provider)}`;
+    } catch (err) {
+      setError(errorText(err, t("auth.oauthError", { provider: oauthLabel(provider) })));
+      setBusy(null);
+    }
+  };
+
+  const tabs: Array<{ id: AuthTab; label: string }> = [
+    { id: "login", label: t("auth.login") },
+    { id: "signup", label: t("auth.signup") },
+    { id: "verify", label: t("auth.verify") },
+    { id: "forgot", label: t("auth.forgot") },
+  ];
+
+  return (
+    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-bg px-4 py-10 text-text">
+      <div className="pointer-events-none absolute -top-40 left-1/2 h-[420px] w-[680px] -translate-x-1/2 rounded-full bg-accent/10 blur-[110px]" />
+      <div className="pointer-events-none absolute -bottom-48 right-[-80px] h-[360px] w-[360px] rounded-full bg-accent-strong/10 blur-[100px]" />
+
+      <div className="relative w-full max-w-md">
+        <div className="mb-6 flex flex-col items-center text-center">
+          <OvOLogo size={52} />
+          <h1 className="mt-3 font-serif text-2xl font-medium tracking-tight text-text">
+            {t("auth.title")}
+          </h1>
+          <p className="mt-1.5 max-w-xs text-sm leading-relaxed text-muted">
+            {t("auth.subtitle")}
+          </p>
+        </div>
+
+        <div className="overflow-hidden rounded-2xl border border-border bg-surface/90 shadow-2xl shadow-black/30 backdrop-blur">
+          <div className="grid grid-cols-4 border-b border-border bg-surface2/40">
+            {tabs.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => switchTab(item.id)}
+                className={cn(
+                  "relative cursor-pointer px-1 py-3 text-center text-[11px] font-medium transition-colors sm:text-xs",
+                  tab === item.id ? "text-text" : "text-muted hover:text-text",
+                )}
+              >
+                {item.label}
+                {tab === item.id ? (
+                  <span className="absolute inset-x-2 -bottom-px h-0.5 rounded-full bg-accent" />
+                ) : null}
+              </button>
+            ))}
+          </div>
+
+          <div className="space-y-4 p-5 sm:p-6">
+            {error ? <InlineAlert tone="error">{error}</InlineAlert> : null}
+            {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
+
+            {tab === "login" ? (
+              <>
+                <Field label={t("auth.emailLabel")}>
+                  <Input
+                    type="email"
+                    autoComplete="email"
+                    value={email}
+                    onChange={(event) => setEmail(event.target.value)}
+                    placeholder={t("auth.emailPlaceholder")}
+                  />
+                </Field>
+                <Field label={t("auth.password")}>
+                  <Input
+                    type="password"
+                    autoComplete="current-password"
+                    value={password}
+                    onChange={(event) => setPassword(event.target.value)}
+                    placeholder={t("auth.passwordPlaceholder")}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") void handleLogin();
+                    }}
+                  />
+                </Field>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => switchTab("forgot")}
+                    className="cursor-pointer text-xs text-accent hover:underline"
+                  >
+                    {t("auth.forgotPasswordLink")}
+                  </button>
+                </div>
+                <Button
+                  variant="primary"
+                  size="lg"
+                  className="w-full"
+                  onClick={() => void handleLogin()}
+                  disabled={busy !== null}
+                >
+                  {busy === "login" ? <Spinner className="h-4 w-4" /> : null}
+                  {busy === "login" ? t("auth.signingIn") : t("auth.signIn")}
+                </Button>
+              </>
+            ) : null}
+
+            {tab === "signup" ? (
+              <>
+                <Field label={t("auth.name")}>
+                  <Input
+                    autoComplete="name"
+                    value={name}
+                    onChange={(event) => setName(event.target.value)}
+                    placeholder={t("auth.namePlaceholder")}
+                  />
+                </Field>
+                <Field label={t("auth.emailLabel")}>
+                  <Input
+                    type="email"
+                    autoComplete="email"
+                    value={email}
+                    onChange={(event) => setEmail(event.target.value)}
+                    placeholder={t("auth.emailPlaceholder")}
+                  />
+                </Field>
+                <Field label={t("auth.password")} hint={t("auth.passwordPlaceholder")}>
+                  <Input
+                    type="password"
+                    autoComplete="new-password"
+                    value={password}
+                    onChange={(event) => setPassword(event.target.value)}
+                    placeholder={t("auth.passwordPlaceholder")}
+                  />
+                </Field>
+                {inviteRequired ? (
+                  <Field label={t("auth.inviteCode")} hint={t("auth.inviteRequiredHint")}>
+                    <Input
+                      value={inviteCode}
+                      onChange={(event) => setInviteCode(event.target.value)}
+                      placeholder={t("auth.invitePlaceholder")}
+                    />
+                  </Field>
+                ) : null}
+                {turnstileSiteKey ? (
+                  <TurnstileWidget siteKey={turnstileSiteKey} onToken={setTurnstileToken} />
+                ) : null}
+                <Button
+                  variant="primary"
+                  size="lg"
+                  className="w-full"
+                  onClick={() => void handleSignup()}
+                  disabled={busy !== null}
+                >
+                  {busy === "signup" ? <Spinner className="h-4 w-4" /> : null}
+                  {busy === "signup" ? t("auth.creating") : t("auth.createAccount")}
+                </Button>
+              </>
+            ) : null}
+
+            {tab === "verify" ? (
+              <>
+                <div className="flex items-start gap-2.5 rounded-lg border border-border bg-surface2/50 px-3 py-2.5">
+                  <Mail className="mt-0.5 h-4 w-4 shrink-0 text-accent" />
+                  <p className="text-xs leading-relaxed text-muted">{t("auth.verifyDesc")}</p>
+                </div>
+                <Field label={t("auth.emailLabel")}>
+                  <Input
+                    type="email"
+                    autoComplete="email"
+                    value={email}
+                    onChange={(event) => setEmail(event.target.value)}
+                    placeholder={t("auth.emailPlaceholder")}
+                  />
+                </Field>
+                <Field label={t("auth.code")}>
+                  <Input
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    value={otp}
+                    onChange={(event) => setOtp(event.target.value)}
+                    placeholder={t("auth.codePlaceholder")}
+                    className="tracking-[0.2em]"
+                  />
+                </Field>
+                {turnstileSiteKey ? (
+                  <TurnstileWidget siteKey={turnstileSiteKey} onToken={setTurnstileToken} />
+                ) : null}
+                <Button
+                  variant="primary"
+                  size="lg"
+                  className="w-full"
+                  onClick={() => void handleVerify()}
+                  disabled={busy !== null}
+                >
+                  {busy === "verify" ? <Spinner className="h-4 w-4" /> : null}
+                  {busy === "verify" ? t("auth.verifying") : t("auth.verifyBtn")}
+                </Button>
+                <div className="flex items-center justify-between text-xs">
+                  <button
+                    type="button"
+                    onClick={() => void handleResend()}
+                    disabled={busy !== null}
+                    className="cursor-pointer text-accent hover:underline disabled:opacity-50"
+                  >
+                    {busy === "resend" ? t("common.loading") : t("auth.resendCode")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => switchTab("login")}
+                    className="inline-flex cursor-pointer items-center gap-1 text-muted hover:text-text"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    {t("auth.backToLogin")}
+                  </button>
+                </div>
+              </>
+            ) : null}
+
+            {tab === "forgot" ? (
+              <>
+                <div className="flex items-start gap-2.5 rounded-lg border border-border bg-surface2/50 px-3 py-2.5">
+                  <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-accent" />
+                  <p className="text-xs leading-relaxed text-muted">{t("auth.forgotDesc")}</p>
+                </div>
+                <Field label={t("auth.emailLabel")}>
+                  <Input
+                    type="email"
+                    autoComplete="email"
+                    value={email}
+                    onChange={(event) => setEmail(event.target.value)}
+                    placeholder={t("auth.emailPlaceholder")}
+                  />
+                </Field>
+                {turnstileSiteKey ? (
+                  <TurnstileWidget siteKey={turnstileSiteKey} onToken={setTurnstileToken} />
+                ) : null}
+                <Button
+                  variant="primary"
+                  size="lg"
+                  className="w-full"
+                  onClick={() => void handleForgot()}
+                  disabled={busy !== null}
+                >
+                  {busy === "forgot" ? <Spinner className="h-4 w-4" /> : null}
+                  {t("auth.sendReset")}
+                </Button>
+                <button
+                  type="button"
+                  onClick={() => switchTab("login")}
+                  className="inline-flex cursor-pointer items-center gap-1 text-xs text-muted hover:text-text"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  {t("auth.backToLogin")}
+                </button>
+              </>
+            ) : null}
+
+            {oauthProviders.length > 0 && (tab === "login" || tab === "signup") ? (
+              <OAuthButtons
+                providers={oauthProviders}
+                busy={busy}
+                onOAuth={(provider) => void handleOAuth(provider)}
+              />
+            ) : null}
+
+            {turnstileSiteKey && (tab === "login") ? (
+              <p className="flex items-center justify-center gap-1.5 text-[11px] text-faint">
+                <ShieldCheck className="h-3.5 w-3.5" />
+                {t("auth.turnstileHint")}
+              </p>
+            ) : null}
+          </div>
+        </div>
+
+        <AuthFooter tab={tab} onSwitch={(next) => switchTab(next)} />
+      </div>
+    </div>
+  );
+}

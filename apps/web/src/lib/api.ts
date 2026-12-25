@@ -1,0 +1,466 @@
+import type {
+  Attachment,
+  AuthConfig,
+  AutomationsResponse,
+  CatalogEntry,
+  ChatMessage,
+  ConversationsResponse,
+  CreateProviderCredentialInput,
+  CredentialsResponse,
+  CronTask,
+  Device,
+  DevicesResponse,
+  DreamConfig,
+  FileContentResponse,
+  FileEntry,
+  HeartbeatConfig,
+  McpServer,
+  MeResponse,
+  MemoryResponse,
+  MessagesResponse,
+  ModelCapability,
+  ModelRef,
+  OrgChannel,
+  OrgGroup,
+  OrgMember,
+  Organization,
+  PairingCodeResponse,
+  PendingApproval,
+  PermissionMode,
+  PersonalAccessToken,
+  ProviderCredential,
+  SendMessageInput,
+  Skill,
+  TestConnectionInput,
+  TestConnectionResult,
+  UsageResponse,
+  WebhookTask,
+  Workspace,
+} from "./types";
+
+import { ApiError, asArray, normalizeConversation, normalizeMessage, parseError, request } from "./api-core";
+export { ApiError } from "./api-core";
+
+export const api = {
+  // Auth
+  getAuthConfig: () => request<AuthConfig>("/api/auth/config"),
+  signInEmail: (email: string, password: string) =>
+    request<unknown>("/api/auth/sign-in/email", { method: "POST", body: { email, password } }),
+  signUpEmail: (input: {
+    email: string;
+    password: string;
+    name: string;
+    inviteCode?: string;
+    turnstileToken?: string;
+  }) => request<unknown>("/api/auth/sign-up/email", { method: "POST", body: input }),
+  sendVerificationOtp: (email: string, turnstileToken?: string) =>
+    request<unknown>("/api/auth/email-otp/send-verification-otp", {
+      method: "POST",
+      body: { email, type: "email-verification", turnstileToken },
+    }),
+  verifyEmailOtp: (email: string, otp: string) =>
+    request<unknown>("/api/auth/email-otp/verify-email", { method: "POST", body: { email, otp } }),
+  requestPasswordReset: (email: string, turnstileToken?: string) =>
+    request<unknown>("/api/auth/request-password-reset", {
+      method: "POST",
+      body: { email, redirectTo: "/auth?tab=login", turnstileToken },
+    }),
+  oauthSignIn: (provider: string, callbackURL = "/") =>
+    request<{ url?: string }>("/api/auth/sign-in/social", {
+      method: "POST",
+      body: { provider, callbackURL },
+    }),
+  signOut: () => request<unknown>("/api/auth/sign-out", { method: "POST", body: {} }),
+
+  // Profile & setup
+  getMe: () => request<MeResponse>("/api/me"),
+  patchMe: (input: {
+    timezone?: string;
+    lastUsedModel?: ModelRef | null;
+    name?: string;
+    language?: "en" | "zh";
+  }) => request<MeResponse>("/api/me", { method: "PATCH", body: input }),
+
+  // Memory
+  getMemory: async (): Promise<MemoryResponse> => {
+    const raw = await request<Partial<MemoryResponse>>("/api/me/memory");
+    return {
+      soul: { content: raw.soul?.content ?? "", version: raw.soul?.version ?? 1 },
+      memory: { content: raw.memory?.content ?? "", version: raw.memory?.version ?? 1 },
+      versions: asArray(raw.versions),
+    };
+  },
+  putSoul: (content: string) =>
+    request<unknown>("/api/me/memory/soul", { method: "PUT", body: { content } }),
+  putMemory: (content: string) =>
+    request<unknown>("/api/me/memory/memory", { method: "PUT", body: { content } }),
+  rollbackMemory: (doc: "memory" | "soul", version: number) =>
+    request<unknown>("/api/me/memory/rollback", { method: "POST", body: { doc, version } }),
+
+  // Conversations & runs
+  getConversations: async (): Promise<ConversationsResponse> => {
+    const raw = await request<Partial<ConversationsResponse>>("/api/conversations");
+    return {
+      main: normalizeConversation(raw.main),
+      sideQuests: asArray(raw.sideQuests),
+      automations: asArray(raw.automations),
+      channelMirrors: asArray(raw.channelMirrors),
+      unreadAutomations: raw.unreadAutomations ?? 0,
+    };
+  },
+  createSideQuest: (input: { parentConversationId?: string; title?: string } = {}) =>
+    request<{ id?: string; conversationId?: string }>("/api/conversations/side-quest", {
+      method: "POST",
+      body: input,
+    }),
+  getMessages: async (conversationId: string): Promise<MessagesResponse> => {
+    const raw = await request<Partial<MessagesResponse>>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/messages`,
+    );
+    return {
+      messages: asArray(raw.messages).map(normalizeMessage),
+      pendingApprovals: asArray<PendingApproval>(raw.pendingApprovals),
+      activeRunId: raw.activeRunId ?? null,
+      lastUsedModel: raw.lastUsedModel ?? null,
+      permissionMode: raw.permissionMode,
+      allowOthersPersonalResources: raw.allowOthersPersonalResources ?? false,
+      kind: raw.kind,
+      conversation: raw.conversation,
+    };
+  },
+  patchConversation: (
+    conversationId: string,
+    patch: { permissionMode?: PermissionMode; allowOthersPersonalResources?: boolean },
+  ) =>
+    request<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}`, {
+      method: "PATCH",
+      body: patch,
+    }),
+  sendMessage: (conversationId: string, input: SendMessageInput) =>
+    request<{ runId: string; messageId?: string }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/messages`,
+      { method: "POST", body: input },
+    ),
+  sendCommand: (
+    conversationId: string,
+    command: "/new" | "/compact" | "/undo" | "/help",
+    args?: string,
+  ) =>
+    request<{ ok?: boolean; message?: string; content?: string }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/commands`,
+      { method: "POST", body: { command, args } },
+    ),
+  cancelRun: (runId: string) =>
+    request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
+      method: "POST",
+      body: {},
+    }),
+
+  // Approvals
+  decideApproval: (
+    approvalId: string,
+    input: {
+      decision: "approved" | "rejected";
+      reason?: string;
+      secretValues?: Record<string, string>;
+    },
+  ) =>
+    request<unknown>(`/api/approvals/${encodeURIComponent(approvalId)}/decision`, {
+      method: "POST",
+      body: input,
+    }),
+
+  // Models & credentials
+  getCatalog: async (capability: ModelCapability): Promise<CatalogEntry[]> => {
+    const raw = await request<unknown>(
+      `/api/models/catalog?capability=${encodeURIComponent(capability)}`,
+    );
+    if (Array.isArray(raw)) return raw as CatalogEntry[];
+    const obj = (raw ?? {}) as Record<string, unknown>;
+    const list = obj.models ?? obj.catalog ?? obj.entries ?? [];
+    return asArray<CatalogEntry>(list);
+  },
+  getCredentials: async (): Promise<CredentialsResponse> => {
+    const raw = await request<Partial<CredentialsResponse>>("/api/models/credentials");
+    return {
+      personal: asArray<ProviderCredential>(raw.personal),
+      orgs: asArray<CredentialsResponse["orgs"][number]>(raw.orgs).map((org) => ({
+        orgId: org.orgId,
+        orgName: org.orgName,
+        credentials: asArray<ProviderCredential>(org.credentials),
+      })),
+    };
+  },
+  createCredential: (input: CreateProviderCredentialInput) =>
+    request<ProviderCredential>("/api/models/credentials", { method: "POST", body: input }),
+  updateCredential: (
+    id: string,
+    patch: Partial<CreateProviderCredentialInput> & { apiKey?: string },
+  ) =>
+    request<ProviderCredential>(`/api/models/credentials/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: patch,
+    }),
+  deleteCredential: (id: string) =>
+    request<{ ok: boolean }>(`/api/models/credentials/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  testConnection: (input: TestConnectionInput) =>
+    request<TestConnectionResult>("/api/models/test-connection", { method: "POST", body: input }),
+
+  // Usage
+  getUsage: async (days = 30, orgId?: string): Promise<UsageResponse> => {
+    const params = new URLSearchParams({ days: String(days) });
+    if (orgId) params.set("orgId", orgId);
+    const raw = await request<Partial<UsageResponse>>(`/api/usage?${params.toString()}`);
+    return {
+      totals: raw.totals ?? {},
+      dailyHeatmap: asArray(raw.dailyHeatmap),
+      byModel: asArray(raw.byModel),
+      byUser: asArray(raw.byUser),
+    };
+  },
+
+  // Devices
+  getDevices: async (): Promise<DevicesResponse> => {
+    const raw = await request<Partial<DevicesResponse>>("/api/devices");
+    return {
+      devices: asArray<Device>(raw.devices),
+      serverUrl: raw.serverUrl ?? null,
+      serverFingerprint: raw.serverFingerprint ?? null,
+      capabilitiesAvailable: raw.capabilitiesAvailable ?? {},
+    };
+  },
+  createPairingCode: () =>
+    request<PairingCodeResponse>("/api/devices/pairing-codes", { method: "POST", body: {} }),
+  updateDevice: (id: string, patch: { name?: string; sharedShares?: unknown }) =>
+    request<Device>(`/api/devices/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
+  deleteDevice: (id: string) =>
+    request<{ ok: boolean }>(`/api/devices/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  // Workspaces
+  getWorkspaces: async (): Promise<Workspace[]> => {
+    const raw = await request<unknown>("/api/workspaces");
+    if (Array.isArray(raw)) return raw as Workspace[];
+    const obj = (raw ?? {}) as Record<string, unknown>;
+    return asArray<Workspace>(obj.workspaces ?? []);
+  },
+  createWorkspace: (input: { name: string; orgId?: string | null }) =>
+    request<Workspace>("/api/workspaces", { method: "POST", body: input }),
+  listFiles: async (workspaceId: string, path = "", q = ""): Promise<FileEntry[]> => {
+    const params = new URLSearchParams();
+    if (path) params.set("path", path);
+    if (q) params.set("q", q);
+    const suffix = params.toString() ? `?${params.toString()}` : "";
+    const raw = await request<unknown>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/files${suffix}`,
+    );
+    if (Array.isArray(raw)) return raw as FileEntry[];
+    const obj = (raw ?? {}) as Record<string, unknown>;
+    return asArray<FileEntry>(obj.entries ?? obj.files ?? obj.items ?? []);
+  },
+  getFileContent: async (workspaceId: string, path: string): Promise<FileContentResponse> => {
+    const res = await fetch(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/files/content?path=${encodeURIComponent(path)}`,
+      { credentials: "include" },
+    );
+    if (!res.ok) throw await parseError(res);
+    const contentType = res.headers.get("content-type") ?? "";
+    if (contentType.includes("application/json")) {
+      const data = (await res.json()) as Record<string, unknown>;
+      return {
+        content: String(data.content ?? data.text ?? ""),
+        mimeType: (data.mimeType ?? data.mime_type ?? null) as string | null,
+        parsed: Boolean(data.parsed),
+        truncated: Boolean(data.truncated),
+        size: (data.size ?? null) as number | null,
+      };
+    }
+    return {
+      content: await res.text(),
+      mimeType: contentType || null,
+    };
+  },
+  putFileContent: async (
+    workspaceId: string,
+    path: string,
+    content: Blob | string,
+    mimeType = "application/octet-stream",
+  ): Promise<{ storageKey?: string }> => {
+    const raw = await request<{ storageKey?: string }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/files/content?path=${encodeURIComponent(path)}`,
+      {
+        method: "PUT",
+        rawBody: content,
+        headers: { "Content-Type": mimeType },
+      },
+    );
+    return raw ?? {};
+  },
+  deleteFile: (workspaceId: string, path: string) =>
+    request<{ ok: boolean }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/files?path=${encodeURIComponent(path)}`,
+      { method: "DELETE" },
+    ),
+  uploadAttachment: async (
+    workspaceId: string,
+    file: File,
+  ): Promise<Attachment> => {
+    const safeName = file.name.replace(/[^\w.\-() ]+/g, "_");
+    const path = `attachments/${Date.now()}-${safeName}`;
+    const result = await api.putFileContent(
+      workspaceId,
+      path,
+      file,
+      file.type || "application/octet-stream",
+    );
+    return {
+      storageKey: result.storageKey ?? path,
+      filename: file.name,
+      mimeType: file.type || "application/octet-stream",
+      sizeBytes: file.size,
+    };
+  },
+
+  // MCP & skills
+  getMcpServers: async (scope: "personal" | string): Promise<McpServer[]> => {
+    const raw = await request<unknown>(
+      `/api/mcp/servers?scope=${encodeURIComponent(scope)}`,
+    );
+    if (Array.isArray(raw)) return raw as McpServer[];
+    const obj = (raw ?? {}) as Record<string, unknown>;
+    return asArray<McpServer>(obj.servers ?? []);
+  },
+  createMcpServer: (input: {
+    name: string;
+    url: string;
+    transport: "http" | "sse";
+    authType: "none" | "bearer" | "oauth";
+    secret?: string;
+    orgId?: string | null;
+  }) => request<McpServer>("/api/mcp/servers", { method: "POST", body: input }),
+  deleteMcpServer: (id: string) =>
+    request<{ ok: boolean }>(`/api/mcp/servers/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  getSkills: async (): Promise<Skill[]> => {
+    try {
+      const raw = await request<unknown>("/api/skills");
+      if (Array.isArray(raw)) return raw as Skill[];
+      const obj = (raw ?? {}) as Record<string, unknown>;
+      return asArray<Skill>(obj.skills ?? []);
+    } catch {
+      return [];
+    }
+  },
+
+  // Automations
+  getAutomations: async (): Promise<AutomationsResponse> => {
+    const raw = await request<Partial<AutomationsResponse>>("/api/automations");
+    return {
+      heartbeat: raw.heartbeat ?? null,
+      dream: raw.dream ?? null,
+      crons: asArray<CronTask>(raw.crons),
+      webhooks: asArray<WebhookTask>(raw.webhooks),
+      runs: asArray(raw.runs),
+    };
+  },
+  putHeartbeat: (config: HeartbeatConfig) =>
+    request<HeartbeatConfig>("/api/automations/heartbeat", { method: "PUT", body: config }),
+  putDream: (config: DreamConfig) =>
+    request<DreamConfig>("/api/automations/dream", { method: "PUT", body: config }),
+  createCron: (input: {
+    name: string;
+    schedule: string;
+    prompt: string;
+    model?: ModelRef | null;
+    enabled?: boolean;
+  }) => request<CronTask>("/api/automations/crons", { method: "POST", body: input }),
+  deleteCron: (id: string) =>
+    request<{ ok: boolean }>(`/api/automations/crons/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  createWebhook: (input: { name: string; prompt: string; enabled?: boolean }) =>
+    request<WebhookTask>("/api/automations/webhooks", { method: "POST", body: input }),
+  updateWebhook: (id: string, patch: { name?: string; enabled?: boolean; prompt?: string }) =>
+    request<WebhookTask>(`/api/automations/webhooks/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: patch,
+    }),
+  deleteWebhook: (id: string) =>
+    request<{ ok: boolean }>(`/api/automations/webhooks/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  // Organizations
+  getOrganizations: async (): Promise<Organization[]> => {
+    const raw = await request<unknown>("/api/organizations");
+    if (Array.isArray(raw)) return raw as Organization[];
+    const obj = (raw ?? {}) as Record<string, unknown>;
+    return asArray<Organization>(obj.organizations ?? obj.orgs ?? []);
+  },
+  createOrganization: (name: string) =>
+    request<Organization>("/api/organizations", { method: "POST", body: { name } }),
+  updateOrganization: (id: string, patch: { name?: string }) =>
+    request<Organization>(`/api/organizations/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: patch,
+    }),
+  deleteOrganization: (id: string) =>
+    request<{ ok: boolean }>(`/api/organizations/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  joinOrganization: (inviteCode: string) =>
+    request<Organization>("/api/organizations/join", {
+      method: "POST",
+      body: { inviteCode },
+    }),
+  createOrgInvite: (id: string, role = "member") =>
+    request<{ code?: string; inviteCode?: string; url?: string }>(
+      `/api/organizations/${encodeURIComponent(id)}/invites`,
+      { method: "POST", body: { role } },
+    ),
+  getOrgMembers: async (id: string): Promise<OrgMember[]> => {
+    const raw = await request<unknown>(`/api/organizations/${encodeURIComponent(id)}/members`);
+    if (Array.isArray(raw)) return raw as OrgMember[];
+    const obj = (raw ?? {}) as Record<string, unknown>;
+    return asArray<OrgMember>(obj.members ?? []);
+  },
+  getOrgGroups: async (id: string): Promise<OrgGroup[]> => {
+    const raw = await request<unknown>(`/api/organizations/${encodeURIComponent(id)}/groups`);
+    if (Array.isArray(raw)) return raw as OrgGroup[];
+    const obj = (raw ?? {}) as Record<string, unknown>;
+    return asArray<OrgGroup>(obj.groups ?? []);
+  },
+  createOrgGroup: (id: string, name: string) =>
+    request<OrgGroup>(`/api/organizations/${encodeURIComponent(id)}/groups`, {
+      method: "POST",
+      body: { name },
+    }),
+  deleteOrgGroup: (id: string, groupId: string) =>
+    request<{ ok: boolean }>(
+      `/api/organizations/${encodeURIComponent(id)}/groups/${encodeURIComponent(groupId)}`,
+      { method: "DELETE" },
+    ),
+  getOrgChannels: async (id: string): Promise<OrgChannel[]> => {
+    const raw = await request<unknown>(`/api/organizations/${encodeURIComponent(id)}/channels`);
+    if (Array.isArray(raw)) return raw as OrgChannel[];
+    const obj = (raw ?? {}) as Record<string, unknown>;
+    return asArray<OrgChannel>(obj.channels ?? []);
+  },
+
+  // Personal access tokens (Better Auth apiKey plugin)
+  getTokens: async (): Promise<PersonalAccessToken[]> => {
+    const raw = await request<unknown>("/api/auth/api-key/list");
+    if (Array.isArray(raw)) return raw as PersonalAccessToken[];
+    const obj = (raw ?? {}) as Record<string, unknown>;
+    return asArray<PersonalAccessToken>(obj.apiKeys ?? obj.keys ?? []);
+  },
+  createToken: (name: string, expiresIn?: number) =>
+    request<{ key?: string; id?: string; name?: string; expiresAt?: string | null }>(
+      "/api/auth/api-key/create",
+      { method: "POST", body: { name, expiresIn } },
+    ),
+  deleteToken: (keyId: string) =>
+    request<unknown>("/api/auth/api-key/delete", { method: "POST", body: { keyId } }),
+};
