@@ -31,9 +31,13 @@ const patchCredentialSchema = z.object({
   capability: ModelCapabilitySchema.optional(),
   modelIds: z.array(z.string().min(1)).optional(),
   monthlyBudgetUsd: z.number().nullable().optional(),
+  supportsVision: z.boolean().optional(),
 });
 
-function sanitizeCredential(row: typeof providerCredentials.$inferSelect) {
+function sanitizeCredential(
+  row: typeof providerCredentials.$inferSelect,
+  supportsVision?: boolean,
+) {
   return {
     id: row.id,
     label: row.label,
@@ -45,6 +49,7 @@ function sanitizeCredential(row: typeof providerCredentials.$inferSelect) {
     userId: row.userId,
     orgId: row.orgId,
     hasApiKey: true,
+    ...(supportsVision !== undefined ? { supportsVision } : {}),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -108,15 +113,38 @@ modelRoutes.get("/api/models/credentials", async (c) => {
             .where(inArray(providerCredentials.orgId, orgIds))
             .orderBy(desc(providerCredentials.createdAt))
         : [];
+    const allCredIds = [
+      ...personalRows.map((row) => row.id),
+      ...orgCredentialRows.map((row) => row.id),
+    ];
+    const endpointRows =
+      allCredIds.length > 0
+        ? await db
+            .select({
+              credentialId: modelEndpoints.credentialId,
+              supportsVision: modelEndpoints.supportsVision,
+            })
+            .from(modelEndpoints)
+            .where(inArray(modelEndpoints.credentialId, allCredIds))
+        : [];
+    const visionByCred = new Map<string, boolean>();
+    for (const ep of endpointRows) {
+      visionByCred.set(
+        ep.credentialId,
+        Boolean(visionByCred.get(ep.credentialId) || ep.supportsVision),
+      );
+    }
     const orgs = orgMemberships.map((org) => ({
       orgId: org.orgId,
       orgName: org.orgName,
       credentials: orgCredentialRows
         .filter((row) => row.orgId === org.orgId)
-        .map(sanitizeCredential),
+        .map((row) => sanitizeCredential(row, visionByCred.get(row.id))),
     }));
     return c.json({
-      personal: personalRows.map(sanitizeCredential),
+      personal: personalRows.map((row) =>
+        sanitizeCredential(row, visionByCred.get(row.id)),
+      ),
       orgs,
     });
   } catch (error) {
@@ -150,8 +178,9 @@ modelRoutes.post("/api/models/credentials", async (c) => {
         createdByUserId: user.id,
       })
       .returning();
-    for (const modelId of body.modelIds) {
-      const catalog = findCatalogEntry(modelId);
+    const targets = body.modelIds.length > 0 ? body.modelIds : body.supportsVision !== undefined ? ["*"] : [];
+    for (const modelId of targets) {
+      const catalog = modelId === "*" ? undefined : findCatalogEntry(modelId);
       await db
         .insert(modelEndpoints)
         .values({
@@ -160,7 +189,7 @@ modelRoutes.post("/api/models/credentials", async (c) => {
           capability: body.capability,
           contextWindow: catalog?.contextWindow ?? null,
           maxOutputTokens: catalog?.maxOutputTokens ?? null,
-          supportsVision: catalog?.supportsVision ?? false,
+          supportsVision: body.supportsVision ?? catalog?.supportsVision ?? false,
           supportsTools: catalog?.supportsTools ?? true,
           supportsReasoning: catalog?.supportsReasoning ?? false,
           inputCostPerMillion: catalog?.inputCostPerMillion ?? null,
@@ -170,7 +199,7 @@ modelRoutes.post("/api/models/credentials", async (c) => {
         })
         .onConflictDoNothing();
     }
-    return c.json(sanitizeCredential(created!), 201);
+    return c.json(sanitizeCredential(created!, body.supportsVision), 201);
   } catch (error) {
     return handleRouteError(c, error);
   }
@@ -195,7 +224,25 @@ modelRoutes.patch("/api/models/credentials/:id", async (c) => {
       .set(updates)
       .where(eq(providerCredentials.id, id))
       .returning();
-    return c.json(sanitizeCredential(updated!));
+    if (body.supportsVision !== undefined) {
+      await db
+        .update(modelEndpoints)
+        .set({ supportsVision: body.supportsVision, updatedAt: new Date() })
+        .where(eq(modelEndpoints.credentialId, id));
+      await db
+        .insert(modelEndpoints)
+        .values({
+          credentialId: id,
+          modelId: "*",
+          capability: updated!.capability,
+          supportsVision: body.supportsVision,
+        })
+        .onConflictDoUpdate({
+          target: [modelEndpoints.credentialId, modelEndpoints.modelId],
+          set: { supportsVision: body.supportsVision, updatedAt: new Date() },
+        });
+    }
+    return c.json(sanitizeCredential(updated!, body.supportsVision));
   } catch (error) {
     return handleRouteError(c, error);
   }

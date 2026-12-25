@@ -72,6 +72,7 @@ export function ModelProviderPanel({
   const [baseUrl, setBaseUrl] = useState("");
   const [modelIdsRaw, setModelIdsRaw] = useState("");
   const [budget, setBudget] = useState("");
+  const [supportsVision, setSupportsVision] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
@@ -113,6 +114,7 @@ export function ModelProviderPanel({
     setBaseUrl("");
     setModelIdsRaw("");
     setBudget("");
+    setSupportsVision(false);
     setTestResult(null);
     setFormError(null);
   };
@@ -190,6 +192,7 @@ export function ModelProviderPanel({
         capability,
         modelIds: parseModelIds(modelIdsRaw),
         monthlyBudgetUsd: budgetNumber,
+        ...(isCustom ? { supportsVision } : {}),
       };
       await api.createCredential(input);
       resetForm();
@@ -390,17 +393,35 @@ export function ModelProviderPanel({
             </Field>
 
             {isCustom ? (
-              <Field
-                label={`${t("settings.modelIds")} (${t("common.optional")})`}
-                hint={t("settings.modelIdsHint")}
-              >
-                <Textarea
-                  value={modelIdsRaw}
-                  onChange={(event) => setModelIdsRaw(event.target.value)}
-                  placeholder={preset.modelPlaceholder}
-                  className="min-h-[64px] font-mono text-xs"
-                />
-              </Field>
+              <>
+                <Field
+                  label={`${t("settings.modelIds")} (${t("common.optional")})`}
+                  hint={t("settings.modelIdsHint")}
+                >
+                  <Textarea
+                    value={modelIdsRaw}
+                    onChange={(event) => setModelIdsRaw(event.target.value)}
+                    placeholder={preset.modelPlaceholder}
+                    className="min-h-[64px] font-mono text-xs"
+                  />
+                </Field>
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border/70 bg-bg/30 px-3 py-2.5">
+                  <input
+                    type="checkbox"
+                    checked={supportsVision}
+                    onChange={(event) => setSupportsVision(event.target.checked)}
+                    className="mt-0.5 h-4 w-4 accent-[#2DD4BF]"
+                  />
+                  <span className="min-w-0">
+                    <span className="block text-xs font-medium text-text">
+                      {t("settings.customSupportsVision")}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] leading-relaxed text-faint">
+                      {t("settings.customSupportsVisionHint")}
+                    </span>
+                  </span>
+                </label>
+              </>
             ) : null}
 
             <div className="pt-0.5">

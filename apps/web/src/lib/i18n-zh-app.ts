@@ -361,6 +361,8 @@ export const zhApp = {
   "settings.modelsCustomBaseUrlRequired": "自定义兼容 OpenAI 的服务商需要填写 Base URL。",
   "settings.advancedOptions": "高级选项",
   "settings.catalogAutoHint": "自动使用同步的模型目录",
+  "settings.customSupportsVision": "支持图片识别（视觉）",
+  "settings.customSupportsVisionHint": "仅在自定义模型支持看图时勾选；未勾选时会自动降级为工作区文件路径说明，避免上游报 400。",
   "settings.connectionHint": "测试连接只检查连通性 —— 绝不会保存或清空表单。",
   "settings.openaiCompatible": "兼容 OpenAI",
 

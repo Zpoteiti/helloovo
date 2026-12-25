@@ -361,6 +361,8 @@ export const enApp = {
   "settings.modelsCustomBaseUrlRequired": "Please enter a Base URL for custom OpenAI-compatible providers.",
   "settings.advancedOptions": "Advanced options",
   "settings.catalogAutoHint": "Auto-loaded from synced model catalog",
+  "settings.customSupportsVision": "Supports image input (vision)",
+  "settings.customSupportsVisionHint": "Enable only if your custom model accepts image inputs; otherwise images automatically fall back to workspace file paths without triggering a 400 error.",
   "settings.connectionHint": "Test Connection only checks connectivity — it never saves or clears your form.",
   "settings.openaiCompatible": "OpenAI-compatible",
 

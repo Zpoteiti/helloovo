@@ -1,6 +1,133 @@
 import type { Conversation } from "../db/schema.js";
-import type { ModelMessage } from "ai";
+import type { ModelMessage, UserContent } from "ai";
 import type { listMessages } from "../db/conversation-repo.js";
+import type { WorkspaceStorage } from "../storage/index.js";
+
+export const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
+
+export interface ImageRefPart {
+  type: "image-ref";
+  storageKey: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes?: number;
+}
+
+function isImageRefPart(part: unknown): part is ImageRefPart {
+  if (!part || typeof part !== "object") return false;
+  const item = part as Record<string, unknown>;
+  return (
+    item.type === "image-ref" &&
+    typeof item.storageKey === "string" &&
+    typeof item.mimeType === "string" &&
+    item.mimeType.startsWith("image/")
+  );
+}
+
+/**
+ * Hydrate persisted conversation rows into AI SDK ModelMessages.
+ * Dual-writes image attachments: the text path note is always preserved, while
+ * raw bytes (<= 10 MiB) are lazily read from object storage ONLY when the
+ * target model supports vision and the key passes access control.
+ */
+export async function hydrateModelMessages(
+  rows: Awaited<ReturnType<typeof listMessages>>,
+  options: {
+    storage: Pick<WorkspaceStorage, "read">;
+    supportsVision: boolean;
+    maxImageBytes?: number;
+    canReadKey?: (key: string) => boolean;
+  },
+): Promise<ModelMessage[]> {
+  const maxBytes = options.maxImageBytes ?? MAX_INLINE_IMAGE_BYTES;
+  const out: ModelMessage[] = [];
+  for (const row of rows) {
+    if (row.supersededBySeq !== null) continue;
+    const parts = Array.isArray(row.partsJson) ? row.partsJson : [];
+    if (row.role === "user") {
+      const content: Exclude<UserContent, string> = [];
+      let textCount = 0;
+      for (const p of parts) {
+        if (!p || typeof p !== "object") continue;
+        const partType = (p as { type?: string }).type;
+        if (partType === "text") {
+          const text = typeof (p as { text?: unknown }).text === "string"
+            ? (p as { text: string }).text
+            : "";
+          if (text) {
+            content.push({ type: "text", text });
+            textCount += 1;
+          }
+          continue;
+        }
+        if (!isImageRefPart(p)) continue;
+        const allowed = options.canReadKey ? options.canReadKey(p.storageKey) : true;
+        if (!allowed) continue;
+        if (!options.supportsVision) {
+          content.push({
+            type: "text",
+            text: `[Image attachment at /workspace/attachments/${p.filename} (${p.mimeType}); this model does not support inline vision.]`,
+          });
+          textCount += 1;
+          continue;
+        }
+        if (typeof p.sizeBytes === "number" && p.sizeBytes > maxBytes) {
+          content.push({
+            type: "text",
+            text: `[Image attachment at /workspace/attachments/${p.filename} (${p.mimeType}) exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB inline limit.]`,
+          });
+          textCount += 1;
+          continue;
+        }
+        const bytes = await options.storage.read(p.storageKey).catch(() => null);
+        if (!bytes || bytes.byteLength > maxBytes) {
+          content.push({
+            type: "text",
+            text: `[Image attachment at /workspace/attachments/${p.filename} (${p.mimeType}) could not be inlined.]`,
+          });
+          textCount += 1;
+          continue;
+        }
+        content.push({
+          type: "file",
+          data: { type: "data", data: bytes },
+          mediaType: p.mimeType,
+          filename: p.filename,
+        });
+      }
+      if (content.length === 0) {
+        out.push({ role: "user", content: "(empty message)" });
+      } else if (content.length === 1 && textCount === 1 && content[0]!.type === "text") {
+        out.push({ role: "user", content: content[0]!.text });
+      } else {
+        out.push({ role: "user", content });
+      }
+    } else if (row.role === "assistant") {
+      const content = parts.filter(
+        (p) =>
+          !!p &&
+          typeof p === "object" &&
+          ["text", "reasoning", "reasoning-file", "tool-call", "file"].includes(
+            (p as { type?: string }).type ?? "",
+          ),
+      );
+      if (content.length === 0) continue;
+      out.push({ role: "assistant", content: content as never });
+    } else if (row.role === "tool") {
+      const content = parts.filter(
+        (p) =>
+          !!p &&
+          typeof p === "object" &&
+          ["tool-result", "tool-approval-response"].includes(
+            (p as { type?: string }).type ?? "",
+          ),
+      );
+      if (content.length === 0) continue;
+      out.push({ role: "tool", content: content as never });
+    }
+  }
+  return out;
+}
 
 export interface SystemInstructionContext {
   userName?: string | null;

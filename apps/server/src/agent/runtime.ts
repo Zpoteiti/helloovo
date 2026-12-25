@@ -1,22 +1,27 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray, or } from "drizzle-orm";
 import { ToolLoopAgent, stepCountIs } from "ai";
-import type {
-  ModelRef,
-  PermissionMode,
-  RunStreamEvent,
-  SendMessageInput,
-  TriggerSource,
+import {
+  findProviderPresetForCredential,
+  type ModelRef,
+  type PermissionMode,
+  type RunStreamEvent,
+  type SendMessageInput,
+  type TriggerSource,
 } from "@helloovo/shared";
 import { db } from "../db/index.js";
 import {
   agentRuns,
   conversations,
   mcpServers,
+  members,
+  modelEndpoints,
   pendingApprovals,
   pendingMessages,
+  resourceShares,
   userPreferences,
   usageLedger,
   users,
+  workspaces,
 } from "../db/schema.js";
 import {
   appendMessage,
@@ -50,7 +55,7 @@ import {
 } from "./active-runs.js";
 import {
   buildSystemInstructions,
-  partsToModelMessages,
+  hydrateModelMessages,
 } from "./message-mapping.js";
 import {
   fetchPricingOverride,
@@ -189,10 +194,31 @@ async function executeRun(runId: string): Promise<void> {
       { capability: "chat" },
     );
     const catalogEntry = findCatalogEntry(modelId);
-    const supportsVision = catalogEntry?.supportsVision ?? true;
+    const preset = findProviderPresetForCredential(credential.provider, credential.baseUrl);
+    const endpointRows = await db
+      .select({
+        modelId: modelEndpoints.modelId,
+        supportsVision: modelEndpoints.supportsVision,
+      })
+      .from(modelEndpoints)
+      .where(eq(modelEndpoints.credentialId, credential.id));
+    const endpointExact = endpointRows.find((row) => row.modelId === modelId);
+    const endpointWildcard = endpointRows.find((row) => row.modelId === "*");
+    const explicitEndpoint = endpointExact ?? endpointWildcard;
+    const supportsVision = resolveVisionSupport({
+      isCustom: Boolean(preset?.isCustom),
+      catalogSupportsVision: catalogEntry?.supportsVision,
+      endpointSupportsVision: explicitEndpoint?.supportsVision,
+    });
     const override = await fetchPricingOverride(modelId);
 
-    const history = partsToModelMessages(await listMessages(run.conversationId));
+    const accessiblePrefixes = await listAccessibleWorkspacePrefixes(run.userId);
+    const history = await hydrateModelMessages(await listMessages(run.conversationId), {
+      storage: workspaceStorage,
+      supportsVision,
+      canReadKey: (key) =>
+        accessiblePrefixes.some((prefix) => key.startsWith(`${prefix}/`)),
+    });
     const workspacePrefix = `users/${run.userId}/workspace`;
     const ctx: ToolContext = {
       runId,
@@ -637,6 +663,48 @@ async function drainPendingAndContinue(conversationId: string): Promise<void> {
   });
 }
 
+export function resolveVisionSupport(input: {
+  isCustom: boolean;
+  catalogSupportsVision?: boolean;
+  endpointSupportsVision?: boolean;
+}): boolean {
+  if (input.isCustom && input.endpointSupportsVision !== undefined) {
+    return input.endpointSupportsVision;
+  }
+  if (input.catalogSupportsVision !== undefined) {
+    return input.catalogSupportsVision;
+  }
+  if (input.endpointSupportsVision !== undefined) {
+    return input.endpointSupportsVision;
+  }
+  return input.isCustom ? false : true;
+}
+
+async function listAccessibleWorkspacePrefixes(userId: string): Promise<string[]> {
+  const memberRows = await db
+    .select({ orgId: members.organizationId })
+    .from(members)
+    .where(eq(members.userId, userId));
+  const orgIds = memberRows.map((row) => row.orgId);
+  const shareTargets = [and(eq(resourceShares.targetType, "user"), eq(resourceShares.targetId, userId))];
+  if (orgIds.length > 0) {
+    shareTargets.push(and(eq(resourceShares.targetType, "org"), inArray(resourceShares.targetId, orgIds)));
+  }
+  const shares = await db
+    .select({ resourceId: resourceShares.resourceId })
+    .from(resourceShares)
+    .where(and(eq(resourceShares.resourceType, "workspace"), or(...shareTargets)));
+  const sharedIds = shares.map((row) => row.resourceId);
+  const wsConds = [eq(workspaces.ownerUserId, userId)];
+  if (orgIds.length > 0) wsConds.push(inArray(workspaces.orgId, orgIds));
+  if (sharedIds.length > 0) wsConds.push(inArray(workspaces.id, sharedIds));
+  const rows = await db
+    .select({ storagePrefix: workspaces.storagePrefix })
+    .from(workspaces)
+    .where(wsConds.length === 1 ? wsConds[0] : or(...wsConds));
+  return rows.map((row) => row.storagePrefix);
+}
+
 export interface DispatchMessageResult {
   runId: string;
   messageId: string;
@@ -666,16 +734,32 @@ export async function dispatchUserMessage(input: {
 
   const userParts: unknown[] = [];
   if (input.content.trim()) userParts.push({ type: "text", text: input.content });
+  const allowedPrefixes =
+    (input.attachments ?? []).length > 0
+      ? await listAccessibleWorkspacePrefixes(input.userId)
+      : [];
   for (const attachment of input.attachments ?? []) {
     if (attachment.mimeType.startsWith("image/")) {
       userParts.push({
         type: "text",
-        text: `[Image attachment: /workspace/attachments/${attachment.filename} (${attachment.mimeType})]`,
+        text: `[Image attachment: /workspace/attachments/${attachment.filename} (${attachment.mimeType}, ${attachment.sizeBytes} bytes)]`,
       });
+      const keyAllowed = allowedPrefixes.some((prefix) =>
+        attachment.storageKey.startsWith(`${prefix}/`),
+      );
+      if (keyAllowed) {
+        userParts.push({
+          type: "image-ref",
+          storageKey: attachment.storageKey,
+          filename: attachment.filename,
+          mimeType: attachment.mimeType,
+          sizeBytes: attachment.sizeBytes,
+        });
+      }
     } else {
       userParts.push({
         type: "text",
-        text: `[File attachment: /workspace/attachments/${attachment.filename} (${attachment.mimeType})]`,
+        text: `[File attachment: /workspace/attachments/${attachment.filename} (${attachment.mimeType}, ${attachment.sizeBytes} bytes)]`,
       });
     }
   }

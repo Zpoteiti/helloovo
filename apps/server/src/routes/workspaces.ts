@@ -211,7 +211,7 @@ workspaceRoutes.put("/api/workspaces/:id/files/content", async (c) => {
     const buffer = await readBoundedBody(c.req.raw, MAX_UPLOAD_BYTES);
     const key = `${workspace.storagePrefix}/${relPath}`;
     await workspaceStorage.write(key, buffer, contentType);
-    return c.json({ ok: true, path: relPath, size: buffer.byteLength });
+    return c.json({ ok: true, path: relPath, storageKey: key, size: buffer.byteLength });
   } catch (error) {
     return handleRouteError(c, error);
   }
