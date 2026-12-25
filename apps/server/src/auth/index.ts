@@ -8,7 +8,6 @@ import {
   sendEmail,
   sendMagicLinkEmail,
   sendPasswordResetEmail,
-  sendVerificationEmail,
 } from "../lib/email.js";
 
 const socialProviders: Record<string, { clientId: string; clientSecret: string }> = {};
@@ -44,9 +43,6 @@ export const auth = betterAuth({
   emailVerification: {
     sendOnSignUp: true,
     autoSignInAfterVerification: true,
-    sendVerificationEmail: async ({ user, url }) => {
-      await sendVerificationEmail(user.email, user.name, url);
-    },
   },
   socialProviders,
   plugins: [
@@ -61,6 +57,7 @@ export const auth = betterAuth({
     emailOTP({
       overrideDefaultEmailVerification: true,
       sendVerificationOnSignUp: true,
+      otpLength: 6,
       storeOTP: "hashed",
       sendVerificationOTP: async ({ email, otp, type }) => {
         const subject =
