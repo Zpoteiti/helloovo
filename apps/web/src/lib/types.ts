@@ -171,6 +171,7 @@ export interface CredentialsResponse {
 
 export interface CatalogEntry {
   provider?: string;
+  litellmProvider?: string;
   modelId: string;
   name?: string;
   displayName?: string;

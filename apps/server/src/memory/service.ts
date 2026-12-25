@@ -8,6 +8,14 @@ import {
 
 export type MemoryDocKey = "SOUL.md" | "MEMORY.md";
 
+export const DEFAULT_MEMORY_SEED = [
+  "# OvO Onboarding Notes",
+  "- I have my own cloud workspace and optional sandbox, so I can keep helping even when the user's computer is offline.",
+  "- With the user's explicit permission, I can connect to and operate their paired devices (files, commands, co-browser).",
+  "- I can integrate Gmail, Google Calendar, Notion, GitHub, and other apps through Composio or MCP servers.",
+  "- Once a useful integration is connected, I can offer to set up a Heartbeat or Cron task to check in proactively.",
+].join("\n");
+
 export function normalizeDocKey(docKey: string): MemoryDocKey | null {
   const lower = docKey.trim().toLowerCase();
   if (lower === "soul.md" || lower === "soul") return "SOUL.md";
@@ -33,7 +41,12 @@ export async function ensureMemoryDocuments(
     if (!existing) {
       await database
         .insert(memoryDocuments)
-        .values({ userId, docKey, content: "", version: 1 })
+        .values({
+          userId,
+          docKey,
+          content: docKey === "MEMORY.md" ? DEFAULT_MEMORY_SEED : "",
+          version: 1,
+        })
         .onConflictDoNothing();
     }
   }

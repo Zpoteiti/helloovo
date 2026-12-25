@@ -4,6 +4,7 @@ import { safeFetch } from "../lib/safe-fetch.js";
 export interface CatalogEntry {
   modelId: string;
   provider: ProviderKind;
+  litellmProvider?: string;
   capabilities: ModelCapability[];
   contextWindow: number | null;
   maxOutputTokens: number | null;
@@ -35,6 +36,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
   entry({
     modelId: "gpt-4.1",
     provider: "openai",
+    litellmProvider: "openai",
     contextWindow: 1_047_576,
     maxOutputTokens: 32_768,
     inputCostPerMillion: 2,
@@ -48,6 +50,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
   entry({
     modelId: "gpt-4.1-mini",
     provider: "openai",
+    litellmProvider: "openai",
     contextWindow: 1_047_576,
     maxOutputTokens: 32_768,
     inputCostPerMillion: 0.4,
@@ -61,6 +64,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
   entry({
     modelId: "gpt-4o",
     provider: "openai",
+    litellmProvider: "openai",
     contextWindow: 128_000,
     maxOutputTokens: 16_384,
     inputCostPerMillion: 2.5,
@@ -74,6 +78,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
   entry({
     modelId: "gpt-4o-mini",
     provider: "openai",
+    litellmProvider: "openai",
     contextWindow: 128_000,
     maxOutputTokens: 16_384,
     inputCostPerMillion: 0.15,
@@ -87,6 +92,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
   entry({
     modelId: "gpt-4o-realtime-preview",
     provider: "openai",
+    litellmProvider: "openai",
     contextWindow: 32_000,
     maxOutputTokens: 4_096,
     inputCostPerMillion: 40,
@@ -100,6 +106,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
   entry({
     modelId: "claude-sonnet-4-5",
     provider: "anthropic",
+    litellmProvider: "anthropic",
     contextWindow: 200_000,
     maxOutputTokens: 64_000,
     inputCostPerMillion: 3,
@@ -113,6 +120,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
   entry({
     modelId: "claude-haiku-4-5",
     provider: "anthropic",
+    litellmProvider: "anthropic",
     contextWindow: 200_000,
     maxOutputTokens: 64_000,
     inputCostPerMillion: 1,
@@ -126,6 +134,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
   entry({
     modelId: "gemini-2.5-flash",
     provider: "google",
+    litellmProvider: "gemini",
     contextWindow: 1_048_576,
     maxOutputTokens: 65_536,
     inputCostPerMillion: 0.3,
@@ -139,6 +148,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
   entry({
     modelId: "gemini-2.5-pro",
     provider: "google",
+    litellmProvider: "gemini",
     contextWindow: 1_048_576,
     maxOutputTokens: 65_536,
     inputCostPerMillion: 1.25,
@@ -152,6 +162,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
   entry({
     modelId: "gemini-2.0-flash-live-001",
     provider: "google",
+    litellmProvider: "gemini",
     contextWindow: 32_768,
     maxOutputTokens: 8_192,
     inputCostPerMillion: 0.7,
@@ -161,6 +172,34 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
     supportsVision: false,
     supportsTools: true,
     supportsReasoning: false,
+  }),
+  entry({
+    modelId: "deepseek-chat",
+    provider: "openai_compatible",
+    litellmProvider: "deepseek",
+    contextWindow: 128_000,
+    maxOutputTokens: 8_192,
+    inputCostPerMillion: 0.27,
+    outputCostPerMillion: 1.1,
+    cacheReadCostPerMillion: 0.07,
+    cacheWriteCostPerMillion: null,
+    supportsVision: false,
+    supportsTools: true,
+    supportsReasoning: false,
+  }),
+  entry({
+    modelId: "deepseek-reasoner",
+    provider: "openai_compatible",
+    litellmProvider: "deepseek",
+    contextWindow: 128_000,
+    maxOutputTokens: 64_000,
+    inputCostPerMillion: 0.55,
+    outputCostPerMillion: 2.19,
+    cacheReadCostPerMillion: 0.14,
+    cacheWriteCostPerMillion: null,
+    supportsVision: false,
+    supportsTools: true,
+    supportsReasoning: true,
   }),
 ];
 
@@ -209,13 +248,16 @@ export function parseLitellmCatalog(
     const outputPerToken = numberOrUndefined(info.output_cost_per_token);
     const cacheRead = numberOrUndefined(info.cache_read_input_token_cost);
     const cacheWrite = numberOrUndefined(info.cache_creation_input_token_cost);
-    const provider = mapLitellmProvider(
-      typeof info.litellm_provider === "string" ? info.litellm_provider : undefined,
-    );
+    const rawLitellmProvider =
+      typeof info.litellm_provider === "string"
+        ? info.litellm_provider.toLowerCase()
+        : undefined;
+    const provider = mapLitellmProvider(rawLitellmProvider);
     entries.push(
       entry({
         modelId,
         provider,
+        litellmProvider: rawLitellmProvider,
         contextWindow: numberOrUndefined(info.max_input_tokens) ?? numberOrUndefined(info.max_tokens) ?? null,
         maxOutputTokens: numberOrUndefined(info.max_output_tokens) ?? null,
         inputCostPerMillion: (inputPerToken ?? 0) * 1_000_000,

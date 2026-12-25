@@ -2,6 +2,14 @@ import type { Conversation } from "../db/schema.js";
 import type { ModelMessage } from "ai";
 import type { listMessages } from "../db/conversation-repo.js";
 
+export interface SystemInstructionContext {
+  userName?: string | null;
+  timezone?: string | null;
+  language?: string | null;
+  soul?: string | null;
+  memory?: string | null;
+}
+
 export function partsToModelMessages(
   rows: Awaited<ReturnType<typeof listMessages>>,
 ): ModelMessage[] {
@@ -47,15 +55,35 @@ export function partsToModelMessages(
   return out;
 }
 
-export function buildSystemInstructions(conversation: Conversation): string {
+export function buildSystemInstructions(
+  conversation: Conversation,
+  context: SystemInstructionContext = {},
+): string {
   const parts = [
     "You are OvO, a helpful personal agent with a single persistent brain.",
     "Use tools when needed. External MCP/device tools are available through tool_search and call_tool; if you already know an authorized tool name you may call call_tool directly.",
     "Long-term memory is stored in MEMORY.md (you may read/update) and SOUL.md (user-only).",
     "In automations, use the message tool to report back, or NO_ACTION/no_reply to finish silently.",
   ];
+  const profileLines: string[] = [];
+  if (context.userName?.trim()) profileLines.push(`User name: ${context.userName.trim()}`);
+  if (context.timezone?.trim()) profileLines.push(`User timezone: ${context.timezone.trim()}`);
+  if (context.language?.trim()) {
+    profileLines.push(
+      `Preferred interface language: ${context.language === "zh" ? "Simplified Chinese (zh)" : context.language.trim()}`,
+    );
+  }
+  if (profileLines.length > 0) {
+    parts.push(`<user_profile>\n${profileLines.join("\n")}\n</user_profile>`);
+  }
+  if (context.soul?.trim()) {
+    parts.push(`<soul>\n${context.soul.trim()}\n</soul>`);
+  }
+  if (context.memory?.trim()) {
+    parts.push(`<memory>\n${context.memory.trim()}\n</memory>`);
+  }
   if (conversation.kind === "side_quest") {
     parts.push("This is a /btw side quest. Do not modify the main conversation.");
   }
-  return parts.join("\n");
+  return parts.join("\n\n");
 }

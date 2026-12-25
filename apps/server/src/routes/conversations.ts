@@ -25,6 +25,7 @@ import {
 import { cancelRun, dispatchUserMessage } from "../agent/runtime.js";
 import { compactConversation } from "../agent/compaction.js";
 import { eventBus } from "../agent/event-bus.js";
+import { ensureMemoryDocuments, updateMemoryDocument } from "../memory/service.js";
 import {
   ApiHttpError,
   handleRouteError,
@@ -49,6 +50,26 @@ const commandSchema = z.object({
   command: z.enum(["/new", "/compact", "/undo", "/help"]),
   args: z.string().optional(),
 });
+
+const onboardingSchema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("seed"),
+    language: z.enum(["en", "zh"]).optional(),
+  }),
+  z.object({
+    action: z.literal("soul_reply"),
+    nickname: z.string().max(80).optional(),
+    note: z.string().max(2000).optional(),
+    skipped: z.boolean().optional(),
+    language: z.enum(["en", "zh"]).optional(),
+  }),
+]);
+
+function firstNameOf(raw: string | null | undefined, isZh: boolean): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return isZh ? "朋友" : "there";
+  return trimmed.split(/\s+/)[0] || trimmed;
+}
 
 export function assertConversationWritable(conversation: { kind: string }): void {
   if (conversation.kind === "channel_mirror") {
@@ -292,6 +313,120 @@ conversationRoutes.post("/api/runs/:runId/cancel", async (c) => {
     }
     await cancelRun(runId);
     return c.json({ ok: true });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+conversationRoutes.post("/api/conversations/:id/onboarding", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    const conversation = await findConversationForUser(id, user.id);
+    if (!conversation) {
+      return c.json({ error: { code: "not_found", message: "Conversation not found" } }, 404);
+    }
+    if (conversation.kind !== "main") {
+      return c.json(
+        { error: { code: ErrorCodes.VALIDATION_ERROR, message: "Onboarding only applies to main conversation" } },
+        400,
+      );
+    }
+    const body = await parseJsonBody(c, onboardingSchema);
+    const isZh = body.language === "zh";
+    await ensureMemoryDocuments(user.id);
+
+    if (body.action === "seed") {
+      const existing = await listMessages(id, { limit: 1 });
+      if (existing.length > 0) {
+        return c.json({ seeded: false, messages: [] });
+      }
+      const name = firstNameOf(user.name, isZh);
+      const greeting1 = isZh
+        ? `嘿，${name}，我是你的个人助理，我可以帮你分担不少事情噢。`
+        : `Hey ${name}, I'm your personal assistant. I can help take a lot off your plate.`;
+      const greeting2 = isZh
+        ? "你想叫我什么名字，或者希望我是什么风格？随时可以在 设置 → 记忆 里改我的人设噢。"
+        : "What would you like to call me, or how should I sound? You can always update my persona later in Settings → Memory.";
+      const m1 = await appendMessage({
+        conversationId: id,
+        role: "assistant",
+        partsJson: [{ type: "text", text: greeting1 }],
+        userId: user.id,
+      });
+      const m2 = await appendMessage({
+        conversationId: id,
+        role: "assistant",
+        partsJson: [{ type: "text", text: greeting2 }],
+        userId: user.id,
+      });
+      return c.json({ seeded: true, messages: [m1, m2] });
+    }
+
+    const existingAll = await listMessages(id);
+    if (existingAll.length > 2) {
+      return c.json({ ok: true, soulSaved: false, messages: [] });
+    }
+
+    const nickname = (body.nickname ?? "").trim();
+    const note = (body.note ?? "").trim();
+    const skipped = Boolean(body.skipped) || (!nickname && !note);
+    const created: Array<Awaited<ReturnType<typeof appendMessage>>> = [];
+
+    if (!skipped) {
+      const soulLines: string[] = [];
+      if (nickname) soulLines.push(`Name: ${nickname}`);
+      if (note) soulLines.push(note);
+      await updateMemoryDocument({
+        userId: user.id,
+        docKey: "SOUL.md",
+        content: soulLines.join("\n"),
+        createdBy: "user",
+      });
+      const userParts: string[] = [];
+      if (nickname) {
+        userParts.push(isZh ? `以后叫你「${nickname}」。` : `You can call yourself ${nickname}.`);
+      }
+      if (note) userParts.push(note);
+      created.push(
+        await appendMessage({
+          conversationId: id,
+          role: "user",
+          partsJson: [{ type: "text", text: userParts.join("\n") }],
+          userId: user.id,
+        }),
+      );
+    }
+
+    const ackText = skipped
+      ? isZh
+        ? "没问题，我们先继续叫我 OvO 吧，之后随时可以改。"
+        : "No problem — we'll stick with OvO for now. You can change this anytime."
+      : isZh
+        ? `记下来啦${nickname ? `，以后我就叫 ${nickname}` : ""}，已经写入你的 Soul 人设里了。`
+        : `Got it${nickname ? ` — I'll go by ${nickname}` : ""}. I've saved that to your Soul note.`;
+    const introText = isZh
+      ? "我想让你知道我能帮你不少忙呢：我有自己的云端工作区，所以你电脑关机了我也可以帮忙；另外经过你的同意，我还能连接并控制你的电脑做不少事。\n\n想先试试看连接 Gmail 或 Google 日历吗？通过 Composio 可以连接很多应用，或者也可以先配对一台设备。"
+      : "A quick intro: I have my own cloud workspace, so I can keep helping even when your computer is off. With your permission, I can also connect to and operate your paired devices.\n\nWant to start by connecting Gmail or Google Calendar via Composio, or pairing a device?";
+
+    created.push(
+      await appendMessage({
+        conversationId: id,
+        role: "assistant",
+        partsJson: [{ type: "text", text: ackText }],
+        userId: user.id,
+      }),
+    );
+    created.push(
+      await appendMessage({
+        conversationId: id,
+        role: "assistant",
+        partsJson: [{ type: "text", text: introText }],
+        userId: user.id,
+      }),
+    );
+
+    return c.json({ ok: true, soulSaved: !skipped, messages: created });
   } catch (error) {
     return handleRouteError(c, error);
   }

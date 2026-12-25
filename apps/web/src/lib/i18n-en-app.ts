@@ -356,7 +356,11 @@ export const enApp = {
   "settings.modelsInGroup": "{count} models",
   "settings.providerSaved": "Provider saved",
   "settings.providerDeleted": "Provider deleted",
-  "settings.modelsRequired": "Please enter a label and API key.",
+  "settings.modelsRequired": "Please enter a valid label, API key, and budget.",
+  "settings.modelsApiKeyRequired": "Please enter an API key.",
+  "settings.modelsCustomBaseUrlRequired": "Please enter a Base URL for custom OpenAI-compatible providers.",
+  "settings.advancedOptions": "Advanced options",
+  "settings.catalogAutoHint": "Auto-loaded from synced model catalog",
   "settings.connectionHint": "Test Connection only checks connectivity — it never saves or clears your form.",
   "settings.openaiCompatible": "OpenAI-compatible",
 

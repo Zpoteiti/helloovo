@@ -95,18 +95,75 @@ export function normalizeConversation(raw: unknown): ConversationsResponse["main
   return obj as unknown as NonNullable<ConversationsResponse["main"]>;
 }
 
+function extractParts(partsRaw: unknown): {
+  text: string;
+  thinking: string | null;
+  toolCalls: ChatMessage["toolCalls"];
+} {
+  if (!Array.isArray(partsRaw)) {
+    return { text: "", thinking: null, toolCalls: undefined };
+  }
+  const texts: string[] = [];
+  const thoughts: string[] = [];
+  const calls: NonNullable<ChatMessage["toolCalls"]> = [];
+  for (const part of partsRaw) {
+    if (!part || typeof part !== "object") continue;
+    const item = part as Record<string, unknown>;
+    if (item.type === "text" && typeof item.text === "string") {
+      texts.push(item.text);
+    } else if (item.type === "reasoning" && typeof item.text === "string") {
+      thoughts.push(item.text);
+    } else if (item.type === "tool-call" && typeof item.toolCallId === "string") {
+      const argsObj =
+        item.input && typeof item.input === "object"
+          ? (item.input as Record<string, unknown>)
+          : undefined;
+      calls.push({
+        toolCallId: item.toolCallId,
+        toolName: String(item.toolName ?? "tool"),
+        targetDevice:
+          argsObj && typeof argsObj.target_device === "string"
+            ? argsObj.target_device
+            : null,
+        args: item.input,
+        status: "ok",
+      });
+    }
+  }
+  return {
+    text: texts.join("\n"),
+    thinking: thoughts.length > 0 ? thoughts.join("\n") : null,
+    toolCalls: calls.length > 0 ? calls : undefined,
+  };
+}
+
 export function normalizeMessage(raw: unknown): ChatMessage {
   const obj = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const rawParts = obj.partsJson ?? obj.parts_json;
+  const extracted = extractParts(rawParts);
+  const directContent = obj.content ?? obj.text;
+  const content =
+    typeof directContent === "string" && directContent.length > 0
+      ? directContent
+      : extracted.text;
+  const directThinking = obj.thinking ?? obj.reasoning;
+  const thinking =
+    typeof directThinking === "string" && directThinking.length > 0
+      ? directThinking
+      : extracted.thinking;
   const toolCallsRaw = obj.toolCalls ?? obj.tool_calls;
+  const toolCalls = Array.isArray(toolCallsRaw)
+    ? (toolCallsRaw as ChatMessage["toolCalls"])
+    : extracted.toolCalls;
   return {
     id: String(obj.id ?? crypto.randomUUID()),
     role: String(obj.role ?? "assistant"),
-    content: (obj.content ?? obj.text ?? "") as string | null,
+    content: content ?? "",
     createdAt: (obj.createdAt ?? obj.created_at ?? null) as string | null,
     authorName: (obj.authorName ?? obj.author_name ?? null) as string | null,
     userId: (obj.userId ?? obj.user_id ?? null) as string | null,
-    thinking: (obj.thinking ?? obj.reasoning ?? null) as string | null,
-    toolCalls: Array.isArray(toolCallsRaw) ? (toolCallsRaw as ChatMessage["toolCalls"]) : undefined,
+    thinking,
+    toolCalls,
     error: (obj.error ?? null) as ChatMessage["error"],
     runId: (obj.runId ?? obj.run_id ?? null) as string | null,
     status: (obj.status ?? null) as string | null,

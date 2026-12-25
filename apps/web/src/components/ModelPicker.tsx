@@ -206,7 +206,7 @@ export function ModelPicker({
         for (const model of models) {
           const favKey = `${credential.id}:${model.modelId}`;
           if (favOnly && !favorites.has(favKey)) continue;
-          const haystack = `${model.modelId} ${model.name} ${credential.label} ${providerLabel(credential.provider)} ${source.name}`.toLowerCase();
+          const haystack = `${model.modelId} ${model.name} ${credential.label} ${providerLabel(credential.provider, credential.baseUrl)} ${source.name}`.toLowerCase();
           if (needle && !haystack.includes(needle)) continue;
           results.push({ source, credential, model });
         }
@@ -438,7 +438,7 @@ export function ModelPicker({
                       {credential.label}
                     </span>
                     <span className="truncate text-[10px] text-faint">
-                      {providerLabel(credential.provider)}
+                      {providerLabel(credential.provider, credential.baseUrl)}
                     </span>
                   </button>
                 ))}

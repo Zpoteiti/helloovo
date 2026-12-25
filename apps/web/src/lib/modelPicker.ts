@@ -1,3 +1,7 @@
+import {
+  findProviderPresetForCredential,
+  stripLitellmProviderPrefix,
+} from "@helloovo/shared";
 import type { CatalogEntry, ProviderCredential } from "./types";
 
 export const FAV_KEY = "ovo:fav-models";
@@ -37,27 +41,41 @@ function entryId(entry: CatalogEntry): string {
   return entry.modelId || (entry as unknown as { id?: string }).id || "";
 }
 
+function matchesCredentialPreset(
+  entry: CatalogEntry,
+  credential: ProviderCredential,
+): boolean {
+  const preset = findProviderPresetForCredential(
+    credential.provider,
+    credential.baseUrl,
+  );
+  if (preset && !preset.isCustom && preset.litellmProviders.length > 0) {
+    if (entry.litellmProvider) {
+      return preset.litellmProviders.includes(entry.litellmProvider.toLowerCase());
+    }
+    return entry.provider === preset.provider;
+  }
+  const normalizedProvider = (credential.provider || "").toLowerCase().replace(/[^a-z]/g, "");
+  const entryProvider = (entry.provider || "").toLowerCase().replace(/[^a-z]/g, "");
+  return !entryProvider || !normalizedProvider || entryProvider === normalizedProvider;
+}
+
 export function mergeCatalogModels(
   credential: ProviderCredential,
   catalog: CatalogEntry[],
 ): ModelOption[] {
-  const normalizedProvider = (credential.provider || "").toLowerCase().replace(/[^a-z]/g, "");
   const byId = new Map<string, CatalogEntry>();
   for (const entry of catalog) {
-    const id = entryId(entry);
-    if (!id) continue;
-    const entryProvider = (entry.provider || "").toLowerCase().replace(/[^a-z]/g, "");
-    if (!entryProvider || !normalizedProvider || entryProvider === normalizedProvider) {
-      byId.set(id, entry);
-    }
+    const rawId = entryId(entry);
+    if (!rawId) continue;
+    if (!matchesCredentialPreset(entry, credential)) continue;
+    const apiId = stripLitellmProviderPrefix(rawId, entry.litellmProvider);
+    if (!byId.has(apiId)) byId.set(apiId, entry);
+    if (!byId.has(rawId)) byId.set(rawId, entry);
   }
-  const ids =
-    credential.modelIds && credential.modelIds.length > 0
-      ? credential.modelIds
-      : Array.from(byId.keys());
-  return ids
-    .filter(Boolean)
-    .map((modelId) => {
+
+  if (credential.modelIds && credential.modelIds.length > 0) {
+    return credential.modelIds.filter(Boolean).map((modelId) => {
       const entry = byId.get(modelId);
       return {
         modelId,
@@ -65,4 +83,21 @@ export function mergeCatalogModels(
         contextWindow: entry?.contextWindow,
       };
     });
+  }
+
+  const seen = new Set<string>();
+  const options: ModelOption[] = [];
+  for (const entry of catalog) {
+    const rawId = entryId(entry);
+    if (!rawId || !matchesCredentialPreset(entry, credential)) continue;
+    const modelId = stripLitellmProviderPrefix(rawId, entry.litellmProvider);
+    if (seen.has(modelId)) continue;
+    seen.add(modelId);
+    options.push({
+      modelId,
+      name: entry.displayName || entry.name || modelId,
+      contextWindow: entry.contextWindow,
+    });
+  }
+  return options;
 }

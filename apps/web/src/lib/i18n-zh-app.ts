@@ -356,7 +356,11 @@ export const zhApp = {
   "settings.modelsInGroup": "{count} 个模型",
   "settings.providerSaved": "服务商已保存",
   "settings.providerDeleted": "服务商已删除",
-  "settings.modelsRequired": "请填写标签和 API Key。",
+  "settings.modelsRequired": "请填写有效的标签、API Key 和预算。",
+  "settings.modelsApiKeyRequired": "请填写 API Key。",
+  "settings.modelsCustomBaseUrlRequired": "自定义兼容 OpenAI 的服务商需要填写 Base URL。",
+  "settings.advancedOptions": "高级选项",
+  "settings.catalogAutoHint": "自动使用同步的模型目录",
   "settings.connectionHint": "测试连接只检查连通性 —— 绝不会保存或清空表单。",
   "settings.openaiCompatible": "兼容 OpenAI",
 

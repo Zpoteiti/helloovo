@@ -17,13 +17,11 @@ import type {
 } from "../lib/types";
 import { OvOLogo } from "../components/Logo";
 import { Button, Spinner } from "../components/ui";
-import { SoulNamingModal } from "../components/chat/Onboarding";
 import { ChatComposerBar } from "../components/chat/ChatComposerBar";
 import { ChatHeader } from "../components/chat/ChatHeader";
 import { ChatThread } from "../components/chat/ChatThread";
 import { useRunStream } from "../components/chat/useRunStream";
 
-const SOUL_PROMPTED_KEY = "ovo:soul-prompted";
 const COMMANDS = ["/new", "/compact", "/undo", "/help"] as const;
 
 function errorText(error: unknown, fallback: string): string {
@@ -36,7 +34,7 @@ export function ChatPage() {
   const { conversationId: paramId } = useParams<{ conversationId?: string }>();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const { me } = useAuth();
 
   const conversationsQuery = useQuery({
@@ -84,10 +82,13 @@ export function ChatPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [composerInitial, setComposerInitial] = useState("");
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
-  const [soulOpen, setSoulOpen] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState<number | null>(null);
+  const [typingDots, setTypingDots] = useState(false);
   const [soulSaving, setSoulSaving] = useState(false);
+  const [soulDone, setSoulDone] = useState(false);
   const resumedRef = useRef<string | null>(null);
-  const soulCheckedRef = useRef(false);
+  const seedStartedRef = useRef<string | null>(null);
+  const revealTimersRef = useRef<number[]>([]);
 
   const currentUserName = me?.user?.name || me?.user?.email || t("common.you");
 
@@ -135,22 +136,26 @@ export function ChatPage() {
   });
 
   const persisted = messagesQuery.data?.messages ?? [];
-  const showOnboarding =
+  const visiblePersisted =
+    visibleLimit != null ? persisted.slice(0, visibleLimit) : persisted;
+  const allAreAssistant =
+    persisted.length > 0 && persisted.every((m) => m.role === "assistant");
+  const isAtSoulStep =
     isMain &&
-    Boolean(conversationId) &&
-    !messagesQuery.isLoading &&
-    !messagesQuery.isError &&
-    persisted.length === 0 &&
-    optimistic.length === 0 &&
+    persisted.length === 2 &&
+    allAreAssistant &&
+    !soulDone &&
     !live &&
-    approvals.length === 0;
-
-  const memoryQuery = useQuery({
-    queryKey: ["memory"],
-    queryFn: api.getMemory,
-    enabled: showOnboarding,
-    retry: false,
-  });
+    optimistic.length === 0 &&
+    !typingDots;
+  const showStarterChips =
+    isMain &&
+    !live &&
+    optimistic.length === 0 &&
+    !typingDots &&
+    persisted.length >= 3 &&
+    persisted.length <= 5 &&
+    persisted[persisted.length - 1]?.role === "assistant";
 
   const mirrorConversation = conversationsQuery.data?.channelMirrors?.find(
     (item) => item.id === conversationId,
@@ -188,16 +193,27 @@ export function ChatPage() {
 
   // Reset transient state when switching conversations.
   useEffect(() => {
+    for (const timer of revealTimersRef.current) window.clearTimeout(timer);
+    revealTimersRef.current = [];
     clear();
     setOptimistic([]);
     setApprovals([]);
     setNotice(null);
     setSendError(null);
     setUsage({ used: null, limit: null });
+    setVisibleLimit(null);
+    setTypingDots(false);
+    setSoulDone(false);
     resumedRef.current = null;
-    soulCheckedRef.current = false;
-    setSoulOpen(false);
+    seedStartedRef.current = null;
   }, [conversationId, clear]);
+
+  useEffect(() => {
+    return () => {
+      for (const timer of revealTimersRef.current) window.clearTimeout(timer);
+      revealTimersRef.current = [];
+    };
+  }, []);
 
   // Sync server state into local UI state when a conversation snapshot arrives.
   useEffect(() => {
@@ -221,48 +237,102 @@ export function ChatPage() {
     start(active, 0);
   }, [messagesQuery.data?.activeRunId, streaming, start]);
 
-  // Optional soul naming prompt on first open.
+  // Seed conversational onboarding messages directly into Postgres on first open of empty main chat.
   useEffect(() => {
-    if (!showOnboarding || soulCheckedRef.current) return;
-    if (memoryQuery.isLoading) return;
-    soulCheckedRef.current = true;
-    let prompted = false;
-    try {
-      prompted = localStorage.getItem(SOUL_PROMPTED_KEY) === "1";
-    } catch {
-      prompted = false;
-    }
-    if (prompted) return;
-    if (memoryQuery.data?.soul?.content?.trim()) return;
-    setSoulOpen(true);
-  }, [showOnboarding, memoryQuery.isLoading, memoryQuery.data]);
+    if (!isMain || !conversationId) return;
+    if (messagesQuery.isLoading || messagesQuery.isError) return;
+    if (persisted.length > 0 || optimistic.length > 0 || live) return;
+    if (seedStartedRef.current === conversationId) return;
+    seedStartedRef.current = conversationId;
+    void (async () => {
+      try {
+        const res = await api.postOnboarding(conversationId, {
+          action: "seed",
+          language: lang,
+        });
+        if (!res.seeded || res.messages.length === 0) return;
+        queryClient.setQueryData(["messages", conversationId], (prev: unknown) => {
+          const base = (prev && typeof prev === "object" ? prev : {}) as Record<string, unknown>;
+          return { ...base, messages: res.messages };
+        });
+        setVisibleLimit(1);
+        setTypingDots(true);
+        const timer = window.setTimeout(() => {
+          setTypingDots(false);
+          setVisibleLimit(null);
+        }, 600);
+        revealTimersRef.current.push(timer);
+      } catch {
+        // Ignore onboarding seed failure; user can still type normally.
+      }
+    })();
+  }, [
+    isMain,
+    conversationId,
+    messagesQuery.isLoading,
+    messagesQuery.isError,
+    persisted.length,
+    optimistic.length,
+    live,
+    lang,
+    queryClient,
+  ]);
 
-  const markSoulPrompted = () => {
-    try {
-      localStorage.setItem(SOUL_PROMPTED_KEY, "1");
-    } catch {
-      // Ignore storage failures.
-    }
-  };
-
-  const handleSoulSave = async (content: string) => {
+  const submitSoulReply = async (input: {
+    nickname?: string;
+    note?: string;
+    skipped?: boolean;
+  }) => {
+    if (!conversationId) return;
     setSoulSaving(true);
     try {
-      if (content) {
-        await api.putSoul(content);
+      const prevLen = persisted.length;
+      const res = await api.postOnboarding(conversationId, {
+        action: "soul_reply",
+        nickname: input.nickname,
+        note: input.note,
+        skipped: input.skipped,
+        language: lang,
+      });
+      setSoulDone(true);
+      if (res.soulSaved) {
         await queryClient.invalidateQueries({ queryKey: ["memory"] });
-        setNotice(t("chat.soulSaved"));
       }
-      markSoulPrompted();
-      setSoulOpen(false);
+      if (res.messages.length > 0) {
+        queryClient.setQueryData(["messages", conversationId], (prev: unknown) => {
+          const base = (prev && typeof prev === "object" ? prev : {}) as Record<string, unknown>;
+          const current = Array.isArray(base.messages) ? base.messages : [];
+          return { ...base, messages: [...current, ...res.messages] };
+        });
+        const newTotal = prevLen + res.messages.length;
+        // Reveal user reply + ack immediately, then stagger the capability intro.
+        if (res.messages.length >= 2) {
+          setVisibleLimit(newTotal - 1);
+          setTypingDots(true);
+          const timer = window.setTimeout(() => {
+            setTypingDots(false);
+            setVisibleLimit(null);
+          }, 550);
+          revealTimersRef.current.push(timer);
+        }
+      } else {
+        await refreshMessages();
+      }
     } finally {
       setSoulSaving(false);
     }
   };
 
-  const handleSoulSkip = () => {
-    markSoulPrompted();
-    setSoulOpen(false);
+  const handleSoulSave = async (input: { nickname: string; note: string }) => {
+    await submitSoulReply({
+      nickname: input.nickname,
+      note: input.note,
+      skipped: !input.nickname && !input.note,
+    });
+  };
+
+  const handleSoulSkip = async () => {
+    await submitSoulReply({ skipped: true });
   };
 
   const handleModelChange = (next: ModelRef | null) => {
@@ -455,17 +525,22 @@ export function ChatPage() {
         devicesLoading={devicesQuery.isLoading}
       />
       <ChatThread
-        showOnboarding={showOnboarding}
         currentUserName={currentUserName}
         onStarter={starterPrompt}
         onPairDevice={() => navigate("/devices")}
         loading={messagesQuery.isLoading}
         isError={messagesQuery.isError}
         onRetry={() => void messagesQuery.refetch()}
-        persisted={persisted}
+        persisted={visiblePersisted}
         optimistic={optimistic}
         live={live}
         streaming={streaming}
+        typingDots={typingDots}
+        showSoulCard={isAtSoulStep}
+        soulSaving={soulSaving}
+        onSoulSave={handleSoulSave}
+        onSoulSkip={handleSoulSkip}
+        showStarterChips={showStarterChips}
         approvals={approvals}
         notice={notice}
         sendError={sendError}
@@ -490,8 +565,6 @@ export function ChatPage() {
         initialText={composerInitial}
         onInitialTextConsumed={() => setComposerInitial("")}
       />
-
-      <SoulNamingModal open={soulOpen} onClose={handleSoulSkip} onSave={handleSoulSave} saving={soulSaving} />
     </div>
   );
 }

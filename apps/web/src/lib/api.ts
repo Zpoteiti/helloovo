@@ -150,6 +150,34 @@ export const api = {
       `/api/conversations/${encodeURIComponent(conversationId)}/commands`,
       { method: "POST", body: { command, args } },
     ),
+  postOnboarding: async (
+    conversationId: string,
+    input:
+      | { action: "seed"; language: "en" | "zh" }
+      | {
+          action: "soul_reply";
+          nickname?: string;
+          note?: string;
+          skipped?: boolean;
+          language: "en" | "zh";
+        },
+  ): Promise<{ seeded?: boolean; ok?: boolean; soulSaved?: boolean; messages: ChatMessage[] }> => {
+    const raw = await request<{
+      seeded?: boolean;
+      ok?: boolean;
+      soulSaved?: boolean;
+      messages?: unknown[];
+    }>(`/api/conversations/${encodeURIComponent(conversationId)}/onboarding`, {
+      method: "POST",
+      body: input,
+    });
+    return {
+      seeded: raw.seeded,
+      ok: raw.ok,
+      soulSaved: raw.soulSaved,
+      messages: asArray(raw.messages).map(normalizeMessage),
+    };
+  },
   cancelRun: (runId: string) =>
     request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
       method: "POST",

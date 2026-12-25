@@ -1,43 +1,23 @@
-import type { ModelCapability, ProviderKind } from "./types";
+import {
+  PROVIDER_PRESETS,
+  findProviderPreset,
+  findProviderPresetForCredential,
+  type ProviderPreset,
+} from "@helloovo/shared";
+import type { ModelCapability } from "./types";
 import type { TranslationKey } from "./i18n-en";
+
+export { PROVIDER_PRESETS, findProviderPreset, findProviderPresetForCredential };
+export type { ProviderPreset };
 
 export const CAPABILITIES: ModelCapability[] = ["chat", "fast_decision", "voice_realtime"];
 
-export const PROVIDER_OPTIONS: Array<{
-  value: ProviderKind;
-  label: string;
-  baseUrl: string;
-  modelPlaceholder: string;
-}> = [
-  {
-    value: "openai",
-    label: "OpenAI",
-    baseUrl: "https://api.openai.com/v1",
-    modelPlaceholder: "gpt-4.1, gpt-4.1-mini, o3",
-  },
-  {
-    value: "anthropic",
-    label: "Anthropic",
-    baseUrl: "https://api.anthropic.com",
-    modelPlaceholder: "claude-sonnet-4-5, claude-haiku-4-5",
-  },
-  {
-    value: "google",
-    label: "Google",
-    baseUrl: "https://generativelanguage.googleapis.com",
-    modelPlaceholder: "gemini-2.5-pro, gemini-2.5-flash",
-  },
-  {
-    value: "openai_compatible",
-    label: "OpenAI-compatible",
-    baseUrl: "https://your-provider.example/v1",
-    modelPlaceholder: "my-model, my-fast-model",
-  },
-];
-
-export function providerLabel(provider: string | null | undefined): string {
-  const found = PROVIDER_OPTIONS.find((item) => item.value === provider);
-  if (found) return found.label;
+export function providerLabel(
+  provider: string | null | undefined,
+  baseUrl?: string | null,
+): string {
+  const found = findProviderPresetForCredential(provider, baseUrl);
+  if (found && !found.isCustom) return found.label;
   if (!provider) return "OpenAI";
   return provider
     .split(/[_-]/)
@@ -45,14 +25,12 @@ export function providerLabel(provider: string | null | undefined): string {
     .join(" ");
 }
 
-export function providerDefaultBaseUrl(provider: string | null | undefined): string {
-  return PROVIDER_OPTIONS.find((item) => item.value === provider)?.baseUrl ?? "";
+export function providerDefaultBaseUrl(presetOrProvider: string | null | undefined): string {
+  return findProviderPreset(presetOrProvider).displayBaseUrl;
 }
 
-export function providerModelPlaceholder(provider: string | null | undefined): string {
-  return (
-    PROVIDER_OPTIONS.find((item) => item.value === provider)?.modelPlaceholder ?? "model-id"
-  );
+export function providerModelPlaceholder(presetOrProvider: string | null | undefined): string {
+  return findProviderPreset(presetOrProvider).modelPlaceholder;
 }
 
 export function capabilityTitleKey(capability: ModelCapability): TranslationKey {

@@ -15,18 +15,16 @@ import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { parseModelIds } from "../lib/format";
 import {
-  PROVIDER_OPTIONS,
+  PROVIDER_PRESETS,
   capabilityDescKey,
   capabilityTitleKey,
-  providerDefaultBaseUrl,
+  findProviderPreset,
   providerLabel,
-  providerModelPlaceholder,
 } from "../lib/models";
 import type {
   CreateProviderCredentialInput,
   ModelCapability,
   ProviderCredential,
-  ProviderKind,
 } from "../lib/types";
 import {
   Badge,
@@ -67,10 +65,11 @@ export function ModelProviderPanel({
   const { t } = useI18n();
   const queryClient = useQueryClient();
   const [showForm, setShowForm] = useState(startWithFormOpen);
-  const [label, setLabel] = useState("");
-  const [provider, setProvider] = useState<ProviderKind>("openai");
-  const [baseUrl, setBaseUrl] = useState("");
+  const [presetId, setPresetId] = useState<string>("openai");
   const [apiKey, setApiKey] = useState("");
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [label, setLabel] = useState("");
+  const [baseUrl, setBaseUrl] = useState("");
   const [modelIdsRaw, setModelIdsRaw] = useState("");
   const [budget, setBudget] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
@@ -85,10 +84,13 @@ export function ModelProviderPanel({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
+  const preset = findProviderPreset(presetId);
+  const isCustom = Boolean(preset.isCustom);
+
   const grouped = useMemo(() => {
     const map = new Map<string, ProviderCredential[]>();
     for (const cred of credentials) {
-      const key = (cred.label || providerLabel(cred.provider)).trim();
+      const key = (cred.label || providerLabel(cred.provider, cred.baseUrl)).trim();
       const list = map.get(key) ?? [];
       list.push(cred);
       map.set(key, list);
@@ -104,21 +106,33 @@ export function ModelProviderPanel({
   };
 
   const resetForm = () => {
-    setLabel("");
-    setProvider("openai");
-    setBaseUrl("");
+    setPresetId("openai");
     setApiKey("");
+    setShowAdvanced(false);
+    setLabel("");
+    setBaseUrl("");
     setModelIdsRaw("");
     setBudget("");
     setTestResult(null);
     setFormError(null);
   };
 
+  const effectiveBaseUrl = () => {
+    const trimmed = baseUrl.trim();
+    if (trimmed) return trimmed;
+    return preset.baseUrl;
+  };
+
   const handleTest = async () => {
     setFormError(null);
     setNotice(null);
     if (!apiKey.trim()) {
-      setFormError(t("settings.modelsRequired"));
+      setFormError(t("settings.modelsApiKeyRequired"));
+      return;
+    }
+    const targetBaseUrl = effectiveBaseUrl();
+    if (isCustom && !targetBaseUrl) {
+      setFormError(t("settings.modelsCustomBaseUrlRequired"));
       return;
     }
     setTesting(true);
@@ -126,8 +140,8 @@ export function ModelProviderPanel({
     try {
       const modelIds = parseModelIds(modelIdsRaw);
       const result = await api.testConnection({
-        provider,
-        baseUrl: baseUrl.trim() || null,
+        provider: preset.provider,
+        baseUrl: targetBaseUrl,
         apiKey: apiKey.trim(),
         modelId: modelIds[0],
         capability,
@@ -150,10 +164,16 @@ export function ModelProviderPanel({
   const handleSave = async () => {
     setFormError(null);
     setNotice(null);
-    if (!label.trim() || !apiKey.trim()) {
-      setFormError(t("settings.modelsRequired"));
+    if (!apiKey.trim()) {
+      setFormError(t("settings.modelsApiKeyRequired"));
       return;
     }
+    const targetBaseUrl = effectiveBaseUrl();
+    if (isCustom && !targetBaseUrl) {
+      setFormError(t("settings.modelsCustomBaseUrlRequired"));
+      return;
+    }
+    const resolvedLabel = label.trim() || preset.label;
     const budgetNumber = budget.trim() ? Number(budget) : null;
     if (budgetNumber != null && (Number.isNaN(budgetNumber) || budgetNumber < 0)) {
       setFormError(t("settings.modelsRequired"));
@@ -162,10 +182,10 @@ export function ModelProviderPanel({
     setSaving(true);
     try {
       const input: CreateProviderCredentialInput = {
-        label: label.trim(),
+        label: resolvedLabel,
         orgId: orgId ?? null,
-        provider,
-        baseUrl: baseUrl.trim() || null,
+        provider: preset.provider,
+        baseUrl: targetBaseUrl,
         apiKey: apiKey.trim(),
         capability,
         modelIds: parseModelIds(modelIdsRaw),
@@ -229,7 +249,7 @@ export function ModelProviderPanel({
                 <div className="flex items-center gap-2">
                   <h4 className="text-xs font-semibold tracking-wide text-text">{groupLabel}</h4>
                   <span className="text-[11px] text-faint">
-                    {providerLabel(items[0]?.provider)}
+                    {providerLabel(items[0]?.provider, items[0]?.baseUrl)}
                   </span>
                   <span className="ml-auto text-[11px] text-faint">
                     {t("settings.modelsInGroup", {
@@ -246,7 +266,7 @@ export function ModelProviderPanel({
                       <div className="min-w-0 flex-1 space-y-1.5">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-medium text-text">{cred.label}</span>
-                          <Badge tone="default">{providerLabel(cred.provider)}</Badge>
+                          <Badge tone="default">{providerLabel(cred.provider, cred.baseUrl)}</Badge>
                           {cred.baseUrl ? (
                             <span className="max-w-[260px] truncate font-mono text-[11px] text-faint">
                               {cred.baseUrl}
@@ -265,7 +285,7 @@ export function ModelProviderPanel({
                             ))
                           ) : (
                             <span className="text-[11px] text-faint">
-                              {t("chat.modelPickerEmpty")}
+                              {t("settings.catalogAutoHint")}
                             </span>
                           )}
                         </div>
@@ -321,43 +341,43 @@ export function ModelProviderPanel({
           </Button>
         ) : (
           <div className="space-y-3 rounded-xl border border-border bg-surface2/40 p-3.5">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label={t("settings.providerLabel")}>
-                <Input
-                  value={label}
-                  onChange={(event) => setLabel(event.target.value)}
-                  placeholder={t("settings.providerLabelPlaceholder")}
-                />
-              </Field>
-              <Field label={t("settings.provider")}>
-                <Select
-                  value={provider}
-                  onChange={(event) => {
-                    setProvider(event.target.value as ProviderKind);
-                    setTestResult(null);
-                  }}
-                >
-                  {PROVIDER_OPTIONS.map((option) => (
-                    <option key={option.value} value={option.value}>
-                      {option.label === "OpenAI-compatible"
-                        ? t("settings.openaiCompatible")
-                        : option.label}
-                    </option>
-                  ))}
-                </Select>
-              </Field>
-            </div>
-
-            <Field
-              label={`${t("settings.baseUrl")} (${t("common.optional")})`}
-              hint={providerDefaultBaseUrl(provider)}
-            >
-              <Input
-                value={baseUrl}
-                onChange={(event) => setBaseUrl(event.target.value)}
-                placeholder={providerDefaultBaseUrl(provider)}
-              />
+            <Field label={t("settings.provider")}>
+              <Select
+                value={presetId}
+                onChange={(event) => {
+                  const nextId = event.target.value;
+                  setPresetId(nextId);
+                  setBaseUrl("");
+                  setTestResult(null);
+                  setFormError(null);
+                }}
+              >
+                {PROVIDER_PRESETS.map((option) => (
+                  <option key={option.id} value={option.id}>
+                    {option.isCustom ? t("settings.openaiCompatible") : option.label}
+                  </option>
+                ))}
+              </Select>
             </Field>
+
+            {isCustom ? (
+              <>
+                <Field label={t("settings.providerLabel")}>
+                  <Input
+                    value={label}
+                    onChange={(event) => setLabel(event.target.value)}
+                    placeholder={t("settings.providerLabelPlaceholder")}
+                  />
+                </Field>
+                <Field label={t("settings.baseUrl")} hint={preset.displayBaseUrl}>
+                  <Input
+                    value={baseUrl}
+                    onChange={(event) => setBaseUrl(event.target.value)}
+                    placeholder={preset.displayBaseUrl}
+                  />
+                </Field>
+              </>
+            ) : null}
 
             <Field label={t("settings.apiKey")}>
               <Input
@@ -369,25 +389,81 @@ export function ModelProviderPanel({
               />
             </Field>
 
-            <Field label={`${t("settings.modelIds")} (${t("common.optional")})`} hint={t("settings.modelIdsHint")}>
-              <Textarea
-                value={modelIdsRaw}
-                onChange={(event) => setModelIdsRaw(event.target.value)}
-                placeholder={providerModelPlaceholder(provider)}
-                className="min-h-[64px] font-mono text-xs"
-              />
-            </Field>
+            {isCustom ? (
+              <Field
+                label={`${t("settings.modelIds")} (${t("common.optional")})`}
+                hint={t("settings.modelIdsHint")}
+              >
+                <Textarea
+                  value={modelIdsRaw}
+                  onChange={(event) => setModelIdsRaw(event.target.value)}
+                  placeholder={preset.modelPlaceholder}
+                  className="min-h-[64px] font-mono text-xs"
+                />
+              </Field>
+            ) : null}
 
-            <Field label={`${t("settings.monthlyBudget")} (${t("common.optional")})`}>
-              <Input
-                type="number"
-                min={0}
-                step="0.01"
-                value={budget}
-                onChange={(event) => setBudget(event.target.value)}
-                placeholder={t("settings.monthlyBudgetPlaceholder")}
-              />
-            </Field>
+            <div className="pt-0.5">
+              <button
+                type="button"
+                onClick={() => setShowAdvanced((prev) => !prev)}
+                className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-muted transition-colors hover:text-text"
+              >
+                <ChevronDown
+                  className={cn(
+                    "h-3.5 w-3.5 transition-transform",
+                    showAdvanced && "rotate-180",
+                  )}
+                />
+                {t("settings.advancedOptions")}
+              </button>
+              {showAdvanced ? (
+                <div className="mt-3 space-y-3 rounded-lg border border-border/70 bg-bg/30 p-3">
+                  {!isCustom ? (
+                    <>
+                      <Field label={`${t("settings.providerLabel")} (${t("common.optional")})`}>
+                        <Input
+                          value={label}
+                          onChange={(event) => setLabel(event.target.value)}
+                          placeholder={preset.label}
+                        />
+                      </Field>
+                      <Field
+                        label={`${t("settings.baseUrl")} (${t("common.optional")})`}
+                        hint={preset.displayBaseUrl}
+                      >
+                        <Input
+                          value={baseUrl}
+                          onChange={(event) => setBaseUrl(event.target.value)}
+                          placeholder={preset.displayBaseUrl}
+                        />
+                      </Field>
+                      <Field
+                        label={`${t("settings.modelIds")} (${t("common.optional")})`}
+                        hint={t("settings.modelIdsHint")}
+                      >
+                        <Textarea
+                          value={modelIdsRaw}
+                          onChange={(event) => setModelIdsRaw(event.target.value)}
+                          placeholder={preset.modelPlaceholder}
+                          className="min-h-[64px] font-mono text-xs"
+                        />
+                      </Field>
+                    </>
+                  ) : null}
+                  <Field label={`${t("settings.monthlyBudget")} (${t("common.optional")})`}>
+                    <Input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      value={budget}
+                      onChange={(event) => setBudget(event.target.value)}
+                      placeholder={t("settings.monthlyBudgetPlaceholder")}
+                    />
+                  </Field>
+                </div>
+              ) : null}
+            </div>
 
             {formError ? <InlineAlert tone="error">{formError}</InlineAlert> : null}
             {testResult ? (

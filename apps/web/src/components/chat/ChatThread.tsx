@@ -8,8 +8,9 @@ import type {
 } from "../../lib/types";
 import { Button, InlineAlert, Spinner } from "../ui";
 import { ChatMessageView } from "./ChatMessage";
-import { ChatOnboarding } from "./Onboarding";
+import { OnboardingStarterChips, SoulOnboardingCard } from "./Onboarding";
 import { ApprovalCard } from "./ApprovalCard";
+import { OvOLogo } from "../Logo";
 import type { LiveRun } from "./useRunStream";
 
 function authorLabel(raw: string | null | undefined, fallback: string): string {
@@ -20,7 +21,6 @@ function authorLabel(raw: string | null | undefined, fallback: string): string {
 }
 
 export function ChatThread({
-  showOnboarding,
   currentUserName,
   onStarter,
   onPairDevice,
@@ -31,13 +31,18 @@ export function ChatThread({
   optimistic,
   live,
   streaming,
+  typingDots,
+  showSoulCard,
+  soulSaving,
+  onSoulSave,
+  onSoulSkip,
+  showStarterChips,
   approvals,
   notice,
   sendError,
   timezone,
   onDecision,
 }: {
-  showOnboarding: boolean;
   currentUserName: string;
   onStarter: (prompt: string) => void;
   onPairDevice: () => void;
@@ -48,6 +53,12 @@ export function ChatThread({
   optimistic: ChatMessage[];
   live: LiveRun | null;
   streaming: boolean;
+  typingDots?: boolean;
+  showSoulCard?: boolean;
+  soulSaving?: boolean;
+  onSoulSave?: (input: { nickname: string; note: string }) => Promise<void>;
+  onSoulSkip?: () => Promise<void>;
+  showStarterChips?: boolean;
   approvals: PendingApproval[];
   notice: string | null;
   sendError: string | null;
@@ -74,21 +85,17 @@ export function ChatThread({
     live?.content,
     live?.thinking,
     live?.toolCalls.length,
+    typingDots,
+    showSoulCard,
+    showStarterChips,
     approvals.length,
     notice,
-    showOnboarding,
   ]);
 
   return (
     <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto w-full max-w-3xl px-4 py-6 sm:px-6">
-        {showOnboarding ? (
-          <ChatOnboarding
-            userName={currentUserName}
-            onStarter={onStarter}
-            onPairDevice={onPairDevice}
-          />
-        ) : loading ? (
+        {loading && persisted.length === 0 ? (
           <div className="flex items-center justify-center py-16 text-sm text-muted">
             <Spinner className="mr-2 h-4 w-4" />
             {t("common.loading")}
@@ -119,6 +126,34 @@ export function ChatThread({
                 timezone={timezone}
               />
             ))}
+            {typingDots ? (
+              <div className="flex gap-3">
+                <div className="mt-0.5 shrink-0">
+                  <OvOLogo size={26} />
+                </div>
+                <div className="flex items-center gap-1 pt-2">
+                  <span className="h-1.5 w-1.5 animate-pulse-dot rounded-full bg-accent" />
+                  <span
+                    className="h-1.5 w-1.5 animate-pulse-dot rounded-full bg-accent"
+                    style={{ animationDelay: "0.15s" }}
+                  />
+                  <span
+                    className="h-1.5 w-1.5 animate-pulse-dot rounded-full bg-accent"
+                    style={{ animationDelay: "0.3s" }}
+                  />
+                </div>
+              </div>
+            ) : null}
+            {showSoulCard && onSoulSave && onSoulSkip ? (
+              <SoulOnboardingCard
+                saving={Boolean(soulSaving)}
+                onSave={onSoulSave}
+                onSkip={onSoulSkip}
+              />
+            ) : null}
+            {showStarterChips ? (
+              <OnboardingStarterChips onStarter={onStarter} onPairDevice={onPairDevice} />
+            ) : null}
             {optimistic.map((message) => (
               <ChatMessageView
                 key={message.id}

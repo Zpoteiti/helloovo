@@ -16,6 +16,7 @@ import {
   pendingMessages,
   userPreferences,
   usageLedger,
+  users,
 } from "../db/schema.js";
 import {
   appendMessage,
@@ -38,6 +39,7 @@ import { decryptAtRest, signApprovalPayload } from "../lib/crypto.js";
 import { findConnectedDevice, listDeviceTools, callDeviceTool } from "../mcp/device-gateway.js";
 import { listAccessibleDeviceIds } from "../security/access.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
+import { getMemoryDocuments } from "../memory/service.js";
 import { withLangfuseTrace } from "../observability/langfuse.js";
 import {
   activeRunCount as countActiveRuns,
@@ -163,6 +165,12 @@ async function executeRun(runId: string): Promise<void> {
       .from(userPreferences)
       .where(eq(userPreferences.userId, run.userId))
       .limit(1);
+    const [userRow] = await db
+      .select({ name: users.name })
+      .from(users)
+      .where(eq(users.id, run.userId))
+      .limit(1);
+    const memoryDocs = await getMemoryDocuments(run.userId).catch(() => null);
     const modelRef = resolveModelRef({
       requested: run.modelJson,
       conversation,
@@ -361,7 +369,13 @@ async function executeRun(runId: string): Promise<void> {
     const agent = new ToolLoopAgent({
       id: `ovo-${run.conversationId}`,
       model: languageModel,
-      instructions: buildSystemInstructions(conversation),
+      instructions: buildSystemInstructions(conversation, {
+        userName: userRow?.name ?? null,
+        timezone: preference?.timezone ?? "UTC",
+        language: preference?.language ?? "en",
+        soul: memoryDocs?.soul?.content ?? null,
+        memory: memoryDocs?.memory?.content ?? null,
+      }),
       tools,
       stopWhen: stepCountIs(50),
       onStepFinish: async (step) => {
