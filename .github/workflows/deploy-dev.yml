@@ -1,0 +1,47 @@
+name: Deploy Dev
+
+on:
+  workflow_run:
+    workflows: ["Publish Image"]
+    types: [completed]
+    branches: [dev]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-dev
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure SSH
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+      - name: Deploy dev stack on VPS
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+        run: |
+          ssh -i ~/.ssh/id_deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -p "${SSH_PORT:-22}" "${SSH_USER}@${SSH_HOST}" deploy-dev
+      - name: Smoke check dev.helloovo.com
+        run: |
+          for i in $(seq 1 12); do
+            if curl -fsS --max-time 10 https://dev.helloovo.com/ready | grep -q '"ok":true'; then
+              echo "dev.helloovo.com is healthy"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Smoke check failed" >&2
+          exit 1
