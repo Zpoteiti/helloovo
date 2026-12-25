@@ -9,7 +9,7 @@ import { OvOLogo } from "../components/Logo";
 import { TurnstileWidget } from "../components/TurnstileWidget";
 import { OAuthButtons, oauthLabel } from "../components/auth/OAuthButtons";
 import { AuthFooter } from "../components/auth/AuthFooter";
-import { Button, Field, InlineAlert, Input, Spinner, cn } from "../components/ui";
+import { Button, Field, InlineAlert, Input, Spinner } from "../components/ui";
 
 type AuthTab = "login" | "signup" | "verify" | "forgot";
 
@@ -199,13 +199,6 @@ export function AuthPage() {
     }
   };
 
-  const tabs: Array<{ id: AuthTab; label: string }> = [
-    { id: "login", label: t("auth.login") },
-    { id: "signup", label: t("auth.signup") },
-    { id: "verify", label: t("auth.verify") },
-    { id: "forgot", label: t("auth.forgot") },
-  ];
-
   return (
     <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-bg px-4 py-10 text-text">
       <div className="pointer-events-none absolute -top-40 left-1/2 h-[420px] w-[680px] -translate-x-1/2 rounded-full bg-accent/10 blur-[110px]" />
@@ -223,25 +216,6 @@ export function AuthPage() {
         </div>
 
         <div className="overflow-hidden rounded-2xl border border-border bg-surface/90 shadow-2xl shadow-black/30 backdrop-blur">
-          <div className="grid grid-cols-4 border-b border-border bg-surface2/40">
-            {tabs.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => switchTab(item.id)}
-                className={cn(
-                  "relative cursor-pointer px-1 py-3 text-center text-[11px] font-medium transition-colors sm:text-xs",
-                  tab === item.id ? "text-text" : "text-muted hover:text-text",
-                )}
-              >
-                {item.label}
-                {tab === item.id ? (
-                  <span className="absolute inset-x-2 -bottom-px h-0.5 rounded-full bg-accent" />
-                ) : null}
-              </button>
-            ))}
-          </div>
-
           <div className="space-y-4 p-5 sm:p-6">
             {error ? <InlineAlert tone="error">{error}</InlineAlert> : null}
             {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
