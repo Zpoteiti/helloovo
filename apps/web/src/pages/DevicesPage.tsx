@@ -34,6 +34,16 @@ import {
 import { DeviceList } from "../components/devices/DeviceList";
 
 const RELEASES_URL = "https://github.com/Zpoteiti/helloovo/releases/latest";
+const DESKTOP_DOWNLOAD_ASSETS = {
+  win32: "helloovo-Windows-x64-setup.exe",
+  linux: "helloovo-Linux-x64.AppImage",
+  darwin: "helloovo-macOS-arm64.dmg",
+} as const;
+
+function desktopDownloadUrl(os: keyof typeof DESKTOP_DOWNLOAD_ASSETS): string {
+  const asset = DESKTOP_DOWNLOAD_ASSETS[os];
+  return asset ? `${RELEASES_URL}/download/${asset}` : RELEASES_URL;
+}
 
 function formatCountdown(ms: number): string {
   const totalSeconds = Math.max(0, Math.floor(ms / 1000));
@@ -104,24 +114,28 @@ export function DevicesPage() {
     os: "win32" | "darwin" | "linux";
     label: string;
     files: string;
+    url: string;
     icon: ReactNode;
   }> = [
     {
       os: "win32",
       label: t("devices.windows"),
       files: t("devices.exe"),
+      url: desktopDownloadUrl("win32"),
       icon: <Monitor className="h-4 w-4" />,
     },
     {
       os: "linux",
       label: t("devices.linux"),
       files: `${t("devices.appImage")} / ${t("devices.deb")}`,
+      url: desktopDownloadUrl("linux"),
       icon: <Terminal className="h-4 w-4" />,
     },
     {
       os: "darwin",
       label: t("devices.macos"),
       files: t("devices.dmg"),
+      url: desktopDownloadUrl("darwin"),
       icon: <Apple className="h-4 w-4" />,
     },
   ];
@@ -328,7 +342,11 @@ export function DevicesPage() {
                     </p>
                   </div>
                 </div>
-                <a href={RELEASES_URL} target="_blank" rel="noreferrer noopener">
+                <a
+                  href={detectedArtifact?.url ?? RELEASES_URL}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                >
                   <Button variant="primary" size="sm">
                     <Download className="h-3.5 w-3.5" />
                     {t("devices.downloadFor", { os: detectedLabel })}
@@ -341,7 +359,7 @@ export function DevicesPage() {
               {desktopArtifacts.map((artifact) => (
                 <a
                   key={artifact.os}
-                  href={RELEASES_URL}
+                  href={artifact.url}
                   target="_blank"
                   rel="noreferrer noopener"
                   className={cn(

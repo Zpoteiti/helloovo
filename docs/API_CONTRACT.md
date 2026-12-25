@@ -58,6 +58,7 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `GET /api/workspaces/:id/files?path=&q=` → directory listing
 - `GET /api/workspaces/:id/files/content?path=` → raw/parsed preview
 - `PUT /api/workspaces/:id/files/content?path=` → upload/save
+- `POST /api/workspaces/:id/files/presign` → `{ path, confirmed: true }` → `{ url, path, storageKey, expiresInSeconds: 300, expiresAt }` (authenticated workspace access + explicit confirmation + prefix containment; short-lived presigned GET for remote MCPs)
 - `DELETE /api/workspaces/:id/files?path=` → delete
 
 ## MCP Servers (Personal vs Org Shared separated in UI)

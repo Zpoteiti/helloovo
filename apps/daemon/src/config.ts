@@ -26,6 +26,10 @@ export function defaultLocalMcpConfigPath(): string {
   return path.join(defaultConfigDir(), "mcp.json");
 }
 
+export function defaultOAuthTokensPath(): string {
+  return path.join(defaultConfigDir(), "mcp-oauth-tokens.json");
+}
+
 export function defaultConfig(): DeviceConfig {
   return {
     serverUrl: null,

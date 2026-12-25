@@ -83,13 +83,23 @@ export async function openAndHandshake(
         return;
       }
       if (!frame || typeof frame !== "object" || (frame as { type?: unknown }).type !== "welcome") return;
+      let parsedAck: ServerHandshakeAck | null = null;
       try {
-        const ack = ServerHandshakeAckSchema.parse(frame);
-        const { fingerprint } = verifyServerHandshake(ack, pinnedFingerprint, handshake.nonce);
+        parsedAck = ServerHandshakeAckSchema.parse(frame);
+        const { fingerprint } = verifyServerHandshake(parsedAck, pinnedFingerprint, handshake.nonce);
         settled = true;
         cleanup();
-        resolve({ socket, ack, fingerprint });
+        resolve({ socket, ack: parsedAck, fingerprint });
       } catch (err) {
+        if (err && typeof err === "object" && parsedAck) {
+          const record = err as { presentedFingerprint?: unknown; code?: unknown };
+          if (record.presentedFingerprint === undefined) {
+            record.presentedFingerprint = parsedAck.serverFingerprint;
+          }
+          if (record.code === "server_fingerprint_mismatch" && record.presentedFingerprint === undefined) {
+            record.presentedFingerprint = parsedAck.serverFingerprint;
+          }
+        }
         fail(err);
       }
     };
@@ -114,7 +124,20 @@ async function wrap(fn: () => Promise<unknown> | unknown): Promise<ToolResult> {
   }
 }
 
-export function buildMcpServer(config: DeviceConfig, jobs: JobManager, localMcp: LocalMcpManager): McpServer {
+export interface DaemonToolDefinition {
+  name: string;
+  description: string;
+  /** Zod raw shape used by McpServer.registerTool to emit a full JSON Schema. */
+  inputSchema: Record<string, z.ZodTypeAny>;
+  handler: (args: Record<string, unknown>) => Promise<unknown> | unknown;
+}
+
+export function buildMcpServer(
+  config: DeviceConfig,
+  jobs: JobManager,
+  localMcp: LocalMcpManager,
+  extraTools: DaemonToolDefinition[] = [],
+): McpServer {
   const server = new McpServer({ name: "helloovo-daemon", version: "0.1.0" });
   const roots = config.workspaceRoots;
   const resolveCwd = (cwd?: string) => resolveSafePath(roots, cwd ?? ".");
@@ -237,6 +260,16 @@ export function buildMcpServer(config: DeviceConfig, jobs: JobManager, localMcp:
     },
     (args) => wrap(() => localMcp.call(args.server, args.tool, args.arguments ?? {})),
   );
+  for (const extra of extraTools) {
+    server.registerTool(
+      extra.name,
+      {
+        description: extra.description,
+        inputSchema: extra.inputSchema,
+      },
+      (args) => wrap(() => extra.handler(args)),
+    );
+  }
   return server;
 }
 
@@ -246,6 +279,8 @@ export interface PairOptions {
   deviceName?: string;
   workspaceRoots?: string[];
   configPath?: string;
+  /** Optional persistence hook so hosts can store the paired profile in their own encrypted store. */
+  persist?: (config: DeviceConfig) => Promise<void>;
 }
 
 export async function pairDevice(options: PairOptions): Promise<DeviceConfig> {
@@ -262,32 +297,94 @@ export async function pairDevice(options: PairOptions): Promise<DeviceConfig> {
   config.deviceId = ack.deviceId;
   config.deviceToken = ack.deviceToken;
   config.serverFingerprint = fingerprint;
-  await saveConfig(config, configPath);
+  if (options.persist) await options.persist(config);
+  else await saveConfig(config, configPath);
   return config;
+}
+
+export interface DaemonConfigAdapter {
+  load(): Promise<DeviceConfig>;
+  save(config: DeviceConfig): Promise<void>;
+}
+
+export interface DaemonSecurityErrorInfo {
+  code: string;
+  message: string;
+  serverUrl: string;
+  presentedFingerprint?: string | null;
 }
 
 export interface DaemonClientOptions {
   configPath?: string;
+  /** Optional host-provided per-server credential store (e.g. Electron safeStorage). */
+  configAdapter?: DaemonConfigAdapter;
+  /** Sanitized environment (preserving HOME) handed to local CLI / stdio MCP tools. */
+  env?: Record<string, string>;
+  /** Extra MCP tools registered on the daemon's MCP server (e.g. Co-Browser). */
+  extraTools?: DaemonToolDefinition[];
+  /** Optional shared LocalMcpManager (so the host can list/auth even while unpaired). */
+  localMcp?: LocalMcpManager;
   log?: (message: string) => void;
-  onStatus?: (status: "connecting" | "connected" | "disconnected") => void;
+  onStatus?: (status: "connecting" | "connected" | "disconnected", detail?: string) => void;
+  /** Fired on a TOFU pin mismatch / bad server signature; connection is aborted, never retried. */
+  onSecurityError?: (info: DaemonSecurityErrorInfo) => void;
+}
+
+const SECURITY_ERROR_CODES = new Set([
+  "server_fingerprint_mismatch",
+  "invalid_server_signature",
+  "invalid_server_nonce",
+  "invalid_server_fingerprint",
+]);
+
+function errorCode(err: unknown): string | null {
+  if (err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string") {
+    return (err as { code: string }).code;
+  }
+  return null;
 }
 
 export class DaemonClient {
   private readonly configPath: string;
+  private readonly configAdapter?: DaemonConfigAdapter;
   private readonly log: (message: string) => void;
-  private readonly onStatus?: (status: "connecting" | "connected" | "disconnected") => void;
+  private readonly onStatus?: (status: "connecting" | "connected" | "disconnected", detail?: string) => void;
+  private readonly onSecurityError?: (info: DaemonSecurityErrorInfo) => void;
+  private readonly extraTools: DaemonToolDefinition[];
   private jobs = new JobManager();
-  private localMcp = new LocalMcpManager();
+  readonly localMcp: LocalMcpManager;
   private stopped = false;
   private server?: McpServer;
   private socket?: WebSocket;
   private sleepTimer?: NodeJS.Timeout;
   private wakeSleep?: () => void;
+  private lastServerUrl = "";
 
   constructor(options: DaemonClientOptions = {}) {
     this.configPath = options.configPath ?? defaultConfigPath();
+    this.configAdapter = options.configAdapter;
     this.log = options.log ?? ((msg) => console.error(`[ovo] ${msg}`));
     this.onStatus = options.onStatus;
+    this.onSecurityError = options.onSecurityError;
+    this.extraTools = options.extraTools ?? [];
+    this.localMcp =
+      options.localMcp ??
+      new LocalMcpManager(
+        options.env ? { env: options.env } : { configPath: () => this.configPath },
+      );
+  }
+
+  private async loadDaemonConfig(): Promise<DeviceConfig> {
+    if (this.configAdapter) return await this.configAdapter.load();
+    return await loadConfig(this.configPath);
+  }
+
+  private async saveDaemonConfig(config: DeviceConfig): Promise<void> {
+    if (this.configAdapter) {
+      await this.configAdapter.save(config);
+      return;
+    }
+    await saveConfig(config, this.configPath);
   }
 
   async start(): Promise<void> {
@@ -301,7 +398,25 @@ export class DaemonClient {
           attempt = 0;
         });
       } catch (err) {
-        this.log(`connection failed: ${err instanceof Error ? err.message : String(err)}`);
+        const code = errorCode(err);
+        const message = err instanceof Error ? err.message : String(err);
+        if (code && SECURITY_ERROR_CODES.has(code)) {
+          this.stopped = true;
+          const presentedFingerprint =
+            err && typeof err === "object" && "presentedFingerprint" in err
+              ? (err as { presentedFingerprint?: unknown }).presentedFingerprint
+              : undefined;
+          this.onSecurityError?.({
+            code,
+            message,
+            serverUrl: this.lastServerUrl,
+            ...(typeof presentedFingerprint === "string" ? { presentedFingerprint } : {}),
+          });
+          this.onStatus?.("disconnected", `security_error: ${message}`);
+          this.log(`security verification failed (${code}): ${message}`);
+          break;
+        }
+        this.log(`connection failed: ${message}`);
       }
       if (this.stopped) break;
       const delay = connected ? 1_000 : Math.min(30_000, 1_000 * 2 ** attempt);
@@ -344,8 +459,9 @@ export class DaemonClient {
 
   private async connectOnce(onConnected: () => void): Promise<void> {
     if (this.stopped) return;
-    const config = await loadConfig(this.configPath);
+    const config = await this.loadDaemonConfig();
     if (!config.serverUrl) throw new Error("Daemon is not paired; run `ovo pair` first");
+    this.lastServerUrl = config.serverUrl;
     this.localMcp.setConfigPath(config.localMcpConfigPath);
     this.onStatus?.("connecting");
 
@@ -369,7 +485,7 @@ export class DaemonClient {
       config.deviceToken = ack.deviceToken;
       changed = true;
     }
-    if (changed) await saveConfig(config, this.configPath);
+    if (changed) await this.saveDaemonConfig(config);
 
     const transport = new McpWebSocketTransport(socket as unknown as WebSocketLike, {
       onControlFrame: (frame) => {
@@ -382,7 +498,7 @@ export class DaemonClient {
         return false;
       },
     });
-    const mcp = buildMcpServer(config, this.jobs, this.localMcp);
+    const mcp = buildMcpServer(config, this.jobs, this.localMcp, this.extraTools);
     this.server = mcp;
     let closed = false;
     const closedPromise = new Promise<void>((resolve) => {

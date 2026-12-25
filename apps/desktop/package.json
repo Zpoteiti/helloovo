@@ -1,0 +1,31 @@
+{
+  "name": "@helloovo/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "helloovo desktop app for Windows, macOS, and Linux — secure device pairing, embedded daemon, and an isolated Co-Browser.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/main.cjs",
+  "homepage": "https://github.com/Zpoteiti/helloovo",
+  "author": "helloovo contributors <dev@helloovo.com>",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build:main": "node esbuild.build.mjs",
+    "generate-tray-icons": "node scripts/generate-tray-icons.mjs",
+    "dev": "npm run build:main && electron .",
+    "dev:no-sandbox": "npm run build:main && electron --no-sandbox .",
+    "package": "npm run build:main && electron-builder"
+  },
+  "dependencies": {
+    "@helloovo/daemon": "0.1.0",
+    "@helloovo/shared": "0.1.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "electron": "36.4.0",
+    "electron-builder": "^26.0.0",
+    "esbuild": "^0.25.0"
+  }
+}

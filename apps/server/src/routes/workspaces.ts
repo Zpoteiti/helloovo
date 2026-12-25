@@ -9,12 +9,12 @@ import {
   assertResourceAccess,
   loadAccessContext,
 } from "../security/access.js";
-import { workspaceStorage } from "../storage/index.js";
+import { sanitizeStorageKey, workspaceStorage } from "../storage/index.js";
 import {
   getOrCreateDefaultWorkspace,
   isDefaultWorkspace,
 } from "../workspaces/default.js";
-import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
+import { ApiHttpError, handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
 
 export const workspaceRoutes = new Hono();
 
@@ -22,6 +22,36 @@ const createWorkspaceSchema = z.object({
   name: z.string().min(1).max(120),
   orgId: z.string().min(1).optional(),
 });
+
+const presignFileSchema = z.object({
+  path: z.string().min(1).max(2048),
+  confirmed: z.boolean().optional(),
+});
+
+/** Lifetime of a user-confirmed workspace file download URL (5 minutes). */
+export const WORKSPACE_PRESIGN_TTL_SECONDS = 300;
+
+/**
+ * Resolve a workspace-relative file path to a storage key and prove the key
+ * stays inside the workspace's own storage prefix (blocks IDOR / path traversal).
+ */
+export function resolveWorkspacePresignKey(
+  storagePrefix: string,
+  rawPath: string,
+): { key: string; relativePath: string } {
+  const raw = typeof rawPath === "string" ? rawPath.trim() : "";
+  if (!raw || raw.includes("\0")) {
+    throw new ApiHttpError(400, "invalid_workspace_path", "path is required");
+  }
+  const normalizedRel = raw.replace(/\\/g, "/").replace(/^\/+/, "");
+  const prefix = sanitizeStorageKey(storagePrefix);
+  const key = sanitizeStorageKey(`${prefix}/${normalizedRel}`);
+  const requiredPrefix = `${prefix}/`;
+  if (!key.startsWith(requiredPrefix) || key.length === requiredPrefix.length) {
+    throw new ApiHttpError(403, "workspace_path_escape", "path escapes the workspace storage prefix");
+  }
+  return { key, relativePath: key.slice(requiredPrefix.length) };
+}
 
 const PARSED_EXTS = new Set(["xlsx", "pdf", "docx"]);
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
@@ -249,6 +279,59 @@ workspaceRoutes.get("/api/workspaces/:id/files/content", async (c) => {
       path: relPath,
       size: data.byteLength,
       content: data.toString("utf8"),
+    });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+workspaceRoutes.post("/api/workspaces/:id/files/presign", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    const body = await parseJsonBody(c, presignFileSchema);
+    await assertResourceAccess(user.id, "workspace", id, "viewer");
+    if (body.confirmed !== true) {
+      return c.json(
+        {
+          error: {
+            code: "confirmation_required",
+            message: "Sharing a workspace file requires explicit user confirmation (confirmed: true)",
+          },
+        },
+        403,
+      );
+    }
+    const [workspace] = await db
+      .select()
+      .from(workspaces)
+      .where(eq(workspaces.id, id))
+      .limit(1);
+    if (!workspace) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Workspace not found" } }, 404);
+    }
+    const { key, relativePath } = resolveWorkspacePresignKey(workspace.storagePrefix, body.path);
+    if (typeof workspaceStorage.presignGet !== "function") {
+      return c.json(
+        {
+          error: {
+            code: "presign_not_supported",
+            message: "The configured workspace storage does not support presigned GET URLs",
+          },
+        },
+        501,
+      );
+    }
+    if (!(await workspaceStorage.exists(key))) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "File not found" } }, 404);
+    }
+    const url = await workspaceStorage.presignGet(key, WORKSPACE_PRESIGN_TTL_SECONDS);
+    return c.json({
+      url,
+      path: relativePath,
+      storageKey: key,
+      expiresInSeconds: WORKSPACE_PRESIGN_TTL_SECONDS,
+      expiresAt: new Date(Date.now() + WORKSPACE_PRESIGN_TTL_SECONDS * 1000).toISOString(),
     });
   } catch (error) {
     return handleRouteError(c, error);

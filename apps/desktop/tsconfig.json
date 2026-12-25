@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2023", "DOM"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noFallthroughCasesInSwitch": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+    "forceConsistentCasingInFileNames": true,
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": {
+      "@helloovo/daemon": ["../daemon/src/index.ts"],
+      "@helloovo/daemon/security": ["../daemon/src/security.ts"],
+      "@helloovo/shared": ["../../packages/shared/src/index.ts"]
+    },
+    "types": ["node"]
+  },
+  "include": ["src", "test", "vitest.config.ts"]
+}
