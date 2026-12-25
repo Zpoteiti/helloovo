@@ -10,6 +10,10 @@ import {
   loadAccessContext,
 } from "../security/access.js";
 import { workspaceStorage } from "../storage/index.js";
+import {
+  getOrCreateDefaultWorkspace,
+  isDefaultWorkspace,
+} from "../workspaces/default.js";
 import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
 
 export const workspaceRoutes = new Hono();
@@ -57,6 +61,7 @@ function workspacePrefix(row: typeof workspaces.$inferSelect): string {
 workspaceRoutes.get("/api/workspaces", async (c) => {
   try {
     const user = await requireUser(c);
+    await getOrCreateDefaultWorkspace(user.id);
     const ctx = await loadAccessContext(user.id);
     const targetConditions = [
       and(eq(resourceShares.targetType, "user"), eq(resourceShares.targetId, user.id)),
@@ -83,7 +88,20 @@ workspaceRoutes.get("/api/workspaces", async (c) => {
       .select()
       .from(workspaces)
       .where(conditions.length === 1 ? conditions[0] : or(...conditions));
-    return c.json({ workspaces: rows });
+    const enriched = rows
+      .map((row) => {
+        const isDefault = isDefaultWorkspace(row);
+        return {
+          ...row,
+          isDefault,
+          shareable: !isDefault,
+        };
+      })
+      .sort((a, b) => {
+        if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+        return a.createdAt.getTime() - b.createdAt.getTime();
+      });
+    return c.json({ workspaces: enriched });
   } catch (error) {
     return handleRouteError(c, error);
   }
@@ -140,13 +158,57 @@ workspaceRoutes.get("/api/workspaces/:id/files", async (c) => {
       : workspacePrefix(workspace);
     const objects = await workspaceStorage.list(prefix, { query, limit: 500 });
     const rootPrefix = `${workspacePrefix(workspace)}/`;
-    const files = objects.map((object) => ({
-      path: object.key.startsWith(rootPrefix) ? object.key.slice(rootPrefix.length) : object.key,
-      key: object.key,
-      size: object.size,
-      lastModified: object.lastModified,
-    }));
-    return c.json({ path: subPath, files });
+    const folderPrefix = subPath ? `${subPath}/` : "";
+    const entryMap = new Map<
+      string,
+      {
+        name: string;
+        path: string;
+        type: "file" | "folder";
+        size: number;
+        updatedAt?: Date;
+        lastModified?: Date;
+        key?: string;
+      }
+    >();
+    for (const object of objects) {
+      const rel = object.key.startsWith(rootPrefix)
+        ? object.key.slice(rootPrefix.length)
+        : object.key;
+      if (!rel || (folderPrefix && !rel.startsWith(folderPrefix))) continue;
+      // Hide internal offload spill files from the root listing unless browsing them explicitly.
+      if (!subPath && rel.startsWith(".offload/")) continue;
+      const remainder = folderPrefix ? rel.slice(folderPrefix.length) : rel;
+      if (!remainder) continue;
+      const slashIdx = remainder.indexOf("/");
+      if (slashIdx !== -1) {
+        const folderName = remainder.slice(0, slashIdx);
+        if (!folderName) continue;
+        const folderPath = subPath ? `${subPath}/${folderName}` : folderName;
+        if (!entryMap.has(folderPath)) {
+          entryMap.set(folderPath, {
+            name: folderName,
+            path: folderPath,
+            type: "folder",
+            size: 0,
+            updatedAt: object.lastModified,
+            lastModified: object.lastModified,
+          });
+        }
+      } else {
+        entryMap.set(rel, {
+          name: remainder,
+          path: rel,
+          key: object.key,
+          type: "file",
+          size: object.size,
+          updatedAt: object.lastModified,
+          lastModified: object.lastModified,
+        });
+      }
+    }
+    const entries = Array.from(entryMap.values());
+    return c.json({ path: subPath, entries, files: entries });
   } catch (error) {
     return handleRouteError(c, error);
   }

@@ -46,6 +46,7 @@ import { findConnectedDevice, listDeviceTools, callDeviceTool } from "../mcp/dev
 import { listAccessibleDeviceIds } from "../security/access.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
 import { getMemoryDocuments } from "../memory/service.js";
+import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
 import { withLangfuseTrace } from "../observability/langfuse.js";
 import {
   activeRunCount as countActiveRuns,
@@ -213,6 +214,8 @@ async function executeRun(runId: string): Promise<void> {
     });
     const override = await fetchPricingOverride(modelId);
 
+    const defaultWs = await getOrCreateDefaultWorkspace(run.userId);
+    const workspacePrefix = defaultWs.storagePrefix;
     const accessiblePrefixes = await listAccessibleWorkspacePrefixes(run.userId);
     const savedApprovalRows = await db
       .select({
@@ -228,7 +231,6 @@ async function executeRun(runId: string): Promise<void> {
       canReadKey: (key) =>
         accessiblePrefixes.some((prefix) => key.startsWith(`${prefix}/`)),
     });
-    const workspacePrefix = `users/${run.userId}/workspace`;
     const ctx: ToolContext = {
       runId,
       conversationId: run.conversationId,
@@ -236,6 +238,7 @@ async function executeRun(runId: string): Promise<void> {
       permissionMode: run.permissionMode,
       unattended: run.triggerSource !== "web" && run.triggerSource !== "im",
       triggerSource: run.triggerSource,
+      workspaceId: defaultWs.id,
       workspacePrefix,
       storage: workspaceStorage,
       sandboxProvider,

@@ -255,14 +255,21 @@ export function WorkspacePage() {
               ) : null}
               {workspaces.map((item) => (
                 <option key={item.id} value={item.id}>
-                  {item.orgId
-                    ? `${item.orgName || t("workspace.shared")} · ${item.name}`
-                    : `${t("workspace.personal")} · ${item.name}`}
+                  {item.isDefault
+                    ? `${t("workspace.defaultLabel")} · ${t("workspace.privateLabel")}`
+                    : item.orgId
+                      ? `${item.orgName || t("workspace.shared")} · ${item.name}`
+                      : `${t("workspace.personal")} · ${item.name}`}
                 </option>
               ))}
             </Select>
             {workspace ? (
-              workspace.orgId ? (
+              workspace.isDefault ? (
+                <Badge tone="default">
+                  <Lock className="h-3 w-3" />
+                  {t("workspace.defaultBadge")}
+                </Badge>
+              ) : workspace.orgId ? (
                 <Badge tone="accent">{workspace.orgName || t("workspace.shared")}</Badge>
               ) : (
                 <Badge tone="default">{t("workspace.personal")}</Badge>

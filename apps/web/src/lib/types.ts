@@ -224,6 +224,8 @@ export interface Workspace {
   orgName?: string | null;
   role?: string | null;
   readOnly?: boolean;
+  isDefault?: boolean;
+  shareable?: boolean;
   updatedAt?: string | null;
   createdAt?: string | null;
 }
