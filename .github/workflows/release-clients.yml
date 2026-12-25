@@ -63,7 +63,7 @@ jobs:
           - macOS: DMG (arm64 + x64)
           EOF
             )
-            FLAGS=(--title "helloovo ${TAG}" --notes "$NOTES")
+            FLAGS=(--title "helloovo ${TAG}" --notes "$NOTES" --generate-notes)
             if [[ "$PRERELEASE" == "true" ]]; then
               FLAGS+=(--prerelease)
             fi
