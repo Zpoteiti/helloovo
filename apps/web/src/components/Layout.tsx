@@ -20,6 +20,7 @@ import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useIsMobile } from "../lib/hooks";
 import { useI18n } from "../lib/i18n";
+import { useDesktopAutoPair } from "../lib/useDesktopAutoPair";
 import type { Conversation } from "../lib/types";
 import { OvOLogo } from "./Logo";
 import { Avatar, cn } from "./ui";
@@ -185,6 +186,7 @@ function CollapsibleList({
 export function Layout({ children }: { children: ReactNode }) {
   const { t } = useI18n();
   const { me } = useAuth();
+  useDesktopAutoPair(Boolean(me));
   const navigate = useNavigate();
   const location = useLocation();
   const isMobile = useIsMobile(768);
