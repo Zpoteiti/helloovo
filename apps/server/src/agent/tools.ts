@@ -123,7 +123,7 @@ export async function offloadToolResult(
 function summaryOf(result: unknown): string {
   try {
     const text = typeof result === "string" ? result : JSON.stringify(result);
-    return text.slice(0, 500);
+    return text.slice(0, 1600);
   } catch {
     return "[unserializable result]";
   }

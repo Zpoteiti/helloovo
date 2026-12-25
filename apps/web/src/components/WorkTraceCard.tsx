@@ -78,13 +78,25 @@ function TraceRow({ item }: { item: ToolCallRecord }) {
       </button>
       {open ? (
         <div className="space-y-2 border-t border-border/70 px-3 py-2.5">
-          {item.summary ? (
-            <p className="text-xs leading-relaxed whitespace-pre-wrap text-muted">{item.summary}</p>
-          ) : null}
           {argsText ? (
-            <pre className="max-h-48 overflow-auto rounded-md bg-bg/70 p-2 font-mono text-[11px] leading-relaxed text-muted">
-              {argsText}
-            </pre>
+            <div className="space-y-1">
+              <p className="text-[10px] font-semibold tracking-wider text-faint uppercase">
+                {t("chat.toolCallArgs")}
+              </p>
+              <pre className="max-h-48 overflow-auto rounded-md bg-bg/70 p-2 font-mono text-[11px] leading-relaxed text-muted">
+                {argsText}
+              </pre>
+            </div>
+          ) : null}
+          {item.summary ? (
+            <div className="space-y-1">
+              <p className="text-[10px] font-semibold tracking-wider text-faint uppercase">
+                {t("chat.toolCallResponse")}
+              </p>
+              <pre className="max-h-56 overflow-auto rounded-md bg-bg/70 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-muted">
+                {item.summary}
+              </pre>
+            </div>
           ) : null}
         </div>
       ) : null}

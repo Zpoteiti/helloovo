@@ -38,7 +38,7 @@ import type {
   Workspace,
 } from "./types";
 
-import { ApiError, asArray, normalizeConversation, normalizeMessage, parseError, request } from "./api-core";
+import { ApiError, asArray, normalizeConversation, normalizeMessage, normalizeMessagesWithToolResults, parseError, request } from "./api-core";
 export { ApiError } from "./api-core";
 
 export const api = {
@@ -118,7 +118,7 @@ export const api = {
       `/api/conversations/${encodeURIComponent(conversationId)}/messages`,
     );
     return {
-      messages: asArray(raw.messages).map(normalizeMessage),
+      messages: normalizeMessagesWithToolResults(asArray(raw.messages)),
       pendingApprovals: asArray<PendingApproval>(raw.pendingApprovals),
       activeRunId: raw.activeRunId ?? null,
       lastUsedModel: raw.lastUsedModel ?? null,

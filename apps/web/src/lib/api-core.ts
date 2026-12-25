@@ -137,6 +137,74 @@ function extractParts(partsRaw: unknown): {
   };
 }
 
+function formatToolOutput(output: unknown): { ok: boolean; summary: string } {
+  if (!output || typeof output !== "object") {
+    const text = output == null ? "" : String(output);
+    return { ok: true, summary: text.slice(0, 2000) };
+  }
+  const obj = output as Record<string, unknown>;
+  if (obj.type === "error-text") {
+    return { ok: false, summary: String(obj.value ?? "Error").slice(0, 2000) };
+  }
+  const rawValue = "value" in obj ? obj.value : obj;
+  let ok = true;
+  if (rawValue && typeof rawValue === "object") {
+    const rec = rawValue as Record<string, unknown>;
+    if (rec.ok === false || rec.error) ok = false;
+  }
+  let text: string;
+  try {
+    text =
+      typeof rawValue === "string"
+        ? rawValue
+        : JSON.stringify(rawValue ?? null, null, 2);
+  } catch {
+    text = String(rawValue);
+  }
+  if (text.length > 2000) text = `${text.slice(0, 2000)}\n…`;
+  return { ok, summary: text };
+}
+
+/**
+ * Merge persisted `role: "tool"` message `tool-result` parts back onto the
+ * matching assistant `toolCalls` so reloaded messages display full responses
+ * and pass/fail checkmarks in WorkTraceCard.
+ */
+export function normalizeMessagesWithToolResults(rawMessages: unknown[]): ChatMessage[] {
+  const resultMap = new Map<string, { ok: boolean; summary: string }>();
+  for (const raw of rawMessages) {
+    if (!raw || typeof raw !== "object") continue;
+    const msg = raw as Record<string, unknown>;
+    if (msg.role !== "tool") continue;
+    const parts = msg.partsJson ?? msg.parts_json;
+    if (!Array.isArray(parts)) continue;
+    for (const part of parts) {
+      if (!part || typeof part !== "object") continue;
+      const item = part as Record<string, unknown>;
+      if (item.type === "tool-result" && typeof item.toolCallId === "string") {
+        resultMap.set(item.toolCallId, formatToolOutput(item.output));
+      }
+    }
+  }
+  return rawMessages.map((raw) => {
+    const normalized = normalizeMessage(raw);
+    if (!normalized.toolCalls || normalized.toolCalls.length === 0) return normalized;
+    return {
+      ...normalized,
+      toolCalls: normalized.toolCalls.map((call) => {
+        const res = resultMap.get(call.toolCallId);
+        if (!res) return call;
+        return {
+          ...call,
+          ok: res.ok,
+          status: res.ok ? "ok" : "error",
+          summary: call.summary ?? res.summary,
+        };
+      }),
+    };
+  });
+}
+
 export function normalizeMessage(raw: unknown): ChatMessage {
   const obj = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   const rawParts = obj.partsJson ?? obj.parts_json;

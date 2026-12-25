@@ -93,6 +93,8 @@ export const zhCore = {
   "chat.workTraceFailed": "执行轨迹 · 失败",
   "chat.workTraceRunning": "执行中…",
   "chat.toolCalls": "次工具调用",
+  "chat.toolCallArgs": "调用参数",
+  "chat.toolCallResponse": "返回结果",
   "chat.failedRun": "运行失败",
   "chat.paymentRequired": "需要付款",
   "chat.errorTitle": "OvO 没能完成这一轮",

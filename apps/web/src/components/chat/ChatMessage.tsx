@@ -152,6 +152,10 @@ export function ChatMessageView({
 
         {thinking ? <ThinkingBlock content={thinking} active={thinkingActive} /> : null}
 
+        {showTrace ? (
+          <WorkTraceCard items={toolCalls ?? []} failed={failed || hasError} running={streaming} />
+        ) : null}
+
         {showEmptyStreaming ? (
           <div className="flex items-center gap-2 py-1 text-sm text-muted">
             <span className="flex gap-1">
@@ -172,12 +176,6 @@ export function ChatMessageView({
         {content ? (
           <div className={streaming ? "stream-caret" : undefined}>
             <Markdown content={content} />
-          </div>
-        ) : null}
-
-        {showTrace ? (
-          <div className="mt-3">
-            <WorkTraceCard items={toolCalls ?? []} failed={failed || hasError} running={streaming} />
           </div>
         ) : null}
 

@@ -93,6 +93,8 @@ export const enCore = {
   "chat.workTraceFailed": "Work trace · failed",
   "chat.workTraceRunning": "Working…",
   "chat.toolCalls": "tool calls",
+  "chat.toolCallArgs": "Arguments",
+  "chat.toolCallResponse": "Response",
   "chat.failedRun": "Run failed",
   "chat.paymentRequired": "Payment required",
   "chat.errorTitle": "OvO couldn't finish this turn",
