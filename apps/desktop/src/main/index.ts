@@ -16,6 +16,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  net,
   safeStorage,
   session,
   shell,
@@ -301,14 +302,6 @@ async function handleOfflineConnectSubmit(rawUrl: string): Promise<void> {
     }
     return;
   }
-  const probe = await probeServer(validation.normalizedUrl);
-  if (!probe.ok) {
-    await showOfflineConnectScreen({
-      serverUrl: validation.normalizedUrl,
-      error: probe.error ?? `Unable to reach ${validation.host}`,
-    });
-    return;
-  }
   await setActiveServerUrl(validation.normalizedUrl);
 }
 
@@ -383,12 +376,7 @@ function createWindow(): void {
     }
   });
 
-  const hasSavedProfile = Boolean(getActiveProfile(store) ?? getProfile(store, activeServerUrl));
-  if (!hasSavedProfile && !ENV_SERVER_URL) {
-    void showOfflineConnectScreen({ serverUrl: activeServerUrl });
-  } else {
-    void loadShellInWindow();
-  }
+  void loadShellInWindow();
 
   mainWindow.on("closed", () => {
     mainWindow = null;
@@ -906,7 +894,8 @@ async function probeServer(raw: string): Promise<DeviceProbeServerResult> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8000);
   try {
-    const response = await fetch(`${validation.normalizedUrl}/health`, {
+    const fetcher = typeof net?.fetch === "function" ? net.fetch.bind(net) : fetch;
+    const response = await fetcher(`${validation.normalizedUrl}/health`, {
       method: "GET",
       headers: { Accept: "application/json" },
       signal: controller.signal,

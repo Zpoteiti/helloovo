@@ -231,6 +231,10 @@ export function buildOfflineConnectHtml(input: OfflineConnectInput = {}): string
   .chip { border-radius: 999px; border: 1px solid #334155; background: #0b1013; color: #cbd5e1; padding: 5px 11px; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; cursor: pointer; }
   .chip:hover { border-color: #14b8a6; color: #5eead4; }
   .hint { font-size: 11px; color: #64748b; }
+  details { border-top: 1px solid #1e293b; padding-top: 10px; }
+  summary { font-size: 12px; color: #94a3b8; cursor: pointer; user-select: none; }
+  summary:hover { color: #5eead4; }
+  details[open] summary { margin-bottom: 10px; }
   .actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 4px; }
   button.action { border-radius: 10px; padding: 10px 16px; font-size: 13px; font-weight: 700; cursor: pointer; border: 1px solid transparent; }
   #retry { background: rgba(51, 65, 85, 0.7); color: #e2e8f0; border-color: #475569; }
@@ -250,9 +254,12 @@ export function buildOfflineConnectHtml(input: OfflineConnectInput = {}): string
       <input id="server" type="url" autocomplete="off" spellcheck="false" value="${serverUrl}" placeholder="https://app.helloovo.com" />
     </label>
     <div class="chips">${presetButtons}</div>
-    <label>One-time pairing code <span class="hint">(optional — enter to pair immediately)</span>
-      <input id="code" type="text" autocomplete="off" spellcheck="false" value="${code}" placeholder="ABCD1234" />
-    </label>
+    <details${code ? " open" : ""}>
+      <summary>Enter pairing code manually</summary>
+      <label>One-time pairing code <span class="hint">(optional — sign in normally to auto-pair)</span>
+        <input id="code" type="text" autocomplete="off" spellcheck="false" value="${code}" placeholder="ABCD1234" />
+      </label>
+    </details>
     <div class="actions">
       ${error ? `<button id="retry" class="action" type="button">Retry</button>` : ""}
       <button id="connect" class="action" type="button">Connect &amp; Open</button>

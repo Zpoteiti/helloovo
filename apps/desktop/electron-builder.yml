@@ -73,7 +73,7 @@ linux:
     - target: deb
       arch:
         - x64
-  icon: assets/ovo-logo.png
+  icon: assets/icons
   category: Utility
   maintainer: helloovo contributors <dev@helloovo.com>
   synopsis: helloovo — calm AI assistant with device connector and isolated Co-Browser

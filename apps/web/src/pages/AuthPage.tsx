@@ -20,7 +20,7 @@ function errorText(error: unknown, fallback: string): string {
 }
 
 export function AuthPage() {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { me, isLoading } = useAuth();
@@ -434,6 +434,25 @@ export function AuthPage() {
         </div>
 
         <AuthFooter tab={tab} onSwitch={(next) => switchTab(next)} />
+        {typeof window !== "undefined" &&
+        typeof (window as unknown as { ovoDesktop?: { showManualPairing?: () => Promise<unknown> } })
+          .ovoDesktop?.showManualPairing === "function" ? (
+          <div className="mt-3 flex justify-end">
+            <button
+              type="button"
+              onClick={() => {
+                void (
+                  window as unknown as {
+                    ovoDesktop: { showManualPairing: () => Promise<unknown> };
+                  }
+                ).ovoDesktop.showManualPairing();
+              }}
+              className="cursor-pointer text-[11px] text-faint transition-colors hover:text-accent hover:underline"
+            >
+              {lang === "zh" ? "使用自定义服务器 / 配对码" : "Use custom server / pairing code"}
+            </button>
+          </div>
+        ) : null}
       </div>
     </div>
   );

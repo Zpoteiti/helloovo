@@ -89,7 +89,7 @@ jobs:
             artifact_name: helloovo-desktop-windows
             artifact_paths: |
               apps/desktop/dist-pkg/*.exe
-          - os: macos-latest
+          - os: macos-15
             platform: macos
             artifact_name: helloovo-desktop-macos
             artifact_paths: |
