@@ -17,6 +17,11 @@ const NeedsReplanSchema = z.object({
   reason: z.string(),
 });
 
+const GroupEngagementSchema = z.object({
+  reply: z.boolean(),
+  reason: z.string(),
+});
+
 /**
  * Deterministic EN/ZH risky UI control hard floor (inherited from desktop guard).
  * Even if no fast_decision model is configured or the model returns safe,
@@ -126,6 +131,51 @@ export async function decideNeedsReplan(input: {
     return {
       verdict: true,
       reason: `decideNeedsReplan failed (fail-closed): ${error instanceof Error ? error.message : String(error)}`,
+      source: "fail_closed",
+    };
+  }
+}
+
+/**
+ * Smart-auto group gating: decide whether OvO should chime in on an unmentioned
+ * group message. Fail-closed (verdict=false) so a missing/broken fast model
+ * stays quiet instead of spamming the group.
+ */
+export async function decideGroupEngagement(input: {
+  text: string;
+  displayName?: string | null;
+  recentContext?: string | null;
+  model: LanguageModel | null;
+}): Promise<FastDecisionResult> {
+  if (!input.model) {
+    return {
+      verdict: false,
+      reason: "No fast_decision model configured (stay silent)",
+      source: "fail_closed",
+    };
+  }
+  try {
+    const { output } = await generateText({
+      model: input.model,
+      reasoning: "none",
+      output: Output.object({ schema: GroupEngagementSchema }),
+      prompt: [
+        "You are the group-chat engagement gate for OvO, a helpful assistant.",
+        "Decide whether OvO should reply to this unmentioned group message.",
+        "Reply true only when the message is clearly addressed to OvO, asks a question OvO can help with, or needs a concise clarification.",
+        "Never reply to idle chatter, bot-to-bot messages, or messages between other people.",
+        `Speaker: ${input.displayName ?? "unknown"}`,
+        input.recentContext ? `Recent context: ${input.recentContext.slice(0, 1500)}` : "",
+        `Message: ${input.text.slice(0, 2000)}`,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    });
+    return { verdict: output.reply, reason: output.reason, source: "model" };
+  } catch (error) {
+    return {
+      verdict: false,
+      reason: `decideGroupEngagement failed (stay silent): ${error instanceof Error ? error.message : String(error)}`,
       source: "fail_closed",
     };
   }

@@ -135,6 +135,7 @@ export interface SystemInstructionContext {
   language?: string | null;
   soul?: string | null;
   memory?: string | null;
+  isGroup?: boolean;
 }
 
 export function partsToModelMessages(
@@ -244,11 +245,17 @@ export function buildSystemInstructions(
   if (profileLines.length > 0) {
     parts.push(`<user_profile>\n${profileLines.join("\n")}\n</user_profile>`);
   }
-  if (context.soul?.trim()) {
-    parts.push(`<soul>\n${context.soul.trim()}\n</soul>`);
-  }
-  if (context.memory?.trim()) {
-    parts.push(`<memory>\n${context.memory.trim()}\n</memory>`);
+  if (context.isGroup) {
+    parts.push(
+      "This is a group chat. Personal MEMORY.md is hard-forbidden here: never inject, reveal, or write the owner's private memory. Only use the group conversation context.",
+    );
+  } else {
+    if (context.soul?.trim()) {
+      parts.push(`<soul>\n${context.soul.trim()}\n</soul>`);
+    }
+    if (context.memory?.trim()) {
+      parts.push(`<memory>\n${context.memory.trim()}\n</memory>`);
+    }
   }
   if (conversation.kind === "side_quest") {
     parts.push("This is a /btw side quest. Do not modify the main conversation.");

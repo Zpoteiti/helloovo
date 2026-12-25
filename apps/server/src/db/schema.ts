@@ -1084,6 +1084,10 @@ export type InboundWebhook = typeof inboundWebhooks.$inferSelect;
 export type MemoryDocument = typeof memoryDocuments.$inferSelect;
 export type SavedApprovalRow = typeof savedApprovals.$inferSelect;
 export type SkillRow = typeof skills.$inferSelect;
+export type ChannelConnection = typeof channelConnections.$inferSelect;
+export type ChannelIdentity = typeof channelIdentities.$inferSelect;
+export type ChannelConversationBinding =
+  typeof channelConversationBindings.$inferSelect;
 
 export const schema = {
   users,

@@ -170,6 +170,7 @@ export function classifyTool(toolName: string): ToolRiskClass {
       "grep",
       "memory_search",
       "tool_search",
+      "read_channel_attachment",
     ].includes(toolName)
   ) {
     return "read";

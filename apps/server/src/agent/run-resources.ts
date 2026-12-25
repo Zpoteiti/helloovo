@@ -22,7 +22,9 @@ export function resolveModelRef(input: {
   conversation: Conversation;
   preference?: ModelRef | null;
 }): ModelRef | null {
-  return input.requested ?? input.conversation.lastUsedModelJson ?? input.preference ?? null;
+  // Cross-channel default: user_preferences.lastUsedModelJson wins over a
+  // stale per-conversation selection unless the caller explicitly requests one.
+  return input.requested ?? input.preference ?? input.conversation.lastUsedModelJson ?? null;
 }
 
 const PREFERRED_DEFAULT_MODELS: Record<string, readonly string[]> = {

@@ -16,6 +16,7 @@ import { McpPage } from "./pages/McpPage";
 import { OrganizationsPage } from "./pages/OrganizationsPage";
 import { UsagePage } from "./pages/UsagePage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { BindChannelPage } from "./pages/BindChannelPage";
 import { PrivacyPage, TermsPage } from "./pages/LegalPages";
 
 function FullScreenLoading() {
@@ -112,6 +113,7 @@ export default function App() {
             <Route path="/organizations" element={<OrganizationsPage />} />
             <Route path="/usage" element={<UsagePage />} />
             <Route path="/settings" element={<SettingsPage />} />
+            <Route path="/bind" element={<BindChannelPage />} />
             <Route path="*" element={<NotFoundPage />} />
           </Route>
         </Routes>

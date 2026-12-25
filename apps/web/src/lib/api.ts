@@ -20,11 +20,19 @@ import type {
   MessagesResponse,
   ModelCapability,
   ModelRef,
+  ChannelBindInfo,
+  ChannelBindingInfo,
+  ChannelConnectionInfo,
+  ChannelIdentityInfo,
   OrgChannel,
+  OrgChannelsResponse,
   OrgGroup,
   OrgMember,
   Organization,
   PairingCodeResponse,
+  PersonalChannelsResponse,
+  WeChatQrPollResponse,
+  WeChatQrStartResponse,
   PendingApproval,
   PermissionMode,
   PersonalAccessToken,
@@ -547,6 +555,115 @@ export const api = {
     const obj = (raw ?? {}) as Record<string, unknown>;
     return asArray<OrgChannel>(obj.channels ?? []);
   },
+  getOrgChannelsDetailed: async (orgId: string): Promise<OrgChannelsResponse> => {
+    const raw = await request<Partial<OrgChannelsResponse>>(
+      `/api/orgs/${encodeURIComponent(orgId)}/channels`,
+    );
+    return {
+      channels: asArray<ChannelConnectionInfo>(raw.channels),
+      bindings: asArray<ChannelBindingInfo>(raw.bindings),
+    };
+  },
+  createOrgChannel: (
+    orgId: string,
+    input: {
+      channelType: "discord" | "telegram" | "slack" | "wecom";
+      name: string;
+      credentials: Record<string, unknown>;
+      config?: {
+        groupPolicy?: "mention_only" | "smart_auto";
+        cooldownSeconds?: number;
+        smartAutoCooldownSeconds?: number;
+        bindHintCooldownSeconds?: number;
+        botUsername?: string;
+        botUserId?: string;
+      };
+    },
+  ) =>
+    request<ChannelConnectionInfo>(`/api/orgs/${encodeURIComponent(orgId)}/channels`, {
+      method: "POST",
+      body: input,
+    }),
+  updateOrgChannel: (
+    orgId: string,
+    connectionId: string,
+    input: {
+      name?: string;
+      credentials?: Record<string, unknown>;
+      config?: {
+        groupPolicy?: "mention_only" | "smart_auto";
+        cooldownSeconds?: number;
+        smartAutoCooldownSeconds?: number;
+        bindHintCooldownSeconds?: number;
+        botUsername?: string;
+        botUserId?: string;
+      };
+    },
+  ) =>
+    request<ChannelConnectionInfo>(
+      `/api/orgs/${encodeURIComponent(orgId)}/channels/${encodeURIComponent(connectionId)}`,
+      { method: "PATCH", body: input },
+    ),
+  deleteOrgChannel: (orgId: string, connectionId: string) =>
+    request<{ ok: boolean }>(
+      `/api/orgs/${encodeURIComponent(orgId)}/channels/${encodeURIComponent(connectionId)}`,
+      { method: "DELETE" },
+    ),
+  updateOrgChannelBinding: (
+    orgId: string,
+    connectionId: string,
+    bindingId: string,
+    patch: {
+      groupPolicy?: "mention_only" | "smart_auto";
+      cooldownSeconds?: number;
+      smartAutoCooldownSeconds?: number;
+    },
+  ) =>
+    request<{ ok: boolean; binding: ChannelBindingInfo; config?: Record<string, unknown> }>(
+      `/api/orgs/${encodeURIComponent(orgId)}/channels/${encodeURIComponent(connectionId)}/bindings/${encodeURIComponent(bindingId)}`,
+      { method: "PATCH", body: patch },
+    ),
+
+  // Personal channels (WeChat iLink)
+  getPersonalChannels: async (): Promise<PersonalChannelsResponse> => {
+    const raw = await request<Partial<PersonalChannelsResponse>>("/api/channels/personal");
+    return {
+      connections: asArray<ChannelConnectionInfo>(raw.connections),
+      identities: asArray<ChannelIdentityInfo>(raw.identities),
+    };
+  },
+  createPersonalChannel: (input: { channelType?: "wechat_ilink"; name?: string } = {}) =>
+    request<ChannelConnectionInfo>("/api/channels/personal", {
+      method: "POST",
+      body: { channelType: "wechat_ilink", ...input },
+    }),
+  deletePersonalChannel: (id: string) =>
+    request<{ ok: boolean }>(`/api/channels/personal/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  startWechatQr: () =>
+    request<WeChatQrStartResponse>("/api/channels/wechat/qr", {
+      method: "POST",
+      body: {},
+    }),
+  pollWechatQr: (sessionId: string) =>
+    request<WeChatQrPollResponse>(
+      `/api/channels/wechat/qr/${encodeURIComponent(sessionId)}`,
+    ),
+
+  // Signed channel bind confirmation
+  getBindInfo: (token: string) =>
+    request<ChannelBindInfo>(
+      `/api/channels/bind?token=${encodeURIComponent(token)}`,
+    ),
+  confirmBind: (token: string) =>
+    request<{
+      ok: boolean;
+      channelConnectionId: string;
+      channelType: string;
+      platformUserId: string;
+      linkedUserId: string;
+    }>("/api/channels/bind", { method: "POST", body: { token } }),
 
   // Personal access tokens (Better Auth apiKey plugin)
   getTokens: async (): Promise<PersonalAccessToken[]> => {

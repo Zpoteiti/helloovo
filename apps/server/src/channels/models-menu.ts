@@ -1,0 +1,931 @@
+import { and, desc, eq, inArray, or } from "drizzle-orm";
+import {
+  findProviderPresetForCredential,
+  type ModelRef,
+  type ProviderKind,
+} from "@helloovo/shared";
+import { db, type Database } from "../db/index.js";
+import {
+  conversations,
+  members,
+  modelEndpoints,
+  organizations,
+  providerCredentials,
+  userPreferences,
+} from "../db/schema.js";
+import { pickDefaultModelIdForCredential } from "../agent/run-resources.js";
+import type { ChannelKind } from "./types.js";
+
+export const NO_MODEL_VISIBLE_MESSAGE =
+  "No model is configured yet. Please open HelloOvO Web → Settings → Models to add a provider API key, or join an organization with a shared model, then try again.";
+
+export interface ModelCandidate {
+  credentialId: string;
+  credentialLabel: string;
+  modelId: string;
+  provider: ProviderKind;
+  providerLabel: string;
+  providerId: string;
+  scope: "personal" | "org";
+  orgId: string | null;
+  orgName: string | null;
+  sourceId: string;
+  sourceLabel: string;
+  favorite: boolean;
+  isLast: boolean;
+}
+
+export interface ProviderBucket {
+  providerId: string;
+  providerLabel: string;
+  models: ModelCandidate[];
+}
+
+export interface SourceBucket {
+  sourceId: string;
+  sourceLabel: string;
+  scope: "personal" | "org";
+  providers: ProviderBucket[];
+  modelCount: number;
+}
+
+export interface ModelTree {
+  favorites: ModelCandidate[];
+  sources: SourceBucket[];
+}
+
+export interface MenuFrame {
+  level: "root" | "providers" | "models" | "search";
+  sourceId?: string;
+  providerId?: string;
+  query?: string;
+  page?: number;
+}
+
+interface MenuState {
+  key: string;
+  userId: string;
+  frame: MenuFrame;
+  backStack: MenuFrame[];
+  expiresAt: number;
+}
+
+export interface MenuResult {
+  handled: true;
+  reply: string;
+  selectedModel?: ModelRef;
+  replyMarkup?: Record<string, unknown>;
+  components?: unknown[];
+}
+
+export interface ModelsMenuDeps {
+  listCandidates: (
+    userId: string,
+    activeOrgId?: string | null,
+  ) => Promise<ModelCandidate[]>;
+  setDefaultModel: (userId: string, model: ModelRef) => Promise<void>;
+  getLastUsedModel?: (userId: string) => Promise<ModelRef | null>;
+  channelKind?: ChannelKind;
+  now?: () => number;
+  ttlMs?: number;
+  pageSize?: number;
+}
+
+const DEFAULT_MENU_TTL_MS = 120_000;
+const DEFAULT_PAGE_SIZE = 10;
+const BACK_WORDS = new Set(["0", "back", "返回"]);
+const NEXT_WORDS = new Set(["n", "next", "下一页"]);
+const PREV_WORDS = new Set(["p", "prev", "previous", "上一页"]);
+const NUMERIC_RE = /^(\d{1,3})(?:\s+([a-z-]+))?$/i;
+
+function effectiveProviderLabel(candidate: ModelCandidate): string {
+  return (
+    candidate.providerLabel ||
+    candidate.credentialLabel ||
+    candidate.provider
+  ).trim();
+}
+
+function effectiveProviderId(candidate: ModelCandidate): string {
+  return (
+    candidate.providerId ||
+    effectiveProviderLabel(candidate).toLowerCase() ||
+    candidate.provider
+  );
+}
+
+export function buildModelTree(
+  candidates: ModelCandidate[],
+  activeOrgId?: string | null,
+): ModelTree {
+  const favorites = candidates
+    .filter((candidate) => candidate.favorite)
+    .sort((a, b) => a.modelId.localeCompare(b.modelId));
+  const grouped = new Map<
+    string,
+    {
+      label: string;
+      scope: "personal" | "org";
+      orgId: string | null;
+      providers: Map<string, ProviderBucket>;
+    }
+  >();
+  for (const candidate of candidates) {
+    const sourceId = candidate.sourceId;
+    let source = grouped.get(sourceId);
+    if (!source) {
+      source = {
+        label: candidate.sourceLabel,
+        scope: candidate.scope,
+        orgId: candidate.orgId,
+        providers: new Map(),
+      };
+      grouped.set(sourceId, source);
+    }
+    const providerId = effectiveProviderId(candidate);
+    let provider = source.providers.get(providerId);
+    if (!provider) {
+      provider = {
+        providerId,
+        providerLabel: effectiveProviderLabel(candidate),
+        models: [],
+      };
+      source.providers.set(providerId, provider);
+    }
+    provider.models.push(candidate);
+  }
+  const sourceSortKey = (entry: [string, { scope: string; label: string; orgId: string | null }]) => {
+    const [sourceId, value] = entry;
+    if (value.scope === "personal") return [0, ""] as const;
+    if (activeOrgId && value.orgId === activeOrgId) return [1, ""] as const;
+    return [2, value.label.toLowerCase()] as const;
+  };
+  const sources: SourceBucket[] = [...grouped.entries()]
+    .sort((a, b) => {
+      const ka = sourceSortKey(a);
+      const kb = sourceSortKey(b);
+      return ka[0] - kb[0] || ka[1].localeCompare(kb[1]);
+    })
+    .map(([sourceId, value]) => {
+      const providers = [...value.providers.values()].sort((a, b) =>
+        a.providerLabel.localeCompare(b.providerLabel),
+      );
+      for (const provider of providers) {
+        provider.models.sort((a, b) => {
+          if (a.favorite !== b.favorite) return a.favorite ? -1 : 1;
+          if (a.isLast !== b.isLast) return a.isLast ? -1 : 1;
+          return a.modelId.localeCompare(b.modelId);
+        });
+      }
+      return {
+        sourceId,
+        sourceLabel: value.label,
+        scope: value.scope,
+        providers,
+        modelCount: providers.reduce((sum, p) => sum + p.models.length, 0),
+      };
+    });
+  return { favorites, sources };
+}
+
+export function filterCandidates(
+  candidates: ModelCandidate[],
+  query: string,
+): ModelCandidate[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return candidates;
+  return candidates.filter((candidate) => {
+    const haystack = [
+      candidate.modelId,
+      candidate.credentialLabel,
+      candidate.providerLabel,
+      candidate.sourceLabel,
+      candidate.orgName ?? "",
+    ]
+      .join(" ")
+      .toLowerCase();
+    return haystack.includes(needle);
+  });
+}
+
+function findSource(tree: ModelTree, sourceId: string | undefined): SourceBucket | null {
+  if (!sourceId) return null;
+  return tree.sources.find((source) => source.sourceId === sourceId) ?? null;
+}
+
+function findProvider(
+  source: SourceBucket,
+  providerId: string | undefined,
+): ProviderBucket | null {
+  if (!providerId) return null;
+  return (
+    source.providers.find((provider) => provider.providerId === providerId) ?? null
+  );
+}
+
+function candidateKey(candidate: ModelCandidate): string {
+  return `${candidate.credentialId}::${candidate.modelId}`;
+}
+
+function currentModelLabel(
+  candidates: ModelCandidate[],
+  lastUsed: ModelRef | null,
+): string {
+  if (!lastUsed) return "default (auto)";
+  const match = candidates.find(
+    (candidate) =>
+      candidate.credentialId === lastUsed.credentialId &&
+      candidate.modelId === lastUsed.modelId,
+  );
+  if (match) {
+    return `${match.modelId} (${match.credentialLabel} · ${match.sourceLabel})`;
+  }
+  return lastUsed.modelId;
+}
+
+function pageCount(total: number, pageSize: number): number {
+  return Math.max(1, Math.ceil(total / pageSize));
+}
+
+export class ModelsMenuService {
+  private readonly states = new Map<string, MenuState>();
+  private readonly now: () => number;
+  private readonly ttlMs: number;
+  private readonly pageSize: number;
+
+  constructor(private readonly deps: ModelsMenuDeps) {
+    this.now = deps.now ?? (() => Date.now());
+    this.ttlMs = deps.ttlMs ?? DEFAULT_MENU_TTL_MS;
+    this.pageSize = deps.pageSize ?? DEFAULT_PAGE_SIZE;
+  }
+
+  private pruneExpired(): void {
+    const now = this.now();
+    for (const [key, state] of this.states.entries()) {
+      if (state.expiresAt <= now) this.states.delete(key);
+    }
+  }
+
+  clearPending(key: string): void {
+    this.states.delete(key);
+  }
+
+  hasPending(key: string): boolean {
+    this.pruneExpired();
+    return this.states.has(key);
+  }
+
+  private touch(state: MenuState): void {
+    state.expiresAt = this.now() + this.ttlMs;
+    this.states.set(state.key, state);
+  }
+
+  private async renderFrame(input: {
+    key: string;
+    userId: string;
+    frame: MenuFrame;
+    backStack: MenuFrame[];
+    candidates: ModelCandidate[];
+    lastUsed: ModelRef | null;
+    activeOrgId?: string | null;
+    store: boolean;
+  }): Promise<MenuResult> {
+    const { frame, candidates, lastUsed } = input;
+    if (candidates.length === 0) {
+      this.states.delete(input.key);
+      return { handled: true, reply: NO_MODEL_VISIBLE_MESSAGE };
+    }
+    const tree = buildModelTree(candidates, input.activeOrgId);
+    const current = currentModelLabel(candidates, lastUsed);
+    const lines: string[] = [`Current model: ${current}`];
+    let replyMarkup: Record<string, unknown> | undefined;
+    let components: unknown[] | undefined;
+
+    if (frame.level === "root") {
+      const favorites = tree.favorites;
+      const sources = tree.sources;
+      let index = 1;
+      const optionRefs: Array<
+        { kind: "favorite"; candidate: ModelCandidate } | { kind: "source"; source: SourceBucket }
+      > = [];
+      if (favorites.length > 0) {
+        lines.push("", "⭐ Favorites (reply a number to switch):");
+        for (const candidate of favorites) {
+          lines.push(
+            `${index}. ${candidate.modelId} (${candidate.credentialLabel} · ${candidate.sourceLabel})`,
+          );
+          optionRefs.push({ kind: "favorite", candidate });
+          index += 1;
+        }
+      }
+      lines.push("", "📂 Sources (reply a number to browse):");
+      for (const source of sources) {
+        lines.push(
+          `${index}. ${source.sourceLabel} (${source.providers.length} providers · ${source.modelCount} models)`,
+        );
+        optionRefs.push({ kind: "source", source });
+        index += 1;
+      }
+      lines.push("", "Tip: reply a number, or search directly with /models <query>.");
+      if (this.deps.channelKind === "telegram") {
+        const rows: Array<Array<Record<string, string>>> = [];
+        for (let i = 0; i < optionRefs.length; i += 1) {
+          const ref = optionRefs[i]!;
+          const label =
+            ref.kind === "favorite"
+              ? `⭐ ${ref.candidate.modelId} (${ref.candidate.sourceLabel})`
+              : `📂 ${ref.source.sourceLabel} (${ref.source.modelCount})`;
+          rows.push([
+            {
+              text: label.slice(0, 40),
+              callback_data: `ovo:menu:${i + 1}`,
+            },
+          ]);
+        }
+        if (rows.length > 0) replyMarkup = { inline_keyboard: rows };
+      } else if (this.deps.channelKind === "discord") {
+        const options = optionRefs.slice(0, 25).map((ref, i) => ({
+          label:
+            ref.kind === "favorite"
+              ? ref.candidate.modelId.slice(0, 100)
+              : ref.source.sourceLabel.slice(0, 100),
+          description:
+            ref.kind === "favorite"
+              ? `${ref.candidate.credentialLabel} · ${ref.candidate.sourceLabel}`.slice(0, 100)
+              : `${ref.source.providers.length} providers · ${ref.source.modelCount} models`.slice(0, 100),
+          value: `ovo:menu:${i + 1}`,
+        }));
+        if (options.length > 0) {
+          components = [
+            {
+              type: 1,
+              components: [
+                {
+                  type: 3,
+                  custom_id: "ovo:select:menu",
+                  placeholder: "Choose a favorite or source",
+                  options,
+                },
+              ],
+            },
+          ];
+        }
+      }
+      if (input.store) {
+        this.touch({
+          key: input.key,
+          userId: input.userId,
+          frame: { level: "root" },
+          backStack: input.backStack,
+          expiresAt: this.now() + this.ttlMs,
+        });
+      }
+      return {
+        handled: true,
+        reply: lines.join("\n"),
+        ...(replyMarkup ? { replyMarkup } : {}),
+        ...(components ? { components } : {}),
+      };
+    }
+
+    if (frame.level === "providers") {
+      const source = findSource(tree, frame.sourceId);
+      if (!source) {
+        return this.renderFrame({
+          ...input,
+          frame: { level: "root" },
+          backStack: [],
+        });
+      }
+      lines.push("", `📂 ${source.sourceLabel} — choose a provider:`);
+      source.providers.forEach((provider, i) => {
+        lines.push(`${i + 1}. ${provider.providerLabel} (${provider.models.length} models)`);
+      });
+      lines.push("", "Reply a number to enter, or 0 to go back.");
+      if (this.deps.channelKind === "telegram") {
+        const rows = source.providers.map((provider, i) => [
+          {
+            text: `🔌 ${provider.providerLabel} (${provider.models.length})`.slice(0, 40),
+            callback_data: `ovo:menu:${i + 1}`,
+          },
+        ]);
+        rows.push([{ text: "← Back", callback_data: "ovo:menu:0" }]);
+        replyMarkup = { inline_keyboard: rows };
+      }
+      if (input.store) {
+        this.touch({
+          key: input.key,
+          userId: input.userId,
+          frame,
+          backStack: input.backStack,
+          expiresAt: this.now() + this.ttlMs,
+        });
+      }
+      return {
+        handled: true,
+        reply: lines.join("\n"),
+        ...(replyMarkup ? { replyMarkup } : {}),
+      };
+    }
+
+    // models or search
+    let items: ModelCandidate[];
+    let title: string;
+    if (frame.level === "search") {
+      items = filterCandidates(candidates, frame.query ?? "");
+      title = `🔍 Search "${frame.query ?? ""}"`;
+    } else {
+      const source = findSource(tree, frame.sourceId);
+      if (!source) {
+        return this.renderFrame({
+          ...input,
+          frame: { level: "root" },
+          backStack: [],
+        });
+      }
+      const provider = findProvider(source, frame.providerId);
+      if (!provider) {
+        return this.renderFrame({
+          ...input,
+          frame: { level: "providers", sourceId: source.sourceId },
+          backStack: input.backStack,
+        });
+      }
+      items = provider.models;
+      title = `🔌 ${provider.providerLabel} (${source.sourceLabel})`;
+    }
+    if (items.length === 0) {
+      lines.push("", `${title}: no matching models.`);
+      lines.push("Reply 0 to go back or send /models to start over.");
+      if (input.store) {
+        this.touch({
+          key: input.key,
+          userId: input.userId,
+          frame,
+          backStack: input.backStack,
+          expiresAt: this.now() + this.ttlMs,
+        });
+      }
+      return { handled: true, reply: lines.join("\n") };
+    }
+    const totalPages = pageCount(items.length, this.pageSize);
+    const page = Math.max(0, Math.min(frame.page ?? 0, totalPages - 1));
+    const pageItems = items.slice(page * this.pageSize, (page + 1) * this.pageSize);
+    const suffix =
+      totalPages > 1
+        ? ` — page ${page + 1}/${totalPages} (${items.length} total)`
+        : ` (${items.length} total)`;
+    lines.push("", `${title}${suffix}:`);
+    pageItems.forEach((candidate, i) => {
+      const star = candidate.favorite ? "⭐ " : "";
+      lines.push(
+        `${i + 1}. ${star}${candidate.modelId} (${candidate.credentialLabel} · ${candidate.sourceLabel})`,
+      );
+    });
+    const hints = ["reply a number to switch"];
+    if (page + 1 < totalPages) hints.push("n next");
+    if (page > 0) hints.push("p previous");
+    if (input.backStack.length > 0) hints.push("0 back");
+    lines.push("", `${hints.join(", ")}.`);
+    if (this.deps.channelKind === "telegram") {
+      const rows: Array<Array<Record<string, string>>> = pageItems.map(
+        (candidate, i) => [
+          {
+            text: `${candidate.favorite ? "⭐ " : ""}${candidate.modelId}`.slice(0, 40),
+            callback_data: `ovo:menu:${i + 1}`,
+          },
+        ],
+      );
+      const nav: Array<Record<string, string>> = [];
+      if (page > 0) nav.push({ text: "‹ Prev", callback_data: `ovo:menu:p` });
+      if (page + 1 < totalPages) nav.push({ text: "Next ›", callback_data: `ovo:menu:n` });
+      if (input.backStack.length > 0) nav.push({ text: "← Back", callback_data: "ovo:menu:0" });
+      if (nav.length > 0) rows.push(nav);
+      replyMarkup = { inline_keyboard: rows };
+    }
+    if (input.store) {
+      this.touch({
+        key: input.key,
+        userId: input.userId,
+        frame: { ...frame, page },
+        backStack: input.backStack,
+        expiresAt: this.now() + this.ttlMs,
+      });
+    }
+    return {
+      handled: true,
+      reply: lines.join("\n"),
+      ...(replyMarkup ? { replyMarkup } : {}),
+    };
+  }
+
+  private async selectCandidate(
+    key: string,
+    userId: string,
+    candidate: ModelCandidate,
+  ): Promise<MenuResult> {
+    const model: ModelRef = {
+      credentialId: candidate.credentialId,
+      modelId: candidate.modelId,
+      reasoning: "provider-default",
+    };
+    await this.deps.setDefaultModel(userId, model);
+    this.states.delete(key);
+    return {
+      handled: true,
+      reply: `✅ Switched model to ${candidate.modelId} (${candidate.credentialLabel} · ${candidate.sourceLabel})`,
+      selectedModel: model,
+    };
+  }
+
+  async handleSlashCommand(input: {
+    key: string;
+    userId: string;
+    text: string;
+    activeOrgId?: string | null;
+  }): Promise<MenuResult | null> {
+    this.pruneExpired();
+    const match = input.text.trim().match(/^\/(?:models?|model)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$/i);
+    if (!match) return null;
+    const query = (match[1] ?? "").trim();
+    const candidates = await this.deps.listCandidates(input.userId, input.activeOrgId);
+    if (candidates.length === 0) {
+      this.states.delete(input.key);
+      return { handled: true, reply: NO_MODEL_VISIBLE_MESSAGE };
+    }
+    const lastUsed = (await this.deps.getLastUsedModel?.(input.userId)) ?? null;
+    const frame: MenuFrame = query
+      ? { level: "search", query, page: 0 }
+      : { level: "root" };
+    const backStack: MenuFrame[] = query ? [{ level: "root" }] : [];
+    return this.renderFrame({
+      key: input.key,
+      userId: input.userId,
+      frame,
+      backStack,
+      candidates,
+      lastUsed,
+      activeOrgId: input.activeOrgId,
+      store: true,
+    });
+  }
+
+  async handlePendingInput(input: {
+    key: string;
+    userId: string;
+    text: string;
+    activeOrgId?: string | null;
+  }): Promise<MenuResult | null> {
+    this.pruneExpired();
+    const state = this.states.get(input.key);
+    if (!state) return null;
+    if (state.userId !== input.userId) return null;
+    const raw = input.text.trim();
+    if (raw.startsWith("/")) {
+      this.states.delete(input.key);
+      return null;
+    }
+    const lowered = raw.toLowerCase();
+    if (!raw) {
+      this.states.delete(input.key);
+      return null;
+    }
+    const candidates = await this.deps.listCandidates(input.userId, input.activeOrgId);
+    if (candidates.length === 0) {
+      this.states.delete(input.key);
+      return { handled: true, reply: NO_MODEL_VISIBLE_MESSAGE };
+    }
+    const lastUsed = (await this.deps.getLastUsedModel?.(input.userId)) ?? null;
+    const tree = buildModelTree(candidates, input.activeOrgId);
+    const frame = state.frame;
+    const backStack = [...state.backStack];
+
+    if (BACK_WORDS.has(lowered)) {
+      if (backStack.length === 0) {
+        this.states.delete(input.key);
+        return { handled: true, reply: "Model selection cancelled. Send /models to start over." };
+      }
+      const prev = backStack.pop()!;
+      return this.renderFrame({
+        key: input.key,
+        userId: input.userId,
+        frame: prev,
+        backStack,
+        candidates,
+        lastUsed,
+        activeOrgId: input.activeOrgId,
+        store: true,
+      });
+    }
+
+    if (
+      (frame.level === "models" || frame.level === "search") &&
+      (NEXT_WORDS.has(lowered) || PREV_WORDS.has(lowered))
+    ) {
+      let items: ModelCandidate[];
+      if (frame.level === "search") {
+        items = filterCandidates(candidates, frame.query ?? "");
+      } else {
+        const source = findSource(tree, frame.sourceId);
+        const provider = source ? findProvider(source, frame.providerId) : null;
+        items = provider?.models ?? [];
+      }
+      const totalPages = pageCount(items.length, this.pageSize);
+      const currentPage = Math.max(0, Math.min(frame.page ?? 0, totalPages - 1));
+      const targetPage = NEXT_WORDS.has(lowered)
+        ? Math.min(totalPages - 1, currentPage + 1)
+        : Math.max(0, currentPage - 1);
+      return this.renderFrame({
+        key: input.key,
+        userId: input.userId,
+        frame: { ...frame, page: targetPage },
+        backStack,
+        candidates,
+        lastUsed,
+        activeOrgId: input.activeOrgId,
+        store: true,
+      });
+    }
+
+    const numeric = raw.match(NUMERIC_RE);
+    if (!numeric) {
+      // Ordinary chat message exits the menu silently.
+      this.states.delete(input.key);
+      return null;
+    }
+    const index = Number(numeric[1]) - 1;
+
+    if (frame.level === "root") {
+      const optionCount = tree.favorites.length + tree.sources.length;
+      if (index < 0 || index >= optionCount) {
+        this.touch(state);
+        return {
+          handled: true,
+          reply: "Number out of range. Reply a listed number, or send /models to start over.",
+        };
+      }
+      if (index < tree.favorites.length) {
+        return this.selectCandidate(
+          input.key,
+          input.userId,
+          tree.favorites[index]!,
+        );
+      }
+      const source = tree.sources[index - tree.favorites.length]!;
+      return this.renderFrame({
+        key: input.key,
+        userId: input.userId,
+        frame: { level: "providers", sourceId: source.sourceId },
+        backStack: [...backStack, { level: "root" }],
+        candidates,
+        lastUsed,
+        activeOrgId: input.activeOrgId,
+        store: true,
+      });
+    }
+
+    if (frame.level === "providers") {
+      const source = findSource(tree, frame.sourceId);
+      const provider = source?.providers[index];
+      if (!source || !provider) {
+        this.touch(state);
+        return {
+          handled: true,
+          reply: "Number out of range. Reply a listed number, or 0 to go back.",
+        };
+      }
+      return this.renderFrame({
+        key: input.key,
+        userId: input.userId,
+        frame: {
+          level: "models",
+          sourceId: source.sourceId,
+          providerId: provider.providerId,
+          page: 0,
+        },
+        backStack: [
+          ...backStack,
+          { level: "providers", sourceId: source.sourceId },
+        ],
+        candidates,
+        lastUsed,
+        activeOrgId: input.activeOrgId,
+        store: true,
+      });
+    }
+
+    // models / search
+    let items: ModelCandidate[];
+    if (frame.level === "search") {
+      items = filterCandidates(candidates, frame.query ?? "");
+    } else {
+      const source = findSource(tree, frame.sourceId);
+      const provider = source ? findProvider(source, frame.providerId) : null;
+      items = provider?.models ?? [];
+    }
+    const totalPages = pageCount(items.length, this.pageSize);
+    const page = Math.max(0, Math.min(frame.page ?? 0, totalPages - 1));
+    const pageItems = items.slice(page * this.pageSize, (page + 1) * this.pageSize);
+    const candidate = pageItems[index];
+    if (!candidate) {
+      this.touch(state);
+      return {
+        handled: true,
+        reply: "Number out of range. Reply a listed number, or 0 to go back.",
+      };
+    }
+    return this.selectCandidate(input.key, input.userId, candidate);
+  }
+}
+
+export interface ListCallableModelsOptions {
+  database?: Database;
+  activeOrgId?: string | null;
+}
+
+export async function listCallableModelsForUser(
+  userId: string,
+  options: ListCallableModelsOptions = {},
+): Promise<ModelCandidate[]> {
+  const database = options.database ?? db;
+  const membershipRows = await database
+    .select({
+      orgId: organizations.id,
+      orgName: organizations.name,
+    })
+    .from(members)
+    .innerJoin(organizations, eq(organizations.id, members.organizationId))
+    .where(eq(members.userId, userId));
+  const orgNameById = new Map(membershipRows.map((row) => [row.orgId, row.orgName]));
+  const orgIds = membershipRows.map((row) => row.orgId);
+
+  const credentialConditions = [eq(providerCredentials.userId, userId)];
+  if (orgIds.length > 0) {
+    credentialConditions.push(inArray(providerCredentials.orgId, orgIds));
+  }
+  const credentialRows = await database
+    .select()
+    .from(providerCredentials)
+    .where(
+      and(
+        eq(providerCredentials.capability, "chat"),
+        or(...credentialConditions),
+      ),
+    )
+    .orderBy(desc(providerCredentials.createdAt));
+  if (credentialRows.length === 0) return [];
+
+  const credentialIds = credentialRows.map((row) => row.id);
+  const endpointRows = await database
+    .select({
+      credentialId: modelEndpoints.credentialId,
+      modelId: modelEndpoints.modelId,
+    })
+    .from(modelEndpoints)
+    .where(inArray(modelEndpoints.credentialId, credentialIds));
+  const endpointsByCredential = new Map<string, string[]>();
+  for (const endpoint of endpointRows) {
+    if (!endpoint.modelId || endpoint.modelId === "*") continue;
+    const list = endpointsByCredential.get(endpoint.credentialId) ?? [];
+    list.push(endpoint.modelId);
+    endpointsByCredential.set(endpoint.credentialId, list);
+  }
+
+  const [prefs] = await database
+    .select({ lastUsedModelJson: userPreferences.lastUsedModelJson })
+    .from(userPreferences)
+    .where(eq(userPreferences.userId, userId))
+    .limit(1);
+  const lastUsed = prefs?.lastUsedModelJson ?? null;
+
+  const orderedCredentials = [...credentialRows].sort((a, b) => {
+    const aScope = a.orgId ? 1 : 0;
+    const bScope = b.orgId ? 1 : 0;
+    if (aScope !== bScope) return aScope - bScope;
+    if (a.orgId && b.orgId) {
+      const aActive = options.activeOrgId && a.orgId === options.activeOrgId ? 0 : 1;
+      const bActive = options.activeOrgId && b.orgId === options.activeOrgId ? 0 : 1;
+      if (aActive !== bActive) return aActive - bActive;
+      const aName = orgNameById.get(a.orgId) ?? "";
+      const bName = orgNameById.get(b.orgId) ?? "";
+      if (aName !== bName) return aName.localeCompare(bName);
+    }
+    return b.createdAt.getTime() - a.createdAt.getTime();
+  });
+
+  const candidates: ModelCandidate[] = [];
+  const seen = new Set<string>();
+  for (const credential of orderedCredentials) {
+    const modelIds: string[] = [];
+    const configured = Array.isArray(credential.modelIdsJson)
+      ? credential.modelIdsJson.filter((id) => typeof id === "string" && id.trim())
+      : [];
+    if (configured.length > 0) {
+      modelIds.push(...configured.map((id) => id.trim()));
+    } else {
+      const endpointModels = endpointsByCredential.get(credential.id) ?? [];
+      if (endpointModels.length > 0) {
+        modelIds.push(...endpointModels);
+      } else {
+        try {
+          const fallback = pickDefaultModelIdForCredential(credential);
+          if (fallback) modelIds.push(fallback);
+        } catch {
+          // Custom provider without any model id is not callable yet.
+        }
+      }
+    }
+    if (modelIds.length === 0) continue;
+    const preset = findProviderPresetForCredential(
+      credential.provider,
+      credential.baseUrl,
+    );
+    const credentialLabel = credential.label.trim() || preset?.label || credential.provider;
+    const providerLabel = credential.label.trim() || preset?.label || credential.provider;
+    const providerId = providerLabel.toLowerCase();
+    const isOrg = Boolean(credential.orgId);
+    const orgName = credential.orgId
+      ? (orgNameById.get(credential.orgId) ?? credential.orgId)
+      : null;
+    const sourceId = isOrg ? `org:${credential.orgId}` : "personal";
+    const sourceLabel = isOrg ? (orgName ?? "Organization") : "Personal";
+    for (const modelId of modelIds) {
+      const key = `${credential.id}::${modelId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const isLast = Boolean(
+        lastUsed &&
+          lastUsed.credentialId === credential.id &&
+          lastUsed.modelId === modelId,
+      );
+      candidates.push({
+        credentialId: credential.id,
+        credentialLabel,
+        modelId,
+        provider: credential.provider,
+        providerLabel,
+        providerId,
+        scope: isOrg ? "org" : "personal",
+        orgId: credential.orgId ?? null,
+        orgName,
+        sourceId,
+        sourceLabel,
+        favorite: isLast,
+        isLast,
+      });
+    }
+  }
+  return candidates;
+}
+
+export async function setUserDefaultModel(
+  userId: string,
+  model: ModelRef,
+  options: { database?: Database; conversationId?: string } = {},
+): Promise<void> {
+  const database = options.database ?? db;
+  await database
+    .insert(userPreferences)
+    .values({ userId, lastUsedModelJson: model })
+    .onConflictDoUpdate({
+      target: userPreferences.userId,
+      set: { lastUsedModelJson: model, updatedAt: new Date() },
+    });
+  if (options.conversationId) {
+    await database
+      .update(conversations)
+      .set({ lastUsedModelJson: model, updatedAt: new Date() })
+      .where(eq(conversations.id, options.conversationId));
+  }
+}
+
+export async function getLastUsedModelForUser(
+  userId: string,
+  options: { database?: Database } = {},
+): Promise<ModelRef | null> {
+  const database = options.database ?? db;
+  const [prefs] = await database
+    .select({ lastUsedModelJson: userPreferences.lastUsedModelJson })
+    .from(userPreferences)
+    .where(eq(userPreferences.userId, userId))
+    .limit(1);
+  return prefs?.lastUsedModelJson ?? null;
+}
+
+export function buildModelsMenuService(input: {
+  channelKind: ChannelKind;
+  pageSize?: number;
+  onModelSelected?: (userId: string, model: ModelRef) => Promise<void>;
+}): ModelsMenuService {
+  return new ModelsMenuService({
+    channelKind: input.channelKind,
+    pageSize: input.pageSize,
+    listCandidates: (userId, activeOrgId) =>
+      listCallableModelsForUser(userId, { activeOrgId }),
+    getLastUsedModel: (userId) => getLastUsedModelForUser(userId),
+    setDefaultModel: async (userId, model) => {
+      await setUserDefaultModel(userId, model);
+      await input.onModelSelected?.(userId, model);
+    },
+  });
+}
