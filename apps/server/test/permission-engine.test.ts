@@ -45,8 +45,33 @@ describe("permission engine", () => {
     expect(engine.evaluate({ mode: "read_only", toolName: "read_file" }).verdict).toBe("allow");
     expect(engine.evaluate({ mode: "read_only", toolName: "write_file" }).verdict).toBe("deny");
     expect(engine.evaluate({ mode: "read_only", toolName: "exec", args: { command: "ls" } }).verdict).toBe("deny");
-    expect(engine.evaluate({ mode: "ask", toolName: "write_file" }).verdict).toBe("ask");
-    expect(engine.evaluate({ mode: "turbo", toolName: "write_file" }).verdict).toBe("allow");
+    // OpenCode default: cloud workspace writes are auto-allowed in ask mode,
+    // while paired-device writes and exec still prompt.
+    expect(engine.evaluate({ mode: "ask", toolName: "write_file", targetDevice: null }).verdict).toBe("allow");
+    expect(engine.evaluate({ mode: "ask", toolName: "edit_file", targetDevice: "server" }).verdict).toBe("allow");
+    expect(engine.evaluate({ mode: "ask", toolName: "write_file", targetDevice: "laptop-1" }).verdict).toBe("ask");
+    expect(engine.evaluate({ mode: "ask", toolName: "exec", args: { command: "ls" } }).verdict).toBe("ask");
+    expect(engine.evaluate({ mode: "turbo", toolName: "write_file", targetDevice: "laptop-1" }).verdict).toBe("allow");
+  });
+
+  it("scopes saved approvals by targetDevice when present", () => {
+    const savedOnLaptopA = [{ toolPattern: "write_file", targetDevice: "laptop-a" }];
+    expect(
+      engine.evaluate({
+        mode: "ask",
+        toolName: "write_file",
+        targetDevice: "laptop-a",
+        savedApprovals: savedOnLaptopA,
+      }).verdict,
+    ).toBe("allow");
+    expect(
+      engine.evaluate({
+        mode: "ask",
+        toolName: "write_file",
+        targetDevice: "laptop-b",
+        savedApprovals: savedOnLaptopA,
+      }).verdict,
+    ).toBe("ask");
   });
 
   it("enforces 4-layer precedence: deny > ask > allow", () => {
@@ -74,6 +99,7 @@ describe("permission engine", () => {
     const saved = engine.evaluate({
       mode: "ask",
       toolName: "write_file",
+      targetDevice: "laptop-1",
       savedApprovals: [{ toolPattern: "write_file" }],
     });
     expect(saved.verdict).toBe("allow");
@@ -83,6 +109,7 @@ describe("permission engine", () => {
     const unattended = engine.evaluate({
       mode: "ask",
       toolName: "write_file",
+      targetDevice: "laptop-1",
       unattended: true,
     });
     expect(unattended.verdict).toBe("deny");

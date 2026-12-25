@@ -46,11 +46,12 @@ export function ApprovalCard({
       decision: "approved" | "rejected";
       reason?: string;
       secretValues?: Record<string, string>;
+      alwaysAllow?: boolean;
     },
   ) => Promise<void>;
 }) {
   const { t, lang } = useI18n();
-  const [submitting, setSubmitting] = useState<"approved" | "rejected" | null>(null);
+  const [submitting, setSubmitting] = useState<"approved" | "always" | "rejected" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [secretOpen, setSecretOpen] = useState(false);
   const [secretValues, setSecretValues] = useState<Record<string, string>>({});
@@ -60,15 +61,16 @@ export function ApprovalCard({
 
   const decide = async (
     decision: "approved" | "rejected",
-    extra?: { secretValues?: Record<string, string> },
+    extra?: { secretValues?: Record<string, string>; alwaysAllow?: boolean },
   ) => {
-    setSubmitting(decision);
+    setSubmitting(extra?.alwaysAllow ? "always" : decision);
     setError(null);
     try {
       await onDecision(approval.id, {
         decision,
         reason: decision === "rejected" && reason.trim() ? reason.trim() : undefined,
         secretValues: extra?.secretValues,
+        ...(extra?.alwaysAllow ? { alwaysAllow: true } : {}),
       });
       setSecretOpen(false);
     } catch (err) {
@@ -152,6 +154,17 @@ export function ApprovalCard({
               )}
               {submitting === "approved" ? t("chat.approving") : t("chat.approve")}
             </Button>
+            {secretFields.length === 0 ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void decide("approved", { alwaysAllow: true })}
+                disabled={submitting !== null}
+              >
+                {submitting === "always" ? <Spinner className="h-3.5 w-3.5" /> : null}
+                {t("chat.alwaysAllow")}
+              </Button>
+            ) : null}
             <Button
               variant="secondary"
               size="sm"

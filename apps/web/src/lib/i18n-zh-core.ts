@@ -144,6 +144,7 @@ export const zhCore = {
   "chat.slashSkills": "技能",
   "chat.slashNoResults": "没有匹配的命令",
   "chat.approve": "批准",
+  "chat.alwaysAllow": "同类不再询问",
   "chat.reject": "拒绝",
   "chat.approving": "批准中…",
   "chat.rejecting": "拒绝中…",

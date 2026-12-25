@@ -8,6 +8,13 @@
       "when": 1798184746040,
       "tag": "0000_fearless_rage",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1798191346002,
+      "tag": "0001_premium_dragon_man",
+      "breakpoints": true
     }
   ]
 }

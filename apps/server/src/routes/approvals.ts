@@ -3,7 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { ErrorCodes } from "@helloovo/shared";
 import { db } from "../db/index.js";
-import { pendingApprovals } from "../db/schema.js";
+import { pendingApprovals, savedApprovals } from "../db/schema.js";
 import { approvalManager } from "../agent/approvals.js";
 import { eventBus } from "../agent/event-bus.js";
 import { encryptAtRest, verifyApprovalSignature } from "../lib/crypto.js";
@@ -15,6 +15,7 @@ const decisionSchema = z.object({
   decision: z.enum(["approved", "rejected"]),
   reason: z.string().max(1000).optional(),
   secretValues: z.record(z.string(), z.string()).optional(),
+  alwaysAllow: z.boolean().optional(),
 });
 
 export function approvalSignaturePayload(approval: {
@@ -105,6 +106,20 @@ approvalRoutes.post("/api/approvals/:id/decision", async (c) => {
         resolvedAt: now,
       })
       .where(eq(pendingApprovals.id, id));
+    if (status === "approved" && body.alwaysAllow) {
+      const rawCommand =
+        approval.toolName === "exec" &&
+        approval.argumentsJson &&
+        typeof approval.argumentsJson.command === "string"
+          ? approval.argumentsJson.command.trim()
+          : null;
+      await db.insert(savedApprovals).values({
+        userId: user.id,
+        toolPattern: approval.toolName,
+        commandPattern: rawCommand || null,
+        targetDevice: approval.targetDevice ?? null,
+      });
+    }
     approvalManager.resolve(id, {
       approved: status === "approved",
       reason: expired ? "approval_expired" : body.reason,

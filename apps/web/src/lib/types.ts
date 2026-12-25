@@ -308,7 +308,9 @@ export interface Skill {
   name: string;
   description?: string | null;
   category?: string | null;
-  source?: string | null;
+  source?: "builtin" | "user" | "agent" | string | null;
+  content?: string | null;
+  enabled?: boolean;
 }
 
 export interface OrgMember {

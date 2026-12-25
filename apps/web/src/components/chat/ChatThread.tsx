@@ -69,6 +69,7 @@ export function ChatThread({
       decision: "approved" | "rejected";
       reason?: string;
       secretValues?: Record<string, string>;
+      alwaysAllow?: boolean;
     },
   ) => Promise<void>;
 }) {

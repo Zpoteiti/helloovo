@@ -180,15 +180,9 @@ export function ChatPage() {
 
   const builtinSkills = useMemo(() => buildBuiltinSkills(t), [t]);
   const skills = useMemo<Skill[]>(() => {
-    const seen = new Set<string>();
-    const list: Skill[] = [];
-    for (const skill of [...builtinSkills, ...(skillsQuery.data ?? [])]) {
-      const key = skill.name.trim().toLowerCase();
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      list.push(skill);
-    }
-    return list;
+    const serverSkills = skillsQuery.data ?? [];
+    if (serverSkills.length > 0) return serverSkills;
+    return builtinSkills;
   }, [builtinSkills, skillsQuery.data]);
 
   // Reset transient state when switching conversations.
@@ -478,6 +472,7 @@ export function ChatPage() {
       decision: "approved" | "rejected";
       reason?: string;
       secretValues?: Record<string, string>;
+      alwaysAllow?: boolean;
     },
   ) => {
     await api.decideApproval(approvalId, input);

@@ -1,4 +1,9 @@
-import { isNoActionChannel, type PermissionMode, type PermissionVerdict } from "@helloovo/shared";
+import {
+  isNoActionChannel,
+  isReservedCloudTarget,
+  type PermissionMode,
+  type PermissionVerdict,
+} from "@helloovo/shared";
 
 export interface ShellScanResult {
   blocked: boolean;
@@ -190,6 +195,7 @@ export interface SavedApproval {
   tool?: string;
   toolPattern?: string;
   commandPattern?: string;
+  targetDevice?: string | null;
 }
 
 export interface PermissionRequest {
@@ -197,6 +203,7 @@ export interface PermissionRequest {
   toolName: string;
   args?: unknown;
   command?: string;
+  targetDevice?: string | null;
   unattended?: boolean;
   managedRules?: PolicyRule[];
   savedApprovals?: Array<SavedApproval | string>;
@@ -285,6 +292,17 @@ function evaluateBase(
   if (risk === "read" || risk === "network" || risk === "message") {
     return { verdict: "allow", layer: "base", reason: "ask mode allows read operations" };
   }
+  if (
+    risk === "write" &&
+    ["write_file", "edit_file"].includes(request.toolName) &&
+    isReservedCloudTarget(request.targetDevice)
+  ) {
+    return {
+      verdict: "allow",
+      layer: "base",
+      reason: "ask mode allows cloud workspace file writes",
+    };
+  }
   return {
     verdict: "ask",
     layer: "base",
@@ -326,6 +344,16 @@ function evaluateSaved(request: PermissionRequest, command: string | undefined):
     const toolPattern = approval.toolPattern ?? approval.tool;
     if (!matchesPattern(request.toolName, toolPattern)) continue;
     if (!matchesPattern(command, approval.commandPattern)) continue;
+    if (approval.targetDevice !== undefined) {
+      if (approval.targetDevice === null) {
+        if (!isReservedCloudTarget(request.targetDevice)) continue;
+      } else if (
+        (request.targetDevice ?? "").trim().toLowerCase() !==
+        approval.targetDevice.trim().toLowerCase()
+      ) {
+        continue;
+      }
+    }
     return { verdict: "allow", layer: "saved", reason: "Matched saved approval" };
   }
   return null;

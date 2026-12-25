@@ -1001,6 +1001,48 @@ export const serverMetadata = pgTable("server_metadata", {
     .$onUpdate(() => sql`now()`),
 });
 
+export const savedApprovals = pgTable(
+  "saved_approvals",
+  {
+    id: id(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    toolPattern: text("tool_pattern").notNull(),
+    commandPattern: text("command_pattern"),
+    targetDevice: text("target_device"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [index("saved_approvals_user_idx").on(table.userId)],
+);
+
+export const skills = pgTable(
+  "skills",
+  {
+    id: id(),
+    ownerUserId: text("owner_user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    orgId: text("org_id").references(() => organizations.id, {
+      onDelete: "cascade",
+    }),
+    name: text("name").notNull(),
+    description: text("description").notNull().default(""),
+    category: text("category").notNull().default("Custom"),
+    content: text("content").notNull().default(""),
+    source: text("source").notNull().default("user"),
+    enabled: boolean("enabled").notNull().default(true),
+    ...timestamps(),
+  },
+  (table) => [
+    uniqueIndex("skills_owner_name_uidx").on(table.ownerUserId, table.name),
+    index("skills_owner_idx").on(table.ownerUserId),
+    index("skills_org_idx").on(table.orgId),
+  ],
+);
+
 /* ── Inferred row types ───────────────────────────────────────────── */
 
 export type User = typeof users.$inferSelect;
@@ -1018,6 +1060,8 @@ export type McpServer = typeof mcpServers.$inferSelect;
 export type AutomationJob = typeof automationJobs.$inferSelect;
 export type InboundWebhook = typeof inboundWebhooks.$inferSelect;
 export type MemoryDocument = typeof memoryDocuments.$inferSelect;
+export type SavedApprovalRow = typeof savedApprovals.$inferSelect;
+export type SkillRow = typeof skills.$inferSelect;
 
 export const schema = {
   users,
@@ -1056,6 +1100,8 @@ export const schema = {
   channelConversationBindings,
   auditLogs,
   serverMetadata,
+  savedApprovals,
+  skills,
 };
 
 export const authSchema = {

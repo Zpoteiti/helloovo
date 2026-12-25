@@ -18,6 +18,7 @@ import {
   pendingApprovals,
   pendingMessages,
   resourceShares,
+  savedApprovals,
   userPreferences,
   usageLedger,
   users,
@@ -213,6 +214,14 @@ async function executeRun(runId: string): Promise<void> {
     const override = await fetchPricingOverride(modelId);
 
     const accessiblePrefixes = await listAccessibleWorkspacePrefixes(run.userId);
+    const savedApprovalRows = await db
+      .select({
+        toolPattern: savedApprovals.toolPattern,
+        commandPattern: savedApprovals.commandPattern,
+        targetDevice: savedApprovals.targetDevice,
+      })
+      .from(savedApprovals)
+      .where(eq(savedApprovals.userId, run.userId));
     const history = await hydrateModelMessages(await listMessages(run.conversationId), {
       storage: workspaceStorage,
       supportsVision,
@@ -231,6 +240,11 @@ async function executeRun(runId: string): Promise<void> {
       storage: workspaceStorage,
       sandboxProvider,
       isVisionModel: supportsVision,
+      savedApprovals: savedApprovalRows.map((row) => ({
+        toolPattern: row.toolPattern,
+        commandPattern: row.commandPattern ?? undefined,
+        targetDevice: row.targetDevice,
+      })),
       getSandbox: async () => {
         if (!sandbox) {
           sandbox = await sandboxProvider.create({

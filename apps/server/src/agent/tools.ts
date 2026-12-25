@@ -189,10 +189,26 @@ async function executeWithPolicy(
   const started = Date.now();
   const policyName = opts.unwrappedName ?? toolName;
   const policyArgs = opts.unwrappedArgs ?? args;
+  const rawTarget =
+    typeof policyArgs.target_device === "string" ? policyArgs.target_device.trim() : "";
+  const targetDevice = rawTarget && !isReservedCloudTarget(rawTarget) ? rawTarget : null;
+  if (policyName === "exec" && !targetDevice && !ctx.sandboxProvider.enabled) {
+    return finalizeAndEmit(
+      ctx,
+      toolCallId,
+      toolName,
+      errorResult(
+        "sandbox_disabled",
+        "Cloud sandbox is not configured; pass target_device for a paired device.",
+      ),
+      started,
+    );
+  }
   const decision = permissionEngine.evaluate({
     mode: ctx.permissionMode,
     toolName: policyName,
     args: policyArgs,
+    targetDevice,
     unattended: ctx.unattended,
     managedRules: ctx.managedRules,
     savedApprovals: ctx.savedApprovals,
@@ -207,8 +223,6 @@ async function executeWithPolicy(
     );
   }
   if (decision.verdict === "ask") {
-    const targetDevice =
-      typeof policyArgs.target_device === "string" ? policyArgs.target_device : null;
     const approval = await ctx.requestApproval({
       toolCallId,
       toolName: policyName,

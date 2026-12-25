@@ -191,6 +191,7 @@ export const api = {
       decision: "approved" | "rejected";
       reason?: string;
       secretValues?: Record<string, string>;
+      alwaysAllow?: boolean;
     },
   ) =>
     request<unknown>(`/api/approvals/${encodeURIComponent(approvalId)}/decision`, {
@@ -381,6 +382,30 @@ export const api = {
       return [];
     }
   },
+  createSkill: (input: {
+    name: string;
+    description: string;
+    category: string;
+    content: string;
+  }) => request<Skill>("/api/skills", { method: "POST", body: input }),
+  updateSkill: (
+    id: string,
+    patch: {
+      name?: string;
+      description?: string;
+      category?: string;
+      content?: string;
+      enabled?: boolean;
+    },
+  ) =>
+    request<Skill>(`/api/skills/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: patch,
+    }),
+  deleteSkill: (id: string) =>
+    request<{ ok: boolean }>(`/api/skills/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
 
   // Automations
   getAutomations: async (): Promise<AutomationsResponse> => {

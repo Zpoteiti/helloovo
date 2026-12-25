@@ -144,6 +144,7 @@ export const enCore = {
   "chat.slashSkills": "Skills",
   "chat.slashNoResults": "No matching commands",
   "chat.approve": "Approve",
+  "chat.alwaysAllow": "Always allow",
   "chat.reject": "Reject",
   "chat.approving": "Approving…",
   "chat.rejecting": "Rejecting…",
