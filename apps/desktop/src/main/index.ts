@@ -54,8 +54,11 @@ import {
 } from "./config-store";
 import {
   DIALOG_APPROVE_URL,
+  DIALOG_CONNECT_URL,
+  DIALOG_RETRY_URL,
   DIALOG_SUBMIT_URL,
   buildManualPairDialogDataUrl,
+  buildOfflineConnectDataUrl,
   buildPairingConfirmDataUrl,
 } from "./pairing";
 import {
@@ -105,9 +108,9 @@ const BUILD_SERVER_URL =
     ? __OVO_DESKTOP_DEFAULT_SERVER_URL__.trim()
     : "";
 const DEFAULT_SERVER_URL = (() => {
-  const candidate = ENV_SERVER_URL || BUILD_SERVER_URL || "https://helloovo.com";
+  const candidate = ENV_SERVER_URL || BUILD_SERVER_URL || "https://app.helloovo.com";
   const validation = validateServerUrl(candidate);
-  return validation.ok ? validation.normalizedUrl : "https://helloovo.com";
+  return validation.ok ? validation.normalizedUrl : "https://app.helloovo.com";
 })();
 
 let mainWindow: BrowserWindow | null = null;
@@ -122,6 +125,7 @@ let deviceLastError: string | null = null;
 let securityAlert: SecurityAlert | null = null;
 let pendingDeepLink: string | null = null;
 let securityAlertDialogOpen = false;
+let showingOfflineScreen = false;
 let dragBounds: CoBrowserBounds | null = null;
 
 function configFilePath(): string {
@@ -259,16 +263,64 @@ function shellUrl(): string {
   return validation.ok ? validation.normalizedUrl : DEFAULT_SERVER_URL;
 }
 
+async function showOfflineConnectScreen(
+  options: { serverUrl?: string; error?: string | null; pairingCode?: string | null } = {},
+): Promise<void> {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  showingOfflineScreen = true;
+  const dataUrl = buildOfflineConnectDataUrl({
+    serverUrl: options.serverUrl ?? activeServerUrl,
+    error: options.error ?? null,
+    pairingCode: options.pairingCode ?? null,
+  });
+  await mainWindow.loadURL(dataUrl).catch(() => undefined);
+}
+
+async function handleOfflineConnectSubmit(rawUrl: string): Promise<void> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return;
+  }
+  const server = parsed.searchParams.get("server") ?? "";
+  const code = (parsed.searchParams.get("code") ?? "").trim();
+  const validation = validateServerUrl(server);
+  if (!validation.ok) {
+    await showOfflineConnectScreen({ serverUrl: server, error: validation.error, pairingCode: code });
+    return;
+  }
+  if (code) {
+    const result = await performPairFlow(validation.normalizedUrl, code, "manual");
+    if (!result.ok && result.error !== "cancelled") {
+      await showOfflineConnectScreen({
+        serverUrl: validation.normalizedUrl,
+        error: result.error,
+        pairingCode: code,
+      });
+    }
+    return;
+  }
+  const probe = await probeServer(validation.normalizedUrl);
+  if (!probe.ok) {
+    await showOfflineConnectScreen({
+      serverUrl: validation.normalizedUrl,
+      error: probe.error ?? `Unable to reach ${validation.host}`,
+    });
+    return;
+  }
+  await setActiveServerUrl(validation.normalizedUrl);
+}
+
 async function loadShellInWindow(): Promise<void> {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const target = shellUrl();
+  showingOfflineScreen = false;
   try {
     await mainWindow.loadURL(target);
-  } catch {
-    const webDist = resolveWebDist();
-    if (webDist && existsSync(path.join(webDist, "index.html"))) {
-      await mainWindow.loadFile(path.join(webDist, "index.html")).catch(() => undefined);
-    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    await showOfflineConnectScreen({ serverUrl: target, error: message });
   }
 }
 
@@ -279,6 +331,7 @@ function createWindow(): void {
     minWidth: 900,
     minHeight: 600,
     title: "helloovo",
+    backgroundColor: "#0b0f12",
     icon: resolveAsset("ovo-logo.png") || undefined,
     autoHideMenuBar: true,
     webPreferences: {
@@ -298,7 +351,26 @@ function createWindow(): void {
   mainWindow.webContents.on("will-attach-webview", (event) => {
     event.preventDefault();
   });
+  mainWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3 /* ERR_ABORTED */) return;
+    if (validatedURL.startsWith("data:")) return;
+    void showOfflineConnectScreen({
+      serverUrl: validatedURL || shellUrl(),
+      error: `${errorDescription || "Failed to load server"} (ERR ${errorCode})`,
+    });
+  });
   mainWindow.webContents.on("will-navigate", (event, url) => {
+    if (url.startsWith(DIALOG_CONNECT_URL)) {
+      event.preventDefault();
+      void handleOfflineConnectSubmit(url);
+      return;
+    }
+    if (url === DIALOG_RETRY_URL) {
+      event.preventDefault();
+      void loadShellInWindow();
+      return;
+    }
+    if (url.startsWith("data:")) return;
     try {
       const currentOrigin = new URL(shellUrl()).origin;
       const target = new URL(url);
@@ -311,7 +383,12 @@ function createWindow(): void {
     }
   });
 
-  void loadShellInWindow();
+  const hasSavedProfile = Boolean(getActiveProfile(store) ?? getProfile(store, activeServerUrl));
+  if (!hasSavedProfile && !ENV_SERVER_URL) {
+    void showOfflineConnectScreen({ serverUrl: activeServerUrl });
+  } else {
+    void loadShellInWindow();
+  }
 
   mainWindow.on("closed", () => {
     mainWindow = null;
@@ -706,7 +783,10 @@ async function performPairFlow(
     securityAlert = null;
     updateTrayTooltip();
     if (!mainWindow || mainWindow.isDestroyed()) createWindow();
-    else if (new URL(pairedConfig.serverUrl ?? normalizedUrl).origin !== previousShellOrigin) {
+    else if (
+      showingOfflineScreen ||
+      new URL(pairedConfig.serverUrl ?? normalizedUrl).origin !== previousShellOrigin
+    ) {
       await loadShellInWindow();
     }
     startDaemonFor(normalizedUrl);

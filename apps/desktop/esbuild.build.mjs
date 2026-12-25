@@ -14,7 +14,7 @@ const fromHere = (relative) => fileURLToPath(new URL(relative, import.meta.url))
 
 // Build-time default server URL (release builds may pass OVO_DESKTOP_SERVER_URL);
 // the runtime environment variable of the same name still overrides it.
-const defaultServerUrl = process.env.OVO_DESKTOP_SERVER_URL?.trim() ?? "https://helloovo.com";
+const defaultServerUrl = process.env.OVO_DESKTOP_SERVER_URL?.trim() ?? "https://app.helloovo.com";
 
 const workspaceSources = {
   name: "helloovo-workspace-sources",
