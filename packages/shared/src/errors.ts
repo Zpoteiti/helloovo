@@ -13,6 +13,7 @@ export const ErrorCodes = {
   RESERVED_DEVICE_NAME: "reserved_device_name",
   DEVICE_OFFLINE: "device_offline",
   SANDBOX_DISABLED: "sandbox_disabled",
+  SANDBOX_OFFLINE: "sandbox_offline",
   CAPABILITY_MISMATCH: "capability_mismatch",
   BUDGET_EXCEEDED: "budget_exceeded",
   CHANNEL_MIRROR_READONLY: "channel_mirror_readonly",

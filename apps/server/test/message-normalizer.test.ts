@@ -45,6 +45,111 @@ describe("message normalizer", () => {
     expect(content[0]?.text).toBe("kept");
   });
 
+  it("preserves Google thoughtSignature on reasoning and tool-call parts for same-provider turns", () => {
+    const messages: ModelMessage[] = [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "reasoning",
+            text: "plan",
+            providerOptions: { google: { thoughtSignature: "reasoning-sig" } },
+          },
+          { type: "reasoning", text: "unsigned thought" },
+          {
+            type: "tool-call",
+            toolCallId: "call:gemini/1",
+            toolName: "exec",
+            input: { command: "ls" },
+            providerOptions: { google: { thoughtSignature: "tool-sig" } },
+          },
+        ],
+      },
+    ];
+    const normalized = normalizeMessagesForProvider(messages, {
+      targetProvider: "google",
+      sourceProvider: "google",
+    });
+    const content = normalized[0]!.content as Array<{
+      type: string;
+      text?: string;
+      providerOptions?: { google?: { thoughtSignature?: string } };
+      toolCallId?: string;
+    }>;
+    expect(content).toHaveLength(2);
+    expect(content[0]).toMatchObject({
+      type: "reasoning",
+      text: "plan",
+      providerOptions: { google: { thoughtSignature: "reasoning-sig" } },
+    });
+    expect(content[1]).toMatchObject({
+      type: "tool-call",
+      toolCallId: "call_gemini_1",
+      providerOptions: { google: { thoughtSignature: "tool-sig" } },
+    });
+  });
+
+  it("strips foreign reasoning and foreign tool-call provider options on provider switch", () => {
+    const messages: ModelMessage[] = [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "reasoning",
+            text: "gemini thought",
+            providerOptions: { google: { thoughtSignature: "reasoning-sig" } },
+          },
+          {
+            type: "tool-call",
+            toolCallId: "call_1",
+            toolName: "exec",
+            input: {},
+            providerOptions: { google: { thoughtSignature: "tool-sig" } },
+          },
+        ],
+      },
+    ];
+    const normalized = normalizeMessagesForProvider(messages, {
+      targetProvider: "openai",
+      sourceProvider: "google",
+    });
+    const content = normalized[0]!.content as Array<{
+      type: string;
+      providerOptions?: Record<string, unknown>;
+    }>;
+    expect(content.some((part) => part.type === "reasoning")).toBe(false);
+    const toolCall = content.find((part) => part.type === "tool-call");
+    expect(toolCall).toBeTruthy();
+    expect(toolCall?.providerOptions).toBeUndefined();
+  });
+
+  it("strips empty/unsigned provider options on reasoning for the same provider", () => {
+    const messages: ModelMessage[] = [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "reasoning",
+            text: "empty signature",
+            providerOptions: { google: {} },
+          },
+          {
+            type: "reasoning",
+            text: "signed",
+            providerOptions: { google: { thoughtSignature: "sig" } },
+          },
+        ],
+      },
+    ];
+    const normalized = normalizeMessagesForProvider(messages, {
+      targetProvider: "google",
+      sourceProvider: "google",
+    });
+    const content = normalized[0]!.content as Array<{ type: string; text?: string }>;
+    expect(content).toHaveLength(1);
+    expect(content[0]?.text).toBe("signed");
+  });
+
   it("normalizes toolCallId across assistant tool-call and tool-result", () => {
     expect(sanitizeToolCallId("call:bad/id.1")).toBe("call_bad_id_1");
     const messages: ModelMessage[] = [

@@ -122,8 +122,8 @@ function extractParts(partsRaw: unknown): {
         toolCallId: item.toolCallId,
         toolName: String(item.toolName ?? "tool"),
         targetDevice:
-          argsObj && typeof argsObj.target_device === "string"
-            ? argsObj.target_device
+          argsObj && typeof argsObj.ovo_target_device === "string"
+            ? argsObj.ovo_target_device
             : null,
         args: item.input,
         status: "ok",

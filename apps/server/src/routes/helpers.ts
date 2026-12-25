@@ -7,7 +7,7 @@ import { CapabilityMismatchError, ProviderConfigError } from "../models/registry
 import { SsrfBlockedError } from "../lib/safe-fetch.js";
 import { StoragePathError } from "../storage/index.js";
 import { CryptoConfigError, DecryptionError } from "../lib/crypto.js";
-import { SandboxDisabledError } from "../agent/sandbox.js";
+import { SandboxDisabledError, SandboxOfflineError } from "../agent/sandbox.js";
 
 export class ApiHttpError extends Error {
   constructor(
@@ -58,6 +58,9 @@ export function handleRouteError(c: Context, error: unknown) {
   }
   if (error instanceof SandboxDisabledError) {
     return errorResponse(c, 503, ErrorCodes.SANDBOX_DISABLED, error.message);
+  }
+  if (error instanceof SandboxOfflineError) {
+    return errorResponse(c, 503, ErrorCodes.SANDBOX_OFFLINE, error.message);
   }
   if (error instanceof CryptoConfigError || error instanceof DecryptionError) {
     return errorResponse(c, 500, ErrorCodes.INTERNAL_ERROR, error.message);

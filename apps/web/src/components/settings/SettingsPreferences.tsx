@@ -8,6 +8,7 @@ import { useI18n } from "../../lib/i18n";
 import type { Language } from "../../lib/i18n";
 import { useTheme } from "../../lib/theme";
 import { Button, Card, Field, InlineAlert, Select, Spinner, cn } from "../ui";
+import { SavedApprovalsCard } from "./SavedApprovalsCard";
 
 const COMMON_TIMEZONES = [
   "UTC",
@@ -241,6 +242,8 @@ export function SettingsPreferences() {
           </div>
         </div>
       </Card>
+
+      <SavedApprovalsCard />
     </div>
   );
 }

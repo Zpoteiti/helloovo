@@ -48,7 +48,7 @@ export const BUILTIN_SKILLS: readonly BuiltinSkill[] = [
     description: "Delegate heavy multi-file refactors to opencode run, claude -p, or codex via exec on a paired device.",
     category: "Developer",
     source: "builtin",
-    promptHint: "Use exec with target_device and background polling; omit --archived so sessions remain visible.",
+    promptHint: "Use exec with ovo_target_device and background polling; omit --archived so sessions remain visible.",
   },
   {
     id: "workspace",

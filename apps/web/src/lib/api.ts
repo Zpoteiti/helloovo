@@ -28,7 +28,9 @@ import type {
   PendingApproval,
   PermissionMode,
   PersonalAccessToken,
+  PricingOverride,
   ProviderCredential,
+  SavedApproval,
   SendMessageInput,
   Skill,
   TestConnectionInput,
@@ -199,6 +201,19 @@ export const api = {
       body: input,
     }),
 
+  // Saved always-allow rules
+  getSavedApprovals: async (): Promise<SavedApproval[]> => {
+    const raw = await request<{ savedApprovals?: SavedApproval[] }>(
+      "/api/approvals/saved",
+    );
+    return asArray<SavedApproval>(raw.savedApprovals);
+  },
+  deleteSavedApproval: (id: string) =>
+    request<{ ok: boolean }>(
+      `/api/approvals/saved/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
+
   // Models & credentials
   getCatalog: async (capability: ModelCapability): Promise<CatalogEntry[]> => {
     const raw = await request<unknown>(
@@ -236,6 +251,32 @@ export const api = {
     }),
   testConnection: (input: TestConnectionInput) =>
     request<TestConnectionResult>("/api/models/test-connection", { method: "POST", body: input }),
+
+  // Model pricing overrides (global catalog pricing; writes scoped to last editor)
+  getPricingOverrides: async (): Promise<PricingOverride[]> => {
+    const raw = await request<{ overrides?: PricingOverride[] }>(
+      "/api/models/pricing-overrides",
+    );
+    return asArray<PricingOverride>(raw.overrides);
+  },
+  putPricingOverride: (input: {
+    modelId: string;
+    provider?: string | null;
+    inputCostPerMillion?: number | null;
+    outputCostPerMillion?: number | null;
+    cacheReadCostPerMillion?: number | null;
+    cacheWriteCostPerMillion?: number | null;
+    contextWindow?: number | null;
+  }) =>
+    request<PricingOverride>("/api/models/pricing-overrides", {
+      method: "PUT",
+      body: input,
+    }),
+  deletePricingOverride: (id: string) =>
+    request<{ ok: boolean }>(
+      `/api/models/pricing-overrides/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
 
   // Usage
   getUsage: async (days = 30, orgId?: string): Promise<UsageResponse> => {

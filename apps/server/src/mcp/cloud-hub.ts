@@ -106,6 +106,14 @@ export class CloudMcpHub {
     return entry.tools;
   }
 
+  /** Return the cached tool count for a server without initiating a connection. */
+  cachedToolCount(
+    params: Pick<CloudMcpConnectionParams, "userId" | "serverId" | "url" | "transport">,
+  ): number | null {
+    const entry = this.clients.get(cacheKey(params as CloudMcpConnectionParams));
+    return entry ? entry.tools.length : null;
+  }
+
   async callTool(
     params: CloudMcpConnectionParams,
     toolName: string,

@@ -29,7 +29,9 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 
 ## Approvals (HITL)
 - `GET /api/approvals` → pending approvals visible to current user
-- `POST /api/approvals/:id/decision` → `{ decision: "approved" | "rejected", reason?, secretValues? }` (strictly checks `required_approver_user_id` + HMAC signature)
+- `GET /api/approvals/saved` → saved always-allow rules scoped to current user
+- `DELETE /api/approvals/saved/:id` → revoke a saved always-allow rule scoped to current user
+- `POST /api/approvals/:id/decision` → `{ decision: "approved" | "rejected", reason?, secretValues? }` (strictly checks `required_approver_user_id` + HMAC signature; durable `approval_resume` job when no in-memory waiter)
 
 ## Models, Catalog & Usage (capability-isolated, union of Me + all joined orgs)
 - `GET /api/models/catalog?capability=chat|fast_decision|voice_realtime` → LiteLLM-synced catalog entries
@@ -38,6 +40,9 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `PATCH /api/models/credentials/:id` → partial update (optional new `apiKey`)
 - `DELETE /api/models/credentials/:id` → `{ ok: true }`
 - `POST /api/models/test-connection` → `TestConnectionInput` → `{ ok: boolean, latencyMs, message }` (NEVER saves or mutates DB)
+- `GET /api/models/pricing-overrides` → `{ overrides: [...] }` (global catalog pricing overrides)
+- `PUT /api/models/pricing-overrides` → upsert override scoped to last editor
+- `DELETE /api/models/pricing-overrides/:id` → delete own override
 - `GET /api/usage?days=30&orgId=` → `{ totals, dailyHeatmap, byModel, byUser }`
 
 ## Devices & Pairing (WSS auth via header/first-frame ONLY — no `?token=`)

@@ -1,15 +1,20 @@
 import { Hono } from "hono";
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { ErrorCodes } from "@helloovo/shared";
 import { db } from "../db/index.js";
 import { pendingApprovals, savedApprovals } from "../db/schema.js";
-import { approvalManager } from "../agent/approvals.js";
+import {
+  approvalManager,
+  approvalSignaturePayload,
+} from "../agent/approvals.js";
+import { enqueueApprovalResume } from "../scheduler/boss.js";
 import { eventBus } from "../agent/event-bus.js";
 import { encryptAtRest, verifyApprovalSignature } from "../lib/crypto.js";
 import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
 
 export const approvalRoutes = new Hono();
+export { approvalSignaturePayload } from "../agent/approvals.js";
 
 const decisionSchema = z.object({
   decision: z.enum(["approved", "rejected"]),
@@ -17,15 +22,6 @@ const decisionSchema = z.object({
   secretValues: z.record(z.string(), z.string()).optional(),
   alwaysAllow: z.boolean().optional(),
 });
-
-export function approvalSignaturePayload(approval: {
-  runId: string;
-  toolCallId: string;
-  requiredApproverUserId: string;
-  expiresAt: Date;
-}): string {
-  return `${approval.runId}:${approval.toolCallId}:${approval.requiredApproverUserId}:${approval.expiresAt.toISOString()}`;
-}
 
 approvalRoutes.get("/api/approvals", async (c) => {
   try {
@@ -40,6 +36,41 @@ approvalRoutes.get("/api/approvals", async (c) => {
         ),
       );
     return c.json({ approvals: rows });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+approvalRoutes.get("/api/approvals/saved", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const rows = await db
+      .select()
+      .from(savedApprovals)
+      .where(eq(savedApprovals.userId, user.id))
+      .orderBy(desc(savedApprovals.createdAt));
+    return c.json({ savedApprovals: rows });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+approvalRoutes.delete("/api/approvals/saved/:id", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    const [row] = await db
+      .select({ id: savedApprovals.id })
+      .from(savedApprovals)
+      .where(and(eq(savedApprovals.id, id), eq(savedApprovals.userId, user.id)))
+      .limit(1);
+    if (!row) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Saved approval not found" } }, 404);
+    }
+    await db
+      .delete(savedApprovals)
+      .where(and(eq(savedApprovals.id, id), eq(savedApprovals.userId, user.id)));
+    return c.json({ ok: true });
   } catch (error) {
     return handleRouteError(c, error);
   }
@@ -120,7 +151,7 @@ approvalRoutes.post("/api/approvals/:id/decision", async (c) => {
         targetDevice: approval.targetDevice ?? null,
       });
     }
-    approvalManager.resolve(id, {
+    const resolvedInMemory = approvalManager.resolve(id, {
       approved: status === "approved",
       reason: expired ? "approval_expired" : body.reason,
     });
@@ -130,6 +161,13 @@ approvalRoutes.post("/api/approvals/:id/decision", async (c) => {
       status,
       decidedByUserId: user.id,
     });
+    if (!resolvedInMemory) {
+      try {
+        await enqueueApprovalResume(id);
+      } catch (error) {
+        console.error("[approvals] failed to enqueue durable resume", error);
+      }
+    }
     return c.json({ ok: true, status });
   } catch (error) {
     return handleRouteError(c, error);

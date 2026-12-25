@@ -1,0 +1,114 @@
+export interface DeviceStatusEventLike {
+  deviceId: string;
+  deviceName: string;
+  eventType: "online" | "offline";
+  occurredAt: Date;
+}
+
+export interface McpNamespaceSummary {
+  name: string;
+  toolCount: number | null;
+}
+
+export interface AccessibleDeviceSummary {
+  name: string;
+  online: boolean;
+}
+
+/**
+ * Collapse consecutive online/offline flicker per device to the latest state
+ * transition and its timestamp. Result is ordered by latest occurrence time.
+ */
+export function collapseDeviceStatusEvents(
+  events: DeviceStatusEventLike[],
+): DeviceStatusEventLike[] {
+  const latestByDevice = new Map<string, DeviceStatusEventLike>();
+  const ordered = [...events].sort(
+    (a, b) => a.occurredAt.getTime() - b.occurredAt.getTime(),
+  );
+  for (const event of ordered) {
+    latestByDevice.set(event.deviceId, event);
+  }
+  return [...latestByDevice.values()].sort(
+    (a, b) => a.occurredAt.getTime() - b.occurredAt.getTime(),
+  );
+}
+
+export function formatTimestampInTimezone(
+  date: Date,
+  timezone?: string | null,
+): string {
+  const tz = timezone?.trim() || "UTC";
+  try {
+    const formatted = new Intl.DateTimeFormat("en-CA", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).format(date);
+    return formatted.replace(",", "");
+  } catch {
+    const fallback = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "UTC",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).format(date);
+    return fallback.replace(",", "");
+  }
+}
+
+export function formatDeviceUpdates(
+  events: DeviceStatusEventLike[],
+  options: { timezone?: string | null } = {},
+): string | null {
+  const collapsed = collapseDeviceStatusEvents(events);
+  if (collapsed.length === 0) return null;
+  const tz = options.timezone?.trim() || "UTC";
+  const lines = collapsed.map((event) => {
+    const timestamp = formatTimestampInTimezone(event.occurredAt, tz);
+    return `- ${event.deviceName}: ${event.eventType} at ${timestamp} (${tz})`;
+  });
+  return `<device_updates>\n${lines.join("\n")}\n</device_updates>`;
+}
+
+export function buildTrailingDynamicContext(input: {
+  deviceEvents?: DeviceStatusEventLike[];
+  timezone?: string | null;
+  mcpNamespaces?: McpNamespaceSummary[];
+  devices?: AccessibleDeviceSummary[];
+}): string | null {
+  const blocks: string[] = [];
+  const updates = formatDeviceUpdates(input.deviceEvents ?? [], {
+    timezone: input.timezone,
+  });
+  if (updates) blocks.push(updates);
+
+  const lines: string[] = [];
+  const namespaces = input.mcpNamespaces ?? [];
+  if (namespaces.length > 0) {
+    const rendered = namespaces
+      .map((ns) =>
+        ns.toolCount === null ? ns.name : `${ns.name} (${ns.toolCount})`,
+      )
+      .join(", ");
+    lines.push(`Deferred MCP toolsets via tool_search: ${rendered}`);
+  }
+  const devices = input.devices ?? [];
+  if (devices.length > 0) {
+    const rendered = devices
+      .map((device) => `${device.name} (${device.online ? "online" : "offline"})`)
+      .join(", ");
+    lines.push(`Accessible devices: ${rendered}`);
+  }
+  if (lines.length > 0) {
+    blocks.push(`<dynamic_context>\n${lines.join("\n")}\n</dynamic_context>`);
+  }
+  return blocks.length > 0 ? blocks.join("\n\n") : null;
+}

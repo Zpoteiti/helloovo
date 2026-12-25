@@ -74,8 +74,8 @@ helloovo/
    - Reaper: **never** blindly retries non-idempotent `exec`/write calls after restart — mark `interrupted`, append synthetic `tool_result` advising state check, and call `sandbox.kill()` (preserving `/workspace`) if a sandbox command was active.
 3. **Prompt Cache Discipline**:
    - **Top-level `tools` array is 100% frozen** per session. All external/device MCP tools route through `tool_search` + `call_tool` (appending schemas into `messages` tail only).
-   - **`call_tool` pre-unwrapping & no forced search**: unwrap real `tool_name`, `target_device`, and stripped `arguments` **before** `PermissionEngine`, schema validation, HITL cards, and audit logs. If the model already knows an authorized tool name, execute directly without forcing `tool_search`.
-   - Service-scoped deduplication (`github__create_issue`, never per-device explosion); static `target_device: { type: "string" }` (never dynamic online-device `enum`); reserve `server` / `cloud` / `sandbox` (reject on device pairing/rename).
+   - **`call_tool` pre-unwrapping & no forced search**: unwrap real `tool_name`, `ovo_target_device`, and stripped `arguments` **before** `PermissionEngine`, schema validation, HITL cards, and audit logs. If the model already knows an authorized tool name, execute directly without forcing `tool_search`.
+   - Service-scoped deduplication (`github__create_issue`, never per-device explosion); static `ovo_target_device: { type: "string" }` (never dynamic online-device `enum`); reserve `server` / `cloud` / `sandbox` (reject on device pairing/rename).
    - **Compaction**: **manual `/compact` ONLY** (NO idle warm-cache auto-compaction).
    - **Output offloading**: threshold **32–64 KiB** (NOT 8 KiB) to `/workspace/.offload/<tool_call_id>.txt`, exempting paginated `read_file`.
 4. **Cross-Provider `MessageNormalizer` (~60–80 LOC, Phase 1 required!)**:

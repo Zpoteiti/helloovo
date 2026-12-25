@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { and, desc, eq, gte, inArray, isNull } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, or } from "drizzle-orm";
 import { z } from "zod";
 import {
   CreateProviderCredentialSchema,
@@ -11,6 +11,7 @@ import { db } from "../db/index.js";
 import {
   members,
   modelEndpoints,
+  modelPricingOverrides,
   organizations,
   providerCredentials,
   usageLedger,
@@ -34,6 +35,32 @@ const patchCredentialSchema = z.object({
   monthlyBudgetUsd: z.number().nullable().optional(),
   supportsVision: z.boolean().optional(),
 });
+
+const putPricingOverrideSchema = z.object({
+  modelId: z.string().trim().min(1).max(200),
+  provider: z.string().trim().max(80).nullable().optional(),
+  inputCostPerMillion: z.number().nonnegative().nullable().optional(),
+  outputCostPerMillion: z.number().nonnegative().nullable().optional(),
+  cacheReadCostPerMillion: z.number().nonnegative().nullable().optional(),
+  cacheWriteCostPerMillion: z.number().nonnegative().nullable().optional(),
+  contextWindow: z.number().int().positive().nullable().optional(),
+});
+
+function sanitizePricingOverride(row: typeof modelPricingOverrides.$inferSelect) {
+  return {
+    id: row.id,
+    modelId: row.modelId,
+    provider: row.provider,
+    inputCostPerMillion: row.inputCostPerMillion,
+    outputCostPerMillion: row.outputCostPerMillion,
+    cacheReadCostPerMillion: row.cacheReadCostPerMillion,
+    cacheWriteCostPerMillion: row.cacheWriteCostPerMillion,
+    contextWindow: row.contextWindow,
+    updatedByUserId: row.updatedByUserId,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
 
 function sanitizeCredential(
   row: typeof providerCredentials.$inferSelect,
@@ -275,6 +302,111 @@ modelRoutes.delete("/api/models/credentials/:id", async (c) => {
       }
     }
     await db.delete(providerCredentials).where(eq(providerCredentials.id, id));
+    return c.json({ ok: true });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+/*
+ * model_pricing_overrides is a global catalog-pricing table (unique on
+ * model_id + provider, no user/org scope) so every user's usage ledger is
+ * priced consistently. Reads are available to any authenticated user. Writes
+ * and deletes are restricted to the user who last updated the row
+ * (updated_by_user_id); legacy unowned rows may be claimed on update.
+ */
+modelRoutes.get("/api/models/pricing-overrides", async (c) => {
+  try {
+    await requireUser(c);
+    const rows = await db
+      .select()
+      .from(modelPricingOverrides)
+      .orderBy(modelPricingOverrides.modelId);
+    return c.json({ overrides: rows.map(sanitizePricingOverride) });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+modelRoutes.put("/api/models/pricing-overrides", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const body = await parseJsonBody(c, putPricingOverrideSchema);
+    const provider = body.provider?.trim() || null;
+    const [existing] = await db
+      .select()
+      .from(modelPricingOverrides)
+      .where(
+        and(
+          eq(modelPricingOverrides.modelId, body.modelId),
+          provider
+            ? eq(modelPricingOverrides.provider, provider)
+            : or(isNull(modelPricingOverrides.provider), eq(modelPricingOverrides.provider, "")),
+        ),
+      )
+      .limit(1);
+    if (existing?.updatedByUserId && existing.updatedByUserId !== user.id) {
+      return c.json(
+        {
+          error: {
+            code: ErrorCodes.FORBIDDEN,
+            message: "Only the user who last updated this pricing override may change it",
+          },
+        },
+        403,
+      );
+    }
+    const values = {
+      modelId: body.modelId,
+      provider,
+      inputCostPerMillion: body.inputCostPerMillion ?? null,
+      outputCostPerMillion: body.outputCostPerMillion ?? null,
+      cacheReadCostPerMillion: body.cacheReadCostPerMillion ?? null,
+      cacheWriteCostPerMillion: body.cacheWriteCostPerMillion ?? null,
+      contextWindow: body.contextWindow ?? null,
+      updatedByUserId: user.id,
+      updatedAt: new Date(),
+    };
+    const [saved] = existing
+      ? await db
+          .update(modelPricingOverrides)
+          .set(values)
+          .where(eq(modelPricingOverrides.id, existing.id))
+          .returning()
+      : await db
+          .insert(modelPricingOverrides)
+          .values(values)
+          .returning();
+    return c.json(sanitizePricingOverride(saved!));
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+modelRoutes.delete("/api/models/pricing-overrides/:id", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    const [row] = await db
+      .select()
+      .from(modelPricingOverrides)
+      .where(eq(modelPricingOverrides.id, id))
+      .limit(1);
+    if (!row) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Pricing override not found" } }, 404);
+    }
+    if (row.updatedByUserId !== user.id) {
+      return c.json(
+        {
+          error: {
+            code: ErrorCodes.FORBIDDEN,
+            message: "Only the user who last updated this pricing override may delete it",
+          },
+        },
+        403,
+      );
+    }
+    await db.delete(modelPricingOverrides).where(eq(modelPricingOverrides.id, id));
     return c.json({ ok: true });
   } catch (error) {
     return handleRouteError(c, error);

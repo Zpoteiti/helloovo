@@ -39,6 +39,8 @@ export interface SandboxProvider {
   readonly enabled: boolean;
   readonly kind: "opensandbox" | "disabled";
   create(opts: SandboxCreateOptions): Promise<SandboxInstance>;
+  /** Optional fast reachability probe; throws SandboxOfflineError when unreachable. */
+  ensureReachable?: () => Promise<void>;
   readonly createdAt?: number;
 }
 
@@ -49,6 +51,50 @@ export class SandboxDisabledError extends Error {
     super("Cloud sandbox is disabled (OVO_OPENSANDBOX_DOMAIN is not configured)");
     this.name = "SandboxDisabledError";
   }
+}
+
+export class SandboxOfflineError extends Error {
+  readonly code = "sandbox_offline";
+  readonly status = 503;
+  constructor(detail?: string) {
+    const suffix = detail ? ` (${detail})` : "";
+    super(
+      `Cloud sandbox is offline or unreachable${suffix}. Continue without cloud exec, or route to an online paired device via ovo_target_device.`,
+    );
+    this.name = "SandboxOfflineError";
+  }
+}
+
+export const SANDBOX_PROBE_TIMEOUT_MS = 2_000;
+export const SANDBOX_OFFLINE_COOLDOWN_MS = 20_000;
+
+function isNetworkFailure(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { code?: unknown; name?: unknown; status?: unknown; message?: unknown };
+  const code = typeof err.code === "string" ? err.code.toUpperCase() : "";
+  if (
+    ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"].includes(
+      code,
+    )
+  ) {
+    return true;
+  }
+  if (err.name === "TimeoutError" || err.name === "AbortError") return true;
+  if (typeof err.status === "number" && err.status >= 500) return true;
+  const message = typeof err.message === "string" ? err.message.toLowerCase() : "";
+  return /timeout|timed out|econnrefused|etimedout|enotfound|socket hang up|fetch failed/.test(
+    message,
+  );
+}
+
+export function normalizeSandboxBaseUrl(domain: string): string {
+  const trimmed = domain.trim().replace(/\/+$/, "");
+  const url = /^https?:\/\//i.test(trimmed)
+    ? new URL(trimmed)
+    : new URL(`http://${trimmed}`);
+  let pathname = url.pathname.replace(/\/+$/, "");
+  if (pathname.endsWith("/v1")) pathname = pathname.slice(0, -3);
+  return `${url.protocol}//${url.host}${pathname}`;
 }
 
 /**
@@ -146,14 +192,34 @@ class OpenSandboxInstanceHandle implements SandboxInstance {
   }
 }
 
+export interface OpenSandboxProviderDeps {
+  fetch?: typeof fetch;
+  now?: () => number;
+  probeTimeoutMs?: number;
+  offlineCooldownMs?: number;
+}
+
 export class OpenSandboxProvider implements SandboxProvider {
   readonly enabled = true;
   readonly kind = "opensandbox" as const;
   private active = 0;
+  private offlineUntil = 0;
+  private lastProbeError: string | undefined;
+  private probeInFlight: Promise<void> | null = null;
+  private readonly fetchFn: typeof fetch;
+  private readonly now: () => number;
+  private readonly probeTimeoutMs: number;
+  private readonly offlineCooldownMs: number;
 
   constructor(
     private readonly cfg: NonNullable<AppConfig["openSandbox"]>,
-  ) {}
+    deps: OpenSandboxProviderDeps = {},
+  ) {
+    this.fetchFn = deps.fetch ?? fetch;
+    this.now = deps.now ?? Date.now;
+    this.probeTimeoutMs = deps.probeTimeoutMs ?? SANDBOX_PROBE_TIMEOUT_MS;
+    this.offlineCooldownMs = deps.offlineCooldownMs ?? SANDBOX_OFFLINE_COOLDOWN_MS;
+  }
 
   static fromConfig(cfg: AppConfig = config): OpenSandboxProvider | null {
     return cfg.openSandbox ? new OpenSandboxProvider(cfg.openSandbox) : null;
@@ -163,7 +229,58 @@ export class OpenSandboxProvider implements SandboxProvider {
     return this.cfg.maxActive <= 0 || this.active < this.cfg.maxActive;
   }
 
+  private probeUrl(): string {
+    return `${normalizeSandboxBaseUrl(this.cfg.domain)}/health`;
+  }
+
+  private async runProbe(): Promise<void> {
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (this.cfg.apiKey) headers["OPEN-SANDBOX-API-KEY"] = this.cfg.apiKey;
+    let response: Response;
+    try {
+      response = await this.fetchFn(this.probeUrl(), {
+        method: "GET",
+        headers,
+        signal: AbortSignal.timeout(this.probeTimeoutMs),
+      });
+    } catch (error) {
+      throw new Error(
+        error instanceof Error
+          ? error.name === "TimeoutError" || error.name === "AbortError"
+            ? `health probe timed out after ${this.probeTimeoutMs}ms`
+            : error.message
+          : String(error),
+      );
+    }
+    if (!response.ok && response.status >= 500) {
+      throw new Error(`health probe returned HTTP ${response.status}`);
+    }
+  }
+
+  async ensureReachable(): Promise<void> {
+    if (this.now() < this.offlineUntil) {
+      throw new SandboxOfflineError(this.lastProbeError ?? "circuit breaker open");
+    }
+    if (this.probeInFlight) return this.probeInFlight;
+    this.probeInFlight = (async () => {
+      try {
+        await this.runProbe();
+        this.offlineUntil = 0;
+        this.lastProbeError = undefined;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.lastProbeError = message;
+        this.offlineUntil = this.now() + this.offlineCooldownMs;
+        throw new SandboxOfflineError(message);
+      } finally {
+        this.probeInFlight = null;
+      }
+    })();
+    return this.probeInFlight;
+  }
+
   async create(opts: SandboxCreateOptions): Promise<SandboxInstance> {
+    await this.ensureReachable();
     if (!this.canCreate) {
       throw new Error("OpenSandbox max active sandboxes reached");
     }
@@ -181,6 +298,8 @@ export class OpenSandboxProvider implements SandboxProvider {
         resource: { cpu: "1", memory: "2Gi" },
         networkPolicy: buildSandboxNetworkPolicy(),
       });
+      this.offlineUntil = 0;
+      this.lastProbeError = undefined;
       const handle = new OpenSandboxInstanceHandle(sandbox);
       const originalKill = handle.kill.bind(handle);
       handle.kill = async () => {
@@ -193,6 +312,11 @@ export class OpenSandboxProvider implements SandboxProvider {
       return handle;
     } catch (error) {
       this.active = Math.max(0, this.active - 1);
+      if (isNetworkFailure(error)) {
+        this.lastProbeError =
+          error instanceof Error ? error.message : String(error);
+        this.offlineUntil = this.now() + this.offlineCooldownMs;
+      }
       throw error;
     }
   }

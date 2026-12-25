@@ -131,6 +131,37 @@ export function resolveReasoningOption(
   return tier;
 }
 
+function isNonEmptyProviderPayload(value: unknown): boolean {
+  if (typeof value === "string") return value.trim().length > 0;
+  if (!value || typeof value !== "object") return false;
+  return Object.values(value as Record<string, unknown>).some((entry) => {
+    if (entry == null) return false;
+    if (typeof entry === "string") return entry.trim().length > 0;
+    return true;
+  });
+}
+
+/**
+ * Keep only provider options owned by the target provider. For reasoning parts
+ * this also verifies a real signature/thoughtSignature payload exists so
+ * unsigned reasoning is never replayed back to a provider.
+ */
+function filterProviderOptions(
+  providerOptions: Record<string, unknown> | undefined,
+  targetKeys: string[],
+  requireSignature: boolean,
+): Record<string, unknown> | undefined {
+  if (!providerOptions) return undefined;
+  const filtered: Record<string, unknown> = {};
+  for (const key of targetKeys) {
+    const value = providerOptions[key];
+    if (value == null) continue;
+    if (requireSignature && !isNonEmptyProviderPayload(value)) continue;
+    filtered[key] = value;
+  }
+  return Object.keys(filtered).length > 0 ? filtered : undefined;
+}
+
 /**
  * Pure cross-provider message normalizer run in `prepareStep`:
  * - strips foreign/unsigned reasoning blocks on provider switch
@@ -179,14 +210,31 @@ export function normalizeMessagesForProvider(
       for (const part of message.content) {
         if (part.type === "reasoning" || part.type === "reasoning-file") {
           if (options.reasoning === "none") continue;
-          const keys = Object.keys(part.providerOptions ?? {});
-          const signedForTarget = keys.some((key) => targetKeys.includes(key));
-          if (switchedProvider || !signedForTarget) continue;
-          content.push(part);
+          const kept = filterProviderOptions(
+            part.providerOptions as Record<string, unknown> | undefined,
+            targetKeys,
+            true,
+          );
+          if (switchedProvider || !kept) continue;
+          content.push({ ...part, providerOptions: kept } as AssistantPart);
           continue;
         }
         if (part.type === "tool-call") {
-          content.push({ ...part, toolCallId: sanitizeToolCallId(part.toolCallId) });
+          const kept = filterProviderOptions(
+            part.providerOptions as Record<string, unknown> | undefined,
+            targetKeys,
+            false,
+          );
+          const normalizedCall = {
+            ...part,
+            toolCallId: sanitizeToolCallId(part.toolCallId),
+          } as AssistantPart;
+          if (kept) {
+            (normalizedCall as { providerOptions?: Record<string, unknown> }).providerOptions = kept;
+          } else {
+            delete (normalizedCall as { providerOptions?: Record<string, unknown> }).providerOptions;
+          }
+          content.push(normalizedCall);
           continue;
         }
         content.push(part);

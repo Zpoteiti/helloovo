@@ -12,6 +12,11 @@ export interface CatalogEntry {
   outputCostPerMillion: number;
   cacheReadCostPerMillion: number | null;
   cacheWriteCostPerMillion: number | null;
+  /** Optional LiteLLM tier pricing applied when total input tokens exceed 200k. */
+  inputCostPerMillionAbove200k?: number;
+  outputCostPerMillionAbove200k?: number;
+  cacheReadCostPerMillionAbove200k?: number;
+  cacheWriteCostPerMillionAbove200k?: number;
   supportsVision: boolean;
   supportsTools: boolean;
   supportsReasoning: boolean;
@@ -286,12 +291,24 @@ export function parseLitellmCatalog(
     const info = value as Record<string, unknown>;
     const mode = typeof info.mode === "string" ? info.mode : "chat";
     const lower = modelId.toLowerCase();
-    const isRealtime = /(realtime|native-audio|live-0|live-1)/.test(lower);
+    const isRealtime = /(realtime|native-audio|live-0|live-1|-live$|audio-preview)/.test(lower);
     if (!["chat", "responses", "realtime"].includes(mode) && !isRealtime) continue;
     const inputPerToken = numberOrUndefined(info.input_cost_per_token);
     const outputPerToken = numberOrUndefined(info.output_cost_per_token);
     const cacheRead = numberOrUndefined(info.cache_read_input_token_cost);
     const cacheWrite = numberOrUndefined(info.cache_creation_input_token_cost);
+    const inputAbove200k = numberOrUndefined(
+      info.input_cost_per_token_above_200k_tokens,
+    );
+    const outputAbove200k = numberOrUndefined(
+      info.output_cost_per_token_above_200k_tokens,
+    );
+    const cacheReadAbove200k = numberOrUndefined(
+      info.cache_read_input_token_cost_above_200k_tokens,
+    );
+    const cacheWriteAbove200k = numberOrUndefined(
+      info.cache_creation_input_token_cost_above_200k_tokens,
+    );
     const rawLitellmProvider =
       typeof info.litellm_provider === "string"
         ? info.litellm_provider.toLowerCase()
@@ -315,6 +332,18 @@ export function parseLitellmCatalog(
           cacheRead !== undefined ? cacheRead * 1_000_000 : null,
         cacheWriteCostPerMillion:
           cacheWrite !== undefined ? cacheWrite * 1_000_000 : null,
+        ...(inputAbove200k !== undefined
+          ? { inputCostPerMillionAbove200k: inputAbove200k * 1_000_000 }
+          : {}),
+        ...(outputAbove200k !== undefined
+          ? { outputCostPerMillionAbove200k: outputAbove200k * 1_000_000 }
+          : {}),
+        ...(cacheReadAbove200k !== undefined
+          ? { cacheReadCostPerMillionAbove200k: cacheReadAbove200k * 1_000_000 }
+          : {}),
+        ...(cacheWriteAbove200k !== undefined
+          ? { cacheWriteCostPerMillionAbove200k: cacheWriteAbove200k * 1_000_000 }
+          : {}),
         supportsVision: Boolean(info.supports_vision),
         supportsTools: Boolean(info.supports_function_calling ?? true),
         supportsReasoning,
@@ -395,26 +424,75 @@ export function stopCatalogRefreshTimer(): void {
   refreshTimer = null;
 }
 
+export interface UsageCostOverride {
+  inputCostPerMillion?: number | null;
+  outputCostPerMillion?: number | null;
+  cacheReadCostPerMillion?: number | null;
+  cacheWriteCostPerMillion?: number | null;
+}
+
+export interface ResolvedUsageRates {
+  inputCostPerMillion: number;
+  outputCostPerMillion: number;
+  cacheReadCostPerMillion: number;
+  cacheWriteCostPerMillion: number;
+}
+
+/**
+ * Resolve per-million-token rates, applying LiteLLM's >200k tier when total
+ * input tokens exceed the threshold and the tier fields are present.
+ */
+export function resolveUsageRates(input: {
+  pricing?: CatalogEntry | null;
+  override?: UsageCostOverride | null;
+  inputTokens: number;
+}): ResolvedUsageRates {
+  const pricing = input.pricing ?? undefined;
+  const override = input.override ?? undefined;
+  const baseInput = override?.inputCostPerMillion ?? pricing?.inputCostPerMillion ?? 0;
+  const baseOutput = override?.outputCostPerMillion ?? pricing?.outputCostPerMillion ?? 0;
+  const baseCacheRead = override?.cacheReadCostPerMillion ?? pricing?.cacheReadCostPerMillion ?? baseInput;
+  const baseCacheWrite = override?.cacheWriteCostPerMillion ?? pricing?.cacheWriteCostPerMillion ?? baseInput;
+  if (input.inputTokens > 200_000 && pricing) {
+    return {
+      inputCostPerMillion: pricing.inputCostPerMillionAbove200k ?? baseInput,
+      outputCostPerMillion: pricing.outputCostPerMillionAbove200k ?? baseOutput,
+      cacheReadCostPerMillion:
+        pricing.cacheReadCostPerMillionAbove200k ?? baseCacheRead,
+      cacheWriteCostPerMillion:
+        pricing.cacheWriteCostPerMillionAbove200k ?? baseCacheWrite,
+    };
+  }
+  return {
+    inputCostPerMillion: baseInput,
+    outputCostPerMillion: baseOutput,
+    cacheReadCostPerMillion: baseCacheRead,
+    cacheWriteCostPerMillion: baseCacheWrite,
+  };
+}
+
 export function computeUsageCost(input: {
   modelId: string;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
+  override?: UsageCostOverride | null;
 }): number {
   const pricing = findCatalogEntry(input.modelId);
-  const inputCost = pricing?.inputCostPerMillion ?? 0;
-  const outputCost = pricing?.outputCostPerMillion ?? 0;
-  const cacheReadCost = pricing?.cacheReadCostPerMillion ?? inputCost;
-  const cacheWriteCost = pricing?.cacheWriteCostPerMillion ?? inputCost;
+  const rates = resolveUsageRates({
+    pricing,
+    override: input.override,
+    inputTokens: input.inputTokens,
+  });
   const cacheRead = input.cacheReadTokens ?? 0;
   const cacheWrite = input.cacheWriteTokens ?? 0;
   const uncachedInput = Math.max(0, input.inputTokens - cacheRead - cacheWrite);
   return (
-    (uncachedInput * inputCost +
-      cacheRead * cacheReadCost +
-      cacheWrite * cacheWriteCost +
-      input.outputTokens * outputCost) /
+    (uncachedInput * rates.inputCostPerMillion +
+      cacheRead * rates.cacheReadCostPerMillion +
+      cacheWrite * rates.cacheWriteCostPerMillion +
+      input.outputTokens * rates.outputCostPerMillion) /
     1_000_000
   );
 }

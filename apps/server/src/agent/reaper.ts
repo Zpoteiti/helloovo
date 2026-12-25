@@ -4,7 +4,11 @@ import {
   agentRuns,
   pendingApprovals,
 } from "../db/schema.js";
-import { appendMessage, listPendingApprovalsForConversation } from "../db/conversation-repo.js";
+import {
+  appendMessage,
+  listMessages,
+  listPendingApprovalsForConversation,
+} from "../db/conversation-repo.js";
 import { approvalManager } from "./approvals.js";
 import { eventBus } from "./event-bus.js";
 import {
@@ -13,6 +17,54 @@ import {
 } from "./active-runs.js";
 
 const LEASE_DURATION_MS = 60_000;
+
+/** waiting_approval runs are durable and MUST NOT be reaped as crashed. */
+export const REAPABLE_RUN_STATUSES = ["queued", "running"] as const;
+
+export interface DanglingToolCall {
+  toolCallId: string;
+  toolName: string;
+}
+
+/**
+ * Find assistant tool-call parts that have no matching tool-result part.
+ * The reaper closes these with a synthetic result instead of retrying.
+ */
+export function collectDanglingToolCalls(
+  rows: Array<{ role: string; partsJson: unknown[]; supersededBySeq?: number | null }>,
+): DanglingToolCall[] {
+  const calls = new Map<string, DanglingToolCall>();
+  const results = new Set<string>();
+  for (const row of rows) {
+    if (row.supersededBySeq !== null && row.supersededBySeq !== undefined) continue;
+    const parts = Array.isArray(row.partsJson) ? row.partsJson : [];
+    if (row.role === "assistant") {
+      for (const part of parts) {
+        if (!part || typeof part !== "object") continue;
+        const item = part as { type?: unknown; toolCallId?: unknown; toolName?: unknown };
+        if (
+          item.type === "tool-call" &&
+          typeof item.toolCallId === "string" &&
+          typeof item.toolName === "string"
+        ) {
+          calls.set(item.toolCallId, {
+            toolCallId: item.toolCallId,
+            toolName: item.toolName,
+          });
+        }
+      }
+    } else if (row.role === "tool") {
+      for (const part of parts) {
+        if (!part || typeof part !== "object") continue;
+        const item = part as { type?: unknown; toolCallId?: unknown };
+        if (item.type === "tool-result" && typeof item.toolCallId === "string") {
+          results.add(item.toolCallId);
+        }
+      }
+    }
+  }
+  return [...calls.values()].filter((call) => !results.has(call.toolCallId));
+}
 
 /**
  * Reaper for crashed/expired runs. NEVER auto-retries non-idempotent exec or
@@ -26,7 +78,7 @@ export async function reapStaleRuns(): Promise<number> {
     .from(agentRuns)
     .where(
       and(
-        inArray(agentRuns.status, ["queued", "running", "waiting_approval"]),
+        inArray(agentRuns.status, [...REAPABLE_RUN_STATUSES]),
         or(
           lt(agentRuns.leaseExpiresAt, now),
           and(
@@ -70,31 +122,47 @@ export async function reapStaleRuns(): Promise<number> {
         approvalManager.resolve(approval.id, { approved: false, reason: "run_interrupted" });
       }
     }
+    const messages = await listMessages(run.conversationId).catch(() => []);
+    const dangling = collectDanglingToolCalls(messages);
+    const approvalCallIds = new Set(relevant.map((approval) => approval.toolCallId));
+    const parts: unknown[] = [
+      ...relevant.map((approval) => ({
+        type: "tool-result",
+        toolCallId: approval.toolCallId,
+        toolName: approval.toolName,
+        output: {
+          type: "text",
+          value:
+            "Run was interrupted after a crash/restart. No retry was attempted; check workspace and external state before retrying.",
+        },
+      })),
+      ...dangling
+        .filter((call) => !approvalCallIds.has(call.toolCallId))
+        .map((call) => ({
+          type: "tool-result",
+          toolCallId: call.toolCallId,
+          toolName: call.toolName,
+          output: {
+            type: "text",
+            value:
+              "Tool execution was interrupted after a crash/restart. No automatic retry was attempted; verify workspace and external state before retrying.",
+          },
+        })),
+      {
+        type: "tool-result",
+        toolCallId: `reaper_${run.id}`,
+        toolName: "run_reaper",
+        output: {
+          type: "text",
+          value:
+            "Previous run was interrupted. Verify state before issuing new exec/write commands.",
+        },
+      },
+    ];
     await appendMessage({
       conversationId: run.conversationId,
       role: "tool",
-      partsJson: [
-        ...relevant.map((approval) => ({
-          type: "tool-result",
-          toolCallId: approval.toolCallId,
-          toolName: approval.toolName,
-          output: {
-            type: "text",
-            value:
-              "Run was interrupted after a crash/restart. No retry was attempted; check workspace and external state before retrying.",
-          },
-        })),
-        {
-          type: "tool-result",
-          toolCallId: `reaper_${run.id}`,
-          toolName: "run_reaper",
-          output: {
-            type: "text",
-            value:
-              "Previous run was interrupted. Verify state before issuing new exec/write commands.",
-          },
-        },
-      ],
+      partsJson: parts,
     });
     eventBus.appendDone(run.id, "interrupted");
   }

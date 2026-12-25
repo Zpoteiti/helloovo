@@ -15,6 +15,13 @@
       "when": 1798191346002,
       "tag": "0001_premium_dragon_man",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798198576439,
+      "tag": "0002_yielding_tigra",
+      "breakpoints": true
     }
   ]
 }

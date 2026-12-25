@@ -182,6 +182,47 @@ export function partsToModelMessages(
   return out;
 }
 
+/**
+ * Append a dynamic context block to the trailing user message only (in-memory,
+ * never persisted), keeping the static system prompt and tool schema prefix
+ * byte-identical for prompt caching.
+ */
+export function appendTrailingUserContext(
+  messages: ModelMessage[],
+  context: string | null | undefined,
+): ModelMessage[] {
+  const block = context?.trim();
+  if (!block) return messages;
+  let index = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]!.role === "user") {
+      index = i;
+      break;
+    }
+  }
+  if (index === -1) return messages;
+  const message = messages[index]!;
+  if (typeof message.content === "string") {
+    const next = [...messages];
+    next[index] = {
+      ...message,
+      content: message.content.trim()
+        ? `${message.content}\n\n${block}`
+        : block,
+    } as ModelMessage;
+    return next;
+  }
+  if (Array.isArray(message.content)) {
+    const next = [...messages];
+    next[index] = {
+      ...message,
+      content: [...message.content, { type: "text", text: block }],
+    } as ModelMessage;
+    return next;
+  }
+  return messages;
+}
+
 export function buildSystemInstructions(
   conversation: Conversation,
   context: SystemInstructionContext = {},

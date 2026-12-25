@@ -76,6 +76,15 @@ class ApprovalManager {
 
 export const approvalManager = new ApprovalManager();
 
+export function approvalSignaturePayload(approval: {
+  runId: string;
+  toolCallId: string;
+  requiredApproverUserId: string;
+  expiresAt: Date;
+}): string {
+  return `${approval.runId}:${approval.toolCallId}:${approval.requiredApproverUserId}:${approval.expiresAt.toISOString()}`;
+}
+
 /**
  * Auto-cancel dangling pending approvals when a new message arrives, append
  * synthetic tool_result parts to close the tool_call cleanly, and notify the

@@ -1,6 +1,7 @@
-import { and, desc, eq, inArray, or } from "drizzle-orm";
-import { ToolLoopAgent, stepCountIs } from "ai";
+import { and, desc, eq, gt, inArray, isNull, lte, or } from "drizzle-orm";
+import { ToolLoopAgent, stepCountIs, type ModelMessage } from "ai";
 import {
+  OVO_TARGET_DEVICE_PARAM,
   findProviderPresetForCredential,
   type ModelRef,
   type PermissionMode,
@@ -12,6 +13,8 @@ import { db } from "../db/index.js";
 import {
   agentRuns,
   conversations,
+  deviceStatusEvents,
+  devices,
   mcpServers,
   members,
   modelEndpoints,
@@ -38,11 +41,20 @@ import { eventBus, type RunEventInput } from "./event-bus.js";
 import { createFrozenTools, type ToolContext } from "./tools.js";
 import { createSandboxProvider, type SandboxInstance } from "./sandbox.js";
 import { normalizeMessagesForProvider, resolveReasoningOption } from "./message-normalizer.js";
-import { computeUsageCost, findCatalogEntry } from "../models/catalog.js";
+import { computeUsageCost, findCatalogEntry, resolveUsageRates } from "../models/catalog.js";
 import { createLanguageModel } from "../models/registry.js";
 import { workspaceStorage } from "../storage/index.js";
 import { decryptAtRest, signApprovalPayload } from "../lib/crypto.js";
-import { findConnectedDevice, listDeviceTools, callDeviceTool } from "../mcp/device-gateway.js";
+import {
+  callDeviceTool,
+  findConnectedDevice,
+  getDeviceConnections,
+  listDeviceTools,
+} from "../mcp/device-gateway.js";
+import {
+  buildTrailingDynamicContext,
+  type DeviceStatusEventLike,
+} from "./device-updates.js";
 import { listAccessibleDeviceIds } from "../security/access.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
 import { getMemoryDocuments } from "../memory/service.js";
@@ -56,6 +68,7 @@ import {
   unregisterActiveRun,
 } from "./active-runs.js";
 import {
+  appendTrailingUserContext,
   buildSystemInstructions,
   hydrateModelMessages,
 } from "./message-mapping.js";
@@ -74,6 +87,100 @@ const APPROVAL_TIMEOUT_MS = 10 * 60_000;
 
 function emit(runId: string, payload: RunEventInput): RunStreamEvent {
   return eventBus.append(runId, payload);
+}
+
+async function attachDynamicTrailingContext(input: {
+  history: ModelMessage[];
+  conversationId: string;
+  userId: string;
+  lastDeviceEventAt: Date | null;
+  timezone: string;
+}): Promise<ModelMessage[]> {
+  try {
+    const eventWindowEnd = new Date();
+    const allowedDeviceIds = await listAccessibleDeviceIds(input.userId);
+    let deviceEvents: DeviceStatusEventLike[] = [];
+    if (input.lastDeviceEventAt && allowedDeviceIds.size > 0) {
+      const rows = await db
+        .select({
+          deviceId: deviceStatusEvents.deviceId,
+          deviceName: deviceStatusEvents.deviceName,
+          eventType: deviceStatusEvents.eventType,
+          occurredAt: deviceStatusEvents.occurredAt,
+        })
+        .from(deviceStatusEvents)
+        .where(
+          and(
+            inArray(deviceStatusEvents.deviceId, [...allowedDeviceIds]),
+            gt(deviceStatusEvents.occurredAt, input.lastDeviceEventAt),
+            lte(deviceStatusEvents.occurredAt, eventWindowEnd),
+          ),
+        )
+        .orderBy(deviceStatusEvents.occurredAt);
+      deviceEvents = rows;
+    }
+    await db
+      .update(conversations)
+      .set({ lastDeviceEventAt: eventWindowEnd })
+      .where(eq(conversations.id, input.conversationId));
+
+    const accessibleDevices =
+      allowedDeviceIds.size > 0
+        ? await db
+            .select({ id: devices.id, name: devices.name })
+            .from(devices)
+            .where(
+              and(
+                inArray(devices.id, [...allowedDeviceIds]),
+                isNull(devices.revokedAt),
+              ),
+            )
+        : [];
+    const connections = getDeviceConnections();
+    const deviceSummaries = accessibleDevices
+      .map((device) => ({
+        name: device.name,
+        online: connections.has(device.id),
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    const serverRows = await db
+      .select({
+        id: mcpServers.id,
+        name: mcpServers.name,
+        url: mcpServers.url,
+        transport: mcpServers.transport,
+      })
+      .from(mcpServers)
+      .where(
+        and(
+          eq(mcpServers.ownerUserId, input.userId),
+          eq(mcpServers.enabled, true),
+        ),
+      );
+    const mcpNamespaces = serverRows
+      .map((server) => ({
+        name: server.name,
+        toolCount: cloudMcpHub.cachedToolCount({
+          userId: input.userId,
+          serverId: server.id,
+          url: server.url,
+          transport: server.transport === "sse" ? "sse" : "http",
+        }),
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    const dynamicContext = buildTrailingDynamicContext({
+      deviceEvents,
+      timezone: input.timezone,
+      mcpNamespaces,
+      devices: deviceSummaries,
+    });
+    return appendTrailingUserContext(input.history, dynamicContext);
+  } catch (error) {
+    console.warn("[runtime] failed to build trailing dynamic context", error);
+    return input.history;
+  }
 }
 
 async function executeRun(runId: string): Promise<void> {
@@ -225,18 +332,31 @@ async function executeRun(runId: string): Promise<void> {
       })
       .from(savedApprovals)
       .where(eq(savedApprovals.userId, run.userId));
-    const history = await hydrateModelMessages(await listMessages(run.conversationId), {
-      storage: workspaceStorage,
-      supportsVision,
-      canReadKey: (key) =>
-        accessiblePrefixes.some((prefix) => key.startsWith(`${prefix}/`)),
+    const hydratedHistory = await hydrateModelMessages(
+      await listMessages(run.conversationId),
+      {
+        storage: workspaceStorage,
+        supportsVision,
+        canReadKey: (key) =>
+          accessiblePrefixes.some((prefix) => key.startsWith(`${prefix}/`)),
+      },
+    );
+    const history = await attachDynamicTrailingContext({
+      history: hydratedHistory,
+      conversationId: run.conversationId,
+      userId: run.userId,
+      lastDeviceEventAt: conversation.lastDeviceEventAt,
+      timezone: preference?.timezone ?? "UTC",
     });
     const ctx: ToolContext = {
       runId,
       conversationId: run.conversationId,
       userId: run.userId,
       permissionMode: run.permissionMode,
-      unattended: run.triggerSource !== "web" && run.triggerSource !== "im",
+      unattended:
+        run.triggerSource !== "web" &&
+        run.triggerSource !== "im" &&
+        run.triggerSource !== "approval_resume",
       triggerSource: run.triggerSource,
       workspaceId: defaultWs.id,
       workspacePrefix,
@@ -430,16 +550,17 @@ async function executeRun(runId: string): Promise<void> {
         const reasoningTokens = usage.outputTokenDetails?.reasoningTokens ?? 0;
         let costUsd: number;
         if (override) {
-          const inputCost = override.inputCostPerMillion ?? catalogEntry?.inputCostPerMillion ?? 0;
-          const outputCost = override.outputCostPerMillion ?? catalogEntry?.outputCostPerMillion ?? 0;
-          const cacheReadCost = override.cacheReadCostPerMillion ?? inputCost;
-          const cacheWriteCost = override.cacheWriteCostPerMillion ?? inputCost;
+          const rates = resolveUsageRates({
+            pricing: catalogEntry,
+            override,
+            inputTokens,
+          });
           const uncached = Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens);
           costUsd =
-            (uncached * inputCost +
-              cacheReadTokens * cacheReadCost +
-              cacheWriteTokens * cacheWriteCost +
-              outputTokens * outputCost) /
+            (uncached * rates.inputCostPerMillion +
+              cacheReadTokens * rates.cacheReadCostPerMillion +
+              cacheWriteTokens * rates.cacheWriteCostPerMillion +
+              outputTokens * rates.outputCostPerMillion) /
             1_000_000;
         } else {
           costUsd = computeUsageCost({
@@ -530,19 +651,27 @@ async function executeRun(runId: string): Promise<void> {
                 toolCallId: string;
                 toolName: string;
                 input?: unknown;
+                providerMetadata?: Record<string, unknown>;
               };
               const targetDevice =
                 toolCall.input &&
                 typeof toolCall.input === "object" &&
-                "target_device" in toolCall.input &&
-                typeof (toolCall.input as { target_device?: unknown }).target_device === "string"
-                  ? (toolCall.input as { target_device: string }).target_device
+                OVO_TARGET_DEVICE_PARAM in toolCall.input &&
+                typeof (toolCall.input as Record<string, unknown>)[
+                  OVO_TARGET_DEVICE_PARAM
+                ] === "string"
+                  ? (toolCall.input as Record<string, string>)[
+                      OVO_TARGET_DEVICE_PARAM
+                    ]!.trim() || null
                   : null;
               assistantParts.push({
                 type: "tool-call",
                 toolCallId: toolCall.toolCallId,
                 toolName: toolCall.toolName,
                 input: toolCall.input ?? {},
+                ...(toolCall.providerMetadata
+                  ? { providerOptions: toolCall.providerMetadata }
+                  : {}),
               });
               emit(runId, {
                 type: "tool_call",
@@ -902,6 +1031,30 @@ export async function startAutomationRun(input: {
     sourceRef: input.sourceRef ?? null,
     modelJson: input.model ?? null,
     permissionMode: input.permissionMode ?? "read_only",
+  });
+  setImmediate(() => {
+    void executeRun(runId).catch(() => undefined);
+  });
+  return runId;
+}
+
+export async function startApprovalResumeRun(input: {
+  conversationId: string;
+  userId: string;
+  model?: ModelRef | null;
+  permissionMode?: PermissionMode;
+}): Promise<string> {
+  const conversation = await findConversationById(input.conversationId);
+  const runId = crypto.randomUUID();
+  await db.insert(agentRuns).values({
+    id: runId,
+    conversationId: input.conversationId,
+    userId: input.userId,
+    status: "queued",
+    triggerSource: "approval_resume",
+    modelJson: input.model ?? conversation?.lastUsedModelJson ?? null,
+    permissionMode:
+      input.permissionMode ?? conversation?.permissionMode ?? "ask",
   });
   setImmediate(() => {
     void executeRun(runId).catch(() => undefined);

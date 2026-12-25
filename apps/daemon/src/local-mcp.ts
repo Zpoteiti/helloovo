@@ -4,6 +4,7 @@ import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { stripOvoTargetDevice } from "@helloovo/shared";
 import { z } from "zod";
 import { defaultLocalMcpConfigPath } from "./config.js";
 import { buildSanitizedEnv } from "./security.js";
@@ -190,7 +191,10 @@ export class LocalMcpManager {
       throw new Error(`Unknown local MCP server "${serverName}"${errors.length ? ` (${errors.join("; ")})` : ""}`);
     }
     const client = await this.connect(server);
-    return await client.callTool({ name: toolName, arguments: args });
+    return await client.callTool({
+      name: toolName,
+      arguments: stripOvoTargetDevice(args),
+    });
   }
 
   async close(): Promise<void> {

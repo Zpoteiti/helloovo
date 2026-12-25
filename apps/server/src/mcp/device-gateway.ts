@@ -7,9 +7,10 @@ import {
   PairDeviceHandshakeSchema,
   ServerHandshakeAckSchema,
   isReservedCloudTarget,
+  stripOvoTargetDevice,
 } from "@helloovo/shared";
 import { db } from "../db/index.js";
-import { devicePairingCodes, devices } from "../db/schema.js";
+import { devicePairingCodes, deviceStatusEvents, devices } from "../db/schema.js";
 import {
   buildDeviceHandshakePayload,
   generateToken,
@@ -33,10 +34,25 @@ interface DeviceConnection {
   client: Client;
   transport: McpWebSocketTransport;
   tools: DeviceToolInfo[];
+  abort: AbortController;
   close: () => void;
 }
 
 const connections = new Map<string, DeviceConnection>();
+
+async function recordDeviceStatusEvent(
+  deviceId: string,
+  deviceName: string,
+  eventType: "online" | "offline",
+): Promise<void> {
+  try {
+    await db
+      .insert(deviceStatusEvents)
+      .values({ deviceId, deviceName, eventType });
+  } catch (error) {
+    console.error("[device-gateway] failed to record status event", error);
+  }
+}
 
 export function getDeviceConnections(): Map<string, DeviceConnection> {
   return connections;
@@ -46,6 +62,8 @@ export function closeDeviceConnection(deviceId: string): boolean {
   const conn = connections.get(deviceId);
   if (!conn) return false;
   connections.delete(deviceId);
+  conn.abort.abort();
+  void recordDeviceStatusEvent(deviceId, conn.name, "offline");
   try {
     conn.close();
   } catch {
@@ -116,7 +134,18 @@ export async function callDeviceTool(
   if (!conn) {
     throw Object.assign(new Error("Device offline"), { code: "device_offline" });
   }
-  return conn.client.callTool({ name: toolName, arguments: args });
+  try {
+    return await conn.client.callTool(
+      { name: toolName, arguments: stripOvoTargetDevice(args) },
+      undefined,
+      { signal: conn.abort.signal },
+    );
+  } catch (error) {
+    if (conn.abort.signal.aborted || !connections.has(deviceId)) {
+      throw Object.assign(new Error("Device offline"), { code: "device_offline" });
+    }
+    throw error;
+  }
 }
 
 /**
@@ -203,8 +232,13 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
   const cleanup = () => {
     if (closed) return;
     closed = true;
-    if (deviceId && connections.get(deviceId)?.transport === transport) {
-      connections.delete(deviceId);
+    if (deviceId) {
+      const existing = connections.get(deviceId);
+      if (existing?.transport === transport) {
+        connections.delete(deviceId);
+        existing.abort.abort();
+        void recordDeviceStatusEvent(deviceId, existing.name, "offline");
+      }
     }
     transport?.close().catch(() => undefined);
   };
@@ -343,6 +377,16 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
           inputSchema: tool.inputSchema,
         }));
         deviceId = resolvedDeviceId;
+        const previous = connections.get(resolvedDeviceId);
+        if (previous) {
+          previous.abort.abort();
+          try {
+            previous.close();
+          } catch {
+            // best effort
+          }
+          void previous.client.close().catch(() => undefined);
+        }
         connections.set(resolvedDeviceId, {
           deviceId: resolvedDeviceId,
           userId: ownerUserId,
@@ -350,10 +394,12 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
           client,
           transport,
           tools,
+          abort: new AbortController(),
           close: () => {
             ws.close(1000, "server_closed");
           },
         });
+        await recordDeviceStatusEvent(resolvedDeviceId, hello.deviceName, "online");
       } catch (error) {
         const reason = error instanceof Error ? error.message : "handshake_failed";
         ws.close(4002, reason.slice(0, 120));

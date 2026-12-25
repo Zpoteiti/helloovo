@@ -105,6 +105,10 @@ export const heartbeatIntervalEnum = pgEnum("heartbeat_interval", [
   "2h",
   "6h",
 ]);
+export const deviceStatusEventTypeEnum = pgEnum("device_status_event_type", [
+  "online",
+  "offline",
+]);
 
 const timestamps = () => ({
   createdAt: timestamp("created_at", { withTimezone: true })
@@ -356,6 +360,7 @@ export const conversations = pgTable(
       .notNull()
       .default(false),
     lastUsedModelJson: jsonb("last_used_model_json").$type<ModelRef | null>(),
+    lastDeviceEventAt: timestamp("last_device_event_at", { withTimezone: true }),
     orgId: text("org_id").references(() => organizations.id, {
       onDelete: "set null",
     }),
@@ -745,6 +750,22 @@ export const devices = pgTable(
   (table) => [index("devices_owner_idx").on(table.ownerUserId)],
 );
 
+export const deviceStatusEvents = pgTable(
+  "device_status_events",
+  {
+    id: id(),
+    deviceId: text("device_id")
+      .notNull()
+      .references(() => devices.id, { onDelete: "cascade" }),
+    deviceName: text("device_name").notNull(),
+    eventType: deviceStatusEventTypeEnum("event_type").notNull(),
+    occurredAt: timestamp("occurred_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [index("device_status_events_occurred_idx").on(table.occurredAt)],
+);
+
 export const devicePairingCodes = pgTable(
   "device_pairing_codes",
   {
@@ -1055,6 +1076,7 @@ export type AgentRun = typeof agentRuns.$inferSelect;
 export type PendingApproval = typeof pendingApprovals.$inferSelect;
 export type ProviderCredential = typeof providerCredentials.$inferSelect;
 export type Device = typeof devices.$inferSelect;
+export type DeviceStatusEvent = typeof deviceStatusEvents.$inferSelect;
 export type Workspace = typeof workspaces.$inferSelect;
 export type McpServer = typeof mcpServers.$inferSelect;
 export type AutomationJob = typeof automationJobs.$inferSelect;
@@ -1089,6 +1111,7 @@ export const schema = {
   memoryDocumentVersions,
   memoryChunks,
   devices,
+  deviceStatusEvents,
   devicePairingCodes,
   workspaces,
   mcpServers,

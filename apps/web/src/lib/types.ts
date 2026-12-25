@@ -188,6 +188,29 @@ export interface TestConnectionResult {
   message: string;
 }
 
+export interface PricingOverride {
+  id: string;
+  modelId: string;
+  provider?: string | null;
+  inputCostPerMillion?: number | null;
+  outputCostPerMillion?: number | null;
+  cacheReadCostPerMillion?: number | null;
+  cacheWriteCostPerMillion?: number | null;
+  contextWindow?: number | null;
+  updatedByUserId?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface SavedApproval {
+  id: string;
+  userId?: string;
+  toolPattern: string;
+  commandPattern?: string | null;
+  targetDevice?: string | null;
+  createdAt?: string | null;
+}
+
 export interface Device {
   id: string;
   name: string;

@@ -148,6 +148,38 @@ export function isReservedCloudTarget(name: string | null | undefined): boolean 
   return (RESERVED_CLOUD_TARGETS as readonly string[]).includes(normalized);
 }
 
+/** LLM-facing routing parameter for paired devices (stripped before forwarding). */
+export const OVO_TARGET_DEVICE_PARAM = "ovo_target_device";
+
+/**
+ * Extract and remove the `ovo_target_device` routing parameter from tool input.
+ * Reserved cloud targets (server/cloud/sandbox) resolve to null so callers run
+ * in the cloud. The returned args never contain `ovo_target_device`.
+ */
+export function extractOvoTargetDevice(input: Record<string, unknown>): {
+  targetDevice: string | null;
+  args: Record<string, unknown>;
+} {
+  const rawValue = input[OVO_TARGET_DEVICE_PARAM];
+  const raw = typeof rawValue === "string" ? rawValue.trim() : "";
+  const args = { ...input };
+  delete args[OVO_TARGET_DEVICE_PARAM];
+  if (!raw || isReservedCloudTarget(raw)) {
+    return { targetDevice: null, args };
+  }
+  return { targetDevice: raw, args };
+}
+
+/** Remove `ovo_target_device` from arbitrary downstream MCP/device arguments. */
+export function stripOvoTargetDevice<T extends Record<string, unknown>>(
+  input: T,
+): Record<string, unknown> {
+  if (!(OVO_TARGET_DEVICE_PARAM in input)) return input;
+  const args = { ...input };
+  delete args[OVO_TARGET_DEVICE_PARAM];
+  return args;
+}
+
 /**
  * Proactive `message` tool sentinel: silently ends Heartbeat / Cron turns without sending.
  */

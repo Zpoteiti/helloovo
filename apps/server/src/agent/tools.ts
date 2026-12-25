@@ -1,7 +1,10 @@
 import { jsonSchema, tool, type ToolSet } from "ai";
 import {
+  OVO_TARGET_DEVICE_PARAM,
+  extractOvoTargetDevice,
   isNoActionChannel,
   isReservedCloudTarget,
+  stripOvoTargetDevice,
   type PermissionMode,
   type RunStreamEvent,
   type TriggerSource,
@@ -79,6 +82,8 @@ export interface ToolContext {
     toolCallId: string;
   }) => Promise<{ ok: boolean; message: string }>;
   isVisionModel?: boolean;
+  /** Tool call IDs already approved (used by durable approval resume). */
+  preApprovedToolCallIds?: Set<string>;
 }
 
 function asRecord(input: unknown): Record<string, unknown> {
@@ -184,25 +189,63 @@ async function executeWithPolicy(
   toolName: string,
   args: Record<string, unknown>,
   handler: ToolExecute,
-  opts: { unwrappedName?: string; unwrappedArgs?: Record<string, unknown> } = {},
+  opts: {
+    unwrappedName?: string;
+    unwrappedArgs?: Record<string, unknown>;
+    targetDevice?: string | null;
+  } = {},
 ): Promise<unknown> {
   const started = Date.now();
   const policyName = opts.unwrappedName ?? toolName;
-  const policyArgs = opts.unwrappedArgs ?? args;
-  const rawTarget =
-    typeof policyArgs.target_device === "string" ? policyArgs.target_device.trim() : "";
-  const targetDevice = rawTarget && !isReservedCloudTarget(rawTarget) ? rawTarget : null;
-  if (policyName === "exec" && !targetDevice && !ctx.sandboxProvider.enabled) {
-    return finalizeAndEmit(
-      ctx,
-      toolCallId,
-      toolName,
-      errorResult(
-        "sandbox_disabled",
-        "Cloud sandbox is not configured; pass target_device for a paired device.",
-      ),
-      started,
-    );
+  const rawPolicyArgs = opts.unwrappedArgs ?? args;
+  const extracted = extractOvoTargetDevice(rawPolicyArgs);
+  const policyArgs = extracted.args;
+  const explicitTarget =
+    opts.targetDevice !== undefined
+      ? opts.targetDevice && !isReservedCloudTarget(opts.targetDevice)
+        ? opts.targetDevice.trim()
+        : null
+      : null;
+  const targetDevice =
+    opts.targetDevice !== undefined ? explicitTarget : extracted.targetDevice;
+  if (policyName === "exec" && !targetDevice) {
+    if (!ctx.sandboxProvider.enabled) {
+      return finalizeAndEmit(
+        ctx,
+        toolCallId,
+        toolName,
+        errorResult(
+          "sandbox_disabled",
+          "Cloud sandbox is not configured; pass ovo_target_device for a paired device.",
+        ),
+        started,
+      );
+    }
+    if (ctx.sandboxProvider.ensureReachable) {
+      try {
+        await ctx.sandboxProvider.ensureReachable();
+      } catch (error) {
+        const code =
+          error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
+            ? (error as { code: string }).code
+            : "sandbox_offline";
+        if (code === "sandbox_offline") {
+          return finalizeAndEmit(
+            ctx,
+            toolCallId,
+            toolName,
+            errorResult(
+              "sandbox_offline",
+              error instanceof Error
+                ? error.message
+                : "Cloud sandbox is offline or unreachable; continue without cloud exec or route to an online device via ovo_target_device.",
+            ),
+            started,
+          );
+        }
+        throw error;
+      }
+    }
   }
   const decision = permissionEngine.evaluate({
     mode: ctx.permissionMode,
@@ -222,7 +265,8 @@ async function executeWithPolicy(
       started,
     );
   }
-  if (decision.verdict === "ask") {
+  const preApproved = ctx.preApprovedToolCallIds?.has(toolCallId) === true;
+  if (decision.verdict === "ask" && !preApproved) {
     const approval = await ctx.requestApproval({
       toolCallId,
       toolName: policyName,
@@ -283,24 +327,10 @@ function frozenTool(
   });
 }
 
-function extractRoutedTarget(input: Record<string, unknown>): {
-  targetDevice: string | null;
-  args: Record<string, unknown>;
-} {
-  const raw =
-    typeof input.target_device === "string" ? input.target_device.trim() : "";
-  const rest = { ...input };
-  delete rest.target_device;
-  if (!raw || isReservedCloudTarget(raw)) {
-    return { targetDevice: null, args: rest };
-  }
-  return { targetDevice: raw, args: rest };
-}
-
 const TARGET_DEVICE_PROP = {
   type: "string",
   description:
-    'Target machine name or ID. Leave empty or pass "server" (reserved: server/cloud/sandbox) to run in the cloud.',
+    'Optional paired device name or ID via ovo_target_device. Leave empty or pass "server" (reserved: server/cloud/sandbox) to run in the cloud.',
 };
 
 function createRoutedHandler(
@@ -310,14 +340,14 @@ function createRoutedHandler(
   deviceArgMapper?: (args: Record<string, unknown>) => Record<string, unknown>,
 ): ToolExecute {
   return async (input, opts) => {
-    const { targetDevice, args } = extractRoutedTarget(asRecord(input));
+    const { targetDevice, args } = extractOvoTargetDevice(asRecord(input));
     if (!targetDevice) {
       return cloudHandler(args, opts);
     }
     if (!ctx.callDeviceBuiltin) {
       return errorResult(
         "device_offline",
-        `Device routing is unavailable for target_device "${targetDevice}"`,
+        `Device routing is unavailable for ovo_target_device "${targetDevice}"`,
       );
     }
     const mapped = deviceArgMapper ? deviceArgMapper(args) : args;
@@ -336,7 +366,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         path: { type: "string" },
         offset: { type: "number" },
         limit: { type: "number" },
-        target_device: TARGET_DEVICE_PROP,
+        ovo_target_device: TARGET_DEVICE_PROP,
       },
       required: ["path"],
       additionalProperties: false,
@@ -369,7 +399,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       properties: {
         path: { type: "string" },
         content: { type: "string" },
-        target_device: TARGET_DEVICE_PROP,
+        ovo_target_device: TARGET_DEVICE_PROP,
       },
       required: ["path", "content"],
       additionalProperties: false,
@@ -393,7 +423,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         path: { type: "string" },
         old_text: { type: "string" },
         new_text: { type: "string" },
-        target_device: TARGET_DEVICE_PROP,
+        ovo_target_device: TARGET_DEVICE_PROP,
       },
       required: ["path", "old_text", "new_text"],
       additionalProperties: false,
@@ -434,7 +464,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       properties: {
         pattern: { type: "string" },
         path: { type: "string" },
-        target_device: TARGET_DEVICE_PROP,
+        ovo_target_device: TARGET_DEVICE_PROP,
       },
       required: ["pattern"],
       additionalProperties: false,
@@ -470,7 +500,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         pattern: { type: "string" },
         path: { type: "string" },
         max_results: { type: "number" },
-        target_device: TARGET_DEVICE_PROP,
+        ovo_target_device: TARGET_DEVICE_PROP,
       },
       required: ["pattern"],
       additionalProperties: false,
@@ -522,14 +552,14 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const execTool = frozenTool(
     ctx,
     "exec",
-    "Execute a shell command in the cloud sandbox (target_device empty or \"server\") or on a paired device.",
+    "Execute a shell command in the cloud sandbox (ovo_target_device empty or \"server\") or on a paired device.",
     {
       type: "object",
       properties: {
         command: { type: "string" },
         cwd: { type: "string" },
         timeout_seconds: { type: "number" },
-        target_device: TARGET_DEVICE_PROP,
+        ovo_target_device: TARGET_DEVICE_PROP,
       },
       required: ["command"],
       additionalProperties: false,
@@ -542,7 +572,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         if (!ctx.sandboxProvider.enabled) {
           return errorResult(
             "sandbox_disabled",
-            "Cloud sandbox is not configured; pass target_device for a paired device.",
+            "Cloud sandbox is not configured; pass ovo_target_device for a paired device.",
           );
         }
         const sandbox = await ctx.getSandbox();
@@ -733,19 +763,18 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       type: "object",
       properties: {
         query: { type: "string" },
-        target_device: { type: "string" },
+        [OVO_TARGET_DEVICE_PARAM]: { type: "string" },
         limit: { type: "number" },
       },
       required: ["query"],
       additionalProperties: false,
     },
     async (input) => {
-      const args = asRecord(input);
+      const raw = asRecord(input);
+      const { targetDevice } = extractOvoTargetDevice(raw);
+      const args = stripOvoTargetDevice(raw);
       const tools = ctx.mcpSearchTools
-        ? await ctx.mcpSearchTools(
-            String(args.query ?? ""),
-            typeof args.target_device === "string" ? args.target_device : undefined,
-          )
+        ? await ctx.mcpSearchTools(String(args.query ?? ""), targetDevice ?? undefined)
         : [];
       const limit = Math.min(20, Math.max(1, Number(args.limit ?? 8)));
       return { ok: true, count: Math.min(tools.length, limit), tools: tools.slice(0, limit) };
@@ -759,7 +788,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       type: "object",
       properties: {
         tool_name: { type: "string" },
-        target_device: { type: "string" },
+        [OVO_TARGET_DEVICE_PARAM]: { type: "string" },
         arguments: { type: "object" },
       },
       required: ["tool_name"],
@@ -768,9 +797,8 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     execute: async (input, execOpts) => {
       const raw = asRecord(input);
       const toolName = String(raw.tool_name ?? "");
-      const targetDevice =
-        typeof raw.target_device === "string" ? raw.target_device : undefined;
-      const unwrappedArgs = asRecord(raw.arguments);
+      const { targetDevice } = extractOvoTargetDevice(raw);
+      const unwrappedArgs = stripOvoTargetDevice(asRecord(raw.arguments));
       return executeWithPolicy(
         ctx,
         execOpts.toolCallId,
@@ -781,10 +809,18 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           if (!ctx.mcpCallTool) {
             return errorResult("tool_unavailable", "MCP hub is not available");
           }
-          const result = await ctx.mcpCallTool(toolName, unwrappedArgs, targetDevice);
+          const result = await ctx.mcpCallTool(
+            toolName,
+            unwrappedArgs,
+            targetDevice ?? undefined,
+          );
           return { ok: true, result };
         },
-        { unwrappedName: toolName, unwrappedArgs },
+        {
+          unwrappedName: toolName,
+          unwrappedArgs,
+          targetDevice,
+        },
       );
     },
   });
@@ -806,4 +842,27 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     tool_search: toolSearchTool,
     call_tool: callTool,
   } as const;
+}
+
+/**
+ * Execute a single frozen tool through the same permission/dispatch path as
+ * the agent loop. Used by durable approval resume after a restart.
+ */
+export async function executeFrozenTool(
+  ctx: ToolContext,
+  toolName: string,
+  input: unknown,
+  toolCallId: string,
+): Promise<unknown> {
+  const tools = createFrozenTools(ctx) as unknown as Record<
+    string,
+    { execute?: (input: unknown, opts: { toolCallId: string }) => Promise<unknown> }
+  >;
+  const target = tools[toolName];
+  if (!target?.execute) {
+    throw Object.assign(new Error(`Tool not found: ${toolName}`), {
+      code: "tool_not_found",
+    });
+  }
+  return target.execute(input, { toolCallId });
 }
