@@ -9,6 +9,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Trash2,
   Upload,
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
@@ -21,6 +22,7 @@ import {
   EmptyState,
   InlineAlert,
   Input,
+  Modal,
   PageHeader,
   Select,
   Spinner,
@@ -63,6 +65,8 @@ export function WorkspacePage() {
   const [newWsOpen, setNewWsOpen] = useState(false);
   const [newWsName, setNewWsName] = useState("");
   const [creatingWs, setCreatingWs] = useState(false);
+  const [deleteWsOpen, setDeleteWsOpen] = useState(false);
+  const [deletingWs, setDeletingWs] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -211,6 +215,24 @@ export function WorkspacePage() {
     setConfirmPath(null);
   };
 
+  const handleDeleteWorkspace = async () => {
+    if (!workspace || workspace.isDefault) return;
+    setDeletingWs(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.deleteWorkspace(workspace.id);
+      setDeleteWsOpen(false);
+      setWorkspaceId(null);
+      setNotice(t("workspace.deleted"));
+      await queryClient.invalidateQueries({ queryKey: ["workspaces"] });
+    } catch (err) {
+      setError(errorText(err, t("common.error")));
+    } finally {
+      setDeletingWs(false);
+    }
+  };
+
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setDragging(false);
@@ -274,6 +296,17 @@ export function WorkspacePage() {
               ) : (
                 <Badge tone="default">{t("workspace.personal")}</Badge>
               )
+            ) : null}
+            {workspace && !workspace.isDefault && !readOnly ? (
+              <Button
+                variant="ghost"
+                size="iconSm"
+                onClick={() => setDeleteWsOpen(true)}
+                title={t("workspace.deleteWorkspace")}
+                aria-label={t("workspace.deleteWorkspace")}
+              >
+                <Trash2 className="h-3.5 w-3.5 text-muted hover:text-danger" />
+              </Button>
             ) : null}
             {readOnly ? (
               <Badge tone="warning">
@@ -493,6 +526,34 @@ export function WorkspacePage() {
         onClose={() => setNewWsOpen(false)}
         onCreate={() => void createWorkspace()}
         creating={creatingWs}
+      />
+
+      <Modal
+        open={deleteWsOpen}
+        onClose={() => !deletingWs && setDeleteWsOpen(false)}
+        title={t("workspace.deleteWorkspace")}
+        description={t("workspace.deleteWorkspaceConfirm", {
+          name: workspace?.name ?? "",
+        })}
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              onClick={() => setDeleteWsOpen(false)}
+              disabled={deletingWs}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="danger"
+              onClick={() => void handleDeleteWorkspace()}
+              disabled={deletingWs}
+            >
+              {deletingWs ? <Spinner className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
+              {t("common.delete")}
+            </Button>
+          </>
+        }
       />
     </div>
   );

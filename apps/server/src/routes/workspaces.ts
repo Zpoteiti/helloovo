@@ -279,6 +279,49 @@ workspaceRoutes.put("/api/workspaces/:id/files/content", async (c) => {
   }
 });
 
+workspaceRoutes.delete("/api/workspaces/:id", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    await assertResourceAccess(user.id, "workspace", id, "admin");
+    const [workspace] = await db
+      .select()
+      .from(workspaces)
+      .where(eq(workspaces.id, id))
+      .limit(1);
+    if (!workspace) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Workspace not found" } }, 404);
+    }
+    if (isDefaultWorkspace(workspace)) {
+      return c.json(
+        { error: { code: ErrorCodes.FORBIDDEN, message: "The Default workspace cannot be deleted" } },
+        403,
+      );
+    }
+    // Remove all objects under this workspace prefix best-effort before deleting DB record.
+    for (;;) {
+      const objects = await workspaceStorage.list(workspace.storagePrefix, { limit: 1000 });
+      if (objects.length === 0) break;
+      for (const obj of objects) {
+        await workspaceStorage.delete(obj.key).catch(() => undefined);
+      }
+      if (objects.length < 1000) break;
+    }
+    await db
+      .delete(resourceShares)
+      .where(
+        and(
+          eq(resourceShares.resourceType, "workspace"),
+          eq(resourceShares.resourceId, id),
+        ),
+      );
+    await db.delete(workspaces).where(eq(workspaces.id, id));
+    return c.json({ ok: true });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
 workspaceRoutes.delete("/api/workspaces/:id/files", async (c) => {
   try {
     const user = await requireUser(c);

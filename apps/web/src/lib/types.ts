@@ -399,10 +399,22 @@ export interface UsageByUser {
   requests?: number;
 }
 
+export interface UsageBySource {
+  sourceKey: string;
+  sourceType: "byok" | "org";
+  orgId?: string | null;
+  orgName?: string | null;
+  inputTokens?: number;
+  outputTokens?: number;
+  costUsd?: number;
+  requests?: number;
+}
+
 export interface UsageResponse {
   totals?: UsageTotals;
   dailyHeatmap?: HeatmapDay[];
   byModel?: UsageByModel[];
+  bySource?: UsageBySource[];
   byUser?: UsageByUser[];
 }
 

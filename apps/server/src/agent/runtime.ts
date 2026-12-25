@@ -453,6 +453,7 @@ async function executeRun(runId: string): Promise<void> {
         totalSteps += 1;
         await db.insert(usageLedger).values({
           userId: run.userId,
+          orgId: credential.orgId ?? null,
           conversationId: run.conversationId,
           runId,
           credentialId: credential.id,

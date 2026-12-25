@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { and, desc, eq, gte, inArray } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull } from "drizzle-orm";
 import { z } from "zod";
 import {
   CreateProviderCredentialSchema,
@@ -14,6 +14,7 @@ import {
   organizations,
   providerCredentials,
   usageLedger,
+  users,
 } from "../db/schema.js";
 import { encryptAtRest } from "../lib/crypto.js";
 import { findCatalogEntry, getModelCatalog, getCatalogUpdatedAt } from "../models/catalog.js";
@@ -295,7 +296,9 @@ modelRoutes.get("/api/usage", async (c) => {
   try {
     const user = await requireUser(c);
     const days = Math.min(365, Math.max(1, parseQueryInt(c.req.query("days"), 30)));
-    const orgId = c.req.query("orgId");
+    const orgIdRaw = c.req.query("orgId")?.trim() || "";
+    const isPersonalOnly = orgIdRaw === "personal";
+    const orgId = orgIdRaw && !isPersonalOnly ? orgIdRaw : undefined;
     if (orgId) {
       const isMember = await requireOrgMember(user.id, orgId);
       if (!isMember) {
@@ -303,15 +306,40 @@ modelRoutes.get("/api/usage", async (c) => {
       }
     }
     const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
-    const rows = await db
-      .select()
-      .from(usageLedger)
-      .where(
-        and(
-          gte(usageLedger.createdAt, since),
-          orgId ? eq(usageLedger.orgId, orgId) : eq(usageLedger.userId, user.id),
-        ),
-      );
+    const whereClause = orgId
+      ? and(gte(usageLedger.createdAt, since), eq(usageLedger.orgId, orgId))
+      : isPersonalOnly
+        ? and(
+            gte(usageLedger.createdAt, since),
+            eq(usageLedger.userId, user.id),
+            isNull(usageLedger.orgId),
+          )
+        : and(gte(usageLedger.createdAt, since), eq(usageLedger.userId, user.id));
+    const rows = await db.select().from(usageLedger).where(whereClause);
+
+    const orgIdsInRows = Array.from(
+      new Set(rows.map((row) => row.orgId).filter((id): id is string => Boolean(id))),
+    );
+    const orgNameMap = new Map<string, string>();
+    if (orgIdsInRows.length > 0) {
+      const orgRows = await db
+        .select({ id: organizations.id, name: organizations.name })
+        .from(organizations)
+        .where(inArray(organizations.id, orgIdsInRows));
+      for (const row of orgRows) orgNameMap.set(row.id, row.name);
+    }
+
+    const userNameMap = new Map<string, { name: string | null; email: string | null }>();
+    if (orgId && rows.length > 0) {
+      const userIdsInRows = Array.from(new Set(rows.map((row) => row.userId)));
+      const userRows = await db
+        .select({ id: users.id, name: users.name, email: users.email })
+        .from(users)
+        .where(inArray(users.id, userIdsInRows));
+      for (const row of userRows) {
+        userNameMap.set(row.id, { name: row.name, email: row.email });
+      }
+    }
 
     const totals = {
       inputTokens: 0,
@@ -323,7 +351,31 @@ modelRoutes.get("/api/usage", async (c) => {
     };
     const daily = new Map<string, { date: string; inputTokens: number; outputTokens: number; costUsd: number; requests: number }>();
     const byModelMap = new Map<string, { modelId: string; provider: string; inputTokens: number; outputTokens: number; costUsd: number; requests: number }>();
-    const byUserMap = new Map<string, { userId: string; inputTokens: number; outputTokens: number; costUsd: number; requests: number }>();
+    const bySourceMap = new Map<
+      string,
+      {
+        sourceKey: string;
+        sourceType: "byok" | "org";
+        orgId: string | null;
+        orgName: string | null;
+        inputTokens: number;
+        outputTokens: number;
+        costUsd: number;
+        requests: number;
+      }
+    >();
+    const byUserMap = new Map<
+      string,
+      {
+        userId: string;
+        name: string | null;
+        email: string | null;
+        inputTokens: number;
+        outputTokens: number;
+        costUsd: number;
+        requests: number;
+      }
+    >();
 
     for (const row of rows) {
       totals.inputTokens += row.inputTokens;
@@ -361,25 +413,48 @@ modelRoutes.get("/api/usage", async (c) => {
       modelEntry.requests += 1;
       byModelMap.set(modelKey, modelEntry);
 
-      const userEntry = byUserMap.get(row.userId) ?? {
-        userId: row.userId,
+      const sourceKey = row.orgId ? `org:${row.orgId}` : "byok";
+      const sourceEntry = bySourceMap.get(sourceKey) ?? {
+        sourceKey,
+        sourceType: row.orgId ? ("org" as const) : ("byok" as const),
+        orgId: row.orgId ?? null,
+        orgName: row.orgId ? (orgNameMap.get(row.orgId) ?? row.orgId) : null,
         inputTokens: 0,
         outputTokens: 0,
         costUsd: 0,
         requests: 0,
       };
-      userEntry.inputTokens += row.inputTokens;
-      userEntry.outputTokens += row.outputTokens;
-      userEntry.costUsd += row.costUsd;
-      userEntry.requests += 1;
-      byUserMap.set(row.userId, userEntry);
+      sourceEntry.inputTokens += row.inputTokens;
+      sourceEntry.outputTokens += row.outputTokens;
+      sourceEntry.costUsd += row.costUsd;
+      sourceEntry.requests += 1;
+      bySourceMap.set(sourceKey, sourceEntry);
+
+      if (orgId) {
+        const userMeta = userNameMap.get(row.userId);
+        const userEntry = byUserMap.get(row.userId) ?? {
+          userId: row.userId,
+          name: userMeta?.name ?? null,
+          email: userMeta?.email ?? null,
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
+          requests: 0,
+        };
+        userEntry.inputTokens += row.inputTokens;
+        userEntry.outputTokens += row.outputTokens;
+        userEntry.costUsd += row.costUsd;
+        userEntry.requests += 1;
+        byUserMap.set(row.userId, userEntry);
+      }
     }
 
     return c.json({
       totals,
       dailyHeatmap: [...daily.values()].sort((a, b) => a.date.localeCompare(b.date)),
       byModel: [...byModelMap.values()].sort((a, b) => b.costUsd - a.costUsd),
-      byUser: [...byUserMap.values()].sort((a, b) => b.costUsd - a.costUsd),
+      bySource: [...bySourceMap.values()].sort((a, b) => b.costUsd - a.costUsd),
+      byUser: orgId ? [...byUserMap.values()].sort((a, b) => b.costUsd - a.costUsd) : [],
     });
   } catch (error) {
     return handleRouteError(c, error);

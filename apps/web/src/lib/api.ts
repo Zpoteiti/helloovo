@@ -246,6 +246,7 @@ export const api = {
       totals: raw.totals ?? {},
       dailyHeatmap: asArray(raw.dailyHeatmap),
       byModel: asArray(raw.byModel),
+      bySource: asArray(raw.bySource),
       byUser: asArray(raw.byUser),
     };
   },
@@ -276,6 +277,10 @@ export const api = {
   },
   createWorkspace: (input: { name: string; orgId?: string | null }) =>
     request<Workspace>("/api/workspaces", { method: "POST", body: input }),
+  deleteWorkspace: (id: string) =>
+    request<{ ok: boolean }>(`/api/workspaces/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
   listFiles: async (workspaceId: string, path = "", q = ""): Promise<FileEntry[]> => {
     const params = new URLSearchParams();
     if (path) params.set("path", path);
