@@ -43,7 +43,11 @@ export async function resolveSafePath(root: string | string[], target: string): 
   const realRoots = await Promise.all(roots.map((r) => realpath(r)));
   const base = realRoots[0]!;
   const abs = path.isAbsolute(target) ? path.resolve(target) : path.resolve(base, target);
-  if (path.isAbsolute(target) && !roots.some((r) => isInside(r, abs))) {
+  if (
+    path.isAbsolute(target) &&
+    !roots.some((r) => isInside(r, abs)) &&
+    !realRoots.some((r) => isInside(r, abs))
+  ) {
     throw codedError("path_escape", `Path escapes workspace root: ${target}`);
   }
 

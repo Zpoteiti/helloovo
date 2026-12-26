@@ -302,11 +302,15 @@ export class OpenSandboxProvider implements SandboxProvider {
       this.lastProbeError = undefined;
       const handle = new OpenSandboxInstanceHandle(sandbox);
       const originalKill = handle.kill.bind(handle);
+      let released = false;
       handle.kill = async () => {
         try {
           await originalKill();
         } finally {
-          this.active = Math.max(0, this.active - 1);
+          if (!released) {
+            released = true;
+            this.active = Math.max(0, this.active - 1);
+          }
         }
       };
       return handle;

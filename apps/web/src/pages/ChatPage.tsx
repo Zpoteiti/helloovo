@@ -92,6 +92,9 @@ export function ChatPage() {
 
   const currentUserName = me?.user?.name || me?.user?.email || t("common.you");
 
+  const conversationIdRef = useRef<string | undefined>(conversationId);
+  conversationIdRef.current = conversationId;
+
   const refreshMessages = useCallback(async (): Promise<ChatMessage[]> => {
     if (!conversationId) return [];
     try {
@@ -118,9 +121,11 @@ export function ChatPage() {
       setUsage({ used: next.used, limit: next.limit });
     },
     onDone: (runId, _status, finalLive) => {
+      const doneConversationId = conversationIdRef.current;
       setActiveRunId(null);
       void (async () => {
         const persisted = await refreshMessages();
+        if (conversationIdRef.current !== doneConversationId) return;
         setOptimistic([]);
         const hasRun = persisted.some((message) => message.runId === runId);
         const startedMs = new Date(finalLive.startedAt).getTime() - 1200;

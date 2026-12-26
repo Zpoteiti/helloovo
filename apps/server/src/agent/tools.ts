@@ -67,6 +67,10 @@ export interface ToolContext {
     query: string,
     targetDevice?: string,
   ) => Promise<Array<{ name: string; description?: string; inputSchema?: unknown; deviceId?: string }>>;
+  resolveMcpTool?: (
+    toolName: string,
+    targetDevice?: string,
+  ) => Promise<{ toolName: string; targetDevice?: string | null } | null>;
   mcpCallTool?: (
     toolName: string,
     args: Record<string, unknown>,
@@ -818,9 +822,18 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     } as never),
     execute: async (input, execOpts) => {
       const raw = asRecord(input);
-      const toolName = String(raw.tool_name ?? "");
-      const { targetDevice } = extractOvoTargetDevice(raw);
+      let toolName = String(raw.tool_name ?? "");
+      let { targetDevice } = extractOvoTargetDevice(raw);
       const unwrappedArgs = stripOvoTargetDevice(asRecord(raw.arguments));
+      if (toolName && ctx.resolveMcpTool) {
+        const resolved = await ctx.resolveMcpTool(toolName, targetDevice ?? undefined);
+        if (resolved) {
+          toolName = resolved.toolName;
+          if (resolved.targetDevice !== undefined) {
+            targetDevice = resolved.targetDevice;
+          }
+        }
+      }
       return executeWithPolicy(
         ctx,
         execOpts.toolCallId,

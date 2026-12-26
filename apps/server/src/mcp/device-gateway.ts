@@ -222,14 +222,26 @@ export const rejectDeviceQueryToken: MiddlewareHandler = async (c, next) => {
   await next();
 };
 
+const HANDSHAKE_TIMEOUT_MS = 10_000;
+const MAX_HANDSHAKE_BYTES = 64 * 1024;
+
 export const deviceWebSocketHandler = upgradeWebSocket(() => {
   let wsLike: HonoWsLike | null = null;
   let handshakeStarted = false;
+  let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   let transport: McpWebSocketTransport | null = null;
   let deviceId: string | null = null;
   let closed = false;
 
+  const clearHandshakeTimer = () => {
+    if (handshakeTimer) {
+      clearTimeout(handshakeTimer);
+      handshakeTimer = null;
+    }
+  };
+
   const cleanup = () => {
+    clearHandshakeTimer();
     if (closed) return;
     closed = true;
     if (deviceId) {
@@ -246,6 +258,17 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
   return {
     onOpen(_evt, ws) {
       wsLike = new HonoWsLike(ws);
+      handshakeTimer = setTimeout(() => {
+        if (!transport && !closed) {
+          try {
+            ws.close(4008, "handshake_timeout");
+          } catch {
+            // ignore
+          }
+          cleanup();
+        }
+      }, HANDSHAKE_TIMEOUT_MS);
+      handshakeTimer.unref?.();
     },
 
     async onMessage(evt, ws) {
@@ -256,6 +279,11 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
       }
       if (handshakeStarted) return;
       handshakeStarted = true;
+      clearHandshakeTimer();
+      if (Buffer.byteLength(text, "utf8") > MAX_HANDSHAKE_BYTES) {
+        ws.close(4000, "handshake_too_large");
+        return;
+      }
       try {
         const parsed = PairDeviceHandshakeSchema.safeParse(JSON.parse(text));
         if (!parsed.success) {
@@ -275,8 +303,8 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
           const codeHash = sha256Hex(hello.pairingCode);
           const now = new Date();
           const [codeRow] = await db
-            .select()
-            .from(devicePairingCodes)
+            .update(devicePairingCodes)
+            .set({ usedAt: now })
             .where(
               and(
                 eq(devicePairingCodes.codeHash, codeHash),
@@ -284,7 +312,10 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
                 gt(devicePairingCodes.expiresAt, now),
               ),
             )
-            .limit(1);
+            .returning({
+              id: devicePairingCodes.id,
+              userId: devicePairingCodes.userId,
+            });
           if (!codeRow) {
             ws.close(4001, "invalid_pairing_code");
             return;
@@ -302,10 +333,6 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
             deviceTokenHash: sha256Hex(issuedToken),
             lastSeenAt: now,
           });
-          await db
-            .update(devicePairingCodes)
-            .set({ usedAt: now })
-            .where(eq(devicePairingCodes.id, codeRow.id));
         } else if (hello.deviceToken) {
           const tokenHash = sha256Hex(hello.deviceToken);
           const [deviceRow] = await db

@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, gt, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { ErrorCodes } from "@helloovo/shared";
 import { db } from "../db/index.js";
@@ -167,42 +167,59 @@ organizationRoutes.post("/api/organizations/join", async (c) => {
     const user = await requireUser(c);
     const body = await parseJsonBody(c, joinOrgSchema);
     const code = body.inviteCode.trim().toUpperCase();
-    const [invite] = await db
-      .select()
-      .from(invitations)
-      .where(and(eq(invitations.id, code), eq(invitations.status, "pending")))
-      .limit(1);
-    if (!invite || !invite.expiresAt || invite.expiresAt.getTime() < Date.now()) {
+    const now = new Date();
+    const joined = await db.transaction(async (tx) => {
+      const [invite] = await tx
+        .update(invitations)
+        .set({ status: "accepted" })
+        .where(
+          and(
+            eq(invitations.id, code),
+            eq(invitations.status, "pending"),
+            gt(invitations.expiresAt, now),
+          ),
+        )
+        .returning();
+      if (!invite) return null;
+      const [existing] = await tx
+        .select({ role: members.role })
+        .from(members)
+        .where(
+          and(
+            eq(members.userId, user.id),
+            eq(members.organizationId, invite.organizationId),
+          ),
+        )
+        .limit(1);
+      if (!existing) {
+        await tx.insert(members).values({
+          id: crypto.randomUUID(),
+          organizationId: invite.organizationId,
+          userId: user.id,
+          role: invite.role ?? "member",
+          createdAt: now,
+        });
+      }
+      const [org] = await tx
+        .select()
+        .from(organizations)
+        .where(eq(organizations.id, invite.organizationId))
+        .limit(1);
+      if (!org) return null;
+      return {
+        id: org.id,
+        name: org.name,
+        slug: org.slug,
+        role: existing?.role ?? invite.role ?? "member",
+      };
+    });
+    if (!joined) {
       return c.json(
         { error: { code: ErrorCodes.INVALID_INVITE_CODE, message: "Invalid or expired invite code" } },
         400,
       );
     }
-    const existingRole = await getMemberRole(user.id, invite.organizationId);
-    if (!existingRole) {
-      await db.insert(members).values({
-        id: crypto.randomUUID(),
-        organizationId: invite.organizationId,
-        userId: user.id,
-        role: invite.role ?? "member",
-        createdAt: new Date(),
-      });
-    }
-    await db
-      .update(invitations)
-      .set({ status: "accepted" })
-      .where(eq(invitations.id, invite.id));
-    const [org] = await db
-      .select()
-      .from(organizations)
-      .where(eq(organizations.id, invite.organizationId))
-      .limit(1);
-    return c.json({
-      id: org!.id,
-      name: org!.name,
-      slug: org!.slug,
-      role: existingRole ?? invite.role ?? "member",
-    });
+    return c.json(joined);
   } catch (error) {
     return handleRouteError(c, error);
   }

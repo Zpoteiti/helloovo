@@ -91,8 +91,24 @@ export class TelegramAdapter implements ChannelAdapter {
 
     const entities = asArray(message.entities);
     let mentionedBot = entities.some((entity) => {
-      const type = asString(asRecord(entity).type);
-      return type === "mention" || type === "text_mention";
+      const rec = asRecord(entity);
+      const type = asString(rec.type);
+      if (type === "mention") {
+        if (!botUsername) return true;
+        const offset = typeof rec.offset === "number" ? rec.offset : -1;
+        const length = typeof rec.length === "number" ? rec.length : 0;
+        if (offset >= 0 && length > 0) {
+          const handle = text.slice(offset, offset + length).toLowerCase();
+          return handle === `@${botUsername.toLowerCase()}`;
+        }
+        return true;
+      }
+      if (type === "text_mention") {
+        if (!botUsername) return true;
+        const userRec = asRecord(rec.user);
+        return asString(userRec.username).toLowerCase() === botUsername.toLowerCase();
+      }
+      return false;
     });
     if (!mentionedBot && botUsername) {
       mentionedBot = new RegExp(`@${botUsername}\\b`, "i").test(text);

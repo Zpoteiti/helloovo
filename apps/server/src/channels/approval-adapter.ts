@@ -361,7 +361,7 @@ export async function resolveApprovalFromChannel(
   const finalStatus: ApprovalDecision =
     evaluation.outcome === "approved" ? "approved" : "rejected";
   const now = new Date(input.nowMs ?? Date.now());
-  await database
+  const [claimed] = await database
     .update(pendingApprovals)
     .set({
       status: finalStatus,
@@ -369,7 +369,22 @@ export async function resolveApprovalFromChannel(
       decisionReason: "im_channel",
       resolvedAt: now,
     })
-    .where(eq(pendingApprovals.id, approval.id));
+    .where(
+      and(
+        eq(pendingApprovals.id, approval.id),
+        eq(pendingApprovals.status, "pending"),
+      ),
+    )
+    .returning({ id: pendingApprovals.id });
+  if (!claimed) {
+    return {
+      allowed: false,
+      outcome: "already_resolved",
+      approvalId: approval.id,
+      conversationId: approval.conversationId,
+      linkedUserId,
+    };
+  }
 
   const resolvedInMemory = approvalManager.resolve(approval.id, {
     approved: finalStatus === "approved",

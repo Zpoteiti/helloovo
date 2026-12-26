@@ -189,7 +189,11 @@ export function AuthPage() {
     try {
       const res = await api.oauthSignIn(provider, "/");
       if (res?.url) {
-        window.location.href = res.url;
+        const parsed = new URL(res.url, window.location.origin);
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+          throw new Error("Unsupported OAuth redirect URL");
+        }
+        window.location.href = parsed.toString();
         return;
       }
       window.location.href = `/api/auth/sign-in/social?provider=${encodeURIComponent(provider)}`;

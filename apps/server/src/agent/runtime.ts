@@ -210,6 +210,7 @@ async function executeRun(runId: string): Promise<void> {
   leaseTimer.unref?.();
 
   let sandbox: SandboxInstance | null = null;
+  let sandboxPromise: Promise<SandboxInstance> | null = null;
   const sandboxProvider = createSandboxProvider();
   registerActiveRun(runId, {
     abort,
@@ -378,13 +379,23 @@ async function executeRun(runId: string): Promise<void> {
         targetDevice: row.targetDevice,
       })),
       getSandbox: async () => {
-        if (!sandbox) {
-          sandbox = await sandboxProvider.create({
-            workspaceId: workspacePrefix,
-            env: { OVO_WORKSPACE: "/workspace" },
-          });
+        if (sandbox) return sandbox;
+        if (!sandboxPromise) {
+          sandboxPromise = sandboxProvider
+            .create({
+              workspaceId: workspacePrefix,
+              env: { OVO_WORKSPACE: "/workspace" },
+            })
+            .then((instance) => {
+              sandbox = instance;
+              return instance;
+            })
+            .catch((error) => {
+              sandboxPromise = null;
+              throw error;
+            });
         }
-        return sandbox;
+        return sandboxPromise;
       },
       emit: (payload) => emit(runId, payload),
       requestApproval: async (approvalInput) => {
@@ -450,7 +461,17 @@ async function executeRun(runId: string): Promise<void> {
           APPROVAL_TIMEOUT_MS,
           abort.signal,
         );
-        const status = decision.approved ? "approved" : decision.reason === "approval_timeout" ? "expired" : "rejected";
+        const cancelledOrSuperseded =
+          abort.signal.aborted ||
+          decision.reason === "superseded_by_new_message" ||
+          decision.reason === "run_interrupted";
+        const status = decision.approved
+          ? "approved"
+          : cancelledOrSuperseded
+            ? "cancelled"
+            : decision.reason === "approval_timeout"
+              ? "expired"
+              : "rejected";
         await db
           .update(pendingApprovals)
           .set({
@@ -459,16 +480,24 @@ async function executeRun(runId: string): Promise<void> {
             resolvedAt: new Date(),
           })
           .where(and(eq(pendingApprovals.id, approvalId), eq(pendingApprovals.status, "pending")));
-        await db
-          .update(agentRuns)
-          .set({ status: "running", updatedAt: new Date() })
-          .where(eq(agentRuns.id, runId));
-        emit(runId, {
-          type: "approval_resolved",
-          approvalId,
-          status,
-          decidedByUserId: decision.approved ? run.userId : null,
-        });
+        if (!cancelledOrSuperseded) {
+          await db
+            .update(agentRuns)
+            .set({ status: "running", updatedAt: new Date() })
+            .where(
+              and(
+                eq(agentRuns.id, runId),
+                eq(agentRuns.status, "waiting_approval"),
+                eq(agentRuns.cancelRequested, false),
+              ),
+            );
+          emit(runId, {
+            type: "approval_resolved",
+            approvalId,
+            status,
+            decidedByUserId: decision.approved ? run.userId : null,
+          });
+        }
         return { approved: decision.approved, reason: decision.reason };
       },
       callDeviceBuiltin: async (targetDevice, toolName, args) => {
@@ -513,6 +542,34 @@ async function executeRun(runId: string): Promise<void> {
           })),
           ...cloudTools,
         ];
+      },
+      resolveMcpTool: async (toolName, targetDevice) => {
+        const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
+        if (targetDevice) {
+          const device = findConnectedDevice(targetDevice, allowedDeviceIds);
+          if (device) {
+            const deviceTools = await listDeviceTools(
+              undefined,
+              device.deviceId,
+              allowedDeviceIds,
+            );
+            const match = deviceTools.find(
+              (tool) => tool.qualifiedName === toolName || tool.name === toolName,
+            );
+            if (match) {
+              return { toolName: match.name, targetDevice: device.deviceId };
+            }
+          }
+          return { toolName, targetDevice };
+        }
+        const deviceTools = await listDeviceTools(undefined, undefined, allowedDeviceIds);
+        const deviceMatch = deviceTools.find(
+          (tool) => tool.qualifiedName === toolName || tool.name === toolName,
+        );
+        if (deviceMatch) {
+          return { toolName: deviceMatch.name, targetDevice: deviceMatch.deviceId };
+        }
+        return null;
       },
       mcpCallTool: async (toolName, args, targetDevice) => {
         if (toolName === READ_CHANNEL_ATTACHMENT_TOOL.name) {

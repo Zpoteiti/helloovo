@@ -16,7 +16,13 @@ import {
   inboundWebhooks,
   userPreferences,
 } from "../db/schema.js";
-import { encryptAtRest, generateToken, sha256Hex } from "../lib/crypto.js";
+import {
+  decryptAtRest,
+  encryptAtRest,
+  generateToken,
+  sha256Hex,
+  verifyWebhookSignature,
+} from "../lib/crypto.js";
 import {
   enqueueWebhookRun,
   syncCronSchedule,
@@ -309,11 +315,32 @@ automationRoutes.post("/api/webhooks/:id", async (c) => {
     if (!hook) {
       return c.json({ error: { code: ErrorCodes.UNAUTHORIZED, message: "Invalid webhook token" } }, 401);
     }
+    const rawBody = await c.req.text().catch(() => "");
+    if (hook.encryptedSigningSecret) {
+      const signature =
+        c.req.header("x-ovo-webhook-signature") ??
+        c.req.header("x-webhook-signature");
+      if (!signature) {
+        return c.json(
+          { error: { code: ErrorCodes.UNAUTHORIZED, message: "Missing webhook signature" } },
+          401,
+        );
+      }
+      const signingSecret = decryptAtRest(hook.encryptedSigningSecret);
+      if (!verifyWebhookSignature(rawBody, signature, signingSecret)) {
+        return c.json(
+          { error: { code: ErrorCodes.UNAUTHORIZED, message: "Invalid webhook signature" } },
+          401,
+        );
+      }
+    }
     let payload: unknown = {};
-    try {
-      payload = await c.req.json();
-    } catch {
-      payload = { raw: await c.req.text().catch(() => "") };
+    if (rawBody) {
+      try {
+        payload = JSON.parse(rawBody);
+      } catch {
+        payload = { raw: rawBody };
+      }
     }
     const jobId = await enqueueWebhookRun(id, payload);
     return c.json({ ok: true, jobId });

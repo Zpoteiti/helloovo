@@ -29,6 +29,27 @@ export interface BindTokenVerifyResult {
 }
 
 const DEFAULT_BIND_TTL_SECONDS = 15 * 60;
+const consumedNonces = new Map<string, number>();
+
+/**
+ * Mark a bind-token nonce as consumed until its expiry timestamp.
+ * Returns false if the nonce was already redeemed (replay attempt).
+ */
+export function consumeBindTokenNonce(
+  nonce: string,
+  expSeconds: number,
+  nowMs = Date.now(),
+): boolean {
+  const nowSeconds = Math.floor(nowMs / 1000);
+  for (const [key, exp] of consumedNonces) {
+    if (exp <= nowSeconds) consumedNonces.delete(key);
+  }
+  if (!nonce || consumedNonces.has(nonce)) {
+    return false;
+  }
+  consumedNonces.set(nonce, expSeconds);
+  return true;
+}
 
 function signPayload(payloadB64: string, secret?: string): string {
   return hmacSign(`bind:${payloadB64}`, secret);

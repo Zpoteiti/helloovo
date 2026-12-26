@@ -22,7 +22,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token);
       if (linkMatch) {
         const href = linkMatch[2] ?? "#";
-        const safe = /^(https?:|mailto:|\/)/i.test(href) ? href : "#";
+        const safe = /^(https?:|mailto:|\/(?!\/))/i.test(href) ? href : "#";
         nodes.push(
           <a key={key} href={safe} target="_blank" rel="noreferrer noopener">
             {linkMatch[1]}

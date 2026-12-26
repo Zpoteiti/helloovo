@@ -14,6 +14,7 @@ import {
   dialog,
   globalShortcut,
   ipcMain,
+  type IpcMainInvokeEvent,
   Menu,
   nativeImage,
   net,
@@ -378,19 +379,32 @@ function createWindow(): void {
   mainWindow.webContents.on("will-navigate", (event, url) => {
     if (url.startsWith(DIALOG_CONNECT_URL)) {
       event.preventDefault();
-      void handleOfflineConnectSubmit(url);
+      if (showingOfflineScreen) {
+        void handleOfflineConnectSubmit(url);
+      }
       return;
     }
     if (url === DIALOG_RETRY_URL) {
       event.preventDefault();
-      void loadShellInWindow();
+      if (showingOfflineScreen) {
+        void loadShellInWindow();
+      }
       return;
     }
-    if (url.startsWith("data:")) return;
+    if (url.startsWith("data:")) {
+      if (!showingOfflineScreen && !offlineFallbackPending) {
+        event.preventDefault();
+      }
+      return;
+    }
     try {
       const currentOrigin = new URL(shellUrl()).origin;
       const target = new URL(url);
-      if (target.origin !== currentOrigin && !url.startsWith("file:")) {
+      if (target.protocol !== "http:" && target.protocol !== "https:") {
+        event.preventDefault();
+        return;
+      }
+      if (target.origin !== currentOrigin) {
         event.preventDefault();
         if (isSafeExternalUrl(url)) openExternalSafely(url);
       }
@@ -767,9 +781,6 @@ async function performPairFlow(
   const previousShellOrigin = new URL(shellUrl()).origin;
   try {
     stopDaemon();
-    activeServerUrl = normalizedUrl;
-    store = setActiveServer(store, normalizedUrl);
-    await persistStore();
     const pairedConfig = await pairDevice({
       serverUrl: normalizedUrl,
       code,
@@ -790,6 +801,9 @@ async function performPairFlow(
         await persistStore();
       },
     });
+    activeServerUrl = normalizedUrl;
+    store = setActiveServer(store, normalizedUrl);
+    await persistStore();
     deviceLastError = null;
     securityAlert = null;
     updateTrayTooltip();
@@ -1002,58 +1016,104 @@ async function authorizeLocalMcp(name: string): Promise<LocalMcpAuthResult> {
 // IPC registration (every payload validated with zod)
 // ---------------------------------------------------------------------------
 
+function assertTrustedMainSender(event: IpcMainInvokeEvent): void {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error("Untrusted IPC sender");
+  }
+  const senderUrl = event.senderFrame?.url || event.sender.getURL();
+  if (showingOfflineScreen && senderUrl.startsWith("data:")) return;
+  try {
+    const expectedOrigin = new URL(shellUrl()).origin;
+    const actualOrigin = new URL(senderUrl).origin;
+    if (actualOrigin !== expectedOrigin) {
+      throw new Error("IPC sender origin mismatch");
+    }
+  } catch {
+    throw new Error("Untrusted IPC sender origin");
+  }
+}
+
 function registerIpc(): void {
-  ipcMain.handle(IPC_CHANNELS.appGetInfo, (): AppState => ({
-    version: app.getVersion(),
-    platform: process.platform,
-    webDist: resolveWebDist(),
-    defaultServerUrl: DEFAULT_SERVER_URL,
-  }));
+  ipcMain.handle(IPC_CHANNELS.appGetInfo, (event): AppState => {
+    assertTrustedMainSender(event);
+    return {
+      version: app.getVersion(),
+      platform: process.platform,
+      webDist: resolveWebDist(),
+      defaultServerUrl: DEFAULT_SERVER_URL,
+    };
+  });
 
-  ipcMain.handle(IPC_CHANNELS.appGetLaunchAtLogin, () => ({
-    enabled: app.getLoginItemSettings().openAtLogin,
-  }));
+  ipcMain.handle(IPC_CHANNELS.appGetLaunchAtLogin, (event) => {
+    assertTrustedMainSender(event);
+    return {
+      enabled: app.getLoginItemSettings().openAtLogin,
+    };
+  });
 
-  ipcMain.handle(IPC_CHANNELS.appSetLaunchAtLogin, (_event, payload: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.appSetLaunchAtLogin, (event, payload: unknown) => {
+    assertTrustedMainSender(event);
     const { enabled } = LaunchAtLoginPayloadSchema.parse(payload);
     app.setLoginItemSettings({ openAtLogin: enabled });
     return { enabled };
   });
 
-  ipcMain.handle(IPC_CHANNELS.pairingShowManual, async () => {
+  ipcMain.handle(IPC_CHANNELS.pairingShowManual, async (event) => {
+    assertTrustedMainSender(event);
     const result = await openManualPairingFlow();
     return { ok: result.ok };
   });
 
-  ipcMain.handle(IPC_CHANNELS.deviceGetState, () => deviceStateOut());
+  ipcMain.handle(IPC_CHANNELS.deviceGetState, (event) => {
+    assertTrustedMainSender(event);
+    return deviceStateOut();
+  });
 
-  ipcMain.handle(IPC_CHANNELS.deviceGetServerInfo, () => serverInfoOut());
+  ipcMain.handle(IPC_CHANNELS.deviceGetServerInfo, (event) => {
+    assertTrustedMainSender(event);
+    return serverInfoOut();
+  });
 
-  ipcMain.handle(IPC_CHANNELS.deviceProbeServer, async (_event, payload: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.deviceProbeServer, async (event, payload: unknown) => {
+    assertTrustedMainSender(event);
     const { serverUrl } = ServerUrlPayloadSchema.parse(payload);
     return await probeServer(serverUrl);
   });
 
-  ipcMain.handle(IPC_CHANNELS.deviceSetServerUrl, async (_event, payload: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.deviceSetServerUrl, async (event, payload: unknown) => {
+    assertTrustedMainSender(event);
     const { serverUrl } = ServerUrlPayloadSchema.parse(payload);
     return await setActiveServerUrl(serverUrl);
   });
 
-  ipcMain.handle(IPC_CHANNELS.devicePair, async (_event, payload: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.devicePair, async (event, payload: unknown) => {
+    assertTrustedMainSender(event);
     const parsed = DevicePairPayloadSchema.parse(payload);
     const serverUrl = parsed.serverUrl ?? activeServerUrl;
     const result = await performPairFlow(serverUrl, parsed.code, "manual");
     return result;
   });
 
-  ipcMain.handle(IPC_CHANNELS.deviceAutoPair, async (_event, payload: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.deviceAutoPair, async (event, payload: unknown) => {
+    assertTrustedMainSender(event);
     const parsed = DeviceAutoPairPayloadSchema.parse(payload);
+    const senderUrl = event.senderFrame?.url || event.sender.getURL();
+    try {
+      if (new URL(parsed.serverUrl).origin !== new URL(senderUrl).origin) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
     const result = await performPairFlow(parsed.serverUrl, parsed.pairingCode, "manual");
     if (!result.ok) return null;
     return deviceStateOut();
   });
 
-  ipcMain.handle(IPC_CHANNELS.deviceUnpair, async () => await unpairDevice());
+  ipcMain.handle(IPC_CHANNELS.deviceUnpair, async (event) => {
+    assertTrustedMainSender(event);
+    return await unpairDevice();
+  });
 
   // -- Co-Browser channels ------------------------------------------------------
 
@@ -1185,12 +1245,17 @@ function registerIpc(): void {
 
   // -- Local MCP ------------------------------------------------------------------
 
-  ipcMain.handle(IPC_CHANNELS.mcpList, async () => await listLocalMcp());
-  ipcMain.handle(IPC_CHANNELS.mcpReload, async () => {
+  ipcMain.handle(IPC_CHANNELS.mcpList, async (event) => {
+    assertTrustedMainSender(event);
+    return await listLocalMcp();
+  });
+  ipcMain.handle(IPC_CHANNELS.mcpReload, async (event) => {
+    assertTrustedMainSender(event);
     localMcpManager?.setConfigPath(localMcpConfigPath());
     return await listLocalMcp();
   });
-  ipcMain.handle(IPC_CHANNELS.mcpAuth, async (_event, payload: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.mcpAuth, async (event, payload: unknown) => {
+    assertTrustedMainSender(event);
     const { name } = McpAuthPayloadSchema.parse(payload);
     return await authorizeLocalMcp(name);
   });

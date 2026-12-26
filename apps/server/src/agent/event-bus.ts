@@ -17,9 +17,11 @@ interface RunChannel {
   lastSeq: number;
   done: boolean;
   listeners: Set<Listener>;
+  cleanupTimer?: ReturnType<typeof setTimeout>;
 }
 
 const DEFAULT_CAPACITY = 2000;
+const DONE_RETENTION_MS = 5 * 60_000;
 
 export class RunEventBus {
   private readonly runs = new Map<string, RunChannel>();
@@ -134,17 +136,30 @@ export class RunEventBus {
   }
 
   appendDone(runId: string, status: RunStatus): RunStreamEvent {
-    return this.append(runId, { type: "done", status });
+    const event = this.append(runId, { type: "done", status });
+    const channel = this.runs.get(runId);
+    if (channel) {
+      if (channel.cleanupTimer) clearTimeout(channel.cleanupTimer);
+      channel.cleanupTimer = setTimeout(() => {
+        this.clear(runId);
+      }, DONE_RETENTION_MS);
+      channel.cleanupTimer.unref?.();
+    }
+    return event;
   }
 
   clear(runId: string): void {
     const channel = this.runs.get(runId);
     if (!channel) return;
+    if (channel.cleanupTimer) clearTimeout(channel.cleanupTimer);
     channel.listeners.clear();
     this.runs.delete(runId);
   }
 
   reset(): void {
+    for (const channel of this.runs.values()) {
+      if (channel.cleanupTimer) clearTimeout(channel.cleanupTimer);
+    }
     this.runs.clear();
   }
 }

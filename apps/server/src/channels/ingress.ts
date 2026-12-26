@@ -6,6 +6,7 @@ import {
   channelConversationBindings,
   channelIdentities,
   conversations,
+  members,
   messages,
   modelEndpoints,
   pendingApprovals,
@@ -507,11 +508,31 @@ export class ChannelIngressService {
     return row;
   }
 
+  private async canManageGroupConversation(
+    conversation: Conversation,
+    linkedUserId: string,
+  ): Promise<boolean> {
+    if (conversation.ownerUserId === linkedUserId) return true;
+    if (!conversation.orgId) return false;
+    const [member] = await db
+      .select({ role: members.role })
+      .from(members)
+      .where(
+        and(
+          eq(members.userId, linkedUserId),
+          eq(members.organizationId, conversation.orgId),
+        ),
+      )
+      .limit(1);
+    return Boolean(member && ["owner", "admin"].includes(member.role));
+  }
+
   private async handleCommand(
     conversation: Conversation,
     linkedUserId: string,
     command: string,
     args: string,
+    isGroup: boolean,
   ): Promise<string | null> {
     switch (command) {
       case "help":
@@ -552,6 +573,9 @@ export class ChannelIngressService {
         if (!next) {
           return "Unknown permission mode. Use read_only, ask, or turbo.";
         }
+        if (isGroup && !(await this.canManageGroupConversation(conversation, linkedUserId))) {
+          return "⛔ Only the conversation owner or organization admins can change permission mode in a group chat.";
+        }
         await db
           .update(conversations)
           .set({ permissionMode: next, updatedAt: new Date() })
@@ -559,6 +583,9 @@ export class ChannelIngressService {
         return `✅ Permission mode set to ${next}.`;
       }
       case "new": {
+        if (isGroup && !(await this.canManageGroupConversation(conversation, linkedUserId))) {
+          return "⛔ Only the conversation owner or organization admins can start a new topic in a group chat.";
+        }
         const divider = await appendMessage({
           conversationId: conversation.id,
           role: "system_divider",
@@ -572,6 +599,9 @@ export class ChannelIngressService {
         return "✨ Started a new topic.";
       }
       case "compact": {
+        if (isGroup && !(await this.canManageGroupConversation(conversation, linkedUserId))) {
+          return "⛔ Only the conversation owner or organization admins can compact a group chat.";
+        }
         try {
           const result = await compactConversation(
             conversation.id,
@@ -585,6 +615,9 @@ export class ChannelIngressService {
         }
       }
       case "undo": {
+        if (isGroup && !(await this.canManageGroupConversation(conversation, linkedUserId))) {
+          return "⛔ Only the conversation owner or organization admins can undo turns in a group chat.";
+        }
         const rows = await listMessages(conversation.id);
         const active = rows.filter((row) => row.supersededBySeq === null);
         let lastUserIndex = -1;
@@ -1148,6 +1181,7 @@ export class ChannelIngressService {
             linkedUserId,
             command,
             args,
+            event.isGroup,
           );
           if (reply !== null) {
             await this.sendText(connection, credentials, event, reply);

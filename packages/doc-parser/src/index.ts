@@ -47,7 +47,49 @@ function truncateText(text: string, maxChars: number): { text: string; truncated
   };
 }
 
+const MAX_XLSX_SHEETS = 32;
+const MAX_ZIP_ENTRIES = 5000;
+const MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024;
+
+function assertSafeZipArchive(bytes: Buffer): void {
+  const minOffset = Math.max(0, bytes.byteLength - 65_557);
+  let eocdOffset = -1;
+  for (let i = bytes.byteLength - 22; i >= minOffset; i -= 1) {
+    if (bytes.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) return;
+  const totalEntries = bytes.readUInt16LE(eocdOffset + 10);
+  if (totalEntries > MAX_ZIP_ENTRIES) {
+    throw new Error(`Archive exceeds maximum entry limit (${MAX_ZIP_ENTRIES})`);
+  }
+  const cdSize = bytes.readUInt32LE(eocdOffset + 12);
+  const cdOffset = bytes.readUInt32LE(eocdOffset + 16);
+  if (cdOffset + cdSize > bytes.byteLength) return;
+  let offset = cdOffset;
+  let totalUncompressed = 0;
+  let seen = 0;
+  while (offset + 46 <= cdOffset + cdSize && seen < totalEntries) {
+    if (bytes.readUInt32LE(offset) !== 0x02014b50) break;
+    const uncompressedSize = bytes.readUInt32LE(offset + 24);
+    const nameLen = bytes.readUInt16LE(offset + 28);
+    const extraLen = bytes.readUInt16LE(offset + 30);
+    const commentLen = bytes.readUInt16LE(offset + 32);
+    totalUncompressed += uncompressedSize;
+    if (totalUncompressed > MAX_ZIP_UNCOMPRESSED_BYTES) {
+      throw new Error(
+        `Archive uncompressed size exceeds limit (${MAX_ZIP_UNCOMPRESSED_BYTES} bytes)`,
+      );
+    }
+    offset += 46 + nameLen + extraLen + commentLen;
+    seen += 1;
+  }
+}
+
 async function parseXlsx(bytes: Buffer, opts: ParseDocumentOptions): Promise<ParsedDocument> {
+  assertSafeZipArchive(bytes);
   const maxRows = opts.maxRowsPerSheet ?? DEFAULT_MAX_ROWS_PER_SHEET;
   const maxChars = opts.maxChars ?? DEFAULT_MAX_CHARS;
   const useStreaming = bytes.byteLength >= STREAMING_XLSX_THRESHOLD_BYTES;
@@ -63,6 +105,10 @@ async function parseXlsx(bytes: Buffer, opts: ParseDocumentOptions): Promise<Par
     });
     for await (const worksheet of reader) {
       sheetCount += 1;
+      if (sheetCount > MAX_XLSX_SHEETS) {
+        anyTruncated = true;
+        break;
+      }
       const sheetName = (worksheet as unknown as { name?: string }).name;
       const lines: string[] = [`## Sheet: ${sheetName || `Sheet ${sheetCount}`}`];
       let rowCount = 0;
@@ -85,6 +131,10 @@ async function parseXlsx(bytes: Buffer, opts: ParseDocumentOptions): Promise<Par
     await wb.xlsx.load(bytes as unknown as ExcelJS.Buffer);
     wb.eachSheet((ws) => {
       sheetCount += 1;
+      if (sheetCount > MAX_XLSX_SHEETS) {
+        anyTruncated = true;
+        return;
+      }
       const lines: string[] = [`## Sheet: ${ws.name}`];
       let rowCount = 0;
       ws.eachRow({ includeEmpty: false }, (row) => {
@@ -126,6 +176,7 @@ async function parsePdf(bytes: Buffer, opts: ParseDocumentOptions): Promise<Pars
 }
 
 async function parseDocx(bytes: Buffer, opts: ParseDocumentOptions): Promise<ParsedDocument> {
+  assertSafeZipArchive(bytes);
   const maxChars = opts.maxChars ?? DEFAULT_MAX_CHARS;
   const result = await mammoth.extractRawText({ buffer: bytes });
   const out = truncateText(result.value, maxChars);
