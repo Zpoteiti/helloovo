@@ -244,6 +244,48 @@ workspaceRoutes.get("/api/workspaces/:id/files", async (c) => {
   }
 });
 
+const SAFE_INLINE_IMAGE_MIME: Record<string, string> = {
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+  gif: "image/gif",
+};
+
+workspaceRoutes.get("/api/workspaces/:id/files/raw", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    await assertResourceAccess(user.id, "workspace", id, "viewer");
+    const [workspace] = await db
+      .select()
+      .from(workspaces)
+      .where(eq(workspaces.id, id))
+      .limit(1);
+    const relPath = (c.req.query("path") ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!workspace || !relPath || relPath.includes("..") || relPath.includes("\0")) {
+      return c.json({ error: { code: ErrorCodes.VALIDATION_ERROR, message: "Invalid path" } }, 400);
+    }
+    const key = `${workspace.storagePrefix}/${relPath}`;
+    const data = await workspaceStorage.read(key);
+    if (!data) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "File not found" } }, 404);
+    }
+    const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
+    const inlineMime = SAFE_INLINE_IMAGE_MIME[ext];
+    const filename = (relPath.split("/").pop() ?? "file").replace(/[^A-Za-z0-9._-]/g, "_");
+    c.header("Content-Type", inlineMime ?? "application/octet-stream");
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("Cache-Control", "private, max-age=86400");
+    if (!inlineMime) {
+      c.header("Content-Disposition", `attachment; filename="${filename}"`);
+    }
+    return c.body(new Uint8Array(data));
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
 workspaceRoutes.get("/api/workspaces/:id/files/content", async (c) => {
   try {
     const user = await requireUser(c);

@@ -1,4 +1,4 @@
-import type { ChatMessage, ConversationsResponse } from "./types";
+import type { ChatMessage, ConversationsResponse, ToolResultImage } from "./types";
 
 export class ApiError extends Error {
   status: number;
@@ -137,7 +137,33 @@ function extractParts(partsRaw: unknown): {
   };
 }
 
-function formatToolOutput(output: unknown): { ok: boolean; summary: string } {
+function extractSafeToolImages(rawValue: unknown): ToolResultImage[] | undefined {
+  if (!rawValue || typeof rawValue !== "object") return undefined;
+  const candidate = (rawValue as Record<string, unknown>).images;
+  if (!Array.isArray(candidate)) return undefined;
+  const images: ToolResultImage[] = [];
+  for (const item of candidate) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.url !== "string" || typeof rec.mime !== "string") continue;
+    if (!rec.url.startsWith("/api/workspaces/") || rec.url.startsWith("//")) continue;
+    if (!rec.mime.startsWith("image/")) continue;
+    images.push({
+      url: rec.url,
+      mime: rec.mime,
+      ...(typeof rec.name === "string" ? { name: rec.name } : {}),
+      ...(typeof rec.width === "number" ? { width: rec.width } : {}),
+      ...(typeof rec.height === "number" ? { height: rec.height } : {}),
+    });
+  }
+  return images.length > 0 ? images : undefined;
+}
+
+function formatToolOutput(output: unknown): {
+  ok: boolean;
+  summary: string;
+  images?: ToolResultImage[];
+} {
   if (!output || typeof output !== "object") {
     const text = output == null ? "" : String(output);
     return { ok: true, summary: text.slice(0, 2000) };
@@ -147,6 +173,7 @@ function formatToolOutput(output: unknown): { ok: boolean; summary: string } {
     return { ok: false, summary: String(obj.value ?? "Error").slice(0, 2000) };
   }
   const rawValue = "value" in obj ? obj.value : obj;
+  const images = extractSafeToolImages(rawValue);
   let ok = true;
   if (rawValue && typeof rawValue === "object") {
     const rec = rawValue as Record<string, unknown>;
@@ -162,7 +189,7 @@ function formatToolOutput(output: unknown): { ok: boolean; summary: string } {
     text = String(rawValue);
   }
   if (text.length > 2000) text = `${text.slice(0, 2000)}\n…`;
-  return { ok, summary: text };
+  return { ok, summary: text, ...(images ? { images } : {}) };
 }
 
 /**
@@ -171,7 +198,10 @@ function formatToolOutput(output: unknown): { ok: boolean; summary: string } {
  * and pass/fail checkmarks in WorkTraceCard.
  */
 export function normalizeMessagesWithToolResults(rawMessages: unknown[]): ChatMessage[] {
-  const resultMap = new Map<string, { ok: boolean; summary: string }>();
+  const resultMap = new Map<
+    string,
+    { ok: boolean; summary: string; images?: ToolResultImage[] }
+  >();
   for (const raw of rawMessages) {
     if (!raw || typeof raw !== "object") continue;
     const msg = raw as Record<string, unknown>;
@@ -199,6 +229,7 @@ export function normalizeMessagesWithToolResults(rawMessages: unknown[]): ChatMe
           ok: res.ok,
           status: res.ok ? "ok" : "error",
           summary: call.summary ?? res.summary,
+          ...(call.images?.length ? {} : res.images ? { images: res.images } : {}),
         };
       }),
     };

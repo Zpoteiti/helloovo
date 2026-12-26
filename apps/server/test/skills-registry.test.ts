@@ -254,4 +254,65 @@ describe("cobrowser screenshot extraction and model output", () => {
     expect(textOut.type).toBe("text");
     expect((textOut as { value: string }).value).not.toContain(bigBase64);
   });
+
+  it("persists screenshots to workspace storage and emits safe raw image URLs", async () => {
+    const validPngB64 = Buffer.from("fake-png-bytes").toString("base64");
+    const screenshotResponse = {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            ok: true,
+            result: {
+              action: "screenshot",
+              data: validPngB64,
+              mime: "image/png",
+              format: "png",
+              width: 320,
+              height: 240,
+            },
+          }),
+        },
+      ],
+    };
+    const write = vi.fn(async () => undefined);
+    const emit = vi.fn((payload) => payload as never);
+    const recordToolImages = vi.fn();
+    await executeFrozenTool(
+      baseCtx({
+        workspaceId: "ws-1",
+        workspacePrefix: "users/u1/default",
+        storage: { write } as never,
+        emit,
+        recordToolImages,
+        mcpCallTool: vi.fn(async () => screenshotResponse),
+      }),
+      "call_tool",
+      { tool_name: "cobrowser_screenshot", arguments: {} },
+      "call/shot:99",
+    );
+    expect(write).toHaveBeenCalledWith(
+      "users/u1/default/.screenshots/call_shot_99.png",
+      Buffer.from("fake-png-bytes"),
+      "image/png",
+    );
+    const expectedImages = [
+      {
+        url: "/api/workspaces/ws-1/files/raw?path=.screenshots%2Fcall_shot_99.png",
+        mime: "image/png",
+        name: "screenshot.png",
+        width: 320,
+        height: 240,
+      },
+    ];
+    expect(recordToolImages).toHaveBeenCalledWith("call/shot:99", expectedImages);
+    expect(emit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "tool_result",
+        images: expectedImages,
+      }),
+    );
+    const emittedSummary = (emit.mock.calls[0]?.[0] as { summary: string }).summary;
+    expect(emittedSummary).not.toContain(validPngB64);
+  });
 });

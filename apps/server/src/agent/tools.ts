@@ -7,6 +7,7 @@ import {
   stripOvoTargetDevice,
   type PermissionMode,
   type RunStreamEvent,
+  type ToolResultImage,
   type TriggerSource,
 } from "@helloovo/shared";
 import { permissionEngine, type PolicyRule, type SavedApproval } from "../security/permission-engine.js";
@@ -55,6 +56,7 @@ export interface ToolContext {
   sandboxProvider: SandboxProvider;
   getSandbox: () => Promise<SandboxInstance>;
   emit: (payload: RunEventInput) => RunStreamEvent;
+  recordToolImages?: (toolCallId: string, images: ToolResultImage[]) => void;
   requestApproval: (input: {
     toolCallId: string;
     toolName: string;
@@ -259,6 +261,37 @@ type ToolExecute = (
   opts: { toolCallId: string; signal?: AbortSignal },
 ) => Promise<unknown>;
 
+async function persistScreenshotImage(
+  ctx: Pick<ToolContext, "workspaceId" | "workspacePrefix" | "storage">,
+  toolCallId: string,
+  shot: ExtractedScreenshot,
+): Promise<ToolResultImage[] | undefined> {
+  if (!ctx.workspaceId) return undefined;
+  const safeId = toolCallId.replace(/[^A-Za-z0-9_-]/g, "_");
+  const ext = shot.format === "png" ? "png" : "jpg";
+  const relPath = `.screenshots/${safeId}.${ext}`;
+  const key = `${ctx.workspacePrefix}/${relPath}`;
+  try {
+    const bytes = Buffer.from(shot.data, "base64");
+    if (bytes.byteLength === 0) return undefined;
+    await ctx.storage.write(key, bytes, shot.mime);
+    const width = typeof shot.metadata.width === "number" ? shot.metadata.width : undefined;
+    const height = typeof shot.metadata.height === "number" ? shot.metadata.height : undefined;
+    return [
+      {
+        url: `/api/workspaces/${encodeURIComponent(ctx.workspaceId)}/files/raw?path=${encodeURIComponent(relPath)}`,
+        mime: shot.mime,
+        name: `screenshot.${ext}`,
+        ...(width !== undefined ? { width } : {}),
+        ...(height !== undefined ? { height } : {}),
+      },
+    ];
+  } catch (error) {
+    console.warn("[tools] failed to persist screenshot image", error);
+    return undefined;
+  }
+}
+
 function finalizeAndEmit(
   ctx: ToolContext,
   toolCallId: string,
@@ -267,6 +300,11 @@ function finalizeAndEmit(
   startedAt: number,
 ): Promise<unknown> {
   return (async () => {
+    const shot = extractCobrowserScreenshot(result);
+    const images = shot ? await persistScreenshotImage(ctx, toolCallId, shot) : undefined;
+    if (images && images.length > 0) {
+      ctx.recordToolImages?.(toolCallId, images);
+    }
     const offloaded = await offloadToolResult(ctx, toolCallId, toolName, result);
     ctx.emit({
       type: "tool_result",
@@ -275,6 +313,7 @@ function finalizeAndEmit(
       ok: isOkResult(result),
       durationMs: Date.now() - startedAt,
       summary: summaryOf(offloaded),
+      ...(images && images.length > 0 ? { images } : {}),
     });
     return offloaded;
   })();

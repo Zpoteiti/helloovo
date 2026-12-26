@@ -101,6 +101,7 @@ export function useRunStream(options: RunStreamOptions) {
               durationMs: event.durationMs,
               summary: event.summary,
               status: event.ok ? "ok" : "error",
+              ...(event.images && event.images.length > 0 ? { images: event.images } : {}),
             };
             return {
               ...prev,

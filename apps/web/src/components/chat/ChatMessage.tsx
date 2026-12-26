@@ -131,6 +131,7 @@ export function ChatMessageView({
   const errorObj = errorInfo(error);
   const hasError = Boolean(errorObj.code || errorObj.message) || Boolean(failed);
   const showTrace = (toolCalls?.length ?? 0) > 0;
+  const toolImages = (toolCalls ?? []).flatMap((call) => call.images ?? []);
   const showEmptyStreaming = streaming && !content && !thinking && !showTrace;
 
   return (
@@ -154,6 +155,27 @@ export function ChatMessageView({
 
         {showTrace ? (
           <WorkTraceCard items={toolCalls ?? []} failed={failed || hasError} running={streaming} />
+        ) : null}
+
+        {toolImages.length > 0 ? (
+          <div className="mb-3 flex flex-wrap gap-2.5">
+            {toolImages.map((img, idx) => (
+              <a
+                key={`${img.url}-${idx}`}
+                href={img.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="group block max-w-full overflow-hidden rounded-xl border border-border bg-surface transition-colors hover:border-accent/60"
+              >
+                <img
+                  src={img.url}
+                  alt={img.name || "Screenshot"}
+                  loading="lazy"
+                  className="max-h-96 w-auto max-w-full object-contain"
+                />
+              </a>
+            ))}
+          </div>
         ) : null}
 
         {showEmptyStreaming ? (

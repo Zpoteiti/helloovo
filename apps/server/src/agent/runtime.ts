@@ -7,6 +7,7 @@ import {
   type PermissionMode,
   type RunStreamEvent,
   type SendMessageInput,
+  type ToolResultImage,
   type TriggerSource,
 } from "@helloovo/shared";
 import { db } from "../db/index.js";
@@ -428,6 +429,7 @@ async function executeRun(runId: string): Promise<void> {
       timezone: preference?.timezone ?? "UTC",
       isGroupChannel,
     });
+    const toolImagesByCallId = new Map<string, ToolResultImage[]>();
     const ctx: ToolContext = {
       runId,
       conversationId: run.conversationId,
@@ -469,6 +471,9 @@ async function executeRun(runId: string): Promise<void> {
         return sandboxPromise;
       },
       emit: (payload) => emit(runId, payload),
+      recordToolImages: (toolCallId, images) => {
+        toolImagesByCallId.set(toolCallId, images);
+      },
       requestApproval: async (approvalInput) => {
         const approvalId = crypto.randomUUID();
         const expiresAt = new Date(Date.now() + APPROVAL_TIMEOUT_MS);
@@ -1040,12 +1045,14 @@ async function executeRun(runId: string): Promise<void> {
                 output?: unknown;
               };
               const shot = extractCobrowserScreenshot(toolResult.output);
+              const images = toolImagesByCallId.get(toolResult.toolCallId);
               const persistedOutput = shot
                 ? {
                     type: "json",
                     value: {
                       ok: true,
                       result: { ...shot.metadata, dataOmitted: true },
+                      ...(images && images.length > 0 ? { images } : {}),
                     },
                   }
                 : toolResult.output &&

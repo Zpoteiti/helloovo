@@ -77,6 +77,14 @@ export interface ConversationsResponse {
   unreadAutomations?: number;
 }
 
+export interface ToolResultImage {
+  url: string;
+  mime: string;
+  name?: string;
+  width?: number;
+  height?: number;
+}
+
 export interface ToolCallRecord {
   toolCallId: string;
   toolName: string;
@@ -86,6 +94,7 @@ export interface ToolCallRecord {
   durationMs?: number | null;
   summary?: string | null;
   status?: "running" | "ok" | "error" | "pending_approval" | "interrupted";
+  images?: ToolResultImage[];
 }
 
 export interface MessageError {
