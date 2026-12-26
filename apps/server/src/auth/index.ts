@@ -12,7 +12,6 @@ import {
 
 const socialProviders: Record<string, { clientId: string; clientSecret: string }> = {};
 if (config.oauth.google) socialProviders.google = config.oauth.google;
-if (config.oauth.discord) socialProviders.discord = config.oauth.discord;
 
 export const auth = betterAuth({
   appName: "helloovo",
@@ -91,6 +90,5 @@ export type Auth = typeof auth;
 export function listConfiguredOAuthProviders(): string[] {
   const providers: string[] = [];
   if (config.oauth.google) providers.push("google");
-  if (config.oauth.discord) providers.push("discord");
   return providers;
 }

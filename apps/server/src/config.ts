@@ -51,8 +51,6 @@ const envSchema = z.object({
 
   GOOGLE_CLIENT_ID: optionalString,
   GOOGLE_CLIENT_SECRET: optionalString,
-  DISCORD_CLIENT_ID: optionalString,
-  DISCORD_CLIENT_SECRET: optionalString,
 
   S3_ENDPOINT: optionalString,
   S3_REGION: z.string().min(1).default("auto"),
@@ -105,7 +103,6 @@ export interface AppConfig {
   emailFrom: string;
   oauth: {
     google?: { clientId: string; clientSecret: string };
-    discord?: { clientId: string; clientSecret: string };
   };
   s3: {
     endpoint?: string;
@@ -203,14 +200,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
           clientSecret: raw.GOOGLE_CLIENT_SECRET,
         }
       : undefined;
-  const discord =
-    raw.DISCORD_CLIENT_ID && raw.DISCORD_CLIENT_SECRET
-      ? {
-          clientId: raw.DISCORD_CLIENT_ID,
-          clientSecret: raw.DISCORD_CLIENT_SECRET,
-        }
-      : undefined;
-
   if (
     raw.NODE_ENV !== "test" &&
     (!raw.S3_BUCKET || !raw.S3_ACCESS_KEY_ID || !raw.S3_SECRET_ACCESS_KEY)
@@ -237,7 +226,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     turnstileSecretKey: raw.OVO_TURNSTILE_SECRET_KEY,
     resendApiKey: raw.OVO_RESEND_API_KEY,
     emailFrom: raw.OVO_EMAIL_FROM,
-    oauth: { google, discord },
+    oauth: { google },
     s3: {
       endpoint: raw.S3_ENDPOINT,
       region: raw.S3_REGION,

@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import {
   ErrorCodes,
@@ -137,6 +137,23 @@ conversationRoutes.get("/api/conversations", async (c) => {
   }
 });
 
+export function buildSideQuestClonedMessages(
+  parentMessages: Array<typeof messages.$inferSelect>,
+  targetConversationId: string,
+) {
+  return parentMessages.map((msg) => ({
+    conversationId: targetConversationId,
+    seq: msg.seq,
+    role: msg.role,
+    partsJson: structuredClone(msg.partsJson),
+    supersededBySeq: msg.supersededBySeq,
+    isCompactedSummary: msg.isCompactedSummary,
+    userId: msg.userId,
+    createdAt: msg.createdAt,
+    updatedAt: msg.updatedAt,
+  }));
+}
+
 conversationRoutes.post("/api/conversations/side-quest", async (c) => {
   try {
     const user = await requireUser(c);
@@ -148,18 +165,34 @@ conversationRoutes.post("/api/conversations/side-quest", async (c) => {
         return c.json({ error: { code: "not_found", message: "Parent conversation not found" } }, 404);
       }
     }
-    const [created] = await db
-      .insert(conversations)
-      .values({
-        ownerUserId: user.id,
-        kind: "side_quest",
-        parentConversationId: parent?.id ?? null,
-        title: body.title ?? "Side quest",
-        permissionMode: parent?.permissionMode ?? "ask",
-        allowOthersPersonalResources: false,
-        lastUsedModelJson: parent?.lastUsedModelJson ?? null,
-      })
-      .returning();
+    const created = await db.transaction(async (tx) => {
+      const [conv] = await tx
+        .insert(conversations)
+        .values({
+          ownerUserId: user.id,
+          kind: "side_quest",
+          parentConversationId: parent?.id ?? null,
+          title: body.title ?? "Side quest",
+          permissionMode: parent?.permissionMode ?? "ask",
+          allowOthersPersonalResources: false,
+          lastUsedModelJson: parent?.lastUsedModelJson ?? null,
+        })
+        .returning();
+      if (parent && conv) {
+        // Clone the exact parent prefix (including tool-call / tool-result) so /btw
+        // hits the parent's prompt cache while remaining fully isolated.
+        const parentMessages = await tx
+          .select()
+          .from(messages)
+          .where(eq(messages.conversationId, parent.id))
+          .orderBy(asc(messages.seq));
+        if (parentMessages.length > 0) {
+          const cloned = buildSideQuestClonedMessages(parentMessages, conv.id);
+          await tx.insert(messages).values(cloned);
+        }
+      }
+      return conv;
+    });
     return c.json(created);
   } catch (error) {
     return handleRouteError(c, error);
