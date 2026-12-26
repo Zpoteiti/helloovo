@@ -90,7 +90,7 @@ Never ship or use `--no-sandbox` in production builds.
 
 | Platform | Targets |
 |---|---|
-| Windows | NSIS installer + portable (x64) |
+| Windows | NSIS installer (x64) |
 | macOS | DMG (arm64 + x64) |
 | Linux | AppImage + deb (x64) |
 

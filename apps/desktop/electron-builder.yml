@@ -31,13 +31,10 @@ files:
   - dist/preload.cjs
   - package.json
 
-# --- Windows: NSIS installer + portable x64 executable ----------------------
+# --- Windows: NSIS installer (x64) ------------------------------------------
 win:
   target:
     - target: nsis
-      arch:
-        - x64
-    - target: portable
       arch:
         - x64
   icon: assets/ovo-logo.png
@@ -49,9 +46,6 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   shortcutName: helloovo
-
-portable:
-  artifactName: helloovo-Windows-x64-portable.${ext}
 
 # --- macOS: DMG (arm64 + x64) -----------------------------------------------
 mac:
