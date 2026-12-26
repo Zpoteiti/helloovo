@@ -30,7 +30,7 @@
 | Agent Runtime | **Vercel AI SDK 7** (`ToolLoopAgent` / `streamText`) | Explicit provider instantiation (`@ai-sdk/anthropic`, `@ai-sdk/openai`, `@ai-sdk/google`, `@ai-sdk/openai-compatible`); NO hidden gateway |
 | Observability | **`@langfuse/otel`** + **`@langfuse/vercel-ai-sdk`** + **`@langfuse/tracing`** | `LangfuseSpanProcessor` + `LangfuseVercelAiSdkIntegration` + `propagateAttributes` (user/session/environment). Single Langfuse Cloud JP project (`environment=dev\|prod`). Never expose `Open Langfuse` link to end users. |
 | MCP Transport | `@modelcontextprotocol/sdk` + `packages/mcp-ws-transport` (~100 LOC) | Reverse MCP-over-WSS, standard JSON-RPC 2.0 |
-| Doc Parsing | `packages/doc-parser` (`exceljs` streaming `WorkbookReader` >= 5 MiB + `unpdf` + `mammoth`) | Pure TS, bounded memory; optional OpenSandbox Python for complex PDF/charts |
+| Doc Parsing | OpenCode-aligned native PDF (≤ 20 MiB) + OpenSandbox Python (`pandas`, `openpyxl`, `pypdf`, `pymupdf`, `python-docx`) | Zero heavy Node parsers; browser-native image/PDF preview |
 | Model Catalog & Pricing | LiteLLM `model_prices_and_context_window.json` (bundled snapshot + 24h refresh) + `model_pricing_overrides` | Drives pricing in `usage_ledger` and context limits; avoids empty cost telemetry |
 
 ### Monorepo Layout
@@ -43,8 +43,7 @@ helloovo/
 │   └── desktop/         # Thin GUI shell (Win .exe / Linux .AppImage,.deb / macOS .dmg): wraps daemon + Co-Browser + Duplex Voice UI
 ├── packages/
 │   ├── shared/          # Shared Zod schemas, enums, error codes
-│   ├── mcp-ws-transport/# Reverse MCP-over-WSS transport (server + daemon)
-│   └── doc-parser/      # Pure TS streaming Excel/PDF/DOCX parsing
+│   └── mcp-ws-transport/# Reverse MCP-over-WSS transport (server + daemon)
 └── deploy/
     └── docker-compose.yml  # 2 required containers (postgres + app) + optional profiles
 ```
@@ -155,6 +154,6 @@ helloovo/
 - **Reuse as-is**: `helloovo.com` zone (domain kept; old `app.`/`dev.` Workers, VPC services, placeholder AAAA & redirect/ratelimit rulesets removed; `cloudflared` tunnel `openoctopus-aliyun-ph` and Turnstile `openoctopus-prod` kept), Resend `mail.helloovo.com` DNS (5 records intact) + API key on VPS, Langfuse Cloud JP single project (`OpenOctopus-prod`), GitHub Secrets/GHCR/Docker Hub release patterns.
 - **Note**: Cloudflare **R2** is not yet enabled in the Cloudflare Dashboard (returns 403 `[10042]`) — enable it before wiring R2 storage or encrypted `pg_dump` backups.
 - **Ops baseline to add**: daily encrypted `pg_dump` → Cloudflare R2 + restore runbook, SHA256-pinned images, fail-fast migrations, security response headers (HSTS/CSP/X-Content-Type-Options/X-Frame-Options), hide `/docs` in prod, `/privacy` & `/terms`.
-- **Phase 1 (Core Vertical Slice)**: TS Monorepo, 2-container compose (+ optional `sandbox`/`s3`), Drizzle + Better Auth `>= 1.7.32` + `resource_shares`, AI SDK 7 Decoupled Run + `MessageNormalizer` + frozen tools (`tool_search`/`call_tool`) + `PermissionEngine` + `pending_approvals` + `message` tool + Langfuse OTel + `usage_ledger` (LiteLLM pricing) + `packages/doc-parser` + SearXNG toggle + `apps/daemon` + core Web UI + auth/Turnstile/Resend/invite/onboarding/`/setup`.
+- **Phase 1 (Core Vertical Slice)**: TS Monorepo, 2-container compose (+ optional `sandbox`/`s3`), Drizzle + Better Auth `>= 1.7.32` + `resource_shares`, AI SDK 7 Decoupled Run + `MessageNormalizer` + frozen tools (`tool_search`/`call_tool`) + `PermissionEngine` + `pending_approvals` + `message` tool + Langfuse OTel + `usage_ledger` (LiteLLM pricing) + SearXNG toggle + `apps/daemon` + core Web UI + auth/Turnstile/Resend/invite/onboarding/`/setup`.
 - **Phase 2 (Ecosystem & Team Collaboration)**: 5 IM channels (WeChat iLink, WeCom, Slack, TG, Discord) + group rules + `/models` drill-down + IM approval cards, `pg-boss` Dream/Heartbeat/Cron/Webhooks, Co-Browser (`chrome-devtools-mcp` / chosen UX), `apps/desktop` GUI shell + Release pipeline, SaaS multi-replica Redis profile + R2/S3 `WorkspaceStorage`, progressive-disclosure self-management tools, optional Anthropic/OpenAI `defer_loading` (≤ 128 tools).
 - **Phase 3 (Native Duplex)**: independent Rust Skydive desktop plugin + Ephemeral Token Realtime/Live duplex voice (`ask_ovo_brain`).

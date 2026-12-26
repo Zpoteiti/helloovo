@@ -249,6 +249,81 @@ describe("message normalizer", () => {
     expect(content.some((part) => part.text?.includes("/workspace/attachments/pic.jpg"))).toBe(true);
   });
 
+  it("strips PDF parts non-destructively when supportsPdf is false and lifts tool-result PDFs when true", () => {
+    const history: ModelMessage[] = [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "summarize this" },
+          {
+            type: "file",
+            mediaType: "application/pdf",
+            filename: "deck.pdf",
+            data: { type: "data", data: "JVBERi0xLjQ=" },
+          },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: "call_pdf", toolName: "read_file", input: { path: "a.pdf" } }],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "call_pdf",
+            toolName: "read_file",
+            output: {
+              type: "content",
+              value: [
+                { type: "text", text: "PDF read" },
+                {
+                  type: "file",
+                  mediaType: "application/pdf",
+                  filename: "a.pdf",
+                  data: { type: "data", data: "JVBERi0xLjQ=" },
+                },
+              ],
+            },
+          },
+        ],
+      },
+      { role: "assistant", content: [{ type: "text", text: "done" }] },
+    ];
+
+    // Step 1: non-PDF model (e.g. openai_compatible) strips both user and tool-result PDFs.
+    const stripped = normalizeMessagesForProvider(history, {
+      targetProvider: "openai_compatible",
+      supportsVision: true,
+      supportsPdf: false,
+    });
+    const strippedUser = stripped[0]!.content as Array<{ type: string; text?: string }>;
+    expect(strippedUser.some((p) => p.type === "file")).toBe(false);
+    expect(strippedUser.some((p) => p.text?.includes('PDF attachment "deck.pdf" omitted'))).toBe(true);
+    const strippedTool = (stripped[2]!.content as Array<{ output: { type: string; value: string } }>)[0]!;
+    expect(strippedTool.output.type).toBe("text");
+    expect(strippedTool.output.value).toContain('PDF attachment "a.pdf" omitted');
+    expect(stripped).toHaveLength(4);
+
+    // Step 2: switching back to a PDF-capable native model restores user PDF and lifts tool-result PDF right after tool msg.
+    const restored = normalizeMessagesForProvider(history, {
+      targetProvider: "anthropic",
+      supportsVision: true,
+      supportsPdf: true,
+    });
+    expect(restored).toHaveLength(5);
+    const restoredUser = restored[0]!.content as Array<{ type: string; mediaType?: string }>;
+    expect(restoredUser.some((p) => p.type === "file" && p.mediaType === "application/pdf")).toBe(true);
+    const toolPart = (restored[2]!.content as Array<{ output: { type: string; value: string } }>)[0]!;
+    expect(toolPart.output.type).toBe("text");
+    expect(toolPart.output.value).toContain("PDF omitted from tool result (a.pdf)");
+    expect(restored[3]!.role).toBe("user");
+    const lifted = restored[3]!.content as Array<{ type: string; mediaType?: string; filename?: string }>;
+    expect(lifted.some((p) => p.type === "file" && p.mediaType === "application/pdf" && p.filename === "a.pdf")).toBe(true);
+    expect(restored[4]!.role).toBe("assistant");
+  });
+
   it("omits reasoning option when unspecified or provider-default", () => {
     expect(resolveReasoningOption(undefined)).toBeUndefined();
     expect(resolveReasoningOption("provider-default")).toBeUndefined();

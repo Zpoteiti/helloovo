@@ -173,16 +173,25 @@ Use \`web_search\` and \`web_fetch\` to verify fresh external facts privately th
   {
     id: "documents",
     name: "Documents",
-    description: "Read images, native PDFs (<= 20 MiB), and analyze complex Excel/CSV/PDF files via Python in the cloud sandbox.",
+    description: "Read images, native PDFs (<= 20 MiB), and analyze Excel/Word/PPT/scanned PDFs via Python in the cloud sandbox.",
     category: "Files",
     source: "builtin",
-    promptHint: "Use read_file directly for text, images, and PDFs (<= 20 MiB); use exec with Python (pandas/openpyxl/pypdf) for complex tables, charts, or scanned PDFs.",
+    promptHint: "Use read_file directly for text, images, and PDFs (<= 20 MiB on PDF-capable native models); use exec with Python (openpyxl/pandas/pypdf/pymupdf/python-docx) for Office docs, complex tables, charts, or scanned PDFs.",
     content: `# Documents & Media
 
-- **Text, images (PNG/JPEG/GIF/WebP), and PDFs (<= 20 MiB)**: call \`read_file\` directly. Vision/PDF-capable models receive images and PDFs natively as multimodal attachments.
-- **Complex Excel / CSV / statistics / pivot tables / charts**: do NOT pull entire spreadsheets into text context. Use \`exec\` in the cloud sandbox with Python (\`pandas\`, \`openpyxl\`) to inspect sheets, compute aggregations, or generate charts cleanly.
-- **Scanned, oversized (> 20 MiB), or complex PDFs**: use \`exec\` in the cloud sandbox with Python (\`pypdf\` / OCR tooling) to extract targeted pages or split sections before reading.
-- Always paginate text outputs (\`offset\`/\`limit\`) and cite exact file paths, sheet names, or page numbers.`,
+- **Text, code, CSV, JSON, Markdown**: call \`read_file\` directly with \`offset\`/\`limit\`.
+- **Images (PNG/JPEG/GIF/WebP)**: call \`read_file\` directly on vision-capable models.
+- **PDFs (<= 20 MiB)**:
+  - On PDF-capable native models (Anthropic, Google, OpenAI Responses), call \`read_file\` directly.
+  - **Encrypted / password-protected PDFs** are rejected — ask the user for an unencrypted copy.
+  - **Non-PDF models, OpenAI-compatible \`/chat/completions\` endpoints, or oversized (> 20 MiB) PDFs**: use \`exec\` in the cloud sandbox with Python (\`pypdf\` or \`pymupdf\` / \`fitz\`) to extract text from targeted pages.
+  - **Scanned / image-only PDFs**: render pages to PNG (\`pdftoppm -png\` or \`pymupdf\`) in the cloud sandbox and inspect the PNG pages with \`read_file\` on a vision model.
+- **Complex Excel (\`.xlsx\` / \`.xlsm\` / \`.xls\`)**: do NOT pull entire spreadsheets into text context. Use \`exec\` in the cloud sandbox with Python (\`pandas\`, \`openpyxl\`):
+  - Dual-read formulas and cached values: load once with \`openpyxl.load_workbook(path, data_only=False)\` for formulas and once with \`data_only=True\` for evaluated values.
+  - Inspect merged cells via \`ws.merged_cells.ranges\` so headers and spans are interpreted accurately.
+  - Extract embedded images/charts from \`xl/media/\` using Python's \`zipfile\` module when visuals matter.
+- **Word / PowerPoint (\`.docx\` / \`.pptx\`)**: use \`exec\` in the cloud sandbox with Python (\`python-docx\` / \`python-pptx\`).
+- Always cite exact file paths, sheet names, cell ranges, or page numbers.`,
   },
   {
     id: "coding-cli",

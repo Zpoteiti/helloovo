@@ -1,16 +1,17 @@
 import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { glob as fsGlob } from "node:fs/promises";
 import path from "node:path";
-import { parseDocument } from "@helloovo/doc-parser";
 import {
   DOC_EXTENSIONS,
   MAX_READ_IMAGE_BYTES,
   MAX_READ_LINES,
+  MAX_READ_PDF_BYTES,
   detectImageMime,
   findSimilarNames,
   formatDirectoryPage,
   formatTextPage,
   isBinaryBuffer,
+  isPdfEncrypted,
 } from "@helloovo/shared";
 import { codedError, resolveSafePath } from "./security.js";
 
@@ -85,24 +86,35 @@ export async function readFileTool(roots: Roots, args: ReadFileArgs) {
   }
   if (!info.isFile()) throw codedError("not_a_file", `Not a file: ${args.path}`);
   const ext = path.extname(abs).toLowerCase();
-  if (DOC_EXTENSIONS.has(ext)) {
-    if (info.size > MAX_DOC_READ_BYTES) {
+  if (ext === ".pdf") {
+    if (info.size > MAX_READ_PDF_BYTES) {
       throw codedError(
-        "file_too_large",
-        `Document exceeds ${Math.round(MAX_DOC_READ_BYTES / (1024 * 1024))} MB limit: ${args.path}`,
+        "media_too_large",
+        `PDF exceeds ${Math.round(MAX_READ_PDF_BYTES / (1024 * 1024))} MB limit: ${args.path}. Use exec with Python (pypdf / pymupdf) to inspect or split specific pages.`,
       );
     }
-    const bytes = await readFile(abs);
-    const parsed = await parseDocument(bytes, path.basename(abs), { maxChars: args.maxChars });
+    const full = await readFile(abs);
+    if (isPdfEncrypted(full)) {
+      throw codedError(
+        "pdf_encrypted",
+        `PDF is password-protected or encrypted: ${args.path}. Please provide an unencrypted copy.`,
+      );
+    }
     return {
       ok: true as const,
-      type: "text" as const,
+      type: "pdf" as const,
       path: args.path,
-      format: parsed.format,
-      content: parsed.text,
-      truncated: parsed.truncated,
-      metadata: parsed.metadata,
+      format: "pdf" as const,
+      mime: "application/pdf" as const,
+      sizeBytes: full.byteLength,
+      data: full.toString("base64"),
     };
+  }
+  if (DOC_EXTENSIONS.has(ext)) {
+    throw codedError(
+      "binary_file",
+      `Cannot read binary document directly: ${args.path}. Use exec with Python (openpyxl / pandas / python-docx) or transfer it to the cloud sandbox first.`,
+    );
   }
   const readBytes = Math.min(info.size, TEXT_READ_BYTE_CAP);
   const buf = Buffer.alloc(readBytes);
@@ -215,7 +227,6 @@ export interface GrepMatch {
   text: string;
 }
 
-const MAX_DOC_READ_BYTES = 20 * 1024 * 1024;
 const MAX_EDIT_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_GREP_PATTERN_LENGTH = 256;
 

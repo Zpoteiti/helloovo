@@ -274,7 +274,7 @@ export interface FileEntry {
 export interface FileContentResponse {
   content: string;
   mimeType?: string | null;
-  parsed?: boolean;
+  binary?: boolean;
   truncated?: boolean;
   size?: number | null;
 }

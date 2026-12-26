@@ -411,6 +411,8 @@ export const api = {
     const obj = (raw ?? {}) as Record<string, unknown>;
     return asArray<FileEntry>(obj.entries ?? obj.files ?? obj.items ?? []);
   },
+  getFileRawUrl: (workspaceId: string, path: string, download = false): string =>
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/files/raw?path=${encodeURIComponent(path)}${download ? "&download=1" : ""}`,
   getFileContent: async (workspaceId: string, path: string): Promise<FileContentResponse> => {
     const res = await fetch(
       `/api/workspaces/${encodeURIComponent(workspaceId)}/files/content?path=${encodeURIComponent(path)}`,
@@ -423,7 +425,7 @@ export const api = {
       return {
         content: String(data.content ?? data.text ?? ""),
         mimeType: (data.mimeType ?? data.mime_type ?? null) as string | null,
-        parsed: Boolean(data.parsed),
+        binary: Boolean(data.binary),
         truncated: Boolean(data.truncated),
         size: (data.size ?? null) as number | null,
       };

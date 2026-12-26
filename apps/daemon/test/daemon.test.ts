@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { defaultConfig, loadConfig, saveConfig } from "../src/config";
 import { JobManager, runCommand } from "../src/exec";
-import { editFileTool, grepTool } from "../src/fs-tools";
+import { editFileTool, grepTool, readFileTool } from "../src/fs-tools";
 import { buildSanitizedEnv, resolveSafePath, validateDeviceName, verifyServerHandshake } from "../src/security";
 
 describe("buildSanitizedEnv", () => {
@@ -216,6 +216,38 @@ describe("config", () => {
       expect(info.mode & 0o777).toBe(0o600);
       expect(await loadConfig(configPath)).toEqual(config);
       expect(JSON.parse(await readFile(configPath, "utf8")).serverFingerprint).toBeNull();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("readFileTool PDF and binary document handling", () => {
+  it("returns native PDF bytes, rejects encrypted PDFs, and rejects Office binaries", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "ovo-read-"));
+    try {
+      await writeFile(path.join(dir, "sample.pdf"), "%PDF-1.4\nhello\n%%EOF\n");
+      await writeFile(
+        path.join(dir, "locked.pdf"),
+        "%PDF-1.7\ntrailer << /Size 5 /Root 1 0 R /Encrypt 4 0 R >>\n%%EOF\n",
+      );
+      await writeFile(path.join(dir, "sheet.xlsx"), Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+
+      const pdfRes = await readFileTool(dir, { path: "sample.pdf" });
+      expect(pdfRes).toMatchObject({
+        ok: true,
+        type: "pdf",
+        format: "pdf",
+        mime: "application/pdf",
+      });
+
+      await expect(readFileTool(dir, { path: "locked.pdf" })).rejects.toMatchObject({
+        code: "pdf_encrypted",
+      });
+
+      await expect(readFileTool(dir, { path: "sheet.xlsx" })).rejects.toMatchObject({
+        code: "binary_file",
+      });
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

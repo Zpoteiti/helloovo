@@ -1,8 +1,7 @@
 import { Hono } from "hono";
 import { and, eq, inArray, or } from "drizzle-orm";
 import { z } from "zod";
-import { parseDocument } from "@helloovo/doc-parser";
-import { ErrorCodes } from "@helloovo/shared";
+import { ErrorCodes, detectImageMime, isBinaryBuffer } from "@helloovo/shared";
 import { db } from "../db/index.js";
 import { members, resourceShares, workspaces } from "../db/schema.js";
 import {
@@ -58,7 +57,19 @@ export function resolveWorkspacePresignKey(
   return { key, relativePath: key.slice(requiredPrefix.length) };
 }
 
-const PARSED_EXTS = new Set(["xlsx", "pdf", "docx"]);
+const BINARY_MIME_BY_EXT: Record<string, string> = {
+  pdf: "application/pdf",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  xlsm: "application/vnd.ms-excel.sheet.macroEnabled.12",
+  xls: "application/vnd.ms-excel",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  doc: "application/msword",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ppt: "application/vnd.ms-powerpoint",
+  zip: "application/zip",
+  tar: "application/x-tar",
+  gz: "application/gzip",
+};
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 
 async function readBoundedBody(request: Request, maxBytes: number): Promise<Buffer> {
@@ -249,12 +260,13 @@ workspaceRoutes.get("/api/workspaces/:id/files", async (c) => {
   }
 });
 
-const SAFE_INLINE_IMAGE_MIME: Record<string, string> = {
+const SAFE_INLINE_MIME: Record<string, string> = {
   jpg: "image/jpeg",
   jpeg: "image/jpeg",
   png: "image/png",
   webp: "image/webp",
   gif: "image/gif",
+  pdf: "application/pdf",
 };
 
 workspaceRoutes.get("/api/workspaces/:id/files/raw", async (c) => {
@@ -277,12 +289,14 @@ workspaceRoutes.get("/api/workspaces/:id/files/raw", async (c) => {
       return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "File not found" } }, 404);
     }
     const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
-    const inlineMime = SAFE_INLINE_IMAGE_MIME[ext];
+    const forceDownload = c.req.query("download") === "1";
+    const inlineMime = SAFE_INLINE_MIME[ext];
+    const mimeType = inlineMime ?? BINARY_MIME_BY_EXT[ext] ?? "application/octet-stream";
     const filename = (relPath.split("/").pop() ?? "file").replace(/[^A-Za-z0-9._-]/g, "_");
-    c.header("Content-Type", inlineMime ?? "application/octet-stream");
+    c.header("Content-Type", mimeType);
     c.header("X-Content-Type-Options", "nosniff");
     c.header("Cache-Control", "private, max-age=86400");
-    if (!inlineMime) {
+    if (!inlineMime || forceDownload) {
       c.header("Content-Disposition", `attachment; filename="${filename}"`);
     }
     return c.body(new Uint8Array(data));
@@ -301,8 +315,8 @@ workspaceRoutes.get("/api/workspaces/:id/files/content", async (c) => {
       .from(workspaces)
       .where(eq(workspaces.id, id))
       .limit(1);
-    const relPath = (c.req.query("path") ?? "").replace(/^\/+/, "");
-    if (!workspace || !relPath) {
+    const relPath = (c.req.query("path") ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!workspace || !relPath || relPath.includes("..") || relPath.includes("\0")) {
       return c.json({ error: { code: ErrorCodes.VALIDATION_ERROR, message: "path is required" } }, 400);
     }
     const key = `${workspace.storagePrefix}/${relPath}`;
@@ -311,15 +325,15 @@ workspaceRoutes.get("/api/workspaces/:id/files/content", async (c) => {
       return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "File not found" } }, 404);
     }
     const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
-    if (PARSED_EXTS.has(ext)) {
-      const parsed = await parseDocument(data, relPath);
+    const imageMime = detectImageMime(relPath, data);
+    const knownBinaryMime = BINARY_MIME_BY_EXT[ext];
+    if (imageMime || knownBinaryMime || isBinaryBuffer(data)) {
       return c.json({
         path: relPath,
         size: data.byteLength,
-        format: parsed.format,
-        content: parsed.text,
-        metadata: parsed.metadata,
-        truncated: parsed.truncated,
+        mimeType: imageMime ?? knownBinaryMime ?? "application/octet-stream",
+        binary: true,
+        content: "",
       });
     }
     return c.json({

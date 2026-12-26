@@ -8,7 +8,6 @@ FROM base AS deps
 COPY package.json package-lock.json* tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/
 COPY packages/mcp-ws-transport/package.json packages/mcp-ws-transport/
-COPY packages/doc-parser/package.json packages/doc-parser/
 COPY apps/server/package.json apps/server/
 COPY apps/web/package.json apps/web/
 COPY apps/daemon/package.json apps/daemon/

@@ -6,6 +6,7 @@ import {
   isReservedCloudTarget,
   type ModelRef,
   type PermissionMode,
+  type ProviderKind,
   type RunStreamEvent,
   type SendMessageInput,
   type ToolResultImage,
@@ -49,7 +50,7 @@ import {
   type ToolContext,
 } from "./tools.js";
 import { createSharedToolCallbacks } from "./tool-context.js";
-import { extractReadImage } from "./read-format.js";
+import { extractReadImage, extractReadPdf } from "./read-format.js";
 import {
   BACKGROUND_EXEC_TIMEOUT_MS,
   BACKGROUND_SUBAGENT_TIMEOUT_MS,
@@ -489,6 +490,12 @@ async function executeRun(runId: string): Promise<void> {
       catalogSupportsVision: catalogEntry?.supportsVision,
       endpointSupportsVision: explicitEndpoint?.supportsVision,
     });
+    const supportsPdf = resolvePdfSupport({
+      provider: credential.provider,
+      isCustom: Boolean(preset?.isCustom),
+      supportsVision,
+      catalogSupportsPdf: catalogEntry?.supportsPdf,
+    });
     const override = await fetchPricingOverride(modelId);
 
     const defaultWs = await getOrCreateDefaultWorkspace(run.userId);
@@ -556,6 +563,7 @@ async function executeRun(runId: string): Promise<void> {
       storage: workspaceStorage,
       sandboxProvider,
       isVisionModel: supportsVision,
+      supportsPdf,
       isGroupChannel,
       isDreamRun,
       savedApprovals: savedApprovalRows.map((row) => ({
@@ -889,6 +897,12 @@ async function executeRun(runId: string): Promise<void> {
           catalogSupportsVision: subCatalog?.supportsVision,
           endpointSupportsVision: subExplicitEndpoint?.supportsVision,
         });
+        const subSupportsPdf = resolvePdfSupport({
+          provider: subCred.provider,
+          isCustom: Boolean(subPreset?.isCustom),
+          supportsVision: subSupportsVision,
+          catalogSupportsPdf: subCatalog?.supportsPdf,
+        });
         const subOverride = await fetchPricingOverride(subModelId);
         const subLanguageModel = createLanguageModel(
           {
@@ -919,6 +933,7 @@ async function executeRun(runId: string): Promise<void> {
           callDeviceBuiltin: ctx.callDeviceBuiltin,
           savedApprovals: ctx.savedApprovals,
           isVisionModel: subSupportsVision,
+          supportsPdf: subSupportsPdf,
           isGroupChannel,
           // Keep subagent internal tool events isolated from parent flat trace.
           emit: (payload) =>
@@ -1027,6 +1042,7 @@ async function executeRun(runId: string): Promise<void> {
               targetProvider: subCred.provider,
               sourceProvider: undefined,
               supportsVision: subSupportsVision,
+              supportsPdf: subSupportsPdf,
               chatCompletions: subCred.provider === "openai_compatible",
               reasoning: subReasoning,
             }),
@@ -1823,6 +1839,7 @@ async function executeRun(runId: string): Promise<void> {
             targetProvider: credential.provider,
             sourceProvider: undefined,
             supportsVision,
+            supportsPdf,
             chatCompletions: credential.provider === "openai_compatible",
             reasoning: effectiveReasoning,
           }),
@@ -1906,6 +1923,7 @@ async function executeRun(runId: string): Promise<void> {
               };
               const shot = extractCobrowserScreenshot(toolResult.output);
               const readImg = shot ? null : extractReadImage(toolResult.output);
+              const readPdf = shot || readImg ? null : extractReadPdf(toolResult.output);
               const images = toolImagesByCallId.get(toolResult.toolCallId);
               const persistedOutput = shot
                 ? {
@@ -1928,11 +1946,23 @@ async function executeRun(runId: string): Promise<void> {
                         dataOmitted: true,
                       },
                     }
-                  : toolResult.output &&
-                      typeof toolResult.output === "object" &&
-                      "type" in (toolResult.output as object)
-                    ? toolResult.output
-                    : { type: "json", value: toolResult.output ?? null };
+                  : readPdf
+                    ? {
+                        type: "json",
+                        value: {
+                          ok: true,
+                          type: "pdf",
+                          path: readPdf.path,
+                          mime: readPdf.mime,
+                          sizeBytes: readPdf.sizeBytes,
+                          dataOmitted: true,
+                        },
+                      }
+                    : toolResult.output &&
+                        typeof toolResult.output === "object" &&
+                        "type" in (toolResult.output as object)
+                      ? toolResult.output
+                      : { type: "json", value: toolResult.output ?? null };
               toolResultParts.push({
                 type: "tool-result",
                 toolCallId: toolResult.toolCallId,
@@ -2158,6 +2188,26 @@ export function resolveVisionSupport(input: {
     return input.endpointSupportsVision;
   }
   return input.isCustom ? false : true;
+}
+
+/**
+ * Resolve native `application/pdf` capability separately from vision.
+ * OpenAI-compatible `/chat/completions` and custom gateways always default to
+ * `false` so incompatible proxies never enter an HTTP 400 loop on `type: "file"`.
+ */
+export function resolvePdfSupport(input: {
+  provider: ProviderKind;
+  isCustom: boolean;
+  supportsVision: boolean;
+  catalogSupportsPdf?: boolean;
+}): boolean {
+  if (input.provider === "openai_compatible" || input.isCustom) {
+    return false;
+  }
+  if (input.catalogSupportsPdf !== undefined) {
+    return input.catalogSupportsPdf;
+  }
+  return input.supportsVision;
 }
 
 async function listAccessibleWorkspacePrefixes(userId: string): Promise<string[]> {

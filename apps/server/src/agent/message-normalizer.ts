@@ -14,6 +14,8 @@ export interface NormalizeOptions {
   targetProvider: ProviderKind;
   sourceProvider?: ProviderKind;
   supportsVision?: boolean;
+  /** Whether the target model + endpoint accepts native application/pdf input. */
+  supportsPdf?: boolean;
   /** Force Chat Completions image splitting even for non-openai_compatible targets. */
   chatCompletions?: boolean;
   reasoning?: ReasoningTier;
@@ -37,8 +39,16 @@ function attachmentNote(filename: string | undefined, mediaType: string): string
   return `[Image attachment at /workspace/attachments/${filename ?? "image"} (${mediaType}); this model does not support inline vision.]`;
 }
 
+function pdfNote(filename: string | undefined): string {
+  return `[PDF attachment "${filename ?? "document.pdf"}" omitted; this model/endpoint does not support native PDF input. Use exec in the cloud sandbox with Python (pypdf / pymupdf) or render pages to PNG for a vision model.]`;
+}
+
 function splitImagePlaceholder(mediaType: string): string {
   return `[Image omitted from tool result (${mediaType}); attached in the following user message.]`;
+}
+
+function splitPdfPlaceholder(filename: string | undefined): string {
+  return `[PDF omitted from tool result (${filename ?? "document.pdf"}); attached in the following user message.]`;
 }
 
 function isImagePart(part: { type: string; mediaType?: string }): boolean {
@@ -48,14 +58,30 @@ function isImagePart(part: { type: string; mediaType?: string }): boolean {
   );
 }
 
+function isPdfPart(part: { type: string; mediaType?: string }): boolean {
+  if (part.type !== "file") return false;
+  return (part.mediaType ?? "").split(";")[0]?.trim().toLowerCase() === "application/pdf";
+}
+
+function cloneFileData(data: FilePart["data"]): FilePart["data"] {
+  if (data && typeof data === "object" && "type" in data) {
+    if (data.type === "data") return { type: "data", data: data.data };
+    if (data.type === "url") return { type: "url", url: data.url };
+    if (data.type === "reference") return { type: "reference", reference: data.reference };
+    if (data.type === "text") return { type: "text", text: data.text };
+  }
+  return data;
+}
+
 function normalizeToolResultOutput(
   part: ToolResultPart,
   options: NormalizeOptions,
-  collectedImages: FilePart[],
+  collectedAttachments: FilePart[],
 ): ToolResultPart {
   const output = part.output;
   if (output.type !== "content") return part;
   const supportsVision = options.supportsVision !== false;
+  const supportsPdf = options.supportsPdf ?? options.targetProvider !== "openai_compatible";
   const splitImages =
     options.targetProvider === "openai_compatible" || options.chatCompletions === true;
   const textParts: string[] = [];
@@ -64,33 +90,36 @@ function normalizeToolResultOutput(
     if (item.type === "text") {
       textParts.push(item.text);
     } else if (item.type === "file") {
+      if (isPdfPart(item)) {
+        if (!supportsPdf) {
+          textParts.push(pdfNote(item.filename));
+        } else {
+          // Lift tool-result PDFs into an immediately following synthetic user message
+          // so native endpoints and proxies that disallow non-image files in tool_result succeed.
+          collectedAttachments.push({
+            type: "file",
+            data: cloneFileData(item.data),
+            mediaType: item.mediaType,
+            filename: item.filename,
+          });
+          textParts.push(splitPdfPlaceholder(item.filename));
+        }
+        continue;
+      }
       if (!(item.mediaType ?? "").startsWith("image/")) {
-        keptFiles.push(item);
+        if (splitImages) {
+          textParts.push(`[File attachment: ${item.filename ?? "file"} (${item.mediaType})]`);
+        } else {
+          keptFiles.push(item);
+        }
         continue;
       }
       if (!supportsVision) {
         textParts.push(attachmentNote(item.filename, item.mediaType));
       } else if (splitImages) {
-        const data = item.data;
-        let fileData: FilePart["data"];
-        if (data && typeof data === "object") {
-          if ("type" in data && data.type === "data") {
-            fileData = { type: "data", data: data.data };
-          } else if ("type" in data && data.type === "url") {
-            fileData = { type: "url", url: data.url };
-          } else if ("type" in data && data.type === "reference") {
-            fileData = { type: "reference", reference: data.reference };
-          } else if ("type" in data && data.type === "text") {
-            fileData = { type: "text", text: data.text };
-          } else {
-            fileData = data as FilePart["data"];
-          }
-        } else {
-          fileData = data as FilePart["data"];
-        }
-        collectedImages.push({
+        collectedAttachments.push({
           type: "file",
-          data: fileData,
+          data: cloneFileData(item.data),
           mediaType: item.mediaType,
           filename: item.filename,
         });
@@ -100,7 +129,7 @@ function normalizeToolResultOutput(
       }
     }
   }
-  if (!splitImages && supportsVision && keptFiles.length > 0) {
+  if (!splitImages && keptFiles.length > 0) {
     return {
       ...part,
       output: {
@@ -111,12 +140,6 @@ function normalizeToolResultOutput(
         ],
       },
     };
-  }
-  if (keptFiles.length > 0 && splitImages) {
-    // Non-image files stay inline as text placeholders for Chat Completions.
-    for (const file of keptFiles) {
-      textParts.push(`[File attachment: ${file.filename ?? "file"} (${file.mediaType})]`);
-    }
   }
   return {
     ...part,
@@ -177,9 +200,7 @@ export function normalizeMessagesForProvider(
   const switchedProvider =
     options.sourceProvider !== undefined && options.sourceProvider !== options.targetProvider;
   const supportsVision = options.supportsVision !== false;
-  const splitToolImages =
-    options.targetProvider === "openai_compatible" || options.chatCompletions === true;
-  const collectedImages: FilePart[] = [];
+  const supportsPdf = options.supportsPdf ?? options.targetProvider !== "openai_compatible";
   const result: ModelMessage[] = [];
 
   for (const message of messages) {
@@ -189,12 +210,21 @@ export function normalizeMessagesForProvider(
         continue;
       }
       const content = message.content.map((part) => {
-        if (supportsVision || !isImagePart(part)) return part;
-        const filePart = part as FilePart;
-        return {
-          type: "text" as const,
-          text: attachmentNote(filePart.filename, filePart.mediaType ?? "image"),
-        };
+        if (!supportsVision && isImagePart(part)) {
+          const filePart = part as FilePart;
+          return {
+            type: "text" as const,
+            text: attachmentNote(filePart.filename, filePart.mediaType ?? "image"),
+          };
+        }
+        if (!supportsPdf && isPdfPart(part)) {
+          const filePart = part as FilePart;
+          return {
+            type: "text" as const,
+            text: pdfNote(filePart.filename),
+          };
+        }
+        return part;
       });
       const normalized: UserModelMessage = { ...message, content };
       result.push(normalized);
@@ -245,32 +275,34 @@ export function normalizeMessagesForProvider(
     }
 
     if (message.role === "tool") {
+      const pendingAttachments: FilePart[] = [];
       const content = message.content.map((part) => {
         if (part.type !== "tool-result") return part;
         return {
-          ...normalizeToolResultOutput(part, options, collectedImages),
+          ...normalizeToolResultOutput(part, options, pendingAttachments),
           toolCallId: sanitizeToolCallId(part.toolCallId),
         };
       });
       const normalized: ToolModelMessage = { ...message, content };
       result.push(normalized);
+      if (pendingAttachments.length > 0) {
+        const hasPdf = pendingAttachments.some((item) => isPdfPart(item));
+        const hasImage = pendingAttachments.some((item) => isImagePart(item));
+        const label =
+          hasPdf && hasImage
+            ? "Files returned by the tool calls above:"
+            : hasPdf
+              ? "PDF documents returned by the tool calls above:"
+              : "Images returned by the tool calls above:";
+        result.push({
+          role: "user",
+          content: [{ type: "text", text: label }, ...pendingAttachments],
+        });
+      }
       continue;
     }
 
     result.push(message);
-  }
-
-  if (splitToolImages && collectedImages.length > 0) {
-    result.push({
-      role: "user",
-      content: [
-        {
-          type: "text",
-          text: "Images returned by the tool calls above:",
-        },
-        ...collectedImages,
-      ],
-    });
   }
 
   return result;

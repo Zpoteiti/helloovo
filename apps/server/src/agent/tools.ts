@@ -1,6 +1,5 @@
 import path from "node:path";
 import { jsonSchema, tool, type ToolSet } from "ai";
-import { parseDocument } from "@helloovo/doc-parser";
 import {
   DOC_EXTENSIONS,
   MAX_READ_IMAGE_BYTES,
@@ -12,6 +11,7 @@ import {
   formatDirectoryPage,
   formatTextPage,
   isBinaryBuffer,
+  isPdfEncrypted,
 } from "./read-format.js";
 import {
   OVO_TARGET_DEVICE_PARAM,
@@ -192,6 +192,8 @@ export interface ToolContext {
     toolCallId: string;
   }) => Promise<{ ok: boolean; message: string }>;
   isVisionModel?: boolean;
+  /** Whether the target model + endpoint accepts native application/pdf input. */
+  supportsPdf?: boolean;
   /** True for group-chat channel mirrors: personal memory is hard-forbidden. */
   isGroupChannel?: boolean;
   /** True for scheduled Dream runs: permits memory_update_doc (never Soul). */
@@ -292,7 +294,7 @@ export async function offloadToolResult(
   result: unknown,
 ): Promise<unknown> {
   if (toolName === "read_file" || toolName === "skill") return result;
-  if (extractCobrowserScreenshot(result) || extractReadImage(result)) return result;
+  if (extractCobrowserScreenshot(result) || extractReadImage(result) || extractReadPdf(result)) return result;
   const serialized =
     typeof result === "string" ? result : JSON.stringify(result ?? null);
   const bytes = Buffer.byteLength(serialized, "utf8");
@@ -322,6 +324,17 @@ function summaryOf(result: unknown): string {
         path: readImg.path,
         mime: readImg.mime,
         sizeBytes: readImg.sizeBytes,
+        dataOmitted: true,
+      }).slice(0, 1600);
+    }
+    const readPdf = extractReadPdf(result);
+    if (readPdf) {
+      return JSON.stringify({
+        ok: true,
+        type: "pdf",
+        path: readPdf.path,
+        mime: readPdf.mime,
+        sizeBytes: readPdf.sizeBytes,
         dataOmitted: true,
       }).slice(0, 1600);
     }
@@ -692,12 +705,28 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     }
 
     const ext = path.posix.extname(cleanedPath.toLowerCase());
-    if (ext === ".pdf" && ctx.isVisionModel !== false) {
+    if (ext === ".pdf") {
+      if (isPdfEncrypted(data)) {
+        return errorResult(
+          "pdf_encrypted",
+          `This PDF is password-protected or encrypted (${cleanedPath}). Please provide an unencrypted copy.`,
+        );
+      }
       if (data.byteLength > MAX_READ_PDF_BYTES) {
         return errorResult(
           "media_too_large",
-          `PDF exceeds ${Math.round(MAX_READ_PDF_BYTES / (1024 * 1024))} MB native limit: ${rawPath}. Use exec in the cloud sandbox with Python (pypdf) to inspect or split specific pages.`,
+          `PDF exceeds ${Math.round(MAX_READ_PDF_BYTES / (1024 * 1024))} MB native limit: ${cleanedPath}. Use exec in the cloud sandbox with Python (pypdf / pymupdf) to inspect or split specific pages.`,
         );
+      }
+      if (ctx.supportsPdf !== true) {
+        return {
+          ok: true,
+          type: "pdf_unsupported",
+          path: cleanedPath,
+          mime: "application/pdf",
+          sizeBytes: data.byteLength,
+          note: `This model/endpoint does not support native PDF input (${cleanedPath}). Use exec in the cloud sandbox with Python (pypdf / pymupdf to extract text, or render pages to PNG and inspect with read_file on a vision model).`,
+        };
       }
       return {
         ok: true,
@@ -709,38 +738,16 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       };
     }
     if (DOC_EXTENSIONS.has(ext)) {
-      let parsed;
-      try {
-        parsed = await parseDocument(data, path.posix.basename(cleanedPath));
-      } catch (error) {
-        if (ext === ".pdf") {
-          return {
-            ok: true,
-            path: cleanedPath,
-            format: "pdf",
-            sizeBytes: data.byteLength,
-            truncated: false,
-            text: "",
-            note: `This model does not support native PDF input and text extraction failed (${error instanceof Error ? error.message : String(error)}). Use exec in the cloud sandbox with Python (pypdf) to inspect or OCR this PDF.`,
-          };
-        }
-        throw error;
-      }
-      const page = formatTextPage(cleanedPath, parsed.text, { offset, limit });
-      const isSpreadsheet = ext === ".xlsx" || ext === ".xlsm" || ext === ".xls";
-      const note =
-        ext === ".pdf"
-          ? "This model does not support native PDF input; showing bounded text extraction. For scanned or complex PDFs, use exec in the cloud sandbox with Python (pypdf)."
-          : isSpreadsheet
-            ? "Showing bounded text preview. For statistics, pivot tables, charts, or large spreadsheets, use exec in the cloud sandbox with Python (pandas / openpyxl)."
-            : undefined;
-      return {
-        ...page,
-        format: parsed.format,
-        metadata: parsed.metadata,
-        truncated: page.truncated || parsed.truncated,
-        ...(note ? { note } : {}),
-      };
+      const hint =
+        ext === ".xlsx" || ext === ".xlsm" || ext === ".xls"
+          ? "openpyxl / pandas (read both data_only=True and data_only=False for formulas; inspect merged_cells and xl/media/ if needed)"
+          : ext === ".docx" || ext === ".doc"
+            ? "python-docx"
+            : "python-pptx";
+      return errorResult(
+        "binary_file",
+        `Cannot read binary document directly: ${cleanedPath}. Use exec in the cloud sandbox with Python (${hint}).`,
+      );
     }
 
     const imageMime = detectImageMime(cleanedPath, data);
@@ -770,7 +777,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
 
   const readFile = tool({
     description:
-      "Read a file or directory from the workspace or a paired device. Supports text (1-based <line>: <content>, offset/limit capped at 2000 lines / 50 KB), images (PNG/JPEG/GIF/WebP), native PDFs (<= 20 MiB for vision/PDF-capable models), directories, and bounded doc previews. For complex Excel/CSV analysis, charts, or scanned/large PDFs, use exec in the cloud sandbox with Python (pandas/openpyxl/pypdf).",
+      "Read a file or directory from the workspace or a paired device. Supports text (1-based <line>: <content>, offset/limit capped at 2000 lines / 50 KB), images (PNG/JPEG/GIF/WebP), native PDFs (<= 20 MiB for PDF-capable native models; encrypted PDFs are rejected), and directories. For Excel/Word/PPT, scanned/large PDFs, or non-PDF models, use exec in the cloud sandbox with Python (openpyxl/pandas/pypdf/pymupdf/python-docx).",
     inputSchema: jsonSchema({
       type: "object",
       properties: {
@@ -795,16 +802,28 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     toModelOutput: ({ output }) => {
       const pdf = extractReadPdf(output);
       if (pdf) {
-        if (ctx.isVisionModel === false) {
+        if (ctx.supportsPdf !== true) {
           return {
             type: "text",
             value: JSON.stringify({
               ok: true,
-              type: "pdf",
+              type: "pdf_unsupported",
               path: pdf.path,
               mime: pdf.mime,
               sizeBytes: pdf.sizeBytes,
-              note: "PDF file read, but this model does not support native PDF input. Use exec in the cloud sandbox with Python (pypdf) instead.",
+              note: `This model/endpoint does not support native PDF input (${pdf.path}). Use exec in the cloud sandbox with Python (pypdf / pymupdf to extract text, or render pages to PNG and inspect with read_file on a vision model).`,
+            }),
+          };
+        }
+        if (isPdfEncrypted(Buffer.from(pdf.data, "base64"))) {
+          return {
+            type: "text",
+            value: JSON.stringify({
+              ok: false,
+              error: {
+                code: "pdf_encrypted",
+                message: `This PDF is password-protected or encrypted (${pdf.path}). Please provide an unencrypted copy.`,
+              },
             }),
           };
         }

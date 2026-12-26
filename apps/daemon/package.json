@@ -24,7 +24,6 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@helloovo/doc-parser": "0.1.0",
     "@helloovo/mcp-ws-transport": "0.1.0",
     "@helloovo/shared": "0.1.0",
     "@modelcontextprotocol/sdk": "^1.32.3",

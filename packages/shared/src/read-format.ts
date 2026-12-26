@@ -1,8 +1,47 @@
 export const MAX_READ_LINES = 2000;
 export const MAX_READ_BYTES = 50 * 1024;
 export const MAX_READ_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_READ_PDF_BYTES = 20 * 1024 * 1024;
 export const EXCERPT_CHARS = 2000;
-export const DOC_EXTENSIONS = new Set([".xlsx", ".xlsm", ".pdf", ".docx"]);
+export const DOC_EXTENSIONS = new Set([".xlsx", ".xlsm", ".xls", ".pdf", ".docx", ".doc", ".pptx", ".ppt"]);
+
+const PDF_HEADER_BYTES = new TextEncoder().encode("%PDF-");
+const PDF_ENCRYPT_RE = /\/Encrypt(?:\s+\d+\s+\d+\s+R|\s*<<)/;
+
+/**
+ * Lightweight, dependency-free check for password-protected / encrypted PDFs.
+ * Looks for a PDF `/Encrypt` trailer/xref dictionary reference without pulling
+ * in a full PDF parser.
+ */
+export function isPdfEncrypted(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < PDF_HEADER_BYTES.length) return false;
+  let hasHeader = false;
+  const headerScanLimit = Math.min(bytes.byteLength - PDF_HEADER_BYTES.length, 1024);
+  for (let i = 0; i <= headerScanLimit; i += 1) {
+    let match = true;
+    for (let j = 0; j < PDF_HEADER_BYTES.length; j += 1) {
+      if (bytes[i + j] !== PDF_HEADER_BYTES[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      hasHeader = true;
+      break;
+    }
+  }
+  if (!hasHeader) return false;
+  const chunk = 64 * 1024;
+  const overlap = 64;
+  for (let i = 0; i < bytes.byteLength; i += chunk) {
+    const start = i === 0 ? 0 : i - overlap;
+    const end = Math.min(i + chunk, bytes.byteLength);
+    if (PDF_ENCRYPT_RE.test(String.fromCharCode(...bytes.subarray(start, end)))) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const IMAGE_EXT_MIMES: Record<string, string> = {
   ".png": "image/png",

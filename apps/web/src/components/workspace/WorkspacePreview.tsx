@@ -1,11 +1,18 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { FileText, Image as ImageIcon, Trash2, X } from "lucide-react";
+import { Download, ExternalLink, FileText, Image as ImageIcon, Trash2, X } from "lucide-react";
 import { api } from "../../lib/api";
 import { formatBytes, formatDateTime, isImageName } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import type { FileEntry } from "../../lib/types";
 import { Button, CopyButton, InlineAlert, Spinner } from "../ui";
+
+const INLINE_IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp"]);
+
+function getExtLower(name: string): string {
+  const idx = name.lastIndexOf(".");
+  return idx >= 0 ? name.slice(idx + 1).toLowerCase() : "";
+}
 
 export function WorkspacePreview({
   workspaceId,
@@ -24,15 +31,22 @@ export function WorkspacePreview({
 }) {
   const { t, lang } = useI18n();
   const [confirm, setConfirm] = useState(false);
+  const ext = getExtLower(file.name);
+  const isInlineImage = INLINE_IMAGE_EXTS.has(ext);
+  const isPdf = ext === "pdf";
+  const rawUrl = api.getFileRawUrl(workspaceId, file.path);
+  const downloadUrl = api.getFileRawUrl(workspaceId, file.path, true);
   const previewQuery = useQuery({
     queryKey: ["fileContent", workspaceId, file.path],
     queryFn: () => api.getFileContent(workspaceId, file.path),
+    enabled: !isInlineImage && !isPdf,
     retry: false,
   });
 
   const previewBinary = Boolean(
     previewQuery.data &&
-      (previewQuery.data.mimeType?.startsWith("image/") ||
+      (previewQuery.data.binary ||
+        previewQuery.data.mimeType?.startsWith("image/") ||
         previewQuery.data.mimeType?.startsWith("audio/") ||
         previewQuery.data.mimeType?.startsWith("video/") ||
         previewQuery.data.mimeType === "application/pdf" ||
@@ -40,7 +54,7 @@ export function WorkspacePreview({
   );
 
   return (
-    <aside className="flex w-[340px] shrink-0 flex-col border-l border-border bg-surface xl:w-[400px]">
+    <aside className="flex w-[340px] shrink-0 flex-col border-l border-border bg-surface xl:w-[420px]">
       <div className="flex items-start gap-2.5 border-b border-border px-4 py-3">
         <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border bg-surface2 text-accent">
           {isImageName(file.name) ? (
@@ -53,7 +67,27 @@ export function WorkspacePreview({
           <p className="truncate text-sm font-semibold text-text">{file.name}</p>
           <p className="truncate font-mono text-[10px] text-faint">{file.path}</p>
         </div>
-        <CopyButton text={previewQuery.data?.content ?? ""} />
+        {!isInlineImage && !isPdf && !previewBinary && previewQuery.data?.content ? (
+          <CopyButton text={previewQuery.data.content} />
+        ) : null}
+        {isInlineImage || isPdf ? (
+          <a
+            href={rawUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted transition hover:bg-surface2 hover:text-text"
+            title={t("workspace.openNewTab")}
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+          </a>
+        ) : null}
+        <a
+          href={downloadUrl}
+          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted transition hover:bg-surface2 hover:text-text"
+          title={t("workspace.downloadFile")}
+        >
+          <Download className="h-3.5 w-3.5" />
+        </a>
         {!readOnly ? (
           confirm ? (
             <Button
@@ -95,7 +129,21 @@ export function WorkspacePreview({
         <span>{formatBytes(file.size)}</span>
       </div>
       <div className="min-h-0 flex-1 overflow-auto">
-        {previewQuery.isLoading ? (
+        {isInlineImage ? (
+          <div className="flex items-center justify-center p-4">
+            <img
+              src={rawUrl}
+              alt={file.name}
+              className="max-h-full max-w-full rounded-lg border border-border object-contain"
+            />
+          </div>
+        ) : isPdf ? (
+          <iframe
+            src={rawUrl}
+            title={file.name}
+            className="h-full w-full border-0 bg-white"
+          />
+        ) : previewQuery.isLoading ? (
           <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted">
             <Spinner className="h-4 w-4" />
             {t("common.loading")}
@@ -105,8 +153,22 @@ export function WorkspacePreview({
             <InlineAlert tone="error">{t("workspace.fileLoadError")}</InlineAlert>
           </div>
         ) : previewBinary ? (
-          <div className="p-4">
+          <div className="space-y-3 p-4">
             <InlineAlert tone="info">{t("workspace.binaryPreview")}</InlineAlert>
+            <div className="rounded-lg border border-border bg-surface2 p-3 text-xs text-muted">
+              <p className="font-mono text-[11px] text-text">{file.name}</p>
+              <p className="mt-1">
+                {previewQuery.data?.mimeType ?? "application/octet-stream"} ·{" "}
+                {formatBytes(previewQuery.data?.size ?? file.size)}
+              </p>
+              <a
+                href={downloadUrl}
+                className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-text transition hover:border-accent/60 hover:text-accent"
+              >
+                <Download className="h-3.5 w-3.5" />
+                {t("workspace.downloadFile")}
+              </a>
+            </div>
           </div>
         ) : (
           <div className="p-4">

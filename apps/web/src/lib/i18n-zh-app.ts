@@ -1,5 +1,7 @@
 export const zhApp = {
-  "workspace.binaryPreview": "二进制文件，暂不支持预览。",
+  "workspace.binaryPreview": "二进制文件，请下载到本地打开。",
+  "workspace.downloadFile": "下载",
+  "workspace.openNewTab": "新标签页打开",
   "workspace.deleteSuccess": "文件已删除",
   "workspace.createFolder": "创建",
   "workspace.selectWorkspace": "工作区",

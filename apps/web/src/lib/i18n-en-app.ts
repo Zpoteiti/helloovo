@@ -1,5 +1,7 @@
 export const enApp = {
-  "workspace.binaryPreview": "Binary file — preview is not available.",
+  "workspace.binaryPreview": "Binary file — download to open it locally.",
+  "workspace.downloadFile": "Download",
+  "workspace.openNewTab": "Open in new tab",
   "workspace.deleteSuccess": "File deleted",
   "workspace.createFolder": "Create",
   "workspace.selectWorkspace": "Workspace",

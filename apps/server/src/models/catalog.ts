@@ -18,6 +18,7 @@ export interface CatalogEntry {
   cacheReadCostPerMillionAbove200k?: number;
   cacheWriteCostPerMillionAbove200k?: number;
   supportsVision: boolean;
+  supportsPdf?: boolean;
   supportsTools: boolean;
   supportsReasoning: boolean;
   reasoningLevels?: ReasoningTier[];
@@ -101,6 +102,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
     cacheReadCostPerMillion: 0.5,
     cacheWriteCostPerMillion: null,
     supportsVision: true,
+    supportsPdf: true,
     supportsTools: true,
     supportsReasoning: false,
   }),
@@ -115,6 +117,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
     cacheReadCostPerMillion: 0.1,
     cacheWriteCostPerMillion: null,
     supportsVision: true,
+    supportsPdf: true,
     supportsTools: true,
     supportsReasoning: false,
   }),
@@ -129,6 +132,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
     cacheReadCostPerMillion: 1.25,
     cacheWriteCostPerMillion: null,
     supportsVision: true,
+    supportsPdf: true,
     supportsTools: true,
     supportsReasoning: false,
   }),
@@ -143,6 +147,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
     cacheReadCostPerMillion: 0.075,
     cacheWriteCostPerMillion: null,
     supportsVision: true,
+    supportsPdf: true,
     supportsTools: true,
     supportsReasoning: false,
   }),
@@ -157,6 +162,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
     cacheReadCostPerMillion: 2.5,
     cacheWriteCostPerMillion: null,
     supportsVision: false,
+    supportsPdf: false,
     supportsTools: true,
     supportsReasoning: false,
   }),
@@ -171,6 +177,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
     cacheReadCostPerMillion: 0.3,
     cacheWriteCostPerMillion: 3.75,
     supportsVision: true,
+    supportsPdf: true,
     supportsTools: true,
     supportsReasoning: true,
   }),
@@ -185,6 +192,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
     cacheReadCostPerMillion: 0.1,
     cacheWriteCostPerMillion: 1.25,
     supportsVision: true,
+    supportsPdf: true,
     supportsTools: true,
     supportsReasoning: true,
   }),
@@ -199,6 +207,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
     cacheReadCostPerMillion: 0.075,
     cacheWriteCostPerMillion: null,
     supportsVision: true,
+    supportsPdf: true,
     supportsTools: true,
     supportsReasoning: true,
   }),
@@ -213,6 +222,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
     cacheReadCostPerMillion: 0.3125,
     cacheWriteCostPerMillion: null,
     supportsVision: true,
+    supportsPdf: true,
     supportsTools: true,
     supportsReasoning: true,
   }),
@@ -227,6 +237,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
     cacheReadCostPerMillion: null,
     cacheWriteCostPerMillion: null,
     supportsVision: false,
+    supportsPdf: false,
     supportsTools: true,
     supportsReasoning: false,
   }),
@@ -241,6 +252,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
     cacheReadCostPerMillion: 0.07,
     cacheWriteCostPerMillion: null,
     supportsVision: false,
+    supportsPdf: false,
     supportsTools: true,
     supportsReasoning: false,
   }),
@@ -255,6 +267,7 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
     cacheReadCostPerMillion: 0.14,
     cacheWriteCostPerMillion: null,
     supportsVision: false,
+    supportsPdf: false,
     supportsTools: true,
     supportsReasoning: true,
   }),
@@ -380,6 +393,10 @@ export function parseLitellmCatalog(
             ? { cacheWriteCostPerMillionAbove200k: cacheWriteAbove200k * 1_000_000 }
             : {}),
           supportsVision: Boolean(info.supports_vision),
+          supportsPdf:
+            typeof info.supports_pdf_input === "boolean"
+              ? info.supports_pdf_input
+              : undefined,
           supportsTools: Boolean(info.supports_function_calling ?? true),
           supportsReasoning,
           reasoningLevels: deriveReasoningLevels(info, supportsReasoning),
