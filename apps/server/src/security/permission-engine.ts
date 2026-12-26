@@ -604,6 +604,7 @@ export function classifyTool(toolName: string): ToolRiskClass {
       "skill",
       "delegate_subagent",
       "manage_task",
+      "todowrite",
       "read_channel_attachment",
     ].includes(toolName) ||
     COBROWSER_READ_TOOLS.has(toolName) ||

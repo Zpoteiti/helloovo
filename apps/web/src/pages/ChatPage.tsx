@@ -20,6 +20,7 @@ import { Button, Spinner } from "../components/ui";
 import { ChatComposerBar } from "../components/chat/ChatComposerBar";
 import { ChatHeader } from "../components/chat/ChatHeader";
 import { ChatThread } from "../components/chat/ChatThread";
+import { TodoPanel, extractLatestTodos } from "../components/chat/TodoPanel";
 import { useRunStream } from "../components/chat/useRunStream";
 
 const COMMANDS = ["/new", "/compact", "/undo", "/help"] as const;
@@ -526,6 +527,11 @@ export function ChatPage() {
     }
   };
 
+  const latestTodos = useMemo(
+    () => extractLatestTodos(visiblePersisted, live?.toolCalls),
+    [visiblePersisted, live?.toolCalls],
+  );
+
   const starterPrompt = (prompt: string) => setComposerInitial(prompt);
 
   if (!paramId && conversationsQuery.isLoading && !conversationId) {
@@ -589,6 +595,7 @@ export function ChatPage() {
         timezone={timezone}
         onDecision={handleDecision}
       />
+      <TodoPanel todos={latestTodos} streaming={streaming} />
       <ChatComposerBar
         readOnly={isChannelMirror}
         hasNoModel={me?.hasAnyModel === false}

@@ -1,4 +1,5 @@
-import type { ChatMessage, ConversationsResponse, ToolResultImage } from "./types";
+import { extractTodosFromPayload } from "@helloovo/shared";
+import type { ChatMessage, ConversationsResponse, TodoItem, ToolResultImage } from "./types";
 
 export class ApiError extends Error {
   status: number;
@@ -188,6 +189,7 @@ function formatToolOutput(output: unknown): {
   ok: boolean;
   summary: string;
   images?: ToolResultImage[];
+  todos?: TodoItem[];
 } {
   if (!output || typeof output !== "object") {
     const text = output == null ? "" : String(output);
@@ -199,6 +201,7 @@ function formatToolOutput(output: unknown): {
   }
   const rawValue = "value" in obj ? obj.value : obj;
   const images = extractSafeToolImages(rawValue);
+  const todos = extractTodosFromPayload(rawValue) ?? undefined;
   let ok = true;
   if (rawValue && typeof rawValue === "object") {
     const rec = rawValue as Record<string, unknown>;
@@ -214,7 +217,7 @@ function formatToolOutput(output: unknown): {
     text = String(rawValue);
   }
   if (text.length > 2000) text = `${text.slice(0, 2000)}\n…`;
-  return { ok, summary: text, ...(images ? { images } : {}) };
+  return { ok, summary: text, ...(images ? { images } : {}), ...(todos ? { todos } : {}) };
 }
 
 /**
@@ -225,7 +228,7 @@ function formatToolOutput(output: unknown): {
 export function normalizeMessagesWithToolResults(rawMessages: unknown[]): ChatMessage[] {
   const resultMap = new Map<
     string,
-    { ok: boolean; summary: string; images?: ToolResultImage[] }
+    { ok: boolean; summary: string; images?: ToolResultImage[]; todos?: TodoItem[] }
   >();
   for (const raw of rawMessages) {
     if (!raw || typeof raw !== "object") continue;
@@ -255,6 +258,7 @@ export function normalizeMessagesWithToolResults(rawMessages: unknown[]): ChatMe
           status: res.ok ? "ok" : "error",
           summary: call.summary ?? res.summary,
           ...(call.images?.length ? {} : res.images ? { images: res.images } : {}),
+          ...(call.todos ? {} : res.todos ? { todos: res.todos } : {}),
         };
       }),
     };

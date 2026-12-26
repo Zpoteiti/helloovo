@@ -55,6 +55,8 @@ export const enCore = {
   "chat.workTrace": "Work trace",
   "chat.workTraceFailed": "Work trace · failed",
   "chat.workTraceRunning": "Working…",
+  "chat.todoTitle": "Working plan",
+  "chat.todoCompleted": "{done}/{total} done",
   "chat.toolCalls": "tool calls",
   "chat.toolCallArgs": "Arguments",
   "chat.toolCallResponse": "Response",

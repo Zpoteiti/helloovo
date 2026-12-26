@@ -11,6 +11,7 @@ import type {
   RunStreamEvent,
   SendMessageInput,
   TestConnectionInput,
+  TodoItem,
   ToolResultImage,
 } from "@helloovo/shared";
 
@@ -27,6 +28,7 @@ export type {
   RunStreamEvent,
   SendMessageInput,
   TestConnectionInput,
+  TodoItem,
   ToolResultImage,
 };
 
@@ -91,6 +93,7 @@ export interface ToolCallRecord {
   summary?: string | null;
   status?: "running" | "ok" | "error" | "pending_approval" | "interrupted";
   images?: ToolResultImage[];
+  todos?: TodoItem[];
 }
 
 export interface MessageError {

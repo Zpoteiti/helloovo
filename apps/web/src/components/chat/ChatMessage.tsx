@@ -130,7 +130,10 @@ export function ChatMessageView({
 
   const errorObj = errorInfo(error);
   const hasError = Boolean(errorObj.code || errorObj.message) || Boolean(failed);
-  const showTrace = (toolCalls?.length ?? 0) > 0;
+  const visibleToolCalls = (toolCalls ?? []).filter(
+    (call) => call.toolName !== "todowrite" || call.ok === false || call.status === "error",
+  );
+  const showTrace = visibleToolCalls.length > 0;
   const toolImages = (toolCalls ?? []).flatMap((call) => call.images ?? []);
   const showEmptyStreaming = streaming && !content && !thinking && !showTrace;
 
@@ -154,7 +157,7 @@ export function ChatMessageView({
         {thinking ? <ThinkingBlock content={thinking} active={thinkingActive} /> : null}
 
         {showTrace ? (
-          <WorkTraceCard items={toolCalls ?? []} failed={failed || hasError} running={streaming} />
+          <WorkTraceCard items={visibleToolCalls} failed={failed || hasError} running={streaming} />
         ) : null}
 
         {toolImages.length > 0 ? (

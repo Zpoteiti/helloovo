@@ -14,10 +14,13 @@ import {
   isPdfEncrypted,
 } from "./read-format.js";
 import {
+  MAX_TODO_ITEMS,
   OVO_TARGET_DEVICE_PARAM,
   extractOvoTargetDevice,
+  formatTodoSummary,
   isNoActionChannel,
   isReservedCloudTarget,
+  normalizeTodoItems,
   stripOvoTargetDevice,
   type PermissionMode,
   type RunStreamEvent,
@@ -66,6 +69,7 @@ export const FROZEN_TOOL_NAMES = [
   "memory_update_doc",
   "delegate_subagent",
   "manage_task",
+  "todowrite",
   "tool_search",
   "call_tool",
 ] as const;
@@ -293,7 +297,7 @@ export async function offloadToolResult(
   toolName: string,
   result: unknown,
 ): Promise<unknown> {
-  if (toolName === "read_file" || toolName === "skill") return result;
+  if (toolName === "read_file" || toolName === "skill" || toolName === "todowrite") return result;
   if (extractCobrowserScreenshot(result) || extractReadImage(result) || extractReadPdf(result)) return result;
   const serialized =
     typeof result === "string" ? result : JSON.stringify(result ?? null);
@@ -337,6 +341,12 @@ function summaryOf(result: unknown): string {
         sizeBytes: readPdf.sizeBytes,
         dataOmitted: true,
       }).slice(0, 1600);
+    }
+    if (result && typeof result === "object") {
+      const rec = result as Record<string, unknown>;
+      if (rec.ok === true && Array.isArray(rec.todos) && typeof rec.summary === "string") {
+        return rec.summary.slice(0, 1600);
+      }
     }
     const text = typeof result === "string" ? result : JSON.stringify(result);
     return text.slice(0, 1600);
@@ -1479,6 +1489,66 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     },
   );
 
+  const todowriteTool = tool({
+    description:
+      "Update the session's working plan checklist displayed to the user. Use proactively when a task has 3+ distinct steps, multiple user sub-tasks, or when the user asks for a plan. Do NOT call for single-step trivial tasks or casual chat. Always pass the complete list (replaces the previous state, max 30 items); mark a step in_progress immediately when starting it and completed immediately when actually done; call only when the list changes.",
+    inputSchema: jsonSchema({
+      type: "object",
+      properties: {
+        todos: {
+          type: "array",
+          maxItems: MAX_TODO_ITEMS,
+          items: {
+            type: "object",
+            properties: {
+              content: { type: "string", minLength: 1, maxLength: 300 },
+              status: {
+                type: "string",
+                enum: ["pending", "in_progress", "completed", "cancelled"],
+              },
+            },
+            required: ["content", "status"],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ["todos"],
+      additionalProperties: false,
+    } as never),
+    execute: async (input, execOpts) => {
+      return executeWithPolicy(
+        ctx,
+        execOpts.toolCallId,
+        "todowrite",
+        asRecord(input),
+        async (args) => {
+          const todos = normalizeTodoItems(asRecord(args).todos);
+          if (todos === null) {
+            return errorResult(
+              "validation_error",
+              `todos must be an array of at most ${MAX_TODO_ITEMS} items with non-empty content and status in pending|in_progress|completed|cancelled`,
+            );
+          }
+          return {
+            ok: true as const,
+            todos,
+            summary: formatTodoSummary(todos),
+          };
+        },
+        { abortSignal: execOpts.abortSignal },
+      );
+    },
+    toModelOutput: ({ output }) => {
+      if (output && typeof output === "object") {
+        const rec = output as Record<string, unknown>;
+        if (rec.ok === true && typeof rec.summary === "string") {
+          return { type: "text", value: rec.summary };
+        }
+      }
+      return { type: "json", value: (output ?? null) as never };
+    },
+  });
+
   const toolSearchTool = frozenTool(
     ctx,
     "tool_search",
@@ -1614,6 +1684,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     memory_update_doc: memoryUpdateDocTool,
     delegate_subagent: delegateSubagentTool,
     manage_task: manageTaskTool,
+    todowrite: todowriteTool,
     tool_search: toolSearchTool,
     call_tool: callTool,
   } as const;

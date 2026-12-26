@@ -55,6 +55,8 @@ export const zhCore = {
   "chat.workTrace": "执行轨迹",
   "chat.workTraceFailed": "执行轨迹 · 失败",
   "chat.workTraceRunning": "执行中…",
+  "chat.todoTitle": "工作计划",
+  "chat.todoCompleted": "{done}/{total} 已完成",
   "chat.toolCalls": "次工具调用",
   "chat.toolCallArgs": "调用参数",
   "chat.toolCallResponse": "返回结果",
