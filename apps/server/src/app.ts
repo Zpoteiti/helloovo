@@ -24,6 +24,7 @@ import { channelRoutes } from "./routes/channels.js";
 import { skillRoutes } from "./routes/skills.js";
 import { desktopAuthRoutes } from "./routes/desktop-auth.js";
 import { shareRoutes } from "./routes/shares.js";
+import { pushRoutes } from "./routes/push.js";
 import { deviceTransferRoutes } from "./mcp/transfer-tickets.js";
 import { errorResponse } from "./routes/helpers.js";
 
@@ -82,6 +83,7 @@ export function createApp(): Hono {
   app.route("/", skillRoutes);
   app.route("/", desktopAuthRoutes);
   app.route("/", shareRoutes);
+  app.route("/", pushRoutes);
   app.route("/", deviceTransferRoutes);
 
   const webDistDir = resolveWebDistDir();

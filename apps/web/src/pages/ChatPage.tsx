@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router";
+import { useNavigate, useParams, useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
 import { api, errorText } from "../lib/api";
@@ -27,6 +27,8 @@ const COMMANDS = ["/new", "/compact", "/undo", "/help"] as const;
 
 export function ChatPage() {
   const { conversationId: paramId } = useParams<{ conversationId?: string }>();
+  const [searchParams] = useSearchParams();
+  const deepLinkApprovalId = searchParams.get("approval");
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { t, lang } = useI18n();
@@ -56,6 +58,11 @@ export function ChatPage() {
     staleTime: 5_000,
     retry: false,
   });
+
+  useEffect(() => {
+    if (!deepLinkApprovalId || !conversationId) return;
+    void messagesQuery.refetch();
+  }, [deepLinkApprovalId, conversationId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const skillsQuery = useQuery({
     queryKey: ["skills"],

@@ -108,6 +108,11 @@ import { listAccessibleDeviceIds, listAccessibleWorkspacesForUser } from "../sec
 import { clampSubagentMode } from "../security/permission-engine.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
 import { getMemoryDocuments } from "../memory/service.js";
+import {
+  buildApprovalDeepLink,
+  buildConversationDeepLink,
+  sendPushToUser,
+} from "../notifications/web-push.js";
 import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
 import { withLangfuseTrace } from "../observability/langfuse.js";
 import {
@@ -401,6 +406,21 @@ async function executeRun(runId: string): Promise<void> {
       emit(runId, { type: "error", code: error.code, message: error.message });
     }
     eventBus.appendDone(runId, status);
+    if (status === "completed") {
+      void sendPushToUser(run.userId, {
+        title: conversation.title?.trim() || "OvO",
+        body:
+          run.triggerSource === "heartbeat"
+            ? "Heartbeat update ready"
+            : run.triggerSource === "cron"
+              ? "Scheduled task finished"
+              : "New reply from OvO",
+        url: buildConversationDeepLink(run.conversationId),
+        tag: `conv:${run.conversationId}`,
+        kind: "message",
+        conversationId: run.conversationId,
+      });
+    }
   };
 
   try {
@@ -660,6 +680,20 @@ async function executeRun(runId: string): Promise<void> {
           argsSummary: argsWithSecretMeta,
           requiredApproverUserId: run.userId,
           expiresAt: expiresAt.toISOString(),
+        });
+        void sendPushToUser(run.userId, {
+          title: "OvO · Approval required",
+          body: approvalInput.requiresSecret
+            ? `Tap to enter secret for ${approvalInput.toolName}`
+            : approvalInput.targetDevice
+              ? `${approvalInput.toolName} on ${approvalInput.targetDevice}`
+              : approvalInput.toolName,
+          url: buildApprovalDeepLink(run.conversationId, approvalId),
+          tag: `approval:${approvalId}`,
+          kind: "approval",
+          approvalId,
+          conversationId: run.conversationId,
+          requireInteraction: true,
         });
         void (async () => {
           try {

@@ -20,6 +20,7 @@ import {
   Modal,
   Spinner,
 } from "../ui";
+import { PushNotificationsCard } from "./PushNotificationsCard";
 
 
 export function SettingsAccount() {
@@ -149,6 +150,8 @@ export function SettingsAccount() {
           </Button>
         </div>
       </Card>
+
+      <PushNotificationsCard />
 
       <Modal
         open={signOutOpen}

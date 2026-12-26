@@ -13,6 +13,7 @@ import {
 import { eventBus } from "../agent/event-bus.js";
 import { verifyApprovalSignature } from "../lib/crypto.js";
 import { enqueueApprovalResume } from "../scheduler/boss.js";
+import { buildApprovalDeepLink } from "../notifications/web-push.js";
 import type { ApprovalCardInput, ChannelKind } from "./types.js";
 
 export type ApprovalDecision = "approved" | "rejected";
@@ -81,9 +82,11 @@ export function buildApprovalCardText(input: ApprovalCardInput): string {
   lines.push(
     `Expires: ${approval.expiresAt.toISOString()}`,
   );
+  const confirmLink = buildApprovalDeepLink(approval.conversationId, approval.id);
   if (requiresSecret) {
     lines.push(
-      "This action requires a secret/API key. For security, please open helloovo Web or Desktop to enter it securely (do NOT paste secrets in chat). You can still reply 'reject' here to cancel.",
+      `This action requires a secret/API key. Open helloovo to enter it securely (do NOT paste secrets in chat):\n${confirmLink}`,
+      "You can still reply 'reject' here to cancel.",
     );
     return lines.join("\n");
   }
@@ -92,10 +95,11 @@ export function buildApprovalCardText(input: ApprovalCardInput): string {
     input.channelType === "discord" ||
     input.channelType === "slack";
   if (supportsButtons) {
-    lines.push("Use the buttons below to approve or reject. Only the designated approver can decide.");
+    lines.push("Use the buttons below to approve or reject, or open in helloovo:");
   } else {
-    lines.push("Reply 'approve' or 'reject' to decide. Only the designated approver can decide.");
+    lines.push("Reply 'approve' or 'reject' to decide, or open in helloovo:");
   }
+  lines.push(confirmLink);
   return lines.join("\n");
 }
 

@@ -797,4 +797,17 @@ export const api = {
       platformUserId: string;
       linkedUserId: string;
     }>("/api/channels/bind", { method: "POST", body: { token } }),
+
+  // PWA Web Push notifications
+  getPushConfig: () =>
+    request<{ enabled: boolean; publicKey: string }>("/api/push/config"),
+  subscribePush: (sub: { endpoint: string; keys: { p256dh: string; auth: string } }) =>
+    request<{ ok: boolean }>("/api/push/subscribe", { method: "POST", body: sub }),
+  unsubscribePush: (endpoint: string) =>
+    request<{ ok: boolean }>("/api/push/subscribe", { method: "DELETE", body: { endpoint } }),
+  sendTestPush: () =>
+    request<{ ok: boolean; sent: number; pruned: number }>("/api/push/test", {
+      method: "POST",
+      body: {},
+    }),
 };

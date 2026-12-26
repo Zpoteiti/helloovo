@@ -1136,6 +1136,25 @@ export const savedApprovals = pgTable(
   (table) => [index("saved_approvals_user_idx").on(table.userId)],
 );
 
+export const pushSubscriptions = pgTable(
+  "push_subscriptions",
+  {
+    id: id(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    endpoint: text("endpoint").notNull(),
+    p256dh: text("p256dh").notNull(),
+    auth: text("auth").notNull(),
+    userAgent: text("user_agent"),
+    ...timestamps(),
+  },
+  (table) => [
+    uniqueIndex("push_subscriptions_endpoint_uidx").on(table.endpoint),
+    index("push_subscriptions_user_idx").on(table.userId),
+  ],
+);
+
 /* ── Inferred row types ───────────────────────────────────────────── */
 
 export type User = typeof users.$inferSelect;
@@ -1199,6 +1218,7 @@ export const schema = {
   auditLogs,
   serverMetadata,
   savedApprovals,
+  pushSubscriptions,
 };
 
 export const authSchema = {
