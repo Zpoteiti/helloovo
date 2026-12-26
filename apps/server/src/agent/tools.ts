@@ -37,6 +37,11 @@ import {
   invalidateSkillsIndex,
   shouldInvalidateSkillsForPath,
 } from "../skills/registry.js";
+import {
+  executeFileTransfer,
+  type FileTransferInput,
+  type FileTransferResult,
+} from "./file-transfer.js";
 import { getSelfConfigSecretFields } from "./self-tools.js";
 
 export { READ_CHANNEL_ATTACHMENT_TOOL } from "../channels/attachments.js";
@@ -47,6 +52,7 @@ export const FROZEN_TOOL_NAMES = [
   "read_file",
   "write_file",
   "edit_file",
+  "file_transfer",
   "glob",
   "grep",
   "exec",
@@ -66,6 +72,7 @@ export const SUBAGENT_TOOL_NAMES = [
   "read_file",
   "write_file",
   "edit_file",
+  "file_transfer",
   "glob",
   "grep",
   "exec",
@@ -128,6 +135,7 @@ export interface ToolContext {
     targetDevice?: string,
     secretValues?: Record<string, string>,
   ) => Promise<unknown>;
+  fileTransfer?: (input: FileTransferInput) => Promise<FileTransferResult>;
   runSubagent?: (input: {
     task: string;
     role?: string;
@@ -805,6 +813,57 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     }),
   );
 
+  const fileTransferTool = frozenTool(
+    ctx,
+    "file_transfer",
+    "Copy or move a file or entire folder recursively between the cloud workspace ('server') and any online paired device (or between two devices).",
+    {
+      type: "object",
+      properties: {
+        src_device: {
+          type: "string",
+          description: "Source site: 'server' or an online paired device name/owner/id.",
+        },
+        src_path: {
+          type: "string",
+          description: "Source file or directory path.",
+        },
+        dst_device: {
+          type: "string",
+          description: "Destination site: 'server' or an online paired device name/owner/id.",
+        },
+        dst_path: {
+          type: "string",
+          description: "Destination file or directory path.",
+        },
+        mode: {
+          type: "string",
+          enum: ["copy", "move"],
+          description: "Defaults to 'copy'. 'move' currently supports server sources only.",
+        },
+        overwrite: {
+          type: "boolean",
+          description: "Allow overwriting existing destination files (default false).",
+        },
+      },
+      required: ["src_device", "src_path", "dst_device", "dst_path"],
+      additionalProperties: false,
+    },
+    async (input) => {
+      const args = asRecord(input);
+      const transferInput: FileTransferInput = {
+        src_device: String(args.src_device ?? ""),
+        src_path: String(args.src_path ?? ""),
+        dst_device: String(args.dst_device ?? ""),
+        dst_path: String(args.dst_path ?? ""),
+        mode: args.mode === "move" ? "move" : "copy",
+        overwrite: Boolean(args.overwrite),
+      };
+      if (ctx.fileTransfer) return ctx.fileTransfer(transferInput);
+      return executeFileTransfer(ctx, transferInput);
+    },
+  );
+
   const editFile = frozenTool(
     ctx,
     "edit_file",
@@ -1451,6 +1510,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     read_file: readFile,
     write_file: writeFile,
     edit_file: editFile,
+    file_transfer: fileTransferTool,
     glob: globTool,
     grep: grepTool,
     exec: execTool,

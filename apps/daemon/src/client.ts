@@ -8,6 +8,7 @@ import { defaultConfig, defaultConfigPath, loadConfig, saveConfig, type DeviceCo
 import { JobManager, runCommand } from "./exec.js";
 import * as fsTools from "./fs-tools.js";
 import { LocalMcpManager } from "./local-mcp.js";
+import { fileManifest, filePullBatch, filePushBatch } from "./transfer.js";
 import { resolveSafePath, validateDeviceName, verifyServerHandshake } from "./security.js";
 
 export const HANDSHAKE_TIMEOUT_MS = 5_000;
@@ -318,6 +319,66 @@ export function buildMcpServer(
           // best effort
         }
         return res;
+      }),
+  );
+  server.registerTool(
+    "file_manifest",
+    {
+      description: "Internal transfer RPC: inspect a regular file or recursive directory manifest.",
+      inputSchema: {
+        path: z.string(),
+      },
+    },
+    (args) => wrap(() => fileManifest(roots, args.path)),
+  );
+  server.registerTool(
+    "file_pull_batch",
+    {
+      description: "Internal transfer RPC: concurrently download files from server transfer tickets.",
+      inputSchema: {
+        dstPath: z.string(),
+        kind: z.enum(["file", "dir"]),
+        overwrite: z.boolean().optional(),
+        items: z.array(z.object({ ticket: z.string(), relPath: z.string() })),
+      },
+    },
+    (args) =>
+      wrap(() => {
+        if (!config.serverUrl || !config.deviceToken) {
+          throw new Error("Server URL or device token missing for file transfer");
+        }
+        return filePullBatch(roots, {
+          serverUrl: config.serverUrl,
+          deviceToken: config.deviceToken,
+          dstPath: args.dstPath,
+          kind: args.kind,
+          overwrite: args.overwrite,
+          items: args.items,
+        });
+      }),
+  );
+  server.registerTool(
+    "file_push_batch",
+    {
+      description: "Internal transfer RPC: concurrently upload files to server transfer tickets.",
+      inputSchema: {
+        srcPath: z.string(),
+        kind: z.enum(["file", "dir"]),
+        items: z.array(z.object({ ticket: z.string(), relPath: z.string() })),
+      },
+    },
+    (args) =>
+      wrap(() => {
+        if (!config.serverUrl || !config.deviceToken) {
+          throw new Error("Server URL or device token missing for file transfer");
+        }
+        return filePushBatch(roots, {
+          serverUrl: config.serverUrl,
+          deviceToken: config.deviceToken,
+          srcPath: args.srcPath,
+          kind: args.kind,
+          items: args.items,
+        });
       }),
   );
   for (const extra of extraTools) {

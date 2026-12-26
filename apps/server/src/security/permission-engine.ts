@@ -612,7 +612,7 @@ export function classifyTool(toolName: string): ToolRiskClass {
     return "read";
   }
   if (["web_search", "web_fetch"].includes(toolName)) return "network";
-  if (["write_file", "edit_file", "memory_save", "memory_update_doc"].includes(toolName)) {
+  if (["write_file", "edit_file", "file_transfer", "memory_save", "memory_update_doc"].includes(toolName)) {
     return "write";
   }
   if (toolName === "exec") return "exec";
