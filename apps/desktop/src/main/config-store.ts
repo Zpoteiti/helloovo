@@ -248,6 +248,24 @@ export async function loadConfigStoreFromFile(
   }
 }
 
+const TRANSIENT_RENAME_ERROR_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+
+async function renameWithRetry(fromPath: string, toPath: string): Promise<void> {
+  const attempts = 4;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      await rename(fromPath, toPath);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (!code || !TRANSIENT_RENAME_ERROR_CODES.has(code) || attempt >= attempts) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25 * attempt));
+    }
+  }
+}
+
 export async function writeConfigStoreToFile(
   filePath: string,
   store: ConfigStore,
@@ -258,9 +276,9 @@ export async function writeConfigStoreToFile(
   const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
     await writeFile(tempPath, payload, { encoding: "utf8", mode: 0o600 });
-    await chmod(tempPath, 0o600);
-    await rename(tempPath, filePath);
-    await chmod(filePath, 0o600);
+    await chmod(tempPath, 0o600).catch(() => undefined);
+    await renameWithRetry(tempPath, filePath);
+    await chmod(filePath, 0o600).catch(() => undefined);
   } catch (error) {
     await rm(tempPath, { force: true }).catch(() => undefined);
     throw error;

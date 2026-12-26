@@ -1,5 +1,6 @@
-import { createHash, createPublicKey, verify, type KeyObject } from "node:crypto";
-import { lstat, realpath } from "node:fs/promises";
+import { createHash, createPublicKey, randomBytes, verify, type KeyObject } from "node:crypto";
+import { chmod, lstat, mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 import { isReservedCloudTarget } from "@helloovo/shared";
 
@@ -22,13 +23,133 @@ export const SAFE_ENV_WHITELIST = [
   "TMP",
 ] as const;
 
-export function buildSanitizedEnv(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+const MACOS_FALLBACK_PATH_DIRS = [
+  "/opt/homebrew/bin",
+  "/opt/homebrew/sbin",
+  "/usr/local/bin",
+  "/usr/local/sbin",
+] as const;
+
+const MACOS_HOME_PATH_SUBDIRS = [
+  ".local/bin",
+  ".cargo/bin",
+  ".volta/bin",
+] as const;
+
+export interface BuildSanitizedEnvOptions {
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+}
+
+export function buildSanitizedEnv(
+  source: NodeJS.ProcessEnv = process.env,
+  options: BuildSanitizedEnvOptions = {},
+): Record<string, string> {
+  const platform = options.platform ?? process.platform;
   const env: Record<string, string> = {};
-  for (const key of SAFE_ENV_WHITELIST) {
-    const value = source[key];
-    if (typeof value === "string" && value.length > 0) env[key] = value;
+
+  if (platform === "win32") {
+    const lowerMap = new Map<string, string>();
+    for (const [k, v] of Object.entries(source)) {
+      if (typeof v === "string" && v.length > 0) {
+        lowerMap.set(k.toLowerCase(), v);
+      }
+    }
+    for (const key of SAFE_ENV_WHITELIST) {
+      const direct = source[key];
+      const value =
+        typeof direct === "string" && direct.length > 0
+          ? direct
+          : lowerMap.get(key.toLowerCase());
+      if (typeof value === "string" && value.length > 0) env[key] = value;
+    }
+  } else {
+    for (const key of SAFE_ENV_WHITELIST) {
+      const value = source[key];
+      if (typeof value === "string" && value.length > 0) env[key] = value;
+    }
   }
+
+  // GUI-launched macOS apps receive a minimal launchd PATH (/usr/bin:/bin:/usr/sbin:/sbin)
+  // that omits Homebrew and user-installed developer CLIs (node, npx, uvx, python3, git).
+  if (platform === "darwin") {
+    const existing = (env.PATH ?? "").split(":").filter((entry) => entry.length > 0);
+    const seen = new Set(existing);
+    const home = options.homeDir ?? env.HOME ?? homedir();
+    const extras: string[] = [...MACOS_FALLBACK_PATH_DIRS];
+    if (home) {
+      for (const sub of MACOS_HOME_PATH_SUBDIRS) {
+        extras.push(path.posix.join(home, sub));
+      }
+    }
+    for (const dir of extras) {
+      if (!seen.has(dir)) {
+        existing.push(dir);
+        seen.add(dir);
+      }
+    }
+    if (existing.length > 0) env.PATH = existing.join(":");
+  }
+
   return env;
+}
+
+const TRANSIENT_RENAME_ERROR_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+
+/**
+ * Rename `fromPath` over `toPath` with short retries for transient Windows
+ * file-locking errors (e.g. Windows Defender or concurrent readers).
+ */
+export async function renameWithRetry(
+  fromPath: string,
+  toPath: string,
+  options: { attempts?: number; baseDelayMs?: number } = {},
+): Promise<void> {
+  const attempts = Math.max(1, options.attempts ?? 4);
+  const baseDelayMs = Math.max(0, options.baseDelayMs ?? 25);
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      await rename(fromPath, toPath);
+      return;
+    } catch (err) {
+      lastError = err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (!code || !TRANSIENT_RENAME_ERROR_CODES.has(code) || attempt >= attempts) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, baseDelayMs * attempt));
+    }
+  }
+  throw lastError;
+}
+
+/**
+ * Atomically write a file with restrictive permissions (0o600 by default) and
+ * Windows-safe rename retries.
+ */
+export async function writeFileAtomic(
+  filePath: string,
+  payload: string | Uint8Array,
+  options: { mode?: number; dirMode?: number } = {},
+): Promise<void> {
+  const mode = options.mode ?? 0o600;
+  const dirMode = options.dirMode ?? 0o700;
+  await mkdir(path.dirname(filePath), { recursive: true, mode: dirMode });
+  const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    if (typeof payload === "string") {
+      await writeFile(tempPath, payload, { encoding: "utf8", mode });
+    } else {
+      await writeFile(tempPath, payload, { mode });
+    }
+    await chmod(tempPath, mode).catch(() => undefined);
+    await renameWithRetry(tempPath, filePath);
+    await chmod(filePath, mode).catch(() => undefined);
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
 export function codedError(code: string, message: string): Error & { code: string } {
@@ -44,8 +165,33 @@ export function validateDeviceName(name: string | null | undefined): string {
   return trimmed;
 }
 
+export function isPathInside(
+  root: string,
+  candidate: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const sep = platform === "win32" ? "\\" : "/";
+  const normalize = (value: string): string => {
+    const unified = platform === "win32" ? value.replace(/\//g, "\\") : value;
+    const isWinDriveRoot = platform === "win32" && /^[A-Za-z]:\\+$/.test(unified);
+    let trimmed = unified;
+    if (isWinDriveRoot) {
+      trimmed = `${unified.slice(0, 2)}\\`;
+    } else if (unified.length > 1 && unified.endsWith(sep)) {
+      trimmed = unified.replace(platform === "win32" ? /\\+$/ : /\/+$/, "");
+      if (trimmed.length === 0) trimmed = sep;
+    }
+    return platform === "win32" ? trimmed.toLowerCase() : trimmed;
+  };
+  const normRoot = normalize(root);
+  const normCandidate = normalize(candidate);
+  if (normCandidate === normRoot) return true;
+  const prefix = normRoot.endsWith(sep) ? normRoot : `${normRoot}${sep}`;
+  return normCandidate.startsWith(prefix);
+}
+
 function isInside(root: string, candidate: string): boolean {
-  return candidate === root || candidate.startsWith(`${root}${path.sep}`);
+  return isPathInside(root, candidate);
 }
 
 /**

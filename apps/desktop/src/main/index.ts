@@ -12,7 +12,6 @@ import {
   app,
   BrowserWindow,
   dialog,
-  globalShortcut,
   ipcMain,
   type IpcMainInvokeEvent,
   Menu,
@@ -80,7 +79,7 @@ import {
   validatePendingPkceCallback,
   type PendingDesktopAuth,
 } from "./desktop-auth";
-import { statusToTrayDot, trayIconPath, trayTooltip } from "./tray-status";
+import { isToggleCobrowserShortcut, statusToTrayDot, trayIconPath, trayIconSize, trayTooltip } from "./tray-status";
 import {
   CoBrowserBoundsSchema,
   CoBrowserNavigatePayloadSchema,
@@ -391,6 +390,12 @@ function createWindow(): void {
   mainWindow.webContents.on("will-attach-webview", (event) => {
     event.preventDefault();
   });
+  mainWindow.webContents.on("before-input-event", (event, input) => {
+    if (isToggleCobrowserShortcut(input)) {
+      event.preventDefault();
+      toggleCobrowserFromShell();
+    }
+  });
   mainWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
     if (!isMainFrame || errorCode === -3 /* ERR_ABORTED */) return;
     if (showingOfflineScreen || validatedURL.startsWith("data:")) return;
@@ -654,7 +659,7 @@ function applyDeviceStatus(status: DeviceConnectionStatus, detail?: string): voi
     const iconPath = resolveTrayIcon(dot);
     if (iconPath) {
       try {
-        const image = nativeImage.createFromPath(iconPath);
+        const image = loadTrayImage(iconPath);
         if (!image.isEmpty()) tray.setImage(image);
       } catch {
         // best effort
@@ -666,10 +671,17 @@ function applyDeviceStatus(status: DeviceConnectionStatus, detail?: string): voi
   pushDeviceStatus(detail);
 }
 
+function loadTrayImage(iconPath: string): Electron.NativeImage {
+  const image = nativeImage.createFromPath(iconPath);
+  if (image.isEmpty()) return image;
+  const size = trayIconSize();
+  return image.resize({ width: size, height: size });
+}
+
 function createTray(): void {
   const iconPath = resolveTrayIcon("idle");
   if (!iconPath) return;
-  const image = nativeImage.createFromPath(iconPath);
+  const image = loadTrayImage(iconPath);
   tray = new Tray(image.isEmpty() ? nativeImage.createEmpty() : image);
   tray.setToolTip(trayTooltip(deviceStatus));
   rebuildTrayMenu(true);
@@ -1604,8 +1616,12 @@ if (!gotSingleInstanceLock) {
 
   app.on("open-url", (event, url) => {
     event.preventDefault();
-    if (app.isReady()) void handleDeepLink(url);
-    else pendingDeepLink = url;
+    if (app.isReady()) {
+      showMainWindow();
+      void handleDeepLink(url);
+    } else {
+      pendingDeepLink = url;
+    }
   });
 
   app.on("window-all-closed", () => {
@@ -1641,11 +1657,6 @@ if (!gotSingleInstanceLock) {
     }
     tray = null;
     lastTrayMenuKey = "";
-    try {
-      globalShortcut.unregisterAll();
-    } catch {
-      // ignore
-    }
   });
 
   void app.whenReady().then(async () => {
@@ -1685,14 +1696,6 @@ if (!gotSingleInstanceLock) {
     const initialProfile = getActiveProfile(store) ?? getProfile(store, activeServerUrl);
     if (initialProfile?.deviceToken) startDaemonFor(initialProfile.serverUrl);
     else applyDeviceStatus(initialProfile ? "needs_pairing" : "idle");
-
-    try {
-      globalShortcut.register("CommandOrControl+Shift+B", () => {
-        toggleCobrowserFromShell();
-      });
-    } catch {
-      // shortcut registration is best effort
-    }
 
     const initialLink = pendingDeepLink ?? extractDeepLinksFromArgv(process.argv)[0] ?? null;
     pendingDeepLink = null;
