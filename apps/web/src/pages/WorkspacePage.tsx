@@ -12,7 +12,7 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { api, ApiError } from "../lib/api";
+import { api, errorText } from "../lib/api";
 import { formatBytes, formatDateTime } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import type { FileEntry, Workspace } from "../lib/types";
@@ -33,11 +33,6 @@ import { WorkspaceFileList } from "../components/workspace/WorkspaceFileList";
 import { WorkspacePreview } from "../components/workspace/WorkspacePreview";
 import { WorkspaceNewModal } from "../components/workspace/WorkspaceNewModal";
 
-function errorText(error: unknown, fallback: string): string {
-  if (error instanceof ApiError) return error.message || fallback;
-  if (error instanceof Error) return error.message || fallback;
-  return fallback;
-}
 
 export function WorkspacePage() {
   const { t, lang } = useI18n();

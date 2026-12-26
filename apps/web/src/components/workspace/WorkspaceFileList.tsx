@@ -6,14 +6,10 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { formatBytes, formatDateTime } from "../../lib/format";
+import { formatBytes, formatDateTime, isImageName } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import type { FileEntry } from "../../lib/types";
 import { cn } from "../ui";
-
-function isImageName(name: string): boolean {
-  return /\.(png|jpe?g|gif|webp|svg|bmp|ico)$/i.test(name);
-}
 
 function isCodeName(name: string): boolean {
   return /\.(ts|tsx|js|jsx|json|md|css|html|py|go|rs|sh|yml|yaml|toml|sql)$/i.test(name);

@@ -14,6 +14,12 @@ export class ApiError extends Error {
   }
 }
 
+export function errorText(error: unknown, fallback: string): string {
+  if (error instanceof ApiError) return error.message || fallback;
+  if (error instanceof Error) return error.message || fallback;
+  return fallback;
+}
+
 export interface RequestOptions {
   method?: string;
   body?: unknown;

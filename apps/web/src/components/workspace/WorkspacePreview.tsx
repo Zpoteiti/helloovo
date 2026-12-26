@@ -2,14 +2,10 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { FileText, Image as ImageIcon, Trash2, X } from "lucide-react";
 import { api } from "../../lib/api";
-import { formatBytes, formatDateTime } from "../../lib/format";
+import { formatBytes, formatDateTime, isImageName } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import type { FileEntry } from "../../lib/types";
 import { Button, CopyButton, InlineAlert, Spinner } from "../ui";
-
-function isImageName(name: string): boolean {
-  return /\.(png|jpe?g|gif|webp|svg|bmp|ico)$/i.test(name);
-}
 
 export function WorkspacePreview({
   workspaceId,

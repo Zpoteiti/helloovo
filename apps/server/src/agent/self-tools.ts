@@ -36,7 +36,7 @@ import {
   syncHeartbeatSchedule,
   unscheduleCron,
 } from "../scheduler/boss.js";
-import { listAccessibleDeviceIds } from "../security/access.js";
+import { getOrgRole, listAccessibleDeviceIds } from "../security/access.js";
 import { BUILTIN_SKILLS } from "../skills/registry.js";
 
 export interface SelfConfigToolDef {
@@ -449,15 +449,6 @@ function slugifyOrg(name: string): string {
     .replace(/^-+|-+$/g, "")
     .slice(0, 40);
   return `${base || "org"}-${generateOpaqueCode(6).toLowerCase()}`;
-}
-
-async function getOrgRole(userId: string, orgId: string): Promise<string | null> {
-  const [row] = await db
-    .select({ role: members.role })
-    .from(members)
-    .where(and(eq(members.userId, userId), eq(members.organizationId, orgId)))
-    .limit(1);
-  return row?.role ?? null;
 }
 
 async function listUserOrgIds(userId: string): Promise<string[]> {

@@ -8,8 +8,6 @@ import {
 import { db } from "../db/index.js";
 import {
   agentRuns,
-  mcpServers,
-  members,
   pendingApprovals,
   savedApprovals,
   type PendingApproval,
@@ -21,14 +19,7 @@ import {
   listMessages,
 } from "../db/conversation-repo.js";
 import { decryptAtRest, verifyApprovalSignature } from "../lib/crypto.js";
-import { cloudMcpHub } from "../mcp/cloud-hub.js";
-import {
-  callDeviceTool,
-  createAmbiguousDeviceError,
-  getDeviceConnections,
-  listDeviceTools,
-  resolveConnectedDevice,
-} from "../mcp/device-gateway.js";
+import { listDeviceTools } from "../mcp/device-gateway.js";
 import { listAccessibleDeviceIds } from "../security/access.js";
 import { workspaceStorage } from "../storage/index.js";
 import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
@@ -40,7 +31,7 @@ import {
   executeFrozenTool,
   type ToolContext,
 } from "./tools.js";
-import { callSelfConfigTool, isSelfConfigTool } from "./self-tools.js";
+import { createSharedToolCallbacks } from "./tool-context.js";
 import { startApprovalResumeRun } from "./runtime.js";
 
 function isFrozenToolName(name: string): boolean {
@@ -193,6 +184,29 @@ async function executeApprovedTool(
     sandbox = null;
   };
 
+  const sharedCallbacks = createSharedToolCallbacks({
+    userId: run.userId,
+    conversationId: approval.conversationId,
+    resolveSelfConfigSecrets: async (secretValues) => {
+      let resolvedSecrets = secretValues;
+      if (!resolvedSecrets && approval.secretValuesEncrypted) {
+        try {
+          resolvedSecrets = JSON.parse(
+            decryptAtRest(approval.secretValuesEncrypted),
+          ) as Record<string, string>;
+        } catch {
+          resolvedSecrets = undefined;
+        }
+        await db
+          .update(pendingApprovals)
+          .set({ secretValuesEncrypted: null })
+          .where(eq(pendingApprovals.id, approval.id))
+          .catch(() => undefined);
+      }
+      return resolvedSecrets;
+    },
+  });
+
   const ctx: ToolContext = {
     runId: run.id,
     conversationId: approval.conversationId,
@@ -237,20 +251,7 @@ async function executeApprovedTool(
       commandPattern: row.commandPattern ?? undefined,
       targetDevice: row.targetDevice,
     })),
-    callDeviceBuiltin: async (targetDevice, toolName, args) => {
-      const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
-      const resolved = resolveConnectedDevice(targetDevice, allowedDeviceIds, run.userId);
-      if (resolved.status === "ambiguous") {
-        throw createAmbiguousDeviceError(targetDevice, resolved.candidates);
-      }
-      if (resolved.status !== "ok") {
-        throw Object.assign(
-          new Error(`Device "${targetDevice}" is offline or not accessible`),
-          { code: "device_offline" },
-        );
-      }
-      return callDeviceTool(resolved.device.deviceId, toolName, args);
-    },
+    callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
     mcpSearchTools: async (query, targetDevice) => {
       const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
       const deviceTools = await listDeviceTools(
@@ -268,211 +269,9 @@ async function executeApprovedTool(
         ownerName: tool.ownerName,
       }));
     },
-    resolveMcpTool: async (toolName, targetDevice) => {
-      const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
-      if (targetDevice) {
-        const resolved = resolveConnectedDevice(targetDevice, allowedDeviceIds, run.userId);
-        if (resolved.status === "ambiguous") {
-          throw createAmbiguousDeviceError(targetDevice, resolved.candidates);
-        }
-        if (resolved.status === "ok") {
-          const deviceTools = await listDeviceTools(
-            undefined,
-            resolved.device.deviceId,
-            allowedDeviceIds,
-            run.userId,
-          );
-          const match = deviceTools.find(
-            (tool) => tool.qualifiedName === toolName || tool.name === toolName,
-          );
-          if (match) {
-            return { toolName: match.name, targetDevice: resolved.device.deviceId };
-          }
-        }
-        return { toolName, targetDevice };
-      }
-      const deviceTools = await listDeviceTools(
-        undefined,
-        undefined,
-        allowedDeviceIds,
-        run.userId,
-      );
-      const deviceMatches = deviceTools.filter(
-        (tool) => tool.qualifiedName === toolName || tool.name === toolName,
-      );
-      if (deviceMatches.length === 1) {
-        return { toolName: deviceMatches[0]!.name, targetDevice: deviceMatches[0]!.deviceId };
-      }
-      if (deviceMatches.length > 1) {
-        const owned = deviceMatches.filter(
-          (m) => getDeviceConnections().get(m.deviceId)?.userId === run.userId,
-        );
-        if (owned.length === 1) {
-          return { toolName: owned[0]!.name, targetDevice: owned[0]!.deviceId };
-        }
-        throw createAmbiguousDeviceError(
-          toolName,
-          deviceMatches.map((m) => ({
-            deviceId: m.deviceId,
-            name: m.deviceName,
-            ownerUserId: getDeviceConnections().get(m.deviceId)?.userId ?? "",
-            ownerName: m.ownerName,
-          })),
-        );
-      }
-      return null;
-    },
-    mcpCallTool: async (toolName, args, targetDevice, secretValues) => {
-      if (isSelfConfigTool(toolName)) {
-        let resolvedSecrets = secretValues;
-        if (!resolvedSecrets && approval.secretValuesEncrypted) {
-          try {
-            resolvedSecrets = JSON.parse(
-              decryptAtRest(approval.secretValuesEncrypted),
-            ) as Record<string, string>;
-          } catch {
-            resolvedSecrets = undefined;
-          }
-          await db
-            .update(pendingApprovals)
-            .set({ secretValuesEncrypted: null })
-            .where(eq(pendingApprovals.id, approval.id))
-            .catch(() => undefined);
-        }
-        return callSelfConfigTool(run.userId, toolName, args, resolvedSecrets);
-      }
-      const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
-      if (targetDevice) {
-        const resolved = resolveConnectedDevice(targetDevice, allowedDeviceIds, run.userId);
-        if (resolved.status === "ambiguous") {
-          throw createAmbiguousDeviceError(targetDevice, resolved.candidates);
-        }
-        if (resolved.status !== "ok") {
-          throw Object.assign(
-            new Error(`Device "${targetDevice}" is offline or not accessible`),
-            { code: "device_offline" },
-          );
-        }
-        return callDeviceTool(resolved.device.deviceId, toolName, args);
-      }
-      const deviceTools = await listDeviceTools(
-        undefined,
-        undefined,
-        allowedDeviceIds,
-        run.userId,
-      );
-      const deviceMatches = deviceTools.filter(
-        (tool) => tool.qualifiedName === toolName || tool.name === toolName,
-      );
-      if (deviceMatches.length === 1) {
-        return callDeviceTool(deviceMatches[0]!.deviceId, deviceMatches[0]!.name, args);
-      }
-      if (deviceMatches.length > 1) {
-        const owned = deviceMatches.filter(
-          (m) => getDeviceConnections().get(m.deviceId)?.userId === run.userId,
-        );
-        if (owned.length === 1) {
-          return callDeviceTool(owned[0]!.deviceId, owned[0]!.name, args);
-        }
-        throw createAmbiguousDeviceError(
-          toolName,
-          deviceMatches.map((m) => ({
-            deviceId: m.deviceId,
-            name: m.deviceName,
-            ownerUserId: getDeviceConnections().get(m.deviceId)?.userId ?? "",
-            ownerName: m.ownerName,
-          })),
-        );
-      }
-      const servers = await db
-        .select()
-        .from(mcpServers)
-        .where(and(eq(mcpServers.ownerUserId, run.userId), eq(mcpServers.enabled, true)));
-      for (const server of servers) {
-        const prefix = `${server.name}__`;
-        if (!toolName.startsWith(prefix)) continue;
-        const bearerToken = server.encryptedSecret
-          ? decryptAtRest(server.encryptedSecret)
-          : undefined;
-        return cloudMcpHub.callTool(
-          {
-            userId: run.userId,
-            serverId: server.id,
-            url: server.url,
-            transport: server.transport === "sse" ? "sse" : "http",
-            bearerToken,
-          },
-          toolName.slice(prefix.length),
-          args,
-        );
-      }
-      throw Object.assign(new Error(`Tool not found: ${toolName}`), {
-        code: "tool_not_found",
-      });
-    },
-    sendExternalMessage: async (message) => {
-      const targetConversationId = message.conversationId ?? approval.conversationId;
-      const target = await findConversationById(targetConversationId);
-      if (!target) {
-        return { ok: false, message: "Target conversation not found or forbidden" };
-      }
-      let allowedTarget = target.ownerUserId === run.userId;
-      if (!allowedTarget && target.kind === "channel_mirror") {
-        if (target.id === approval.conversationId) {
-          allowedTarget = true;
-        } else if (target.orgId) {
-          const [member] = await db
-            .select({ id: members.id })
-            .from(members)
-            .where(
-              and(
-                eq(members.userId, run.userId),
-                eq(members.organizationId, target.orgId),
-              ),
-            )
-            .limit(1);
-          allowedTarget = Boolean(member);
-        }
-      }
-      if (!allowedTarget) {
-        return { ok: false, message: "Target conversation not found or forbidden" };
-      }
-      if (target.kind === "channel_mirror") {
-        const { channelManager } = await import("../channels/manager.js");
-        const { persistProactiveChannelMessage } = await import(
-          "../channels/outbound.js"
-        );
-        const result = await persistProactiveChannelMessage({
-          targetConversationId: target.id,
-          userId: run.userId,
-          channel: message.channel,
-          text: message.text,
-          appendMessage: async (input) =>
-            appendMessage({
-              conversationId: input.conversationId,
-              role: input.role,
-              partsJson: input.partsJson,
-              userId: input.userId,
-            }),
-          sendToConversation: async (conversationId, text, channel) => {
-            const sent = await channelManager.sendToConversation(
-              conversationId,
-              text,
-              channel,
-            );
-            return { ok: sent.ok, error: sent.error };
-          },
-        });
-        return { ok: result.ok, message: result.message };
-      }
-      await appendMessage({
-        conversationId: target.id,
-        role: "assistant",
-        partsJson: [{ type: "text", text: message.text }],
-        userId: run.userId,
-      });
-      return { ok: true, message: `Delivered via ${message.channel}` };
-    },
+    resolveMcpTool: sharedCallbacks.resolveMcpTool,
+    mcpCallTool: sharedCallbacks.mcpCallTool,
+    sendExternalMessage: sharedCallbacks.sendExternalMessage,
   };
 
   const targetDevice = approval.targetDevice ?? null;

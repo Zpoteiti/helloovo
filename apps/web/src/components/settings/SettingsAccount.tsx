@@ -9,7 +9,7 @@ import {
   UserRound,
   X,
 } from "lucide-react";
-import { api, ApiError } from "../../lib/api";
+import { api, errorText } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { formatDate, formatDateTime } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
@@ -28,9 +28,6 @@ import {
   Spinner,
 } from "../ui";
 
-function errorText(error: unknown, fallback: string): string {
-  return error instanceof ApiError || error instanceof Error ? error.message : fallback;
-}
 
 export function SettingsAccount() {
   const { t, lang } = useI18n();

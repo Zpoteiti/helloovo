@@ -11,7 +11,7 @@ import {
 import { enqueueApprovalResume } from "../scheduler/boss.js";
 import { eventBus } from "../agent/event-bus.js";
 import { encryptAtRest, verifyApprovalSignature } from "../lib/crypto.js";
-import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
+import { handleRouteError, parseJsonBody, requireUser, sanitizeApproval } from "./helpers.js";
 
 export const approvalRoutes = new Hono();
 export { approvalSignaturePayload } from "../agent/approvals.js";
@@ -22,13 +22,6 @@ const decisionSchema = z.object({
   secretValues: z.record(z.string(), z.string()).optional(),
   alwaysAllow: z.boolean().optional(),
 });
-
-function sanitizeApproval<
-  T extends { hmacSignature?: unknown; secretValuesEncrypted?: unknown },
->(row: T) {
-  const { hmacSignature: _hmac, secretValuesEncrypted: _secrets, ...rest } = row;
-  return rest;
-}
 
 approvalRoutes.get("/api/approvals", async (c) => {
   try {

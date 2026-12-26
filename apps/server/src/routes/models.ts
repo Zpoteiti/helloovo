@@ -19,6 +19,7 @@ import {
 } from "../db/schema.js";
 import { encryptAtRest } from "../lib/crypto.js";
 import { assertSafeOutboundUrl } from "../lib/safe-fetch.js";
+import { requireOrgAdminRole as requireOrgAdmin, requireOrgMember } from "../security/access.js";
 import { findCatalogEntry, getModelCatalog, getCatalogUpdatedAt } from "../models/catalog.js";
 import { testModelConnection } from "../models/connection-test.js";
 import { handleRouteError, parseJsonBody, parseQueryInt, requireUser } from "./helpers.js";
@@ -81,24 +82,6 @@ function sanitizeCredential(
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
-}
-
-async function requireOrgMember(userId: string, orgId: string): Promise<boolean> {
-  const [row] = await db
-    .select({ id: members.id })
-    .from(members)
-    .where(and(eq(members.userId, userId), eq(members.organizationId, orgId)))
-    .limit(1);
-  return Boolean(row);
-}
-
-async function requireOrgAdmin(userId: string, orgId: string): Promise<boolean> {
-  const [row] = await db
-    .select({ role: members.role })
-    .from(members)
-    .where(and(eq(members.userId, userId), eq(members.organizationId, orgId)))
-    .limit(1);
-  return Boolean(row && ["owner", "admin"].includes(row.role));
 }
 
 modelRoutes.get("/api/models/catalog", async (c) => {

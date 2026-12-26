@@ -65,7 +65,7 @@ describe("bind tokens & QR helper", () => {
     const svg = renderQrSvg("https://ovo.example/bind?token=abc123");
     expect(svg.startsWith("<svg")).toBe(true);
     expect(svg).toContain("</svg>");
-    expect(svg).toContain("<path d=");
+    expect(svg).toMatch(/<path\b[^>]*\bd="/);
     expect(svg).toContain("viewBox=");
     expect(renderQrSvg("https://ovo.example/bind?token=abc123")).toBe(svg);
     expect(renderQrSvg("different content")).not.toBe(svg);

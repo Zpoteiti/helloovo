@@ -19,6 +19,10 @@ export function formatCost(value: number | null | undefined): string {
   return `$${value.toFixed(2)}`;
 }
 
+export function isImageName(name: string): boolean {
+  return /\.(png|jpe?g|gif|webp|svg|bmp|ico)$/i.test(name);
+}
+
 export function formatBytes(bytes: number | null | undefined): string {
   if (bytes == null || Number.isNaN(bytes)) return "—";
   if (bytes < 1024) return `${bytes} B`;

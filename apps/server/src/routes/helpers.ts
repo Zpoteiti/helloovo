@@ -123,3 +123,10 @@ export function parseQueryInt(value: string | undefined, fallback: number): numb
   const parsed = Number.parseInt(value, 10);
   return Number.isFinite(parsed) ? parsed : fallback;
 }
+
+export function sanitizeApproval<
+  T extends { hmacSignature?: unknown; secretValuesEncrypted?: unknown },
+>(row: T) {
+  const { hmacSignature: _hmac, secretValuesEncrypted: _secrets, ...rest } = row;
+  return rest;
+}

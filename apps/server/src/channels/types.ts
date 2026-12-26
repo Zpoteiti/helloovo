@@ -11,13 +11,6 @@ export class ChannelFatalError extends Error {
   }
 }
 
-export const ORG_CHANNEL_KINDS: readonly ChannelKind[] = [
-  "discord",
-  "telegram",
-  "slack",
-  "wecom",
-] as const;
-
 export interface InboundAttachment {
   kind: "image" | "file";
   url?: string;
@@ -191,21 +184,6 @@ export function getString(
   return typeof value === "string" ? value.trim() : "";
 }
 
-export function getBoolean(
-  record: Record<string, unknown> | null | undefined,
-  key: string,
-  fallback = false,
-): boolean {
-  const value = record?.[key];
-  if (typeof value === "boolean") return value;
-  if (typeof value === "string") {
-    const normalized = value.trim().toLowerCase();
-    if (["1", "true", "yes", "on"].includes(normalized)) return true;
-    if (["0", "false", "no", "off"].includes(normalized)) return false;
-  }
-  return fallback;
-}
-
 export function getNumber(
   record: Record<string, unknown> | null | undefined,
   key: string,
@@ -263,15 +241,4 @@ export function redactSecrets(input: string): string {
 export function sanitizeErrorMessage(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error ?? "unknown error");
   return redactSecrets(raw).slice(0, 300);
-}
-
-export function safeJsonParse<T = Record<string, unknown>>(
-  raw: string | null | undefined,
-): T | null {
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return null;
-  }
 }

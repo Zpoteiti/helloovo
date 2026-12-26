@@ -528,7 +528,3 @@ export class PermissionEngine {
 }
 
 export const permissionEngine = new PermissionEngine();
-
-export function evaluatePermission(request: PermissionRequest): PermissionDecision {
-  return permissionEngine.evaluate(request);
-}

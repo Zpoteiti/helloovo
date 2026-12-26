@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ExternalLink, KeyRound, Mail, ShieldCheck } from "lucide-react";
-import { api, ApiError } from "../lib/api";
+import { api, errorText } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useI18n } from "../lib/i18n";
 import { OvOLogo } from "../components/Logo";
@@ -13,11 +13,6 @@ import { Button, Field, InlineAlert, Input, Spinner } from "../components/ui";
 
 type AuthTab = "login" | "signup" | "verify" | "forgot";
 
-function errorText(error: unknown, fallback: string): string {
-  if (error instanceof ApiError) return error.message || fallback;
-  if (error instanceof Error) return error.message || fallback;
-  return fallback;
-}
 
 function safeNextPath(raw: string | null): string | null {
   if (!raw) return null;

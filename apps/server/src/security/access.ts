@@ -371,12 +371,32 @@ export async function listAccessibleWorkspacesForUser(
   });
 }
 
-/** Whether another user in a group chat may use this user's personal resource. */
-export function canGroupUsePersonalResource(input: {
-  ownerUserId: string;
-  actorUserId: string;
-  allowOthersPersonalResources: boolean;
-}): boolean {
-  if (input.ownerUserId === input.actorUserId) return true;
-  return input.allowOthersPersonalResources;
+export async function getOrgRole(
+  userId: string,
+  orgId: string,
+  database: Database = db,
+): Promise<string | null> {
+  const [row] = await database
+    .select({ role: members.role })
+    .from(members)
+    .where(and(eq(members.userId, userId), eq(members.organizationId, orgId)))
+    .limit(1);
+  return row?.role ?? null;
+}
+
+export async function requireOrgMember(
+  userId: string,
+  orgId: string,
+  database: Database = db,
+): Promise<boolean> {
+  return Boolean(await getOrgRole(userId, orgId, database));
+}
+
+export async function requireOrgAdminRole(
+  userId: string,
+  orgId: string,
+  database: Database = db,
+): Promise<boolean> {
+  const role = await getOrgRole(userId, orgId, database);
+  return role === "owner" || role === "admin";
 }

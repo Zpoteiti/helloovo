@@ -25,7 +25,6 @@ import type {
   ChannelBindingInfo,
   ChannelConnectionInfo,
   ChannelIdentityInfo,
-  OrgChannel,
   OrgChannelsResponse,
   OrgGroup,
   OrgMember,
@@ -50,7 +49,7 @@ import type {
 } from "./types";
 
 import { ApiError, asArray, normalizeConversation, normalizeMessage, normalizeMessagesWithToolResults, parseError, request } from "./api-core";
-export { ApiError } from "./api-core";
+export { ApiError, errorText } from "./api-core";
 
 export const api = {
   // Auth
@@ -572,12 +571,6 @@ export const api = {
       `/api/organizations/${encodeURIComponent(id)}/groups/${encodeURIComponent(groupId)}`,
       { method: "DELETE" },
     ),
-  getOrgChannels: async (id: string): Promise<OrgChannel[]> => {
-    const raw = await request<unknown>(`/api/organizations/${encodeURIComponent(id)}/channels`);
-    if (Array.isArray(raw)) return raw as OrgChannel[];
-    const obj = (raw ?? {}) as Record<string, unknown>;
-    return asArray<OrgChannel>(obj.channels ?? []);
-  },
   getOrgChannelsDetailed: async (orgId: string): Promise<OrgChannelsResponse> => {
     const raw = await request<Partial<OrgChannelsResponse>>(
       `/api/orgs/${encodeURIComponent(orgId)}/channels`,
@@ -655,11 +648,6 @@ export const api = {
       identities: asArray<ChannelIdentityInfo>(raw.identities),
     };
   },
-  createPersonalChannel: (input: { channelType?: "wechat_ilink"; name?: string } = {}) =>
-    request<ChannelConnectionInfo>("/api/channels/personal", {
-      method: "POST",
-      body: { channelType: "wechat_ilink", ...input },
-    }),
   deletePersonalChannel: (id: string) =>
     request<{ ok: boolean }>(`/api/channels/personal/${encodeURIComponent(id)}`, {
       method: "DELETE",

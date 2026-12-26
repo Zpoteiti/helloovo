@@ -249,9 +249,3 @@ export class WeComAdapter implements ChannelAdapter {
 }
 
 export const wecomAdapter = new WeComAdapter();
-
-export function assertWeComConfigured(credentials: Record<string, unknown>): void {
-  if (!getString(credentials, "bot_id") || !(getString(credentials, "secret") || getString(credentials, "bot_secret"))) {
-    throw new ChannelFatalError("WeCom bot_id and secret are required");
-  }
-}

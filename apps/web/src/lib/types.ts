@@ -11,6 +11,7 @@ import type {
   RunStreamEvent,
   SendMessageInput,
   TestConnectionInput,
+  ToolResultImage,
 } from "@helloovo/shared";
 
 export type {
@@ -26,6 +27,7 @@ export type {
   RunStreamEvent,
   SendMessageInput,
   TestConnectionInput,
+  ToolResultImage,
 };
 
 export interface User {
@@ -77,14 +79,6 @@ export interface ConversationsResponse {
   automations?: Conversation[];
   channelMirrors?: Conversation[];
   unreadAutomations?: number;
-}
-
-export interface ToolResultImage {
-  url: string;
-  mime: string;
-  name?: string;
-  width?: number;
-  height?: number;
 }
 
 export interface ToolCallRecord {
@@ -274,11 +268,6 @@ export interface FileEntry {
   size?: number | null;
   updatedAt?: string | null;
   mimeType?: string | null;
-}
-
-export interface FilesResponse {
-  entries: FileEntry[];
-  path?: string;
 }
 
 export interface FileContentResponse {

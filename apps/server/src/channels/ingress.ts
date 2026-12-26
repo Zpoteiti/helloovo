@@ -1373,20 +1373,3 @@ export class ChannelIngressService {
     }
   }
 }
-
-export function createDefaultChannelIngress(
-  overrides: Partial<ChannelIngressDeps> = {},
-): ChannelIngressService {
-  const deps: ChannelIngressDeps = {
-    send:
-      overrides.send ??
-      (async (input) => {
-        const { channelManager } = await import("./manager.js");
-        return channelManager.sendToConnection(input.connection.id, input.outbound, {
-          event: input.event,
-        });
-      }),
-    ...overrides,
-  };
-  return new ChannelIngressService(deps);
-}

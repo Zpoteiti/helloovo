@@ -13,6 +13,7 @@ import {
 } from "../db/schema.js";
 import { generateOpaqueCode } from "../lib/crypto.js";
 import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
+import { getOrgRole as getMemberRole } from "../security/access.js";
 
 export const organizationRoutes = new Hono();
 
@@ -44,15 +45,6 @@ function slugify(name: string): string {
     .replace(/^-+|-+$/g, "")
     .slice(0, 40);
   return `${base || "org"}-${generateOpaqueCode(6).toLowerCase()}`;
-}
-
-async function getMemberRole(userId: string, orgId: string): Promise<string | null> {
-  const [row] = await db
-    .select({ role: members.role })
-    .from(members)
-    .where(and(eq(members.userId, userId), eq(members.organizationId, orgId)))
-    .limit(1);
-  return row?.role ?? null;
 }
 
 organizationRoutes.get("/api/organizations", async (c) => {

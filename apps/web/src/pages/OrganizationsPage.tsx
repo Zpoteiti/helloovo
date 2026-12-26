@@ -11,7 +11,7 @@ import {
   UserPlus,
   Users,
 } from "lucide-react";
-import { api, ApiError } from "../lib/api";
+import { api, errorText } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useI18n } from "../lib/i18n";
 import { CAPABILITIES } from "../lib/models";
@@ -36,9 +36,6 @@ import { OrgModals } from "../components/orgs/OrgModals";
 
 type OrgTab = "members" | "models" | "mcp" | "channels";
 
-function errorText(error: unknown, fallback: string): string {
-  return error instanceof ApiError || error instanceof Error ? error.message : fallback;
-}
 
 export function OrganizationsPage() {
   const { t } = useI18n();

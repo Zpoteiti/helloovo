@@ -310,18 +310,6 @@ export function findConnectedDevice(
   return { deviceId: resolved.device.deviceId, name: resolved.device.name };
 }
 
-export async function refreshDeviceTools(deviceId: string): Promise<DeviceToolInfo[]> {
-  const conn = connections.get(deviceId);
-  if (!conn) return [];
-  const result = await conn.client.listTools();
-  conn.tools = (result.tools ?? []).map((tool) => ({
-    name: tool.name,
-    description: tool.description,
-    inputSchema: tool.inputSchema,
-  }));
-  return conn.tools;
-}
-
 export async function callDeviceTool(
   deviceId: string,
   toolName: string,

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { QrCode, Smartphone, Unlink } from "lucide-react";
-import { api, ApiError } from "../../lib/api";
+import { api, errorText } from "../../lib/api";
 import { useI18n } from "../../lib/i18n";
 import type { ChannelIdentityInfo } from "../../lib/types";
 import {
@@ -11,13 +11,6 @@ import {
   InlineAlert,
   Spinner,
 } from "../ui";
-
-function errorText(error: unknown, fallback: string): string {
-  if (error instanceof ApiError || error instanceof Error) {
-    return error.message || fallback;
-  }
-  return fallback;
-}
 
 export function SettingsChannels() {
   const { t } = useI18n();

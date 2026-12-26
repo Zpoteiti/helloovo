@@ -9,7 +9,7 @@ import {
   Plus,
   Trash2,
 } from "lucide-react";
-import { api, ApiError } from "../../lib/api";
+import { api, errorText } from "../../lib/api";
 import { useI18n } from "../../lib/i18n";
 import type {
   ChannelBindingInfo,
@@ -83,13 +83,6 @@ function credentialFieldsFor(kind: OrgChannelType): Array<{
         { key: "secret", labelKey: "orgs.secret", required: true },
       ];
   }
-}
-
-function errorText(error: unknown, fallback: string): string {
-  if (error instanceof ApiError || error instanceof Error) {
-    return error.message || fallback;
-  }
-  return fallback;
 }
 
 function BindingPolicyRow({

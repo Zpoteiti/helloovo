@@ -427,21 +427,3 @@ export async function resolveApprovalFromChannel(
     linkedUserId,
   };
 }
-
-export class ApprovalChannelAdapter {
-  parseDecisionText = parseApprovalDecisionText;
-  parseCallbackData = parseApprovalCallbackData;
-  evaluate = evaluateApprovalAction;
-  isAuthorized = isAuthorizedApprover;
-  buildCardText = buildApprovalCardText;
-  buildMarkup = buildApprovalMarkupForChannel;
-  confirmation = approvalDecisionConfirmation;
-  resolveFromChannel = resolveApprovalFromChannel;
-
-  async dispatch(approval: PendingApproval) {
-    const { channelManager } = await import("./manager.js");
-    return channelManager.notifyApproval(approval);
-  }
-}
-
-export const approvalChannelAdapter = new ApprovalChannelAdapter();

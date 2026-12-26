@@ -376,27 +376,3 @@ export function createSandboxProvider(cfg: AppConfig = config): SandboxProvider 
 }
 
 export const sandboxProvider: SandboxProvider = createSandboxProvider();
-
-/** Run a sandbox operation with paired kill()+close() cleanup. */
-export async function withSandbox<T>(
-  provider: SandboxProvider,
-  opts: SandboxCreateOptions,
-  fn: (sandbox: SandboxInstance) => Promise<T>,
-): Promise<T> {
-  if (!provider.enabled) throw new SandboxDisabledError();
-  const sandbox = await provider.create(opts);
-  try {
-    return await fn(sandbox);
-  } finally {
-    try {
-      await sandbox.kill();
-    } catch {
-      // best effort
-    }
-    try {
-      await sandbox.close();
-    } catch {
-      // best effort
-    }
-  }
-}

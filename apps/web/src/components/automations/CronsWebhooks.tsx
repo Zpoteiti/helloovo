@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Clock, Plus, Trash2, Webhook, X } from "lucide-react";
-import { api, ApiError } from "../../lib/api";
+import { api, errorText } from "../../lib/api";
 import { formatDateTime } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import type { CronTask, WebhookTask } from "../../lib/types";
@@ -18,9 +18,6 @@ import {
   Textarea,
 } from "../ui";
 
-function errorText(error: unknown, fallback: string): string {
-  return error instanceof ApiError || error instanceof Error ? error.message : fallback;
-}
 
 export function CronsCard({ crons }: { crons: CronTask[] }) {
   const { t, lang } = useI18n();

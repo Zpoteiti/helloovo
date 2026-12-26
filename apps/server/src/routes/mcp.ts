@@ -8,6 +8,7 @@ import { encryptAtRest } from "../lib/crypto.js";
 import { assertSafeOutboundUrl } from "../lib/safe-fetch.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
 import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
+import { requireOrgMember } from "../security/access.js";
 
 export const mcpRoutes = new Hono();
 
@@ -34,15 +35,6 @@ function sanitizeServer(row: typeof mcpServers.$inferSelect) {
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
-}
-
-async function requireOrgMember(userId: string, orgId: string): Promise<boolean> {
-  const [row] = await db
-    .select({ id: members.id })
-    .from(members)
-    .where(and(eq(members.userId, userId), eq(members.organizationId, orgId)))
-    .limit(1);
-  return Boolean(row);
 }
 
 mcpRoutes.get("/api/mcp/servers", async (c) => {

@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router";
 import { CheckCircle2, Link2, ShieldCheck } from "lucide-react";
-import { api, ApiError } from "../lib/api";
+import { api, errorText } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import {
   Badge,
@@ -12,13 +12,6 @@ import {
   PageHeader,
   Spinner,
 } from "../components/ui";
-
-function errorText(error: unknown, fallback: string): string {
-  if (error instanceof ApiError || error instanceof Error) {
-    return error.message || fallback;
-  }
-  return fallback;
-}
 
 export function BindChannelPage() {
   const { t } = useI18n();

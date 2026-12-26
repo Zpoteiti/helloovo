@@ -130,17 +130,3 @@ export function buildBindUrl(publicBaseUrl: string, token: string): string {
   const base = publicBaseUrl.replace(/\/+$/, "");
   return `${base}/bind?token=${encodeURIComponent(token)}`;
 }
-
-export function decodeBindTokenPayloadUnsafe(
-  token: string,
-): BindTokenPayload | null {
-  const dot = token.indexOf(".");
-  if (dot <= 0) return null;
-  try {
-    return JSON.parse(
-      Buffer.from(token.slice(0, dot), "base64url").toString("utf8"),
-    ) as BindTokenPayload;
-  } catch {
-    return null;
-  }
-}
