@@ -93,6 +93,20 @@ export const SELF_CONFIG_TOOLS: readonly SelfConfigToolDef[] = [
     },
   },
   {
+    name: "ovo_models_set_subagent",
+    description:
+      "Set the user's default model for delegate_subagent (e.g. a faster/cheaper model). Pass credentialId=null or modelId=null to clear and inherit the main chat model.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        credentialId: { type: ["string", "null"] },
+        modelId: { type: ["string", "null"] },
+        reasoning: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "ovo_models_set_favorites",
     description:
       "Replace the user's synced favorite model list (format: '<credentialId>:<modelId>').",
@@ -483,6 +497,7 @@ export async function callSelfConfigTool(
           timezone: prefs?.timezone ?? "UTC",
           language: prefs?.language ?? "en",
           lastUsedModel: prefs?.lastUsedModelJson ?? null,
+          subagentModel: prefs?.subagentModelJson ?? null,
           favoriteModels: prefs?.favoriteModelsJson ?? [],
         };
       }
@@ -539,6 +554,7 @@ export async function callSelfConfigTool(
         const [prefs] = await db
           .select({
             lastUsedModelJson: userPreferences.lastUsedModelJson,
+            subagentModelJson: userPreferences.subagentModelJson,
             favoriteModelsJson: userPreferences.favoriteModelsJson,
           })
           .from(userPreferences)
@@ -548,6 +564,7 @@ export async function callSelfConfigTool(
           ok: true,
           credentials: rows,
           lastUsedModel: prefs?.lastUsedModelJson ?? null,
+          subagentModel: prefs?.subagentModelJson ?? null,
           favoriteModels: prefs?.favoriteModelsJson ?? [],
         };
       }
@@ -590,6 +607,56 @@ export async function callSelfConfigTool(
             set: { lastUsedModelJson: ref, updatedAt: new Date() },
           });
         return { ok: true, lastUsedModel: ref };
+      }
+
+      case "ovo_models_set_subagent": {
+        const body = z
+          .object({
+            credentialId: z.string().min(1).nullable().optional(),
+            modelId: z.string().trim().min(1).nullable().optional(),
+            reasoning: ReasoningTierSchema.optional(),
+          })
+          .parse(rawArgs);
+        if (!body.credentialId || !body.modelId) {
+          await db
+            .insert(userPreferences)
+            .values({ userId, subagentModelJson: null })
+            .onConflictDoUpdate({
+              target: userPreferences.userId,
+              set: { subagentModelJson: null, updatedAt: new Date() },
+            });
+          return { ok: true, subagentModel: null };
+        }
+        const [cred] = await db
+          .select()
+          .from(providerCredentials)
+          .where(eq(providerCredentials.id, body.credentialId))
+          .limit(1);
+        if (!cred) return fail("not_found", "Credential not found");
+        if (cred.capability !== "chat") {
+          return fail("capability_mismatch", `Credential capability is ${cred.capability}, expected chat`);
+        }
+        if (cred.userId !== userId) {
+          const role = cred.orgId ? await getOrgRole(userId, cred.orgId) : null;
+          if (!role) return fail("forbidden", "Credential is not accessible");
+        }
+        const allowed = findCatalogEntry(body.modelId)?.reasoningLevels ?? [];
+        const reasoning = body.reasoning ?? "provider-default";
+        if (reasoning !== "provider-default" && allowed.length > 0 && !allowed.includes(reasoning)) {
+          return fail(
+            "validation_error",
+            `Reasoning "${reasoning}" not supported by ${body.modelId}. Allowed: ${allowed.join(", ")}`,
+          );
+        }
+        const ref = { credentialId: cred.id, modelId: body.modelId, reasoning };
+        await db
+          .insert(userPreferences)
+          .values({ userId, subagentModelJson: ref })
+          .onConflictDoUpdate({
+            target: userPreferences.userId,
+            set: { subagentModelJson: ref, updatedAt: new Date() },
+          });
+        return { ok: true, subagentModel: ref };
       }
 
       case "ovo_models_set_favorites": {

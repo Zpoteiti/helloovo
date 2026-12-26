@@ -22,6 +22,7 @@ export const meRoutes = new Hono();
 const patchMeSchema = z.object({
   timezone: z.string().min(1).max(100).optional(),
   lastUsedModel: ModelRefSchema.optional(),
+  subagentModel: ModelRefSchema.nullable().optional(),
   favoriteModels: z.array(z.string().min(1).max(300)).max(50).optional(),
   name: z.string().min(1).max(120).optional(),
   language: z.string().min(1).max(32).optional(),
@@ -83,6 +84,7 @@ meRoutes.get("/api/me", async (c) => {
       timezone: prefs?.timezone ?? "UTC",
       language: prefs?.language ?? "en",
       lastUsedModel: prefs?.lastUsedModelJson ?? null,
+      subagentModel: prefs?.subagentModelJson ?? null,
       favoriteModels: Array.isArray(prefs?.favoriteModelsJson)
         ? prefs.favoriteModelsJson
         : [],
@@ -106,6 +108,37 @@ meRoutes.patch("/api/me", async (c) => {
         .set({ name: body.name, updatedAt: new Date() })
         .where(eq(users.id, user.id));
     }
+    if (body.subagentModel !== undefined && body.subagentModel !== null) {
+      const [cred] = await db
+        .select({
+          id: providerCredentials.id,
+          userId: providerCredentials.userId,
+          orgId: providerCredentials.orgId,
+          capability: providerCredentials.capability,
+        })
+        .from(providerCredentials)
+        .where(eq(providerCredentials.id, body.subagentModel.credentialId))
+        .limit(1);
+      if (!cred) {
+        return c.json({ error: { code: "not_found", message: "Subagent model credential not found" } }, 404);
+      }
+      if (cred.capability !== "chat") {
+        return c.json(
+          { error: { code: "capability_mismatch", message: `Subagent model credential capability is ${cred.capability}, expected chat` } },
+          400,
+        );
+      }
+      if (cred.userId !== user.id) {
+        const memberRows = await db
+          .select({ orgId: members.organizationId })
+          .from(members)
+          .where(eq(members.userId, user.id));
+        const orgIds = memberRows.map((row) => row.orgId);
+        if (!cred.orgId || !orgIds.includes(cred.orgId)) {
+          return c.json({ error: { code: "forbidden", message: "Subagent model credential not accessible" } }, 403);
+        }
+      }
+    }
     const dedupedFavorites =
       body.favoriteModels !== undefined
         ? [...new Set(body.favoriteModels.map((item) => item.trim()).filter(Boolean))]
@@ -114,6 +147,7 @@ meRoutes.patch("/api/me", async (c) => {
     if (body.timezone) update.timezone = body.timezone;
     if (body.language) update.language = body.language;
     if (body.lastUsedModel) update.lastUsedModelJson = body.lastUsedModel;
+    if (body.subagentModel !== undefined) update.subagentModelJson = body.subagentModel;
     if (dedupedFavorites !== undefined) update.favoriteModelsJson = dedupedFavorites;
     await db
       .insert(userPreferences)
@@ -122,6 +156,7 @@ meRoutes.patch("/api/me", async (c) => {
         timezone: body.timezone ?? "UTC",
         language: body.language ?? "en",
         lastUsedModelJson: body.lastUsedModel ?? null,
+        subagentModelJson: body.subagentModel ?? null,
         favoriteModelsJson: dedupedFavorites ?? [],
       })
       .onConflictDoUpdate({
@@ -145,6 +180,7 @@ meRoutes.patch("/api/me", async (c) => {
       timezone: prefs?.timezone ?? "UTC",
       language: prefs?.language ?? "en",
       lastUsedModel: prefs?.lastUsedModelJson ?? null,
+      subagentModel: prefs?.subagentModelJson ?? null,
       favoriteModels: Array.isArray(prefs?.favoriteModelsJson)
         ? prefs.favoriteModelsJson
         : [],

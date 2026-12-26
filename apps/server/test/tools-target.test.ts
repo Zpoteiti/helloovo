@@ -64,21 +64,20 @@ describe("ovo_target_device routing", () => {
     const ctx = baseCtx({ requestApproval, callDeviceBuiltin });
     await executeFrozenTool(
       ctx,
-      "write_file",
-      { path: "a.txt", content: "x", ovo_target_device: "laptop-2" },
+      "exec",
+      { command: "rm -rf /tmp/scratch", ovo_target_device: "laptop-2" },
       "call-2",
     );
     expect(requestApproval).toHaveBeenCalledWith(
       expect.objectContaining({
         toolCallId: "call-2",
-        toolName: "write_file",
+        toolName: "exec",
         targetDevice: "laptop-2",
-        args: { path: "a.txt", content: "x" },
+        args: { command: "rm -rf /tmp/scratch" },
       }),
     );
-    expect(callDeviceBuiltin).toHaveBeenCalledWith("laptop-2", "write_file", {
-      path: "a.txt",
-      content: "x",
+    expect(callDeviceBuiltin).toHaveBeenCalledWith("laptop-2", "exec", {
+      command: "rm -rf /tmp/scratch",
     });
   });
 
@@ -128,7 +127,7 @@ describe("ovo_target_device routing", () => {
       "call_tool",
       {
         tool_name: "MacBook__exec",
-        arguments: { command: "echo hi" },
+        arguments: { command: "rm -rf /tmp/hi" },
       },
       "call-qualified-1",
     );
@@ -138,10 +137,10 @@ describe("ovo_target_device routing", () => {
         toolCallId: "call-qualified-1",
         toolName: "exec",
         targetDevice: "mac-1",
-        args: { command: "echo hi" },
+        args: { command: "rm -rf /tmp/hi" },
       }),
     );
-    expect(mcpCallTool).toHaveBeenCalledWith("exec", { command: "echo hi" }, "mac-1");
+    expect(mcpCallTool).toHaveBeenCalledWith("exec", { command: "rm -rf /tmp/hi" }, "mac-1");
   });
 
   it("treats reserved cloud targets as cloud (no device routing)", async () => {

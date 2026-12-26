@@ -40,8 +40,21 @@ export const FROZEN_TOOL_NAMES = [
   "memory_save",
   "memory_update_doc",
   "skill",
+  "delegate_subagent",
   "tool_search",
   "call_tool",
+] as const;
+
+export const SUBAGENT_TOOL_NAMES = [
+  "read_file",
+  "write_file",
+  "edit_file",
+  "glob",
+  "grep",
+  "exec",
+  "web_search",
+  "web_fetch",
+  "memory_search",
 ] as const;
 
 export interface ToolContext {
@@ -102,6 +115,27 @@ export interface ToolContext {
     | { ok: true; id: string; name: string; source: string; content: string }
     | { ok: false; error: { code: string; message: string } }
   >;
+  runSubagent?: (input: {
+    task: string;
+    role?: string;
+    mode?: "read_only" | "inherit";
+    model?: string;
+    reasoning?: string;
+    maxSteps?: number;
+    toolCallId: string;
+    abortSignal?: AbortSignal;
+  }) => Promise<{
+    ok: boolean;
+    role?: string;
+    model?: string;
+    provider?: string;
+    reasoning?: string;
+    summary?: string;
+    steps?: number;
+    toolCallCount?: number;
+    aborted?: boolean;
+    error?: { code: string; message: string };
+  }>;
   callDeviceBuiltin?: (
     targetDevice: string,
     toolName: string,
@@ -343,6 +377,7 @@ async function executeWithPolicy(
     targetDevice?: string | null;
     requiresSecret?: boolean;
     secretFields?: string[];
+    abortSignal?: AbortSignal;
   } = {},
 ): Promise<unknown> {
   const started = Date.now();
@@ -449,7 +484,7 @@ async function executeWithPolicy(
   try {
     const result = await handler(args, {
       toolCallId,
-      signal: undefined,
+      signal: opts.abortSignal,
       secretValues,
     });
     return finalizeAndEmit(ctx, toolCallId, toolName, result, started);
@@ -486,6 +521,7 @@ function frozenTool(
         name,
         asRecord(input),
         handler,
+        { abortSignal: execOpts.abortSignal },
       );
     },
   });
@@ -962,6 +998,76 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     },
   );
 
+  const delegateSubagentTool = frozenTool(
+    ctx,
+    "delegate_subagent",
+    "Spawn an isolated subagent to offload multi-step research, codebase exploration, or parallel file edits and non-destructive tests. Subagents inherit your permission mode (or clamp to read_only) and never prompt for human approval directly — destructive actions return to you. Leave model empty to use the user's configured default subagent model (or inherit yours); pass model/reasoning to choose a faster/cheaper accessible chat model.",
+    {
+      type: "object",
+      properties: {
+        task: {
+          type: "string",
+          description: "Self-contained task brief for the subagent, including what to return.",
+        },
+        role: {
+          type: "string",
+          description: "Optional short role label (e.g. 'Researcher', 'Test Fixer').",
+        },
+        mode: {
+          type: "string",
+          enum: ["read_only", "inherit"],
+          description: "Use 'read_only' to force Plan mode, or 'inherit' to match parent mode (never escalates).",
+        },
+        model: {
+          type: "string",
+          description: "Optional model ID or '<credentialId>:<modelId>' from accessible chat credentials (check ovo_models_list if unsure).",
+        },
+        reasoning: {
+          type: "string",
+          description: "Optional reasoning tier override supported by the chosen subagent model (e.g. 'none', 'minimal', 'low', 'medium', 'high').",
+        },
+        max_steps: {
+          type: "number",
+          description: "Maximum agent loop steps (1-25, default 15).",
+        },
+      },
+      required: ["task"],
+      additionalProperties: false,
+    },
+    async (input, opts) => {
+      const args = asRecord(input);
+      const task = String(args.task ?? "").trim();
+      if (!task) return errorResult("validation_error", "task is required");
+      if (!ctx.runSubagent) {
+        return errorResult("subagent_unavailable", "Subagent delegation is not available in this context");
+      }
+      const mode =
+        args.mode === "read_only" || args.mode === "inherit"
+          ? args.mode
+          : undefined;
+      const role = typeof args.role === "string" && args.role.trim() ? args.role.trim() : undefined;
+      const model = typeof args.model === "string" && args.model.trim() ? args.model.trim() : undefined;
+      const reasoning =
+        typeof args.reasoning === "string" && args.reasoning.trim()
+          ? args.reasoning.trim()
+          : undefined;
+      const maxSteps =
+        typeof args.max_steps === "number" && Number.isFinite(args.max_steps)
+          ? Math.min(25, Math.max(1, Math.round(args.max_steps)))
+          : undefined;
+      return ctx.runSubagent({
+        task,
+        role,
+        mode,
+        model,
+        reasoning,
+        maxSteps,
+        toolCallId: opts.toolCallId,
+        abortSignal: opts.signal,
+      });
+    },
+  );
+
   const toolSearchTool = frozenTool(
     ctx,
     "tool_search",
@@ -1095,6 +1201,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     memory_save: memorySaveTool,
     memory_update_doc: memoryUpdateDocTool,
     skill: skillTool,
+    delegate_subagent: delegateSubagentTool,
     tool_search: toolSearchTool,
     call_tool: callTool,
   } as const;

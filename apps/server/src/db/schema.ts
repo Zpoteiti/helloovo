@@ -272,6 +272,7 @@ export const userPreferences = pgTable("user_preferences", {
   timezone: text("timezone").notNull().default("UTC"),
   language: text("language").notNull().default("en"),
   lastUsedModelJson: jsonb("last_used_model_json").$type<ModelRef | null>(),
+  subagentModelJson: jsonb("subagent_model_json").$type<ModelRef | null>(),
   favoriteModelsJson: jsonb("favorite_models_json").$type<string[]>().notNull().default([]),
   heartbeatJson: jsonb("heartbeat_json").$type<Record<string, unknown> | null>(),
   dreamJson: jsonb("dream_json").$type<Record<string, unknown> | null>(),

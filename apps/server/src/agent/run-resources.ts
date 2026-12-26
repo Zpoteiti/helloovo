@@ -1,8 +1,9 @@
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, or } from "drizzle-orm";
 import { db } from "../db/index.js";
 import {
   members,
   mcpServers,
+  modelEndpoints,
   modelPricingOverrides,
   providerCredentials,
   type Conversation,
@@ -11,8 +12,9 @@ import {
   findProviderPresetForCredential,
   stripLitellmProviderPrefix,
   type ModelRef,
+  type ReasoningTier,
 } from "@helloovo/shared";
-import { getModelCatalog } from "../models/catalog.js";
+import { findCatalogEntry, getModelCatalog } from "../models/catalog.js";
 import { CapabilityMismatchError } from "../models/registry.js";
 import { decryptAtRest } from "../lib/crypto.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
@@ -192,6 +194,205 @@ export async function fetchPricingOverride(modelId: string) {
     .where(eq(modelPricingOverrides.modelId, modelId))
     .limit(1);
   return row ?? null;
+}
+
+export function validateReasoningForModel(
+  modelId: string,
+  candidate?: string | null,
+): Exclude<ReasoningTier, "provider-default"> | undefined {
+  if (!candidate || candidate === "provider-default") return undefined;
+  const allowed = findCatalogEntry(modelId)?.reasoningLevels ?? [];
+  if (allowed.length === 0 || allowed.includes(candidate as ReasoningTier)) {
+    return candidate as Exclude<ReasoningTier, "provider-default">;
+  }
+  return undefined;
+}
+
+export interface SubagentCredentialLike {
+  id: string;
+  userId: string | null;
+  orgId: string | null;
+  provider: string;
+  baseUrl: string | null;
+  capability: string;
+  modelIdsJson: string[] | null;
+}
+
+/**
+ * Pure matcher for resolving a parent agent's optional `model` string on
+ * `delegate_subagent` across accessible chat credentials.
+ */
+export function matchSubagentModelCandidate<T extends SubagentCredentialLike>(input: {
+  requestedModel: string;
+  credentials: T[];
+  endpointModelIdsByCredential?: Map<string, string[]>;
+  parentCredentialId: string;
+  parentModelId: string;
+  userId: string;
+}): { credential: T; modelId: string } | null {
+  const raw = input.requestedModel.trim();
+  if (!raw) return null;
+
+  // Support explicit "<credentialId>:<modelId>" when the prefix matches a real
+  // accessible credential ID (so OpenRouter IDs like "meta-llama/x:free" stay intact).
+  const colonIdx = raw.indexOf(":");
+  if (colonIdx > 0) {
+    const maybeCredId = raw.slice(0, colonIdx).trim();
+    const maybeModelId = raw.slice(colonIdx + 1).trim();
+    const exactCred = input.credentials.find((cred) => cred.id === maybeCredId);
+    if (exactCred && maybeModelId) {
+      return { credential: exactCred, modelId: maybeModelId };
+    }
+  }
+
+  const needle = raw.toLowerCase();
+  const catalog = getModelCatalog("chat");
+  const ranked: Array<{ score: number; credential: T; modelId: string }> = [];
+
+  for (const cred of input.credentials) {
+    const scopeBonus = cred.userId === input.userId ? 20 : 0;
+    const parentBonus = cred.id === input.parentCredentialId ? 10 : 0;
+
+    if (cred.id === input.parentCredentialId && input.parentModelId.toLowerCase() === needle) {
+      ranked.push({ score: 100 + scopeBonus + parentBonus, credential: cred, modelId: input.parentModelId });
+      continue;
+    }
+
+    const explicitIds = [
+      ...(cred.modelIdsJson ?? []),
+      ...(input.endpointModelIdsByCredential?.get(cred.id) ?? []),
+    ].filter((id) => id && id !== "*");
+    const explicitHit = explicitIds.find((id) => id.trim().toLowerCase() === needle);
+    if (explicitHit) {
+      ranked.push({ score: 80 + scopeBonus + parentBonus, credential: cred, modelId: explicitHit.trim() });
+      continue;
+    }
+
+    const preset = findProviderPresetForCredential(cred.provider, cred.baseUrl);
+    if (preset?.isCustom) continue;
+
+    for (const entry of catalog) {
+      const matchesPreset =
+        preset && preset.litellmProviders.length > 0
+          ? entry.litellmProvider
+            ? preset.litellmProviders.includes(entry.litellmProvider.toLowerCase())
+            : entry.provider === preset.provider
+          : entry.provider === cred.provider;
+      if (!matchesPreset) continue;
+      const stripped = stripLitellmProviderPrefix(entry.modelId, entry.litellmProvider);
+      if (stripped.toLowerCase() === needle || entry.modelId.toLowerCase() === needle) {
+        ranked.push({ score: 40 + scopeBonus + parentBonus, credential: cred, modelId: stripped });
+        break;
+      }
+    }
+  }
+
+  if (ranked.length === 0) return null;
+  ranked.sort((a, b) => b.score - a.score);
+  return { credential: ranked[0]!.credential, modelId: ranked[0]!.modelId };
+}
+
+export async function resolveSubagentModel(input: {
+  userId: string;
+  requestedModel?: string | null;
+  requestedReasoning?: string | null;
+  userDefault?: ModelRef | null;
+  parent: {
+    credential: typeof providerCredentials.$inferSelect;
+    modelId: string;
+    reasoning?: Exclude<ReasoningTier, "provider-default">;
+  };
+}): Promise<{
+  credential: typeof providerCredentials.$inferSelect;
+  modelId: string;
+  reasoning?: Exclude<ReasoningTier, "provider-default">;
+  source: "override" | "user_default" | "parent";
+}> {
+  const requested = input.requestedModel?.trim();
+  if (requested) {
+    const memberRows = await db
+      .select({ orgId: members.organizationId })
+      .from(members)
+      .where(eq(members.userId, input.userId));
+    const orgIds = memberRows.map((row) => row.orgId);
+    const scopeConds = [eq(providerCredentials.userId, input.userId)];
+    if (orgIds.length > 0) {
+      scopeConds.push(inArray(providerCredentials.orgId, orgIds));
+    }
+    const creds = await db
+      .select()
+      .from(providerCredentials)
+      .where(and(eq(providerCredentials.capability, "chat"), or(...scopeConds)))
+      .orderBy(desc(providerCredentials.createdAt));
+    const credIds = creds.map((cred) => cred.id);
+    const endpointMap = new Map<string, string[]>();
+    if (credIds.length > 0) {
+      const epRows = await db
+        .select({ credentialId: modelEndpoints.credentialId, modelId: modelEndpoints.modelId })
+        .from(modelEndpoints)
+        .where(inArray(modelEndpoints.credentialId, credIds));
+      for (const ep of epRows) {
+        if (ep.modelId === "*") continue;
+        const list = endpointMap.get(ep.credentialId) ?? [];
+        list.push(ep.modelId);
+        endpointMap.set(ep.credentialId, list);
+      }
+    }
+    const matched = matchSubagentModelCandidate({
+      requestedModel: requested,
+      credentials: creds,
+      endpointModelIdsByCredential: endpointMap,
+      parentCredentialId: input.parent.credential.id,
+      parentModelId: input.parent.modelId,
+      userId: input.userId,
+    });
+    if (!matched) {
+      throw Object.assign(
+        new Error(
+          `Subagent model "${requested}" was not found under your accessible chat credentials. Omit "model" to use the default subagent model, or call tool_search("ovo_models_list") to inspect configured credentials.`,
+        ),
+        { code: "model_not_found" },
+      );
+    }
+    return {
+      credential: matched.credential,
+      modelId: matched.modelId,
+      reasoning: validateReasoningForModel(
+        matched.modelId,
+        input.requestedReasoning ?? undefined,
+      ),
+      source: "override",
+    };
+  }
+
+  if (input.userDefault) {
+    try {
+      const resolved = await resolveChatCredential(input.userId, input.userDefault, {
+        allowFallback: false,
+      });
+      return {
+        credential: resolved.credential,
+        modelId: resolved.modelId,
+        reasoning: validateReasoningForModel(
+          resolved.modelId,
+          input.requestedReasoning ?? input.userDefault.reasoning,
+        ),
+        source: "user_default",
+      };
+    } catch {
+      // Stale/deleted default subagent credential gracefully falls back to parent.
+    }
+  }
+
+  return {
+    credential: input.parent.credential,
+    modelId: input.parent.modelId,
+    reasoning: validateReasoningForModel(
+      input.parent.modelId,
+      input.requestedReasoning ?? input.parent.reasoning,
+    ),
+    source: "parent",
+  };
 }
 
 export async function searchCloudToolsForUser(userId: string, query: string) {

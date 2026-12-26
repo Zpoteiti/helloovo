@@ -40,6 +40,7 @@ import {
 } from "./approvals.js";
 import { eventBus, type RunEventInput } from "./event-bus.js";
 import {
+  SUBAGENT_TOOL_NAMES,
   createFrozenTools,
   extractCobrowserScreenshot,
   type ToolContext,
@@ -94,7 +95,9 @@ import {
   fetchPricingOverride,
   resolveChatCredential,
   resolveModelRef,
+  resolveSubagentModel,
   searchCloudToolsForUser,
+  validateReasoningForModel,
 } from "./run-resources.js";
 import { reapStaleRuns } from "./reaper.js";
 
@@ -114,6 +117,7 @@ async function attachDynamicTrailingContext(input: {
   lastDeviceEventAt: Date | null;
   timezone: string;
   isGroupChannel?: boolean;
+  defaultSubagentModel?: string | null;
 }): Promise<ModelMessage[]> {
   try {
     const eventWindowEnd = new Date();
@@ -258,6 +262,7 @@ async function attachDynamicTrailingContext(input: {
       devices: deviceSummaries,
       skills: availableSkills,
       selfConfigToolCount: input.isGroupChannel ? 0 : SELF_CONFIG_TOOLS.length,
+      defaultSubagentModel: input.defaultSubagentModel,
     });
     return appendTrailingUserContext(input.history, dynamicContext);
   } catch (error) {
@@ -432,6 +437,18 @@ async function executeRun(runId: string): Promise<void> {
           accessiblePrefixes.some((prefix) => key.startsWith(`${prefix}/`)),
       },
     );
+    const effectiveReasoning = validateReasoningForModel(
+      modelId,
+      modelRef?.reasoning,
+    );
+    const defaultSubagentModelLabel = preference?.subagentModelJson
+      ? `${preference.subagentModelJson.modelId}${
+          preference.subagentModelJson.reasoning &&
+          preference.subagentModelJson.reasoning !== "provider-default"
+            ? ` (reasoning: ${preference.subagentModelJson.reasoning})`
+            : ""
+        }`
+      : null;
     const history = await attachDynamicTrailingContext({
       history: hydratedHistory,
       conversationId: run.conversationId,
@@ -439,6 +456,7 @@ async function executeRun(runId: string): Promise<void> {
       lastDeviceEventAt: conversation.lastDeviceEventAt,
       timezone: preference?.timezone ?? "UTC",
       isGroupChannel,
+      defaultSubagentModel: defaultSubagentModelLabel,
     });
     const toolImagesByCallId = new Map<string, ToolResultImage[]>();
     const ctx: ToolContext = {
@@ -925,17 +943,270 @@ async function executeRun(runId: string): Promise<void> {
         });
         return { ok: true, message: `Delivered via ${message.channel}` };
       },
+      runSubagent: async (subInput) => {
+        const subagentMode: PermissionMode =
+          subInput.mode === "read_only" || run.permissionMode === "read_only"
+            ? "read_only"
+            : run.permissionMode;
+        const roleLabel = subInput.role ?? "Subagent";
+        const maxSteps = Math.min(25, Math.max(1, subInput.maxSteps ?? 15));
+        let subResolved: Awaited<ReturnType<typeof resolveSubagentModel>>;
+        try {
+          subResolved = await resolveSubagentModel({
+            userId: run.userId,
+            requestedModel: subInput.model,
+            requestedReasoning: subInput.reasoning,
+            userDefault: preference?.subagentModelJson ?? null,
+            parent: {
+              credential,
+              modelId,
+              reasoning: effectiveReasoning,
+            },
+          });
+        } catch (error) {
+          const code =
+            error &&
+            typeof error === "object" &&
+            "code" in error &&
+            typeof (error as { code?: unknown }).code === "string"
+              ? (error as { code: string }).code
+              : "model_error";
+          return {
+            ok: false,
+            role: roleLabel,
+            error: {
+              code,
+              message: error instanceof Error ? error.message : String(error),
+            },
+          };
+        }
+
+        const subCred = subResolved.credential;
+        const subModelId = subResolved.modelId;
+        const subReasoning = subResolved.reasoning;
+        const subReasoningOption = resolveReasoningOption(subReasoning);
+        const subCatalog = findCatalogEntry(subModelId);
+        const subPreset = findProviderPresetForCredential(
+          subCred.provider,
+          subCred.baseUrl,
+        );
+        const subEndpoints = await db
+          .select({
+            modelId: modelEndpoints.modelId,
+            supportsVision: modelEndpoints.supportsVision,
+          })
+          .from(modelEndpoints)
+          .where(eq(modelEndpoints.credentialId, subCred.id));
+        const subExplicitEndpoint =
+          subEndpoints.find((row) => row.modelId === subModelId) ??
+          subEndpoints.find((row) => row.modelId === "*");
+        const subSupportsVision = resolveVisionSupport({
+          isCustom: Boolean(subPreset?.isCustom),
+          catalogSupportsVision: subCatalog?.supportsVision,
+          endpointSupportsVision: subExplicitEndpoint?.supportsVision,
+        });
+        const subOverride = await fetchPricingOverride(subModelId);
+        const subLanguageModel = createLanguageModel(
+          {
+            id: subCred.id,
+            provider: subCred.provider,
+            capability: subCred.capability,
+            baseUrl: subCred.baseUrl,
+            encryptedApiKey: subCred.encryptedApiKey,
+          },
+          subModelId,
+          { capability: "chat" },
+        );
+
+        const subCtx: ToolContext = {
+          runId,
+          conversationId: run.conversationId,
+          userId: run.userId,
+          permissionMode: subagentMode,
+          unattended: ctx.unattended,
+          triggerSource: run.triggerSource,
+          workspaceId: defaultWs.id,
+          workspacePrefix,
+          storage: workspaceStorage,
+          sandboxProvider,
+          getSandbox: ctx.getSandbox,
+          callDeviceBuiltin: ctx.callDeviceBuiltin,
+          savedApprovals: ctx.savedApprovals,
+          isVisionModel: subSupportsVision,
+          isGroupChannel,
+          // Keep subagent internal tool events isolated from parent flat trace.
+          emit: (payload) =>
+            ({
+              ...payload,
+              seq: 0,
+              runId,
+            }) as RunStreamEvent,
+          requestApproval: async () => ({
+            approved: false,
+            reason:
+              "Subagent cannot prompt for human approval directly; return this action to the parent agent so it can request approval.",
+          }),
+        };
+
+        const allSubCandidates = createFrozenTools(subCtx);
+        const subTools: Record<string, (typeof allSubCandidates)[string]> = {};
+        for (const name of SUBAGENT_TOOL_NAMES) {
+          if (name === "memory_search" && isGroupChannel) continue;
+          const entry = allSubCandidates[name];
+          if (entry) subTools[name] = entry;
+        }
+
+        let subSteps = 0;
+        let subToolCalls = 0;
+        const subInstructions = [
+          `You are a focused subagent (${roleLabel}) delegated by OvO.`,
+          `Permission mode: ${subagentMode}.`,
+          "Complete the assigned task directly using your available tools and return a concise, factual summary (paths touched, commands run, findings, and any actions blocked by approval policy that the parent agent must run).",
+          "You cannot ask the user for approval directly or spawn nested subagents. If a tool returns approval_denied explaining that a subagent cannot prompt for approval, stop attempting that risky action and clearly list it for the parent agent.",
+          isGroupChannel
+            ? "This task originated from a group chat. Personal memory is forbidden."
+            : "",
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+
+        const subagent = new ToolLoopAgent({
+          id: `ovo-sub-${runId}-${subInput.toolCallId}`,
+          model: subLanguageModel,
+          instructions: subInstructions,
+          tools: subTools,
+          stopWhen: stepCountIs(maxSteps),
+          onStepFinish: async (step) => {
+            const usage = step.usage;
+            const inputTokens = usage.inputTokens ?? 0;
+            const outputTokens = usage.outputTokens ?? 0;
+            const cacheReadTokens = usage.inputTokenDetails?.cacheReadTokens ?? 0;
+            const cacheWriteTokens = usage.inputTokenDetails?.cacheWriteTokens ?? 0;
+            const reasoningTokens = usage.outputTokenDetails?.reasoningTokens ?? 0;
+            let costUsd: number;
+            if (subOverride) {
+              const rates = resolveUsageRates({
+                pricing: subCatalog,
+                override: subOverride,
+                inputTokens,
+              });
+              const uncached = Math.max(
+                0,
+                inputTokens - cacheReadTokens - cacheWriteTokens,
+              );
+              costUsd =
+                (uncached * rates.inputCostPerMillion +
+                  cacheReadTokens * rates.cacheReadCostPerMillion +
+                  cacheWriteTokens * rates.cacheWriteCostPerMillion +
+                  outputTokens * rates.outputCostPerMillion) /
+                1_000_000;
+            } else {
+              costUsd = computeUsageCost({
+                modelId: subModelId,
+                inputTokens,
+                outputTokens,
+                cacheReadTokens,
+                cacheWriteTokens,
+              });
+            }
+            subSteps += 1;
+            subToolCalls += step.toolCalls?.length ?? 0;
+            await db
+              .insert(usageLedger)
+              .values({
+                userId: run.userId,
+                orgId: subCred.orgId ?? null,
+                conversationId: run.conversationId,
+                runId,
+                credentialId: subCred.id,
+                stepIndex: step.stepNumber,
+                provider: step.model.provider,
+                modelId: step.model.modelId,
+                capability: "chat",
+                source:
+                  run.triggerSource === "web" || run.triggerSource === "im"
+                    ? "chat"
+                    : run.triggerSource,
+                inputTokens,
+                outputTokens,
+                cacheReadTokens,
+                cacheWriteTokens,
+                reasoningTokens,
+                costUsd,
+              })
+              .catch(() => undefined);
+          },
+          prepareStep: async ({ messages: stepMessages }) => ({
+            messages: normalizeMessagesForProvider(stepMessages, {
+              targetProvider: subCred.provider,
+              sourceProvider: undefined,
+              supportsVision: subSupportsVision,
+              chatCompletions: subCred.provider === "openai_compatible",
+              reasoning: subReasoning,
+            }),
+            ...(subReasoningOption ? { reasoning: subReasoningOption } : {}),
+          }),
+        });
+
+        const combinedSignal =
+          subInput.abortSignal && subInput.abortSignal !== abort.signal
+            ? AbortSignal.any([abort.signal, subInput.abortSignal])
+            : abort.signal;
+        try {
+          const out = await subagent.generate({
+            prompt: subInput.task,
+            abortSignal: combinedSignal,
+          });
+          const summary = (out.text ?? "").trim().slice(0, 8000);
+          return {
+            ok: true,
+            role: roleLabel,
+            model: subModelId,
+            provider: subCred.provider,
+            ...(subReasoning ? { reasoning: subReasoning } : {}),
+            summary: summary || "(subagent returned no text summary)",
+            steps: subSteps,
+            toolCallCount: subToolCalls,
+          };
+        } catch (error) {
+          if (
+            combinedSignal.aborted ||
+            (error as { name?: string })?.name === "AbortError"
+          ) {
+            return {
+              ok: false,
+              role: roleLabel,
+              model: subModelId,
+              provider: subCred.provider,
+              aborted: true,
+              error: {
+                code: "aborted",
+                message: "Subagent run was cancelled.",
+              },
+            };
+          }
+          const code =
+            error &&
+            typeof error === "object" &&
+            "code" in error &&
+            typeof (error as { code?: unknown }).code === "string"
+              ? (error as { code: string }).code
+              : "subagent_error";
+          return {
+            ok: false,
+            role: roleLabel,
+            model: subModelId,
+            provider: subCred.provider,
+            error: {
+              code,
+              message: error instanceof Error ? error.message : String(error),
+            },
+          };
+        }
+      },
     };
 
     const tools = createFrozenTools(ctx);
-    const allowedReasoning = catalogEntry?.reasoningLevels ?? [];
-    const candidateReasoning = modelRef?.reasoning;
-    const effectiveReasoning =
-      candidateReasoning &&
-      candidateReasoning !== "provider-default" &&
-      (allowedReasoning.length === 0 || allowedReasoning.includes(candidateReasoning))
-        ? candidateReasoning
-        : undefined;
     const reasoningOption = resolveReasoningOption(effectiveReasoning);
     let totalSteps = 0;
 

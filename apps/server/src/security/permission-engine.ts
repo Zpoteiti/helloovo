@@ -190,6 +190,38 @@ function tokenizeShellWord(input: string): string[] {
   return tokens;
 }
 
+/**
+ * Check whether any subcommand in an `exec` call looks destructive or
+ * privilege-escalating (used in Build/`ask` mode to auto-allow normal dev
+ * commands while still prompting HITL for risky ones).
+ */
+export function isDestructiveShellCommand(command: string, subcommands?: string[]): boolean {
+  const subs = subcommands ?? scanShellCommand(command).subcommands;
+  const destructivePatterns = [
+    /^\s*(?:sudo|su|doas)\b/i,
+    /\brm\s+(?:-[a-zA-Z]*[rf][a-zA-Z]*|--recursive|--force)\b/i,
+    /\b(?:mkfs\S*|fdisk|parted|wipefs|shutdown|reboot|poweroff|halt)\b/i,
+    /\bdd\s+.*\bof=/i,
+    /\b(?:chmod|chown)\s+(?:-[a-zA-Z]*R[a-zA-Z]*|--recursive)\b/i,
+    /\bkill\s+-9\b|\b(?:pkill|killall)\b/i,
+    /\bgit\s+push\b.*(?:\s--force(?:-with-lease)?|\s-f\b)/i,
+    /\bgit\s+reset\s+--hard\b/i,
+    /\bgit\s+clean\s+-[a-zA-Z]*f/i,
+    /\bdocker\s+(?:rm|rmi|system\s+prune|volume\s+rm|volume\s+prune)\b/i,
+    /\b(?:apt|apt-get|yum|dnf|brew)\s+(?:remove|purge|uninstall)\b/i,
+    /\bnpm\s+publish\b/i,
+    /\bsystemctl\s+(?:stop|disable|mask|restart)\b/i,
+    /\b(?:drop\s+(?:table|database|schema)|truncate\s+table)\b/i,
+  ];
+  for (const sub of subs) {
+    if (destructivePatterns.some((re) => re.test(sub))) return true;
+  }
+  if (/\b(?:curl|wget)\b[^|\n]*\|\s*(?:sh|bash|zsh|dash)\b/i.test(command)) {
+    return true;
+  }
+  return false;
+}
+
 export type ToolRiskClass = "read" | "write" | "exec" | "network" | "message" | "external";
 
 export const COBROWSER_READ_TOOLS = new Set([
@@ -230,6 +262,7 @@ export function classifyTool(toolName: string): ToolRiskClass {
       "memory_search",
       "tool_search",
       "skill",
+      "delegate_subagent",
       "read_channel_attachment",
     ].includes(toolName) ||
     COBROWSER_READ_TOOLS.has(toolName) ||
@@ -355,28 +388,51 @@ function evaluateBase(
   if (risk === "read" || risk === "network" || risk === "message") {
     return { verdict: "allow", layer: "base", reason: "ask mode allows read operations" };
   }
-  if (
-    risk === "write" &&
-    ["write_file", "edit_file"].includes(request.toolName) &&
-    isReservedCloudTarget(request.targetDevice)
-  ) {
+  if (risk === "write") {
+    if (!request.unattended) {
+      return {
+        verdict: "allow",
+        layer: "base",
+        reason: "build mode allows file and memory writes",
+      };
+    }
+    if (
+      ["write_file", "edit_file"].includes(request.toolName) &&
+      isReservedCloudTarget(request.targetDevice)
+    ) {
+      return {
+        verdict: "allow",
+        layer: "base",
+        reason: "build mode allows cloud workspace file writes",
+      };
+    }
+  }
+  if (risk === "exec" && !request.unattended) {
+    const command = extractCommand(request.toolName, request.args, request.command) ?? "";
+    if (!isDestructiveShellCommand(command, shellScan?.subcommands)) {
+      return {
+        verdict: "allow",
+        layer: "base",
+        reason: "build mode allows non-destructive exec commands",
+      };
+    }
     return {
-      verdict: "allow",
+      verdict: "ask",
       layer: "base",
-      reason: "ask mode allows cloud workspace file writes",
+      reason: "build mode requires approval for destructive exec command",
     };
   }
   if (COBROWSER_INTERACTIVE_TOOLS.has(request.toolName) && !request.unattended) {
     return {
       verdict: "allow",
       layer: "base",
-      reason: "ask mode allows isolated Co-Browser actions during interactive runs",
+      reason: "build mode allows isolated Co-Browser actions during interactive runs",
     };
   }
   return {
     verdict: "ask",
     layer: "base",
-    reason: `ask mode requires approval for ${request.toolName}`,
+    reason: `build mode requires approval for ${request.toolName}`,
   };
 }
 

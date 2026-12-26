@@ -40,6 +40,7 @@ export interface MeResponse {
   user: User;
   timezone?: string | null;
   lastUsedModel?: ModelRef | null;
+  subagentModel?: ModelRef | null;
   favoriteModels?: string[];
   hasAnyModel?: boolean;
   hasAnyOrg?: boolean;

@@ -28,6 +28,14 @@ export function SettingsModels() {
       .catch(() => undefined);
   };
 
+  const handleSubagentModel = (next: ModelRef | null) => {
+    if (me) setMe({ ...me, subagentModel: next });
+    void api
+      .patchMe({ subagentModel: next })
+      .then(() => queryClient.invalidateQueries({ queryKey: ["me"] }))
+      .catch(() => undefined);
+  };
+
   return (
     <div className="space-y-4">
       <p className="text-xs leading-relaxed text-muted">{t("settings.modelsDesc")}</p>
@@ -54,29 +62,69 @@ export function SettingsModels() {
               defaultOpen={false}
               topContent={
                 capability === "chat" ? (
-                  <div className="rounded-xl border border-border bg-surface2/40 p-3.5">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex min-w-0 items-start gap-2.5">
-                        <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-accent/25 bg-accent/10 text-accent">
-                          <Cpu className="h-3.5 w-3.5" />
-                        </span>
-                        <div>
-                          <p className="text-xs font-semibold text-text">
-                            {t("settings.defaultChatModel")}
-                          </p>
-                          <p className="mt-0.5 text-[11px] leading-relaxed text-muted">
-                            {t("settings.defaultChatModelDesc")}
-                          </p>
+                  <div className="space-y-2.5">
+                    <div className="rounded-xl border border-border bg-surface2/40 p-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex min-w-0 items-start gap-2.5">
+                          <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-accent/25 bg-accent/10 text-accent">
+                            <Cpu className="h-3.5 w-3.5" />
+                          </span>
+                          <div>
+                            <p className="text-xs font-semibold text-text">
+                              {t("settings.defaultChatModel")}
+                            </p>
+                            <p className="mt-0.5 text-[11px] leading-relaxed text-muted">
+                              {t("settings.defaultChatModelDesc")}
+                            </p>
+                          </div>
+                        </div>
+                        <ModelPicker
+                          capability="chat"
+                          value={me?.lastUsedModel ?? null}
+                          onChange={handleDefaultModel}
+                          placement="bottom"
+                          align="right"
+                          showCapabilityFilter={false}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-border bg-surface2/40 p-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex min-w-0 items-start gap-2.5">
+                          <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-accent/25 bg-accent/10 text-accent">
+                            <Cpu className="h-3.5 w-3.5" />
+                          </span>
+                          <div>
+                            <p className="text-xs font-semibold text-text">
+                              {t("settings.defaultSubagentModel")}
+                            </p>
+                            <p className="mt-0.5 text-[11px] leading-relaxed text-muted">
+                              {t("settings.defaultSubagentModelDesc")}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <ModelPicker
+                            capability="chat"
+                            value={me?.subagentModel ?? null}
+                            onChange={handleSubagentModel}
+                            allowClear
+                            placement="bottom"
+                            align="right"
+                            showCapabilityFilter={false}
+                          />
+                          {me?.subagentModel ? (
+                            <button
+                              type="button"
+                              onClick={() => handleSubagentModel(null)}
+                              className="cursor-pointer rounded-md border border-border px-2 py-1 text-[11px] text-muted transition-colors hover:border-border-strong hover:text-text"
+                            >
+                              {t("settings.inheritMainModel")}
+                            </button>
+                          ) : null}
                         </div>
                       </div>
-                      <ModelPicker
-                        capability="chat"
-                        value={me?.lastUsedModel ?? null}
-                        onChange={handleDefaultModel}
-                        placement="bottom"
-                        align="right"
-                        showCapabilityFilter={false}
-                      />
                     </div>
                   </div>
                 ) : undefined

@@ -94,6 +94,7 @@ export function buildTrailingDynamicContext(input: {
   devices?: AccessibleDeviceSummary[];
   skills?: SkillSummary[];
   selfConfigToolCount?: number;
+  defaultSubagentModel?: string | null;
 }): string | null {
   const blocks: string[] = [];
   const updates = formatDeviceUpdates(input.deviceEvents ?? [], {
@@ -105,6 +106,9 @@ export function buildTrailingDynamicContext(input: {
   if (skillsBlock) blocks.push(skillsBlock);
 
   const lines: string[] = [];
+  if (input.defaultSubagentModel?.trim()) {
+    lines.push(`Default subagent model: ${input.defaultSubagentModel.trim()}`);
+  }
   if (input.selfConfigToolCount && input.selfConfigToolCount > 0) {
     lines.push(
       `Deferred self-config tools via tool_search: self_config (${input.selfConfigToolCount})`,
