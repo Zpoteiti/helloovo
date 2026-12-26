@@ -632,36 +632,39 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
         });
         const client = new Client({ name: "helloovo-cloud", version: "1.0.0" });
         await client.connect(transport);
-        const toolsResult = await client.listTools();
-        const tools: DeviceToolInfo[] = (toolsResult.tools ?? []).map((tool) => ({
-          name: tool.name,
-          description: tool.description,
-          inputSchema: tool.inputSchema,
-        }));
         deviceId = resolvedDeviceId;
         const previous = connections.get(resolvedDeviceId);
         if (previous) {
           previous.abort.abort();
           try {
-            previous.close();
+            previous.close(1000, "replaced_by_new_connection");
           } catch {
             // best effort
           }
           void previous.client.close().catch(() => undefined);
         }
-        connections.set(resolvedDeviceId, {
+        const liveConn: DeviceConnection = {
           deviceId: resolvedDeviceId,
           userId: ownerUserId,
           ownerName,
           name: resolvedDeviceName,
           client,
           transport,
-          tools,
+          tools: [],
           abort: new AbortController(),
           close: (code, reason) => {
             ws.close(code ?? 1000, reason ?? "server_closed");
           },
-        });
+        };
+        // Register immediately once MCP connects so /api/devices reflects online
+        // status before listTools() round-trip completes.
+        connections.set(resolvedDeviceId, liveConn);
+        const toolsResult = await client.listTools();
+        liveConn.tools = (toolsResult.tools ?? []).map((tool) => ({
+          name: tool.name,
+          description: tool.description,
+          inputSchema: tool.inputSchema,
+        }));
         await recordDeviceStatusEvent(resolvedDeviceId, resolvedDeviceName, "online");
         lastFrameAt = Date.now();
         clearHeartbeatTimer();
