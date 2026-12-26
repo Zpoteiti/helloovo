@@ -57,6 +57,13 @@
       "when": 1798262000000,
       "tag": "0007_background_tasks",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1798263000000,
+      "tag": "0008_mcp_oauth_and_exec_tasks",
+      "breakpoints": true
     }
   ]
 }

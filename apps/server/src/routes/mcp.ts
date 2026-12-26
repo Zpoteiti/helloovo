@@ -1,14 +1,24 @@
 import { Hono } from "hono";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { ErrorCodes } from "@helloovo/shared";
+import { config } from "../config.js";
 import { db } from "../db/index.js";
 import { members, mcpServers } from "../db/schema.js";
 import { encryptAtRest } from "../lib/crypto.js";
 import { assertSafeOutboundUrl } from "../lib/safe-fetch.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
+import {
+  completeMcpOAuth,
+  listUserConnectedOAuthServerIds,
+  startMcpOAuth,
+} from "../mcp/oauth.js";
 import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
-import { requireOrgMember } from "../security/access.js";
+import {
+  listSharedResourceIds,
+  requireOrgMember,
+  resolveResourceRole,
+} from "../security/access.js";
 
 export const mcpRoutes = new Hono();
 
@@ -18,10 +28,17 @@ const createServerSchema = z.object({
   transport: z.enum(["http", "sse"]),
   authType: z.enum(["none", "bearer", "oauth"]),
   secret: z.string().optional(),
+  clientId: z.string().trim().min(1).max(256).optional(),
+  clientSecret: z.string().trim().min(1).max(512).optional(),
   orgId: z.string().optional(),
 });
 
-function sanitizeServer(row: typeof mcpServers.$inferSelect) {
+function sanitizeServer(
+  row: typeof mcpServers.$inferSelect,
+  connectedOAuthIds?: Set<string>,
+  extra?: { isShared?: boolean; shareRole?: string },
+) {
+  const meta = (row.oauthMetadataJson ?? {}) as { clientId?: unknown };
   return {
     id: row.id,
     name: row.name,
@@ -29,9 +46,12 @@ function sanitizeServer(row: typeof mcpServers.$inferSelect) {
     transport: row.transport,
     authType: row.authType,
     hasSecret: Boolean(row.encryptedSecret),
+    oauthConnected: row.authType === "oauth" ? Boolean(connectedOAuthIds?.has(row.id)) : undefined,
+    hasClientId: typeof meta.clientId === "string" && meta.clientId.length > 0,
     orgId: row.orgId,
     userId: row.ownerUserId,
     enabled: row.enabled,
+    ...(extra?.isShared ? { isShared: true, shareRole: extra.shareRole } : {}),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -41,12 +61,30 @@ mcpRoutes.get("/api/mcp/servers", async (c) => {
   try {
     const user = await requireUser(c);
     const scope = c.req.query("scope") ?? "personal";
+    const connectedIds = await listUserConnectedOAuthServerIds(user.id);
     if (scope === "personal") {
-      const rows = await db
+      const ownRows = await db
         .select()
         .from(mcpServers)
         .where(eq(mcpServers.ownerUserId, user.id));
-      return c.json({ servers: rows.map(sanitizeServer) });
+      const sharedRoles = await listSharedResourceIds(user.id, "mcp_server");
+      const ownIds = new Set(ownRows.map((r) => r.id));
+      const extraIds = [...sharedRoles.keys()].filter((id) => !ownIds.has(id));
+      const sharedRows =
+        extraIds.length > 0
+          ? await db.select().from(mcpServers).where(inArray(mcpServers.id, extraIds))
+          : [];
+      return c.json({
+        servers: [
+          ...ownRows.map((r) => sanitizeServer(r, connectedIds)),
+          ...sharedRows.map((r) =>
+            sanitizeServer(r, connectedIds, {
+              isShared: true,
+              shareRole: sharedRoles.get(r.id) ?? "viewer",
+            }),
+          ),
+        ],
+      });
     }
     if (!(await requireOrgMember(user.id, scope))) {
       return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Not a member of that organization" } }, 403);
@@ -55,7 +93,7 @@ mcpRoutes.get("/api/mcp/servers", async (c) => {
       .select()
       .from(mcpServers)
       .where(eq(mcpServers.orgId, scope));
-    return c.json({ servers: rows.map(sanitizeServer) });
+    return c.json({ servers: rows.map((r) => sanitizeServer(r, connectedIds)) });
   } catch (error) {
     return handleRouteError(c, error);
   }
@@ -69,6 +107,15 @@ mcpRoutes.post("/api/mcp/servers", async (c) => {
     if (body.orgId && !(await requireOrgMember(user.id, body.orgId))) {
       return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Not a member of that organization" } }, 403);
     }
+    const oauthMetadataJson =
+      body.authType === "oauth" && (body.clientId || body.clientSecret)
+        ? {
+            ...(body.clientId ? { clientId: body.clientId } : {}),
+            ...(body.clientSecret
+              ? { encryptedClientSecret: encryptAtRest(body.clientSecret) }
+              : {}),
+          }
+        : null;
     const [created] = await db
       .insert(mcpServers)
       .values({
@@ -78,15 +125,75 @@ mcpRoutes.post("/api/mcp/servers", async (c) => {
         url: body.url,
         transport: body.transport,
         authType: body.authType,
+        oauthMetadataJson,
         encryptedSecret:
-          body.authType === "none" || !body.secret
+          body.authType === "none" || body.authType === "oauth" || !body.secret
             ? null
             : encryptAtRest(body.secret),
       })
       .returning();
-    return c.json(sanitizeServer(created!), 201);
+    return c.json(sanitizeServer(created!, new Set()), 201);
   } catch (error) {
     return handleRouteError(c, error);
+  }
+});
+
+mcpRoutes.post("/api/mcp/:id/oauth/start", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    const [server] = await db
+      .select()
+      .from(mcpServers)
+      .where(eq(mcpServers.id, id))
+      .limit(1);
+    if (!server) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "MCP server not found" } }, 404);
+    }
+    const role = await resolveResourceRole(user.id, "mcp_server", server.id);
+    if (!role) {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "MCP server not accessible" } }, 403);
+    }
+    if (server.authType !== "oauth") {
+      return c.json(
+        { error: { code: ErrorCodes.VALIDATION_ERROR, message: "MCP server does not use OAuth authentication" } },
+        400,
+      );
+    }
+    const redirectUri = `${config.publicBaseUrl.replace(/\/+$/, "")}/api/mcp/oauth/callback`;
+    const { authorizeUrl } = await startMcpOAuth({
+      userId: user.id,
+      server,
+      redirectUri,
+    });
+    return c.json({ authorizeUrl });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+mcpRoutes.get("/api/mcp/oauth/callback", async (c) => {
+  const base = config.publicBaseUrl.replace(/\/+$/, "");
+  try {
+    const user = await requireUser(c);
+    const state = c.req.query("state") ?? "";
+    const code = c.req.query("code") ?? "";
+    const oauthErr = c.req.query("error");
+    if (oauthErr) {
+      return c.redirect(`${base}/mcp?oauth=error&reason=${encodeURIComponent(oauthErr)}`, 302);
+    }
+    if (!state || !code) {
+      return c.redirect(`${base}/mcp?oauth=error&reason=missing_params`, 302);
+    }
+    const { serverId } = await completeMcpOAuth({
+      userId: user.id,
+      state,
+      code,
+    });
+    return c.redirect(`${base}/mcp?oauth=connected&server=${encodeURIComponent(serverId)}`, 302);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : "oauth_failed";
+    return c.redirect(`${base}/mcp?oauth=error&reason=${encodeURIComponent(msg.slice(0, 120))}`, 302);
   }
 });
 

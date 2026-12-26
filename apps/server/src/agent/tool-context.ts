@@ -5,6 +5,10 @@ import { appendMessage, findConversationById } from "../db/conversation-repo.js"
 import { decryptAtRest } from "../lib/crypto.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
 import {
+  listAccessibleMcpServers,
+  resolveUserMcpBearerToken,
+} from "../mcp/oauth.js";
+import {
   callDeviceTool,
   createAmbiguousDeviceError,
   getDeviceConnections,
@@ -193,16 +197,17 @@ export function createSharedToolCallbacks(
       if (matched) {
         return callDeviceTool(matched.deviceId, matched.name, args);
       }
-      const servers = await db
-        .select()
-        .from(mcpServers)
-        .where(and(eq(mcpServers.ownerUserId, userId), eq(mcpServers.enabled, true)));
+      const servers = await listAccessibleMcpServers(userId);
       for (const server of servers) {
         const prefix = `${server.name}__`;
         if (!toolName.startsWith(prefix)) continue;
-        const bearerToken = server.encryptedSecret
-          ? decryptAtRest(server.encryptedSecret)
-          : undefined;
+        const bearerToken = await resolveUserMcpBearerToken(userId, server);
+        if (server.authType === "oauth" && !bearerToken) {
+          throw Object.assign(
+            new Error(`OAuth authorization required for MCP server "${server.name}". Connect it in MCP & Skills.`),
+            { code: "oauth_required" },
+          );
+        }
         return cloudMcpHub.callTool(
           {
             userId,

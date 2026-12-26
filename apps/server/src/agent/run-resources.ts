@@ -18,6 +18,10 @@ import { findCatalogEntry, getModelCatalog } from "../models/catalog.js";
 import { CapabilityMismatchError } from "../models/registry.js";
 import { decryptAtRest } from "../lib/crypto.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
+import {
+  listAccessibleMcpServers,
+  resolveUserMcpBearerToken,
+} from "../mcp/oauth.js";
 import { canAccessModelCredential } from "../security/access.js";
 
 export function resolveModelRef(input: {
@@ -387,16 +391,12 @@ export async function resolveSubagentModel(input: {
 }
 
 export async function searchCloudToolsForUser(userId: string, query: string) {
-  const servers = await db
-    .select()
-    .from(mcpServers)
-    .where(and(eq(mcpServers.ownerUserId, userId), eq(mcpServers.enabled, true)));
+  const servers = await listAccessibleMcpServers(userId);
   const results: Array<{ name: string; description?: string; inputSchema?: unknown }> = [];
   for (const server of servers) {
     try {
-      const bearerToken = server.encryptedSecret
-        ? decryptAtRest(server.encryptedSecret)
-        : undefined;
+      const bearerToken = await resolveUserMcpBearerToken(userId, server);
+      if (server.authType === "oauth" && !bearerToken) continue;
       const tools = await cloudMcpHub.listTools({
         userId,
         serverId: server.id,

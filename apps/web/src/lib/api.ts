@@ -444,8 +444,15 @@ export const api = {
     transport: "http" | "sse";
     authType: "none" | "bearer" | "oauth";
     secret?: string;
+    clientId?: string;
+    clientSecret?: string;
     orgId?: string | null;
   }) => request<McpServer>("/api/mcp/servers", { method: "POST", body: input }),
+  startMcpOAuth: (serverId: string) =>
+    request<{ authorizeUrl: string }>(
+      `/api/mcp/${encodeURIComponent(serverId)}/oauth/start`,
+      { method: "POST", body: {} },
+    ),
   deleteMcpServer: (id: string) =>
     request<{ ok: boolean }>(`/api/mcp/servers/${encodeURIComponent(id)}`, {
       method: "DELETE",

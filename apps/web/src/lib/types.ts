@@ -328,6 +328,10 @@ export interface McpServer {
   url: string;
   transport: string;
   authType?: string | null;
+  oauthConnected?: boolean;
+  hasClientId?: boolean;
+  isShared?: boolean;
+  shareRole?: string;
   orgId?: string | null;
   createdAt?: string | null;
 }

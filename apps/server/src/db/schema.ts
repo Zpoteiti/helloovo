@@ -534,6 +534,9 @@ export const backgroundTasks = pgTable(
     label: text("label").notNull(),
     modelId: text("model_id"),
     provider: text("provider"),
+    targetDevice: text("target_device"),
+    commandSummary: text("command_summary"),
+    remoteJobId: text("remote_job_id"),
     permissionMode: permissionModeEnum("permission_mode")
       .notNull()
       .default("ask"),
@@ -921,6 +924,33 @@ export const mcpOauthTokens = pgTable(
       table.mcpServerId,
       table.userId,
     ),
+  ],
+);
+
+export const mcpOauthStates = pgTable(
+  "mcp_oauth_states",
+  {
+    id: id(),
+    stateHash: text("state_hash").notNull(),
+    mcpServerId: text("mcp_server_id")
+      .notNull()
+      .references(() => mcpServers.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    encryptedCodeVerifier: text("encrypted_code_verifier").notNull(),
+    tokenEndpoint: text("token_endpoint").notNull(),
+    clientId: text("client_id").notNull(),
+    encryptedClientSecret: text("encrypted_client_secret"),
+    redirectUri: text("redirect_uri").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("mcp_oauth_states_hash_uidx").on(table.stateHash),
+    index("mcp_oauth_states_user_idx").on(table.userId),
   ],
 );
 
