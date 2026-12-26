@@ -593,6 +593,45 @@ export const COBROWSER_INTERACTIVE_TOOLS = new Set([
   "cobrowser_evaluate",
 ]);
 
+export const DESKDIVE_READ_TOOLS = new Set([
+  "desktop_observe",
+  "session_status",
+  "session_stop",
+  "overlay_annotate",
+]);
+
+export const DESKDIVE_MUTATING_TOOLS = new Set([
+  "desktop_act",
+  "session_resume",
+]);
+
+export function normalizeDeskDiveToolName(toolName: string): string {
+  const lower = toolName.trim().toLowerCase();
+  return lower.startsWith("deskdive__") ? lower.slice("deskdive__".length) : lower;
+}
+
+const RISKY_DESKTOP_ACTION_EN_RE =
+  /\b(delete|remove|send|submit|pay|purchase|checkout|transfer|wire|confirm|revoke|uninstall|format|destroy)\b/i;
+const RISKY_DESKTOP_ACTION_ZH_RE =
+  /(删除|移除|发送|提交|支付|付款|购买|结算|转账|确认|吊销|卸载|格式化|销毁)/;
+const RISKY_DESKTOP_HOTKEY_RE =
+  /\b(shift\+delete|ctrl\+shift\+delete|cmd\+backspace|alt\+f4|cmd\+q)\b/i;
+
+export function isRiskyDesktopAction(args: unknown): boolean {
+  if (!args || typeof args !== "object") return false;
+  let serialized = "";
+  try {
+    serialized = JSON.stringify(args);
+  } catch {
+    return true;
+  }
+  return (
+    RISKY_DESKTOP_ACTION_EN_RE.test(serialized) ||
+    RISKY_DESKTOP_ACTION_ZH_RE.test(serialized) ||
+    RISKY_DESKTOP_HOTKEY_RE.test(serialized)
+  );
+}
+
 export function classifyTool(toolName: string): ToolRiskClass {
   if (
     [
@@ -608,7 +647,8 @@ export function classifyTool(toolName: string): ToolRiskClass {
       "read_channel_attachment",
     ].includes(toolName) ||
     COBROWSER_READ_TOOLS.has(toolName) ||
-    SELF_CONFIG_READ_TOOLS.has(toolName)
+    SELF_CONFIG_READ_TOOLS.has(toolName) ||
+    DESKDIVE_READ_TOOLS.has(normalizeDeskDiveToolName(toolName))
   ) {
     return "read";
   }
@@ -805,6 +845,27 @@ function evaluateBase(
       verdict: "allow",
       layer: "base",
       reason: "build mode allows isolated Co-Browser actions during interactive runs",
+    };
+  }
+  if (DESKDIVE_MUTATING_TOOLS.has(normalizeDeskDiveToolName(request.toolName))) {
+    if (request.unattended) {
+      return {
+        verdict: "ask",
+        layer: "base",
+        reason: "native desktop actions require approval during unattended runs",
+      };
+    }
+    if (isRiskyDesktopAction(request.args)) {
+      return {
+        verdict: "ask",
+        layer: "base",
+        reason: "build mode requires approval for high-risk native desktop action",
+      };
+    }
+    return {
+      verdict: "allow",
+      layer: "base",
+      reason: "build mode allows routine native desktop actions during interactive runs",
     };
   }
   if (

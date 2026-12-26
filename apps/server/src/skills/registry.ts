@@ -47,6 +47,7 @@ interface SkillsIndexFile {
 }
 
 export const CO_BROWSER_SKILL_ID = "co-browser";
+export const DESKTOP_CONTROL_SKILL_ID = "desktop-control";
 export const SELF_CONFIG_SKILL_ID = "self-config";
 export const SKILLS_DIR = "skills";
 export const BUILTIN_MANIFEST_REL = "skills/.builtin-manifest.json";
@@ -150,6 +151,42 @@ Co-Browser tools are deferred device tools. Discover or call them through \`call
 - Ask for confirmation before actions with real-world side effects (buying, submitting orders/forms, posting messages, publishing, deleting).
 - Never hijack or request cookies from the user's primary browser profile.
 - On \`human_takeover_active\`, stop driving the browser immediately and let the user finish.`,
+  },
+  {
+    id: DESKTOP_CONTROL_SKILL_ID,
+    name: "Desktop Control (DeskDive)",
+    description:
+      "Operate native desktop applications (without CLI or web APIs) on a paired desktop via DeskDive MCP: observe OS accessibility trees or screenshots, perform targeted clicks/typing/hotkeys, and stop safely. Load this skill before your first deskdive__* call.",
+    category: "Desktop",
+    source: "builtin",
+    promptHint:
+      "Follow 3-layer priority (exec/fs > Co-Browser > DeskDive); observe accessibility tree first (include_image: false), fail fast on locked/blank screens, and call session_stop on abort.",
+    content: `# Native Desktop Control (DeskDive MCP)
+
+The \`deskdive__*\` tools connect to the managed DeskDive MCP server on an online paired desktop device. Use them only for native desktop applications that have neither a CLI nor a web interface (e.g. Photoshop, native GUI clients, legacy desktop software).
+
+## Strict 3-layer execution priority
+
+1. **Layer 1 — Shell & Files (\`exec\` / \`read_file\` / \`write_file\`)**: Always prefer CLI commands, scripts, and direct file operations. Launch desktop apps with target file paths via \`exec\` instead of clicking through \`File -> Open\` menus.
+2. **Layer 2 — Co-Browser (\`cobrowser_*\`)**: For any web page or browser workflow, always use Co-Browser (DOM/CDP) rather than clicking desktop pixels.
+3. **Layer 3 — Native Desktop (\`deskdive__*\`, fallback)**: Use DeskDive only when Layers 1 and 2 cannot accomplish the task.
+
+## How to call DeskDive tools
+
+Discover or invoke tools through \`call_tool\` with \`ovo_target_device\` set to the online desktop exposing \`deskdive\` (listed in \`<dynamic_context>\`):
+
+- \`deskdive__desktop_observe\`: Inspect the desktop accessibility tree (AX / UIA / AT-SPI2) and optionally capture a screenshot. **Always call with \`include_image: false\` first** so you can target exact node IDs without vision guesswork. Request \`include_image: true\` only for custom-rendered canvases or when the control is missing from the accessibility tree.
+- \`deskdive__desktop_act\`: Perform a click, double-click, right-click, text input, hotkey, scroll, or drag. Prefer targeting verified accessibility node IDs over raw coordinates.
+- \`deskdive__overlay_annotate\`: Highlight a region or control on screen for visual confirmation.
+- \`deskdive__session_status\`: Check whether a DeskDive session is active, reviewing a safety prompt, or stopped.
+- \`deskdive__session_resume\`: Resume a paused DeskDive session after user confirmation.
+- \`deskdive__session_stop\`: Immediately stop desktop automation and release keyboard/mouse state.
+
+## Fail-fast & safety rules
+
+- **Fail fast on locked or unpermitted screens**: If \`desktop_observe\` reports \`screen_locked\`, returns a black/blank capture, or errors due to missing macOS Screen Recording / Accessibility permissions, stop immediately and explain what the user needs to unlock or grant. Never blind-click.
+- **High-risk actions require confirmation**: Deleting, sending, paying, transferring, uninstalling, or submitting triggers OvO's approval gate and DeskDive's native confirmation dialog. Wait for explicit approval.
+- **Emergency stop**: If the user interrupts, cancels, or reports unexpected behavior, call \`deskdive__session_stop\` immediately before replying.`,
   },
   {
     id: "web-search",
@@ -713,12 +750,14 @@ export async function listWorkspaceSkills(
 export function filterSkillsForPrompt(input: {
   skills: readonly SkillSummary[];
   hasCobrowser: boolean;
+  hasDesktopControl?: boolean;
   isGroupChannel?: boolean;
 }): SkillSummary[] {
   const out: SkillSummary[] = [];
   for (const skill of input.skills) {
     if (skill.enabled === false) continue;
     if (skill.id === CO_BROWSER_SKILL_ID && !input.hasCobrowser) continue;
+    if (skill.id === DESKTOP_CONTROL_SKILL_ID && !input.hasDesktopControl) continue;
     if (input.isGroupChannel && (skill.source !== "builtin" || skill.id === SELF_CONFIG_SKILL_ID)) {
       continue;
     }

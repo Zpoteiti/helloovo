@@ -80,6 +80,12 @@ import {
   validatePendingPkceCallback,
   type PendingDesktopAuth,
 } from "./desktop-auth";
+import {
+  getDeskDiveStatus,
+  installDeskDive,
+  isDeskDiveEnabledInConfig,
+  setDeskDiveEnabledInConfig,
+} from "./deskdive";
 import { statusToTrayDot, trayIconPath, trayTooltip } from "./tray-status";
 import {
   CoBrowserBoundsSchema,
@@ -90,6 +96,7 @@ import {
   CoBrowserSetWidthPayloadSchema,
   CoBrowserTabIdPayloadSchema,
   CoBrowserTabOpenPayloadSchema,
+  DeskDiveSetEnabledPayloadSchema,
   DeviceAutoPairPayloadSchema,
   DevicePairPayloadSchema,
   IPC_CHANNELS,
@@ -99,6 +106,7 @@ import {
   type AppState,
   type CoBrowserBounds,
   type CoBrowserState,
+  type DeskDiveStatus,
   type DeviceConnectionStatus,
   type DeviceProbeServerResult,
   type DeviceServerInfo,
@@ -137,6 +145,8 @@ let securityAlertDialogOpen = false;
 let showingOfflineScreen = false;
 let offlineFallbackPending = false;
 let dragBounds: CoBrowserBounds | null = null;
+let deskDiveEnabled = false;
+let deskDiveInstalling = false;
 
 function configFilePath(): string {
   return path.join(app.getPath("userData"), "helloovo-desktop-config.json");
@@ -598,7 +608,7 @@ function rebuildTrayMenu(force = false): void {
   const paired = Boolean(profile?.deviceToken);
   const statusLabel = trayTooltip(deviceStatus, profile?.deviceName);
   const cobrowserVisible = cobrowser?.isVisible() ?? false;
-  const key = `${statusLabel}|${paired ? "1" : "0"}|${cobrowserVisible ? "1" : "0"}`;
+  const key = `${statusLabel}|${paired ? "1" : "0"}|${cobrowserVisible ? "1" : "0"}|${deskDiveEnabled ? "1" : "0"}|${deskDiveInstalling ? "1" : "0"}`;
   if (!force && key === lastTrayMenuKey) return;
   lastTrayMenuKey = key;
   tray.setContextMenu(
@@ -624,6 +634,17 @@ function rebuildTrayMenu(force = false): void {
         label: cobrowserVisible ? "Hide Co-Browser" : "Show Co-Browser",
         click: () => {
           toggleCobrowserFromShell();
+        },
+      },
+      {
+        label: deskDiveInstalling
+          ? "Installing Desktop Control (DeskDive)…"
+          : deskDiveEnabled
+            ? "Disable Desktop Control (DeskDive)"
+            : "Enable Desktop Control (DeskDive)",
+        enabled: !deskDiveInstalling,
+        click: () => {
+          void toggleDeskDiveFromTray();
         },
       },
       { type: "separator" },
@@ -1282,6 +1303,71 @@ async function authorizeLocalMcp(_name: string): Promise<LocalMcpAuthResult> {
 }
 
 // ---------------------------------------------------------------------------
+// Managed DeskDive (Native Desktop Control MCP)
+// ---------------------------------------------------------------------------
+
+async function refreshDeskDiveTrayState(): Promise<void> {
+  deskDiveEnabled = await isDeskDiveEnabledInConfig(localMcpConfigPath()).catch(() => false);
+  rebuildTrayMenu();
+}
+
+async function reloadLocalMcpAndReconnect(): Promise<void> {
+  localMcpManager?.setConfigPath(localMcpConfigPath());
+  await localMcpManager?.list().catch(() => undefined);
+  const profile = getProfile(store, activeServerUrl);
+  if (profile?.deviceToken && daemon) {
+    startDaemonFor(activeServerUrl);
+  }
+}
+
+async function handleDeskDiveInstall(): Promise<DeskDiveStatus> {
+  const fetcher = typeof net?.fetch === "function" ? net.fetch.bind(net) : fetch;
+  deskDiveInstalling = true;
+  rebuildTrayMenu();
+  try {
+    const status = await installDeskDive({
+      localMcpConfigPath: localMcpConfigPath(),
+      fetcher,
+      enableAfterInstall: true,
+    });
+    deskDiveEnabled = status.enabled;
+    if (status.installed) {
+      await reloadLocalMcpAndReconnect();
+    }
+    return status;
+  } finally {
+    deskDiveInstalling = false;
+    rebuildTrayMenu();
+  }
+}
+
+async function handleDeskDiveSetEnabled(enabled: boolean): Promise<DeskDiveStatus> {
+  const configPath = localMcpConfigPath();
+  if (enabled) {
+    const current = await getDeskDiveStatus({ localMcpConfigPath: configPath });
+    if (!current.installed) {
+      return await handleDeskDiveInstall();
+    }
+    await setDeskDiveEnabledInConfig(configPath, true, current.binaryPath ?? undefined);
+  } else {
+    await setDeskDiveEnabledInConfig(configPath, false);
+  }
+  await reloadLocalMcpAndReconnect();
+  const next = await getDeskDiveStatus({ localMcpConfigPath: configPath, includeDoctor: enabled });
+  deskDiveEnabled = next.enabled;
+  rebuildTrayMenu();
+  return next;
+}
+
+async function toggleDeskDiveFromTray(): Promise<void> {
+  if (deskDiveInstalling) return;
+  const result = await handleDeskDiveSetEnabled(!deskDiveEnabled);
+  if (result.error) {
+    showMessageError("Desktop Control (DeskDive)", result.error);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // IPC registration (every payload validated with zod)
 // ---------------------------------------------------------------------------
 
@@ -1573,6 +1659,33 @@ function registerIpc(): void {
     const { name } = McpAuthPayloadSchema.parse(payload);
     return await authorizeLocalMcp(name);
   });
+
+  // -- Managed DeskDive -----------------------------------------------------------
+
+  ipcMain.handle(IPC_CHANNELS.deskdiveGetStatus, async (event): Promise<DeskDiveStatus> => {
+    assertTrustedMainSender(event);
+    const status = await getDeskDiveStatus({
+      localMcpConfigPath: localMcpConfigPath(),
+      includeDoctor: true,
+    });
+    deskDiveEnabled = status.enabled;
+    rebuildTrayMenu();
+    return status;
+  });
+
+  ipcMain.handle(IPC_CHANNELS.deskdiveInstall, async (event): Promise<DeskDiveStatus> => {
+    assertTrustedMainSender(event);
+    return await handleDeskDiveInstall();
+  });
+
+  ipcMain.handle(
+    IPC_CHANNELS.deskdiveSetEnabled,
+    async (event, payload: unknown): Promise<DeskDiveStatus> => {
+      assertTrustedMainSender(event);
+      const { enabled } = DeskDiveSetEnabledPayloadSchema.parse(payload);
+      return await handleDeskDiveSetEnabled(enabled);
+    },
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1678,6 +1791,7 @@ if (!gotSingleInstanceLock) {
     });
     initCobrowser();
     registerIpc();
+    await refreshDeskDiveTrayState();
     createWindow();
     createTray();
     pushCoBrowserStatus();

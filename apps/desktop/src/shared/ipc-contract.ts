@@ -47,6 +47,9 @@ export const IPC_CHANNELS = {
   mcpList: "ovo:mcp:list",
   mcpReload: "ovo:mcp:reload",
   mcpAuth: "ovo:mcp:auth",
+  deskdiveGetStatus: "ovo:deskdive:get-status",
+  deskdiveInstall: "ovo:deskdive:install",
+  deskdiveSetEnabled: "ovo:deskdive:set-enabled",
 } as const;
 
 export type IpcChannel = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];
@@ -120,6 +123,9 @@ export type CoBrowserSendContextPayload = z.infer<typeof CoBrowserSendContextPay
 
 export const McpAuthPayloadSchema = z.object({ name: z.string().trim().min(1).max(120) });
 export type McpAuthPayload = z.infer<typeof McpAuthPayloadSchema>;
+
+export const DeskDiveSetEnabledPayloadSchema = z.object({ enabled: z.boolean() });
+export type DeskDiveSetEnabledPayload = z.infer<typeof DeskDiveSetEnabledPayloadSchema>;
 
 // -- shared state shapes -----------------------------------------------------
 
@@ -267,5 +273,15 @@ export interface LocalMcpAuthResult {
   status: string;
   tools?: string[];
   authUrl?: string;
+  error?: string;
+}
+
+export interface DeskDiveStatus {
+  supported: boolean;
+  installed: boolean;
+  enabled: boolean;
+  version: string;
+  binaryPath: string | null;
+  doctor: Record<string, unknown> | null;
   error?: string;
 }

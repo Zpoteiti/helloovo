@@ -286,6 +286,11 @@ async function attachDynamicTrailingContext(input: {
         device.online &&
         device.deferredToolGroups.some((group) => group.name === "cobrowser"),
     );
+    const hasDesktopControl = deviceSummaries.some(
+      (device) =>
+        device.online &&
+        device.deferredToolGroups.some((group) => group.name === "deskdive"),
+    );
     const defaultWs = await getOrCreateDefaultWorkspace(input.userId);
     const workspaceSkills = await listWorkspaceSkills(
       input.userId,
@@ -296,6 +301,7 @@ async function attachDynamicTrailingContext(input: {
     const availableSkills = filterSkillsForPrompt({
       skills: workspaceSkills,
       hasCobrowser,
+      hasDesktopControl,
       isGroupChannel: input.isGroupChannel,
     });
 

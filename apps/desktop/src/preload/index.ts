@@ -15,6 +15,7 @@ import {
   CoBrowserSetWidthPayloadSchema,
   CoBrowserTabIdPayloadSchema,
   CoBrowserTabOpenPayloadSchema,
+  DeskDiveSetEnabledPayloadSchema,
   DeviceAutoPairPayloadSchema,
   DevicePairPayloadSchema,
   IPC_CHANNELS,
@@ -27,6 +28,7 @@ import {
   type CoBrowserPickedElement,
   type CoBrowserState,
   type CoBrowserStatusEvent,
+  type DeskDiveStatus,
   type DeviceAutoPairPayload,
   type DeviceConnectionStatus,
   type DevicePairPayload,
@@ -215,6 +217,20 @@ const api = {
     reload: (): Promise<LocalMcpListResult> => ipcRenderer.invoke(IPC_CHANNELS.mcpReload),
     auth: (name: string): Promise<LocalMcpAuthResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.mcpAuth, McpAuthPayloadSchema.parse({ name })),
+  },
+
+  // -- Managed DeskDive (Native Desktop Control) ----------------------------------
+
+  deskdive: {
+    getStatus: (): Promise<DeskDiveStatus> =>
+      ipcRenderer.invoke(IPC_CHANNELS.deskdiveGetStatus),
+    install: (): Promise<DeskDiveStatus> =>
+      ipcRenderer.invoke(IPC_CHANNELS.deskdiveInstall),
+    setEnabled: (enabled: boolean): Promise<DeskDiveStatus> =>
+      ipcRenderer.invoke(
+        IPC_CHANNELS.deskdiveSetEnabled,
+        DeskDiveSetEnabledPayloadSchema.parse({ enabled }),
+      ),
   },
 };
 
