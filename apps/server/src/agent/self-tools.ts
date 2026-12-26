@@ -141,7 +141,6 @@ export const SELF_CONFIG_TOOLS: readonly SelfConfigToolDef[] = [
         },
         baseUrl: { type: "string", description: "Optional HTTPS base URL for custom/compatible endpoints." },
         modelIds: { type: "array", items: { type: "string" } },
-        monthlyBudgetUsd: { type: "number" },
         supportsVision: { type: "boolean" },
         orgId: { type: "string", description: "Optional org ID (requires owner/admin role)." },
       },
@@ -536,7 +535,6 @@ export async function callSelfConfigTool(
             capability: providerCredentials.capability,
             baseUrl: providerCredentials.baseUrl,
             modelIds: providerCredentials.modelIdsJson,
-            monthlyBudgetUsd: providerCredentials.monthlyBudgetUsd,
             orgId: providerCredentials.orgId,
           })
           .from(providerCredentials)
@@ -675,7 +673,6 @@ export async function callSelfConfigTool(
             capability: ModelCapabilitySchema.default("chat"),
             baseUrl: z.string().url().nullable().optional(),
             modelIds: z.array(z.string().trim().min(1)).optional(),
-            monthlyBudgetUsd: z.number().nonnegative().nullable().optional(),
             supportsVision: z.boolean().optional(),
             orgId: z.string().min(1).optional(),
           })
@@ -702,7 +699,6 @@ export async function callSelfConfigTool(
             baseUrl: body.baseUrl ?? null,
             encryptedApiKey: encryptAtRest(apiKey),
             modelIdsJson: body.modelIds ?? [],
-            monthlyBudgetUsd: body.monthlyBudgetUsd ?? null,
           })
           .returning({
             id: providerCredentials.id,

@@ -71,7 +71,6 @@ export function ModelProviderPanel({
   const [label, setLabel] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [modelIdsRaw, setModelIdsRaw] = useState("");
-  const [budget, setBudget] = useState("");
   const [supportsVision, setSupportsVision] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -113,7 +112,6 @@ export function ModelProviderPanel({
     setLabel("");
     setBaseUrl("");
     setModelIdsRaw("");
-    setBudget("");
     setSupportsVision(false);
     setTestResult(null);
     setFormError(null);
@@ -176,11 +174,6 @@ export function ModelProviderPanel({
       return;
     }
     const resolvedLabel = label.trim() || preset.label;
-    const budgetNumber = budget.trim() ? Number(budget) : null;
-    if (budgetNumber != null && (Number.isNaN(budgetNumber) || budgetNumber < 0)) {
-      setFormError(t("settings.modelsRequired"));
-      return;
-    }
     setSaving(true);
     try {
       const input: CreateProviderCredentialInput = {
@@ -191,7 +184,6 @@ export function ModelProviderPanel({
         apiKey: apiKey.trim(),
         capability,
         modelIds: parseModelIds(modelIdsRaw),
-        monthlyBudgetUsd: budgetNumber,
         ...(isCustom ? { supportsVision } : {}),
       };
       await api.createCredential(input);
@@ -294,9 +286,6 @@ export function ModelProviderPanel({
                         </div>
                         <div className="flex flex-wrap items-center gap-3 text-[11px] text-faint">
                           <span>{cred.apiKeyMasked || t("settings.apiKeyMasked")}</span>
-                          {cred.monthlyBudgetUsd != null ? (
-                            <span>${cred.monthlyBudgetUsd}/mo</span>
-                          ) : null}
                         </div>
                       </div>
                       {confirmDeleteId === cred.id ? (
@@ -472,16 +461,6 @@ export function ModelProviderPanel({
                       </Field>
                     </>
                   ) : null}
-                  <Field label={`${t("settings.monthlyBudget")} (${t("common.optional")})`}>
-                    <Input
-                      type="number"
-                      min={0}
-                      step="0.01"
-                      value={budget}
-                      onChange={(event) => setBudget(event.target.value)}
-                      placeholder={t("settings.monthlyBudgetPlaceholder")}
-                    />
-                  </Field>
                 </div>
               ) : null}
             </div>

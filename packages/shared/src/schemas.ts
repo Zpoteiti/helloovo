@@ -42,7 +42,6 @@ export const CreateProviderCredentialSchema = z.object({
   apiKey: z.string().min(1),
   capability: ModelCapabilitySchema,
   modelIds: z.array(z.string().min(1)).default([]),
-  monthlyBudgetUsd: z.number().nonnegative().nullable().default(null),
   /** Explicit vision support override (primarily for Custom OpenAI-compatible providers). */
   supportsVision: z.boolean().optional(),
 });

@@ -33,7 +33,6 @@ const patchCredentialSchema = z.object({
   apiKey: z.string().min(1).optional(),
   capability: ModelCapabilitySchema.optional(),
   modelIds: z.array(z.string().min(1)).optional(),
-  monthlyBudgetUsd: z.number().nullable().optional(),
   supportsVision: z.boolean().optional(),
 });
 
@@ -74,7 +73,6 @@ function sanitizeCredential(
     baseUrl: row.baseUrl,
     capability: row.capability,
     modelIds: row.modelIdsJson,
-    monthlyBudgetUsd: row.monthlyBudgetUsd,
     userId: row.userId,
     orgId: row.orgId,
     hasApiKey: true,
@@ -197,7 +195,6 @@ modelRoutes.post("/api/models/credentials", async (c) => {
         encryptedApiKey,
         capability: body.capability,
         modelIdsJson: body.modelIds,
-        monthlyBudgetUsd: body.monthlyBudgetUsd,
         createdByUserId: user.id,
       })
       .returning();
@@ -263,7 +260,6 @@ modelRoutes.patch("/api/models/credentials/:id", async (c) => {
     if (body.baseUrl !== undefined) updates.baseUrl = body.baseUrl;
     if (body.capability !== undefined) updates.capability = body.capability;
     if (body.modelIds !== undefined) updates.modelIdsJson = body.modelIds;
-    if (body.monthlyBudgetUsd !== undefined) updates.monthlyBudgetUsd = body.monthlyBudgetUsd;
     if (body.apiKey !== undefined) updates.encryptedApiKey = encryptAtRest(body.apiKey);
     const [updated] = await db
       .update(providerCredentials)

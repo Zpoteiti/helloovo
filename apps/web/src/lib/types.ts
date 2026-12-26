@@ -158,7 +158,6 @@ export interface ProviderCredential {
   baseUrl?: string | null;
   capability: ModelCapability;
   modelIds?: string[];
-  monthlyBudgetUsd?: number | null;
   apiKeyMasked?: string | null;
   createdAt?: string | null;
 }
@@ -532,16 +531,6 @@ export interface MemoryResponse {
   soul: { content: string; version: number };
   memory: { content: string; version: number };
   versions?: MemoryVersion[];
-}
-
-export interface PersonalAccessToken {
-  id: string;
-  name?: string | null;
-  prefix?: string | null;
-  start?: string | null;
-  createdAt?: string | null;
-  expiresAt?: string | null;
-  lastUsedAt?: string | null;
 }
 
 export interface BackgroundTask {

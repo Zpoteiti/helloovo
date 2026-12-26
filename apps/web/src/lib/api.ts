@@ -35,7 +35,6 @@ import type {
   WeChatQrStartResponse,
   PendingApproval,
   PermissionMode,
-  PersonalAccessToken,
   PricingOverride,
   ProviderCredential,
   SavedApproval,
@@ -675,19 +674,4 @@ export const api = {
       platformUserId: string;
       linkedUserId: string;
     }>("/api/channels/bind", { method: "POST", body: { token } }),
-
-  // Personal access tokens (Better Auth apiKey plugin)
-  getTokens: async (): Promise<PersonalAccessToken[]> => {
-    const raw = await request<unknown>("/api/auth/api-key/list");
-    if (Array.isArray(raw)) return raw as PersonalAccessToken[];
-    const obj = (raw ?? {}) as Record<string, unknown>;
-    return asArray<PersonalAccessToken>(obj.apiKeys ?? obj.keys ?? []);
-  },
-  createToken: (name: string, expiresIn?: number) =>
-    request<{ key?: string; id?: string; name?: string; expiresAt?: string | null }>(
-      "/api/auth/api-key/create",
-      { method: "POST", body: { name, expiresIn } },
-    ),
-  deleteToken: (keyId: string) =>
-    request<unknown>("/api/auth/api-key/delete", { method: "POST", body: { keyId } }),
 };
