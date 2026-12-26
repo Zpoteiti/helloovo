@@ -477,46 +477,22 @@ export function AuthPage() {
       {typeof window !== "undefined" &&
       typeof (
         window as unknown as {
-          ovoDesktop?: {
-            showManualPairing?: () => Promise<unknown>;
-            showServerAddressDialog?: () => Promise<unknown>;
-          };
+          ovoDesktop?: { showServerAddressDialog?: () => Promise<unknown> };
         }
-      ).ovoDesktop?.showManualPairing === "function" ? (
-        <div className="fixed right-6 bottom-5 flex items-center gap-4 text-sm font-medium text-muted">
-          {typeof (
-            window as unknown as {
-              ovoDesktop?: { showServerAddressDialog?: () => Promise<unknown> };
-            }
-          ).ovoDesktop?.showServerAddressDialog === "function" ? (
-            <button
-              type="button"
-              onClick={() => {
-                void (
-                  window as unknown as {
-                    ovoDesktop: { showServerAddressDialog: () => Promise<unknown> };
-                  }
-                ).ovoDesktop.showServerAddressDialog();
-              }}
-              className="cursor-pointer underline decoration-border-strong underline-offset-4 transition-colors hover:text-accent hover:decoration-accent"
-            >
-              {lang === "zh" ? "切换服务器地址" : "Change server address"}
-            </button>
-          ) : null}
-          <button
-            type="button"
-            onClick={() => {
-              void (
-                window as unknown as {
-                  ovoDesktop: { showManualPairing: () => Promise<unknown> };
-                }
-              ).ovoDesktop.showManualPairing();
-            }}
-            className="cursor-pointer underline decoration-border-strong underline-offset-4 transition-colors hover:text-accent hover:decoration-accent"
-          >
-            {lang === "zh" ? "手动配对" : "Pair manually"}
-          </button>
-        </div>
+      ).ovoDesktop?.showServerAddressDialog === "function" ? (
+        <button
+          type="button"
+          onClick={() => {
+            void (
+              window as unknown as {
+                ovoDesktop: { showServerAddressDialog: () => Promise<unknown> };
+              }
+            ).ovoDesktop.showServerAddressDialog();
+          }}
+          className="fixed right-6 bottom-5 cursor-pointer text-sm font-medium text-muted underline decoration-border-strong underline-offset-4 transition-colors hover:text-accent hover:decoration-accent"
+        >
+          {lang === "zh" ? "切换服务器地址" : "Change server address"}
+        </button>
       ) : null}
     </div>
   );

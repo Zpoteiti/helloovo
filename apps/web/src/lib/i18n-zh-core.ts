@@ -231,6 +231,7 @@ export const zhCore = {
   "devices.pairingDesc": "10 分钟内有效，且只能使用一次。",
   "devices.expiresIn": "{time} 后过期",
   "devices.expired": "配对码已过期",
+  "devices.generateCode": "生成配对码",
   "devices.refreshCode": "刷新配对码",
   "devices.serverUrl": "服务器地址",
   "devices.generating": "生成中…",

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { Link } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -64,7 +64,6 @@ export function DevicesPage() {
   const [generating, setGenerating] = useState(false);
   const [pairError, setPairError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
-  const generatedRef = useRef(false);
 
   const generateCode = useCallback(async () => {
     setGenerating(true);
@@ -81,12 +80,6 @@ export function DevicesPage() {
   }, [t]);
 
   useEffect(() => {
-    if (generatedRef.current) return;
-    generatedRef.current = true;
-    void generateCode();
-  }, [generateCode]);
-
-  useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
@@ -96,6 +89,9 @@ export function DevicesPage() {
     (typeof window !== "undefined" ? window.location.origin : "https://app.helloovo.com");
   const serverUrl = rawServerUrl.replace(/\/+$/, "");
   const installCommand = `curl -fsSL ${serverUrl}/install.sh | bash`;
+  const pairCommand = pairing
+    ? pairing.command || `ovo pair --server ${serverUrl} --code ${pairing.code}`
+    : "";
   const expiresMs = pairing?.expiresAt ? new Date(pairing.expiresAt).getTime() : 0;
   const remaining = expiresMs - now;
   const expired = pairing ? remaining <= 0 : false;
@@ -244,7 +240,11 @@ export function DevicesPage() {
                     ) : (
                       <RefreshCw className="h-3.5 w-3.5" />
                     )}
-                    {generating ? t("devices.generating") : t("devices.refreshCode")}
+                    {generating
+                      ? t("devices.generating")
+                      : pairing
+                        ? t("devices.refreshCode")
+                        : t("devices.generateCode")}
                   </Button>
                 </div>
 
@@ -280,12 +280,12 @@ export function DevicesPage() {
                           : t("devices.expiresIn", { time: formatCountdown(remaining) })}
                       </span>
                     </div>
-                    {pairing.command ? (
+                    {pairCommand ? (
                       <div className="mt-2 flex items-center gap-2 rounded-lg border border-border bg-bg/60 px-2.5 py-1.5">
                         <code className="min-w-0 flex-1 overflow-x-auto font-mono text-[11px] whitespace-nowrap text-muted">
-                          {pairing.command}
+                          {pairCommand}
                         </code>
-                        <CopyButton text={pairing.command} />
+                        <CopyButton text={pairCommand} />
                       </div>
                     ) : null}
                   </div>

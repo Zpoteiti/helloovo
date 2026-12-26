@@ -11,7 +11,6 @@ export const IPC_CHANNELS = {
   appGetLaunchAtLogin: "ovo:app:get-launch-at-login",
   appSetLaunchAtLogin: "ovo:app:set-launch-at-login",
   appStartBrowserSignIn: "ovo:app:start-browser-signin",
-  pairingShowManual: "ovo:pairing:show-manual",
   pairingShowServerAddress: "ovo:pairing:show-server-address",
   deviceGetState: "ovo:device:get-state",
   devicePair: "ovo:device:pair",

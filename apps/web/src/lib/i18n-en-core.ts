@@ -231,6 +231,7 @@ export const enCore = {
   "devices.pairingDesc": "Valid for 10 minutes. It can only be used once.",
   "devices.expiresIn": "Expires in {time}",
   "devices.expired": "Code expired",
+  "devices.generateCode": "Generate code",
   "devices.refreshCode": "New code",
   "devices.serverUrl": "Server URL",
   "devices.generating": "Generating…",

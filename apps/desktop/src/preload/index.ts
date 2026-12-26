@@ -54,9 +54,6 @@ const api = {
   startBrowserSignIn: (): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke(IPC_CHANNELS.appStartBrowserSignIn),
 
-  showManualPairing: (): Promise<{ ok: boolean }> =>
-    ipcRenderer.invoke(IPC_CHANNELS.pairingShowManual),
-
   showServerAddressDialog: (): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke(IPC_CHANNELS.pairingShowServerAddress),
 

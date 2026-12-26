@@ -59,7 +59,6 @@ import {
   DIALOG_CONNECT_URL,
   DIALOG_RETRY_URL,
   DIALOG_SUBMIT_URL,
-  buildManualPairDialogDataUrl,
   buildServerAddressDialogDataUrl,
   buildOfflineConnectDataUrl,
   buildPairingConfirmDataUrl,
@@ -275,7 +274,7 @@ function shellUrl(): string {
 }
 
 async function showOfflineConnectScreen(
-  options: { serverUrl?: string; error?: string | null; pairingCode?: string | null } = {},
+  options: { serverUrl?: string; error?: string | null } = {},
 ): Promise<void> {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (offlineFallbackPending) return;
@@ -285,7 +284,6 @@ async function showOfflineConnectScreen(
     const dataUrl = buildOfflineConnectDataUrl({
       serverUrl: options.serverUrl ?? activeServerUrl,
       error: options.error ?? null,
-      pairingCode: options.pairingCode ?? null,
     });
     await mainWindow.loadURL(dataUrl).catch(() => undefined);
   } finally {
@@ -301,21 +299,9 @@ async function handleOfflineConnectSubmit(rawUrl: string): Promise<void> {
     return;
   }
   const server = parsed.searchParams.get("server") ?? "";
-  const code = (parsed.searchParams.get("code") ?? "").trim();
   const validation = validateServerUrl(server);
   if (!validation.ok) {
-    await showOfflineConnectScreen({ serverUrl: server, error: validation.error, pairingCode: code });
-    return;
-  }
-  if (code) {
-    const result = await performPairFlow(validation.normalizedUrl, code, "manual");
-    if (!result.ok && result.error !== "cancelled") {
-      await showOfflineConnectScreen({
-        serverUrl: validation.normalizedUrl,
-        error: result.error,
-        pairingCode: code,
-      });
-    }
+    await showOfflineConnectScreen({ serverUrl: server, error: validation.error });
     return;
   }
   await setActiveServerUrl(validation.normalizedUrl);
@@ -608,9 +594,9 @@ function createTray(): void {
         },
       },
       {
-        label: "Pair device…",
+        label: "Change server address…",
         click: () => {
-          void openManualPairingFlow();
+          void openServerAddressFlow();
         },
       },
       {
@@ -947,60 +933,6 @@ function openServerAddressFlow(): Promise<{ ok: boolean; error?: string }> {
   return manualPairingInFlight;
 }
 
-function openManualPairingFlow(): Promise<{ ok: boolean; error?: string }> {
-  if (manualPairingInFlight) {
-    if (activeDialogWindow && !activeDialogWindow.isDestroyed()) {
-      activeDialogWindow.show();
-      activeDialogWindow.focus();
-    }
-    return manualPairingInFlight;
-  }
-  const run = async (): Promise<{ ok: boolean; error?: string }> => {
-    let errorText: string | null = null;
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      const result = await openDialogWindow(
-        buildManualPairDialogDataUrl({
-          defaultServerUrl: activeServerUrl || DEFAULT_SERVER_URL,
-          error: errorText,
-        }),
-        { width: 540, height: 420 },
-      );
-      if (!result || !result.startsWith(DIALOG_SUBMIT_URL)) {
-        return { ok: false, error: "cancelled" };
-      }
-      let parsed: URL;
-      try {
-        parsed = new URL(result);
-      } catch {
-        errorText = "invalid_pairing_request";
-        continue;
-      }
-      const serverUrl = parsed.searchParams.get("server") ?? "";
-      const code = (parsed.searchParams.get("code") ?? "").trim();
-      const validation = validateServerUrl(serverUrl);
-      if (!validation.ok) {
-        errorText = validation.error;
-        continue;
-      }
-      if (!code || !PAIRING_CODE_RE.test(code)) {
-        errorText = "invalid_pairing_code: enter a valid one-time pairing code";
-        continue;
-      }
-      const outcome = await performPairFlow(validation.normalizedUrl, code, "manual");
-      if (!outcome.ok && outcome.error && outcome.error !== "cancelled") {
-        errorText = outcome.error;
-        continue;
-      }
-      return outcome;
-    }
-    return { ok: false, error: errorText ?? "pairing_failed" };
-  };
-  manualPairingInFlight = run().finally(() => {
-    manualPairingInFlight = null;
-  });
-  return manualPairingInFlight;
-}
-
 async function handleAuthDeepLink(rawUrl: string): Promise<void> {
   const parsed = parseAuthDeepLink(rawUrl);
   if (!parsed.ok) {
@@ -1306,12 +1238,6 @@ function registerIpc(): void {
     pendingDesktopAuth = createPkceRequest(validation.normalizedUrl);
     await shell.openExternal(pendingDesktopAuth.authorizeUrl);
     return { ok: true };
-  });
-
-  ipcMain.handle(IPC_CHANNELS.pairingShowManual, async (event) => {
-    assertTrustedMainSender(event);
-    const result = await openManualPairingFlow();
-    return { ok: result.ok };
   });
 
   ipcMain.handle(IPC_CHANNELS.pairingShowServerAddress, async (event) => {

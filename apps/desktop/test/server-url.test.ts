@@ -6,8 +6,8 @@ import {
   validateServerUrl,
 } from "../src/main/server-url";
 import {
-  buildManualPairDialogHtml,
   buildPairingConfirmHtml,
+  buildServerAddressDialogHtml,
 } from "../src/main/pairing";
 
 describe("server URL validation (anti-phishing)", () => {
@@ -150,15 +150,14 @@ describe("pairing dialog HTML", () => {
     expect(html).toContain("default-src 'none'");
   });
 
-  it("builds a manual pairing form without pre-submitting", () => {
-    const html = buildManualPairDialogHtml({
+  it("builds a server address dialog without pre-submitting or asking for pairing codes", () => {
+    const html = buildServerAddressDialogHtml({
       defaultServerUrl: "https://helloovo.com",
-      error: "invalid_pairing_code",
+      error: "invalid_server_url",
     });
-    expect(html).toContain("One-time pairing code");
     expect(html).toContain('id="server"');
-    expect(html).toContain('id="code"');
-    expect(html).toContain("invalid_pairing_code");
+    expect(html).not.toContain('id="code"');
+    expect(html).toContain("invalid_server_url");
     expect(html).toContain("https://helloovo-dialog.invalid/submit");
   });
 });

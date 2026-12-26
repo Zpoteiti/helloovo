@@ -23,7 +23,7 @@ function safeJsonLiteral(value: unknown): string {
   });
 }
 
-export interface ManualPairDialogInput {
+export interface ServerAddressDialogInput {
   defaultServerUrl?: string;
   error?: string | null;
 }
@@ -55,7 +55,7 @@ function renderPresetChips(presets: Array<{ label: string; url: string }>): stri
     .join("");
 }
 
-export function buildServerAddressDialogHtml(input: ManualPairDialogInput = {}): string {
+export function buildServerAddressDialogHtml(input: ServerAddressDialogInput = {}): string {
   const defaultServer = escapeHtml(input.defaultServerUrl ?? "https://app.helloovo.com");
   const error = input.error ? escapeHtml(input.error) : "";
   return `<!doctype html>
@@ -97,62 +97,6 @@ export function buildServerAddressDialogHtml(input: ManualPairDialogInput = {}):
       next.addEventListener("click", function () {
         var params = new URLSearchParams();
         params.set("server", server ? String(server.value || "") : "");
-        location.href = submitBase + "?" + params.toString();
-      });
-    }
-  })();
-  </script>
-</body>
-</html>`;
-}
-
-export function buildManualPairDialogHtml(input: ManualPairDialogInput = {}): string {
-  const defaultServer = escapeHtml(input.defaultServerUrl ?? "https://app.helloovo.com");
-  const error = input.error ? escapeHtml(input.error) : "";
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="${DIALOG_CSP}" />
-<title>Pair manually</title>
-<style>${DIALOG_FORM_STYLE}</style>
-</head>
-<body>
-  <div class="wrap">
-    <h1>Pair manually</h1>
-    <p>Enter the server URL and a one-time pairing code generated in Devices to pair this computer directly.</p>
-    ${error ? `<div class="error" role="alert">${error}</div>` : ""}
-    <label>Server URL
-      <input id="server" type="url" autocomplete="off" spellcheck="false" value="${defaultServer}" placeholder="https://app.helloovo.com" />
-    </label>
-    <div class="chips">${renderPresetChips(DEFAULT_SERVER_PRESETS)}</div>
-    <label>One-time pairing code
-      <input id="code" type="text" autocomplete="off" spellcheck="false" placeholder="ABCD1234" />
-    </label>
-    <div class="footer">
-      <button id="cancel" type="button">Cancel</button>
-      <button id="next" type="button">Pair</button>
-    </div>
-  </div>
-  <script>
-  (function () {
-    var submitBase = ${safeJsonLiteral(DIALOG_SUBMIT_URL)};
-    var cancelUrl = ${safeJsonLiteral(DIALOG_CANCEL_URL)};
-    var cancel = document.getElementById("cancel");
-    var next = document.getElementById("next");
-    var server = document.getElementById("server");
-    document.querySelectorAll(".chip").forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        if (server) server.value = btn.getAttribute("data-url") || "";
-      });
-    });
-    if (cancel) cancel.addEventListener("click", function () { location.href = cancelUrl; });
-    if (next) {
-      next.addEventListener("click", function () {
-        var code = document.getElementById("code");
-        var params = new URLSearchParams();
-        params.set("server", server ? String(server.value || "") : "");
-        params.set("code", code ? String(code.value || "") : "");
         location.href = submitBase + "?" + params.toString();
       });
     }
@@ -239,12 +183,8 @@ export function buildPairingConfirmHtml(input: PairingConfirmInput): string {
 </html>`;
 }
 
-export function buildServerAddressDialogDataUrl(input: ManualPairDialogInput = {}): string {
+export function buildServerAddressDialogDataUrl(input: ServerAddressDialogInput = {}): string {
   return `data:text/html;charset=utf-8,${encodeURIComponent(buildServerAddressDialogHtml(input))}`;
-}
-
-export function buildManualPairDialogDataUrl(input: ManualPairDialogInput = {}): string {
-  return `data:text/html;charset=utf-8,${encodeURIComponent(buildManualPairDialogHtml(input))}`;
 }
 
 export function buildPairingConfirmDataUrl(input: PairingConfirmInput): string {
@@ -254,7 +194,6 @@ export function buildPairingConfirmDataUrl(input: PairingConfirmInput): string {
 export interface OfflineConnectInput {
   serverUrl?: string;
   error?: string | null;
-  pairingCode?: string | null;
   presets?: Array<{ label: string; url: string }>;
 }
 
@@ -271,19 +210,13 @@ const DEFAULT_SERVER_PRESETS: Array<{ label: string; url: string }> = [
  */
 export function buildOfflineConnectHtml(input: OfflineConnectInput = {}): string {
   const serverUrl = escapeHtml(input.serverUrl ?? "https://app.helloovo.com");
-  const code = escapeHtml(input.pairingCode ?? "");
   const error = input.error ? escapeHtml(input.error) : "";
   const presets = input.presets ?? DEFAULT_SERVER_PRESETS;
-  const presetButtons = presets
-    .map(
-      (preset) =>
-        `<button class="chip" type="button" data-url="${escapeHtml(preset.url)}">${escapeHtml(preset.label)}</button>`,
-    )
-    .join("");
+  const presetButtons = renderPresetChips(presets);
   const heading = error ? "Cannot reach helloovo server" : "Connect to a helloovo server";
   const subtitle = error
-    ? "The server could not be loaded right now. Check the URL, try another server, or pair this desktop with a self-hosted instance."
-    : "Choose a server URL or enter your self-hosted / intranet address. You can optionally enter a one-time pairing code from Devices to pair immediately.";
+    ? "The server could not be loaded right now. Check the URL or switch to another server, then sign in normally."
+    : "Choose a server URL or enter your self-hosted / intranet address. Sign in on the next screen to automatically pair this computer.";
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -306,11 +239,6 @@ export function buildOfflineConnectHtml(input: OfflineConnectInput = {}): string
   .chips { display: flex; flex-wrap: wrap; gap: 8px; }
   .chip { border-radius: 999px; border: 1px solid #334155; background: #0b1013; color: #cbd5e1; padding: 5px 11px; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; cursor: pointer; }
   .chip:hover { border-color: #14b8a6; color: #5eead4; }
-  .hint { font-size: 11px; color: #64748b; }
-  details { border-top: 1px solid #1e293b; padding-top: 10px; }
-  summary { font-size: 12px; color: #94a3b8; cursor: pointer; user-select: none; }
-  summary:hover { color: #5eead4; }
-  details[open] summary { margin-bottom: 10px; }
   .actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 4px; }
   button.action { border-radius: 10px; padding: 10px 16px; font-size: 13px; font-weight: 700; cursor: pointer; border: 1px solid transparent; }
   #retry { background: rgba(51, 65, 85, 0.7); color: #e2e8f0; border-color: #475569; }
@@ -330,12 +258,6 @@ export function buildOfflineConnectHtml(input: OfflineConnectInput = {}): string
       <input id="server" type="url" autocomplete="off" spellcheck="false" value="${serverUrl}" placeholder="https://app.helloovo.com" />
     </label>
     <div class="chips">${presetButtons}</div>
-    <details${code ? " open" : ""}>
-      <summary>Enter pairing code manually</summary>
-      <label>One-time pairing code <span class="hint">(optional — sign in normally to auto-pair)</span>
-        <input id="code" type="text" autocomplete="off" spellcheck="false" value="${code}" placeholder="ABCD1234" />
-      </label>
-    </details>
     <div class="actions">
       ${error ? `<button id="retry" class="action" type="button">Retry</button>` : ""}
       <button id="connect" class="action" type="button">Connect &amp; Open</button>
@@ -346,7 +268,6 @@ export function buildOfflineConnectHtml(input: OfflineConnectInput = {}): string
     var connectBase = ${safeJsonLiteral(DIALOG_CONNECT_URL)};
     var retryUrl = ${safeJsonLiteral(DIALOG_RETRY_URL)};
     var server = document.getElementById("server");
-    var code = document.getElementById("code");
     var connect = document.getElementById("connect");
     var retry = document.getElementById("retry");
     document.querySelectorAll(".chip").forEach(function (btn) {
@@ -357,17 +278,15 @@ export function buildOfflineConnectHtml(input: OfflineConnectInput = {}): string
     function submit() {
       var params = new URLSearchParams();
       params.set("server", server ? String(server.value || "").trim() : "");
-      params.set("code", code ? String(code.value || "").trim() : "");
       location.href = connectBase + "?" + params.toString();
     }
     if (connect) connect.addEventListener("click", submit);
     if (retry) retry.addEventListener("click", function () { location.href = retryUrl; });
-    [server, code].forEach(function (el) {
-      if (!el) return;
-      el.addEventListener("keydown", function (event) {
+    if (server) {
+      server.addEventListener("keydown", function (event) {
         if (event.key === "Enter") submit();
       });
-    });
+    }
   })();
   </script>
 </body>
