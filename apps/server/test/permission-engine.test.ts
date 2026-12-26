@@ -26,10 +26,15 @@ describe("permission engine", () => {
       "sh -c 'echo hi'",
       "/bin/bash -c 'cat /etc/passwd'",
       "FOO=1 eval echo hi",
+      "echo ok & eval id",
+      "echo ok & bash -c 'id'",
+      "cat <(id)",
+      "env bash -c 'whoami'",
     ]) {
       const result = scanShellCommand(command);
       expect(result.blocked, command).toBe(true);
     }
+    expect(scanShellCommand("echo ok 2>&1").blocked).toBe(false);
   });
 
   it("blocks shell scanner even in turbo mode", () => {

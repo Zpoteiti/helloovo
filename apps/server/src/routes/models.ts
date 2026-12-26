@@ -92,6 +92,15 @@ async function requireOrgMember(userId: string, orgId: string): Promise<boolean>
   return Boolean(row);
 }
 
+async function requireOrgAdmin(userId: string, orgId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ role: members.role })
+    .from(members)
+    .where(and(eq(members.userId, userId), eq(members.organizationId, orgId)))
+    .limit(1);
+  return Boolean(row && ["owner", "admin"].includes(row.role));
+}
+
 modelRoutes.get("/api/models/catalog", async (c) => {
   try {
     await requireUser(c);
@@ -185,9 +194,9 @@ modelRoutes.post("/api/models/credentials", async (c) => {
     const user = await requireUser(c);
     const body = await parseJsonBody(c, CreateProviderCredentialSchema);
     if (body.orgId) {
-      const isMember = await requireOrgMember(user.id, body.orgId);
-      if (!isMember) {
-        return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Not a member of that organization" } }, 403);
+      const isAdmin = await requireOrgAdmin(user.id, body.orgId);
+      if (!isAdmin) {
+        return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Organization admin required" } }, 403);
       }
     }
     if (body.baseUrl) {

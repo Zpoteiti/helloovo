@@ -1,6 +1,7 @@
 import type { Context } from "hono";
 import type { ZodType } from "zod";
 import { ErrorCodes } from "@helloovo/shared";
+import { config } from "../config.js";
 import { resolveRequestUser, type AuthUser } from "../auth/context.js";
 import { AccessDeniedError, ResourceNotFoundError } from "../security/access.js";
 import { CapabilityMismatchError, ProviderConfigError } from "../models/registry.js";
@@ -83,7 +84,7 @@ export function handleRouteError(c: Context, error: unknown) {
     c,
     500,
     ErrorCodes.INTERNAL_ERROR,
-    error instanceof Error ? error.message : "Internal server error",
+    !config.isProduction && error instanceof Error ? error.message : "Internal server error",
   );
 }
 

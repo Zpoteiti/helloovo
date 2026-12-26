@@ -46,6 +46,9 @@ export function buildManualPairDialogHtml(input: ManualPairDialogInput = {}): st
   label { display: flex; flex-direction: column; gap: 6px; font-size: 11px; color: #cbd5e1; }
   input { width: 100%; box-sizing: border-box; border-radius: 9px; border: 1px solid #334155; background: #0b1013; color: #f8fafc; padding: 9px 10px; font-size: 13px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
   .error { color: #fecaca; background: rgba(127, 29, 29, 0.45); border: 1px solid #ef4444; border-radius: 9px; padding: 8px 10px; font-size: 12px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { border-radius: 999px; border: 1px solid #334155; background: #0b1013; color: #cbd5e1; padding: 4px 10px; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; cursor: pointer; }
+  .chip:hover { border-color: #14b8a6; color: #5eead4; }
   .footer { display: flex; gap: 10px; margin-top: auto; justify-content: flex-end; }
   button { border-radius: 10px; padding: 9px 14px; font-size: 12px; font-weight: 700; cursor: pointer; border: 1px solid transparent; }
   #cancel { background: rgba(51, 65, 85, 0.75); color: #e2e8f0; border-color: #475569; }
@@ -54,18 +57,23 @@ export function buildManualPairDialogHtml(input: ManualPairDialogInput = {}): st
 </head>
 <body>
   <div class="wrap">
-    <h1>Pair this desktop with a server</h1>
-    <p>Enter the server URL and one-time pairing code from your Devices page. You will review the full server hostname before the pair request is sent.</p>
+    <h1>Connect to a server or pair manually</h1>
+    <p>Enter a self-hosted / dev server URL. Leave the pairing code blank to open its login page directly, or enter a one-time code to pair immediately.</p>
     ${error ? `<div class="error" role="alert">${error}</div>` : ""}
     <label>Server URL
       <input id="server" type="url" autocomplete="off" spellcheck="false" value="${defaultServer}" placeholder="https://app.helloovo.com" />
     </label>
-    <label>One-time pairing code
+    <div class="chips">
+      <button class="chip" type="button" data-url="https://app.helloovo.com">app.helloovo.com</button>
+      <button class="chip" type="button" data-url="https://dev.helloovo.com">dev.helloovo.com</button>
+      <button class="chip" type="button" data-url="http://127.0.0.1:8080">localhost:8080</button>
+    </div>
+    <label>One-time pairing code (optional)
       <input id="code" type="text" autocomplete="off" spellcheck="false" placeholder="ABCD1234" />
     </label>
     <div class="footer">
       <button id="cancel" type="button">Cancel</button>
-      <button id="next" type="button">Review hostname</button>
+      <button id="next" type="button">Continue</button>
     </div>
   </div>
   <script>
@@ -74,10 +82,15 @@ export function buildManualPairDialogHtml(input: ManualPairDialogInput = {}): st
     var cancelUrl = ${safeJsonLiteral(DIALOG_CANCEL_URL)};
     var cancel = document.getElementById("cancel");
     var next = document.getElementById("next");
+    var server = document.getElementById("server");
+    document.querySelectorAll(".chip").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        if (server) server.value = btn.getAttribute("data-url") || "";
+      });
+    });
     if (cancel) cancel.addEventListener("click", function () { location.href = cancelUrl; });
     if (next) {
       next.addEventListener("click", function () {
-        var server = document.getElementById("server");
         var code = document.getElementById("code");
         var params = new URLSearchParams();
         params.set("server", server ? String(server.value || "") : "");
@@ -117,19 +130,20 @@ export function buildPairingConfirmHtml(input: PairingConfirmInput): string {
 <style>
   :root { color-scheme: dark; }
   html, body { margin: 0; padding: 0; background: #0b0f12; color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-  .wrap { box-sizing: border-box; min-height: 100vh; padding: 22px 24px; display: flex; flex-direction: column; gap: 12px; border: 2px solid #14b8a6; background: #0e1418; }
-  h1 { margin: 0; font-size: 18px; font-weight: 800; }
-  p { margin: 0; font-size: 12px; line-height: 1.5; color: #cbd5e1; }
-  .label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.09em; color: #94a3b8; }
-  .host-box { width: 100%; box-sizing: border-box; padding: 14px 16px; border-radius: 12px; border: 4px solid #f59e0b; background: #fde047; color: #0b0f12; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 30px; font-weight: 900; line-height: 1.15; word-break: break-all; user-select: all; letter-spacing: 0.01em; }
-  .warn { border-radius: 10px; border: 2px solid #ef4444; background: rgba(127, 29, 29, 0.55); color: #fee2e2; padding: 9px 11px; font-size: 12px; font-weight: 700; }
+  .wrap { box-sizing: border-box; min-height: 100vh; padding: 24px 24px 20px; display: flex; flex-direction: column; gap: 14px; border: 1px solid ${suspicious ? "#ef4444" : "#243038"}; background: #10161a; }
+  h1 { margin: 0; font-size: 17px; font-weight: 700; color: #f8fafc; }
+  p { margin: 0; font-size: 12px; line-height: 1.5; color: #9fb0bb; }
+  .label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: #64748b; }
+  .host-box { width: 100%; box-sizing: border-box; padding: 11px 14px; border-radius: 10px; border: 1px solid ${suspicious ? "#f59e0b" : "rgba(20, 184, 166, 0.45)"}; background: ${suspicious ? "rgba(120, 53, 15, 0.35)" : "rgba(20, 184, 166, 0.08)"}; color: ${suspicious ? "#fde68a" : "#5eead4"}; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 18px; font-weight: 700; line-height: 1.25; word-break: break-all; user-select: all; }
+  .warn { border-radius: 10px; border: 1px solid #ef4444; background: rgba(127, 29, 29, 0.45); color: #fecaca; padding: 9px 11px; font-size: 12px; font-weight: 600; }
   .row { display: flex; flex-direction: column; gap: 4px; }
-  .value { box-sizing: border-box; width: 100%; background: rgba(15, 23, 42, 0.75); border: 1px solid #334155; border-radius: 9px; padding: 8px 10px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #e2e8f0; font-size: 12px; word-break: break-all; }
-  .code { font-size: 22px; letter-spacing: 0.16em; font-weight: 800; color: #5eead4; }
+  .value { box-sizing: border-box; width: 100%; background: #0b1013; border: 1px solid #243038; border-radius: 9px; padding: 8px 11px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #cbd5e1; font-size: 12px; word-break: break-all; }
+  .code { font-size: 15px; letter-spacing: 0.14em; font-weight: 700; color: #e2e8f0; }
   .footer { display: flex; gap: 10px; margin-top: auto; justify-content: flex-end; }
-  button { border-radius: 10px; padding: 10px 15px; font-size: 12px; font-weight: 800; cursor: pointer; border: 1px solid transparent; }
-  #deny { background: rgba(51, 65, 85, 0.85); color: #e2e8f0; border-color: #475569; }
+  button { border-radius: 9px; padding: 9px 15px; font-size: 12px; font-weight: 600; cursor: pointer; border: 1px solid transparent; }
+  #deny { background: #182228; color: #cbd5e1; border-color: #334155; }
   #approve { background: #14b8a6; color: #042f2e; }
+  #approve:hover { background: #2dd4bf; }
 </style>
 </head>
 <body>

@@ -637,9 +637,44 @@ function requireValidBindToken(token: string) {
   return verified.payload;
 }
 
+async function assertCanBindChannelConnection(
+  userId: string,
+  connection: ChannelConnectionRow,
+  payloadOrgId?: string | null,
+): Promise<void> {
+  const requiredOrgId = connection.orgId ?? payloadOrgId ?? null;
+  if (requiredOrgId) {
+    const [member] = await db
+      .select({ id: members.id })
+      .from(members)
+      .where(
+        and(
+          eq(members.userId, userId),
+          eq(members.organizationId, requiredOrgId),
+        ),
+      )
+      .limit(1);
+    if (!member) {
+      throw new ApiHttpError(
+        403,
+        ErrorCodes.FORBIDDEN,
+        "You must be a member of this organization to bind this channel",
+      );
+    }
+    return;
+  }
+  if (connection.userId !== userId) {
+    throw new ApiHttpError(
+      403,
+      ErrorCodes.FORBIDDEN,
+      "Only the owner of this personal channel may bind it",
+    );
+  }
+}
+
 channelRoutes.get("/api/channels/bind", async (c) => {
   try {
-    await requireUser(c);
+    const user = await requireUser(c);
     const token = c.req.query("token") ?? "";
     const payload = requireValidBindToken(token);
     const [connection] = await db
@@ -650,6 +685,7 @@ channelRoutes.get("/api/channels/bind", async (c) => {
     if (!connection) {
       throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Channel connection not found");
     }
+    await assertCanBindChannelConnection(user.id, connection, payload.orgId);
     let orgName: string | null = null;
     if (payload.orgId) {
       const [org] = await db
@@ -688,26 +724,7 @@ channelRoutes.post("/api/channels/bind", async (c) => {
     if (!connection) {
       throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Channel connection not found");
     }
-    const requiredOrgId = connection.orgId ?? payload.orgId;
-    if (requiredOrgId) {
-      const [member] = await db
-        .select({ id: members.id })
-        .from(members)
-        .where(
-          and(
-            eq(members.userId, user.id),
-            eq(members.organizationId, requiredOrgId),
-          ),
-        )
-        .limit(1);
-      if (!member) {
-        throw new ApiHttpError(
-          403,
-          ErrorCodes.FORBIDDEN,
-          "You must be a member of this organization to bind this channel",
-        );
-      }
-    }
+    await assertCanBindChannelConnection(user.id, connection, payload.orgId);
     const [existing] = await db
       .select()
       .from(channelIdentities)

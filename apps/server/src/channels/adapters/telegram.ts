@@ -111,7 +111,8 @@ export class TelegramAdapter implements ChannelAdapter {
       return false;
     });
     if (!mentionedBot && botUsername) {
-      mentionedBot = new RegExp(`@${botUsername}\\b`, "i").test(text);
+      const escapedUsername = botUsername.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      mentionedBot = new RegExp(`@${escapedUsername}\\b`, "i").test(text);
     }
     if (!mentionedBot && isGroup && /@OvO\b/i.test(text)) {
       mentionedBot = true;

@@ -127,7 +127,28 @@ export async function ingestInboundAttachments(input: {
       if (!response || !response.ok) continue;
       const declared = Number(response.headers?.get("content-length") ?? "0");
       if (Number.isFinite(declared) && declared > maxBytes) continue;
-      const buffer = Buffer.from(await response.arrayBuffer());
+      let buffer: Buffer;
+      const reader = response.body?.getReader();
+      if (reader) {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        let oversized = false;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > maxBytes) {
+            oversized = true;
+            await reader.cancel().catch(() => undefined);
+            break;
+          }
+          chunks.push(Buffer.from(value));
+        }
+        if (oversized) continue;
+        buffer = Buffer.concat(chunks);
+      } else {
+        buffer = Buffer.from(await response.arrayBuffer());
+      }
       if (buffer.byteLength === 0 || buffer.byteLength > maxBytes) continue;
       const safeName = sanitizeFilename(filename || attachment.filename || "attachment");
       const mimeType = guessMimeType(safeName, contentType || response.headers?.get("content-type"));

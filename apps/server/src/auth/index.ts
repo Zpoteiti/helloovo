@@ -47,6 +47,7 @@ export const auth = betterAuth({
   socialProviders,
   plugins: [
     magicLink({
+      disableSignUp: Boolean(config.signupInviteCode),
       sendMagicLink: async ({ email, url }) => {
         await sendMagicLinkEmail(email, url);
       },
@@ -55,6 +56,7 @@ export const auth = betterAuth({
       allowUserToCreateOrganization: true,
     }),
     emailOTP({
+      disableSignUp: Boolean(config.signupInviteCode),
       overrideDefaultEmailVerification: true,
       sendVerificationOnSignUp: true,
       otpLength: 6,

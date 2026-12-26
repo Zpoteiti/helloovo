@@ -120,11 +120,21 @@ describe("pairing dialog HTML", () => {
     });
     expect(html).toContain("helloovo.com.evil.example");
     expect(html).toContain('id="full-host"');
-    expect(html).toContain("font-size: 30px");
-    expect(html).toContain("#fde047");
+    expect(html).toContain("font-size: 18px");
+    expect(html).toContain("#fde68a");
     expect(html).toContain("looks like a lookalike");
     expect(html).toContain("helloovo:// deep link");
     expect(html).toContain("ABCD1234");
+
+    const trustedHtml = buildPairingConfirmHtml({
+      serverUrl: "https://dev.helloovo.com",
+      host: "dev.helloovo.com",
+      code: "WXYZ5678",
+      isLoopback: false,
+      mode: "manual",
+    });
+    expect(trustedHtml).toContain("#5eead4");
+    expect(trustedHtml).not.toContain("looks like a lookalike");
   });
 
   it("escapes every interpolated value and blocks external scripts", () => {

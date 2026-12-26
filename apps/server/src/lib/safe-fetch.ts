@@ -66,7 +66,7 @@ export function assertSafeOutboundUrl(rawUrl: string | URL): URL {
   if (url.username || url.password) {
     throw new SsrfBlockedError("Credentials in outbound URLs are not allowed");
   }
-  const hostname = url.hostname.replace(/^\[|\]$/g, "");
+  const hostname = url.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
   if (!hostname) throw new SsrfBlockedError("Outbound URL is missing a host");
   if (hostname === "localhost" || hostname.endsWith(".localhost")) {
     throw new SsrfBlockedError("Localhost outbound requests are blocked");

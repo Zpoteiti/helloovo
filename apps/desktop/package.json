@@ -1,5 +1,6 @@
 {
   "name": "@helloovo/desktop",
+  "desktopName": "helloovo",
   "version": "0.1.0",
   "private": true,
   "description": "helloovo desktop app for Windows, macOS, and Linux — secure device pairing, embedded daemon, and an isolated Co-Browser.",

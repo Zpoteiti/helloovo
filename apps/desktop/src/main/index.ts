@@ -837,7 +837,7 @@ async function openManualPairingFlow(): Promise<{ ok: boolean; error?: string }>
         defaultServerUrl: activeServerUrl || DEFAULT_SERVER_URL,
         error: errorText,
       }),
-      { width: 540, height: 380 },
+      { width: 540, height: 430 },
     );
     if (!result || !result.startsWith(DIALOG_SUBMIT_URL)) {
       return { ok: false, error: "cancelled" };
@@ -850,17 +850,21 @@ async function openManualPairingFlow(): Promise<{ ok: boolean; error?: string }>
       continue;
     }
     const serverUrl = parsed.searchParams.get("server") ?? "";
-    const code = parsed.searchParams.get("code") ?? "";
+    const code = (parsed.searchParams.get("code") ?? "").trim();
     const validation = validateServerUrl(serverUrl);
     if (!validation.ok) {
       errorText = validation.error;
       continue;
     }
-    if (!PAIRING_CODE_RE.test(code.trim())) {
+    if (!code) {
+      await setActiveServerUrl(validation.normalizedUrl);
+      return { ok: true };
+    }
+    if (!PAIRING_CODE_RE.test(code)) {
       errorText = "invalid_pairing_code: pairing code has an invalid format";
       continue;
     }
-    const outcome = await performPairFlow(validation.normalizedUrl, code.trim(), "manual");
+    const outcome = await performPairFlow(validation.normalizedUrl, code, "manual");
     if (!outcome.ok && outcome.error && outcome.error !== "cancelled") {
       errorText = outcome.error;
       continue;

@@ -49,6 +49,7 @@ describe("safe-fetch / pinned-IP SSRF guard", () => {
 
   it("blocks localhost, credentials and non-http protocols", () => {
     expect(() => assertSafeOutboundUrl("http://localhost:8080")).toThrow(SsrfBlockedError);
+    expect(() => assertSafeOutboundUrl("http://localhost.:8080")).toThrow(SsrfBlockedError);
     expect(() => assertSafeOutboundUrl("http://user:pass@example.com")).toThrow(SsrfBlockedError);
     expect(() => assertSafeOutboundUrl("file:///etc/passwd")).toThrow(SsrfBlockedError);
   });

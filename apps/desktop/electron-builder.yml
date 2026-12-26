@@ -75,6 +75,7 @@ linux:
         - x64
   icon: assets/icons
   category: Utility
+  syncDesktopName: true
   maintainer: helloovo contributors <dev@helloovo.com>
   synopsis: helloovo — calm AI assistant with device connector and isolated Co-Browser
   description: helloovo desktop app with secure device pairing, embedded daemon, and an isolated Co-Browser.

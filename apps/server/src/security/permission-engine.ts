@@ -55,6 +55,15 @@ export function scanShellCommand(command: string): ShellScanResult {
       i += 1;
       continue;
     }
+    if (ch === "&") {
+      const prev = i > 0 ? command[i - 1] : "";
+      const next = command[i + 1] ?? "";
+      // Treat standalone `&` (background separator) as a command boundary while preserving >&, <&, &> redirections.
+      if (prev !== ">" && prev !== "<" && next !== ">") {
+        flush();
+        continue;
+      }
+    }
     if (ch === "|" && command[i + 1] === "|") {
       flush();
       i += 1;
@@ -83,14 +92,35 @@ export function scanShellCommand(command: string): ShellScanResult {
       subcommands,
     };
   }
+  if (command.includes("<(") || command.includes(">(")) {
+    return {
+      blocked: true,
+      reason: "Process substitution <(...) / >(...) is blocked",
+      subcommands,
+    };
+  }
 
   const shellNames = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
+  const wrapperNames = new Set(["command", "builtin", "env", "exec", "nohup", "sudo"]);
   for (const sub of subcommands) {
     const tokens = tokenizeShellWord(sub);
     let index = 0;
-    // Skip leading VAR=value env assignments.
-    while (index < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index]!)) {
-      index += 1;
+    // Skip leading VAR=value env assignments and transparent command wrappers.
+    while (index < tokens.length) {
+      const tok = tokens[index]!;
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+        index += 1;
+        continue;
+      }
+      const wrapperBase = tok.split("/").pop() ?? tok;
+      if (wrapperNames.has(wrapperBase)) {
+        index += 1;
+        while (index < tokens.length && tokens[index]!.startsWith("-")) {
+          index += 1;
+        }
+        continue;
+      }
+      break;
     }
     const commandToken = tokens[index];
     if (!commandToken) continue;

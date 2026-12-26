@@ -169,12 +169,32 @@ organizationRoutes.post("/api/organizations/join", async (c) => {
     const code = body.inviteCode.trim().toUpperCase();
     const now = new Date();
     const joined = await db.transaction(async (tx) => {
+      const [pendingInvite] = await tx
+        .select()
+        .from(invitations)
+        .where(
+          and(
+            eq(invitations.id, code),
+            eq(invitations.status, "pending"),
+            gt(invitations.expiresAt, now),
+          ),
+        )
+        .limit(1);
+      if (!pendingInvite) return null;
+      const targetEmail = pendingInvite.email?.trim().toLowerCase();
+      if (
+        targetEmail &&
+        targetEmail !== "invite@placeholder.local" &&
+        targetEmail !== user.email.trim().toLowerCase()
+      ) {
+        return { error: "invite_email_mismatch" as const };
+      }
       const [invite] = await tx
         .update(invitations)
         .set({ status: "accepted" })
         .where(
           and(
-            eq(invitations.id, code),
+            eq(invitations.id, pendingInvite.id),
             eq(invitations.status, "pending"),
             gt(invitations.expiresAt, now),
           ),
@@ -217,6 +237,17 @@ organizationRoutes.post("/api/organizations/join", async (c) => {
       return c.json(
         { error: { code: ErrorCodes.INVALID_INVITE_CODE, message: "Invalid or expired invite code" } },
         400,
+      );
+    }
+    if ("error" in joined) {
+      return c.json(
+        {
+          error: {
+            code: ErrorCodes.FORBIDDEN,
+            message: "This invite code was issued for a different email address",
+          },
+        },
+        403,
       );
     }
     return c.json(joined);

@@ -315,7 +315,42 @@ automationRoutes.post("/api/webhooks/:id", async (c) => {
     if (!hook) {
       return c.json({ error: { code: ErrorCodes.UNAUTHORIZED, message: "Invalid webhook token" } }, 401);
     }
-    const rawBody = await c.req.text().catch(() => "");
+    const MAX_WEBHOOK_BYTES = 1024 * 1024;
+    const declared = Number(c.req.header("content-length") ?? "0");
+    if (Number.isFinite(declared) && declared > MAX_WEBHOOK_BYTES) {
+      return c.json(
+        { error: { code: "payload_too_large", message: "Webhook payload exceeds 1 MiB limit" } },
+        413,
+      );
+    }
+    const reader = c.req.raw.body?.getReader();
+    let rawBody = "";
+    if (reader) {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MAX_WEBHOOK_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          return c.json(
+            { error: { code: "payload_too_large", message: "Webhook payload exceeds 1 MiB limit" } },
+            413,
+          );
+        }
+        chunks.push(Buffer.from(value));
+      }
+      rawBody = Buffer.concat(chunks).toString("utf8");
+    } else {
+      rawBody = await c.req.text().catch(() => "");
+      if (Buffer.byteLength(rawBody, "utf8") > MAX_WEBHOOK_BYTES) {
+        return c.json(
+          { error: { code: "payload_too_large", message: "Webhook payload exceeds 1 MiB limit" } },
+          413,
+        );
+      }
+    }
     if (hook.encryptedSigningSecret) {
       const signature =
         c.req.header("x-ovo-webhook-signature") ??

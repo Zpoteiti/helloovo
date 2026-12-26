@@ -5,6 +5,7 @@ import { verifyTurnstile } from "../security/turnstile.js";
 
 const TURNSTILE_PATHS = new Set([
   "/sign-up/email",
+  "/sign-in/magic-link",
   "/request-password-reset",
   "/forget-password",
   "/send-verification-email",
@@ -13,6 +14,11 @@ const TURNSTILE_PATHS = new Set([
 ]);
 
 const SIGNUP_PATHS = new Set(["/sign-up/email"]);
+
+function normalizeAuthSubPath(raw: string): string {
+  const collapsed = raw.replace(/\/+/g, "/").replace(/\/+$/, "");
+  return (collapsed || "/").toLowerCase();
+}
 
 interface AuthBody {
   inviteCode?: unknown;
@@ -45,7 +51,7 @@ export const authSecurityMiddleware: MiddlewareHandler = async (c, next) => {
     await next();
     return;
   }
-  const subPath = url.pathname.slice(prefix.length);
+  const subPath = normalizeAuthSubPath(url.pathname.slice(prefix.length));
   const needsTurnstile = TURNSTILE_PATHS.has(subPath);
   const needsInvite = SIGNUP_PATHS.has(subPath);
   if (!needsTurnstile && !needsInvite) {

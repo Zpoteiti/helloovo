@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { Hono } from "hono";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { auth } from "./auth/index.js";
+import { config } from "./config.js";
 import { authSecurityMiddleware } from "./auth/middleware.js";
 import {
   deviceWebSocketHandler,
@@ -103,7 +104,7 @@ export function createApp(): Hono {
       c,
       500,
       "internal_error",
-      error instanceof Error ? error.message : "Internal server error",
+      !config.isProduction && error instanceof Error ? error.message : "Internal server error",
     );
   });
 
