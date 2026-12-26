@@ -19,32 +19,19 @@ self.addEventListener("push", (event) => {
   const kind = payload.kind || "message";
   const tag = typeof payload.tag === "string" ? payload.tag : undefined;
 
+  // Always invoke showNotification() on every push event: iOS WebKit strictly
+  // enforces userVisibleOnly and revokes subscriptions after silent pushes.
+  // Live-viewer suppression is handled server-side before dispatching Web Push.
   event.waitUntil(
-    (async () => {
-      if (kind === "message" && payload.conversationId) {
-        const list = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-        const focusedSame = list.some((client) => {
-          try {
-            return (
-              client.focused &&
-              new URL(client.url).pathname.includes(`/c/${payload.conversationId}`)
-            );
-          } catch {
-            return false;
-          }
-        });
-        if (focusedSame) return;
-      }
-      await self.registration.showNotification(title, {
-        body,
-        icon: "/ovo-logo.png",
-        badge: "/favicon.png",
-        tag,
-        requireInteraction: Boolean(payload.requireInteraction || kind === "approval"),
-        data: { url: targetUrl },
-        actions: kind === "approval" ? [{ action: "open", title: "Review" }] : [],
-      });
-    })(),
+    self.registration.showNotification(title, {
+      body,
+      icon: "/icon-192.png",
+      badge: "/favicon.png",
+      tag,
+      requireInteraction: Boolean(payload.requireInteraction || kind === "approval"),
+      data: { url: targetUrl },
+      actions: kind === "approval" ? [{ action: "open", title: "Review" }] : [],
+    }),
   );
 });
 

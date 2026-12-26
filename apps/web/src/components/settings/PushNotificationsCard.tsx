@@ -16,6 +16,25 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   return output;
 }
 
+function uint8ArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function isIosNonStandalone(): boolean {
+  if (typeof window === "undefined" || typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  const isIos = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  if (!isIos) return false;
+  const standalone =
+    window.matchMedia?.("(display-mode: standalone)").matches ||
+    (navigator as Navigator & { standalone?: boolean }).standalone === true;
+  return !standalone;
+}
+
 export function PushNotificationsCard() {
   const { lang } = useI18n();
   const zh = lang === "zh";
@@ -60,11 +79,21 @@ export function PushNotificationsCard() {
       }
       const cfg = await api.getPushConfig();
       const reg = await navigator.serviceWorker.ready;
+      const expectedKey = urlBase64ToUint8Array(cfg.publicKey);
       let sub = await reg.pushManager.getSubscription();
+      if (sub) {
+        const existingKey = sub.options?.applicationServerKey
+          ? new Uint8Array(sub.options.applicationServerKey)
+          : null;
+        if (existingKey && !uint8ArraysEqual(existingKey, expectedKey)) {
+          await sub.unsubscribe().catch(() => undefined);
+          sub = null;
+        }
+      }
       if (!sub) {
         sub = await reg.pushManager.subscribe({
           userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(cfg.publicKey),
+          applicationServerKey: expectedKey,
         });
       }
       const json = sub.toJSON();
@@ -170,6 +199,10 @@ export function PushNotificationsCard() {
               </Button>
             )}
           </div>
+        ) : isIosNonStandalone() ? (
+          <Badge tone="warning">
+            {zh ? "请先添加到主屏幕" : "Add to Home Screen first"}
+          </Badge>
         ) : (
           <Badge tone="warning">{zh ? "当前浏览器不支持" : "Not supported"}</Badge>
         )}

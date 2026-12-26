@@ -406,8 +406,15 @@ async function executeRun(runId: string): Promise<void> {
     if (error) {
       emit(runId, { type: "error", code: error.code, message: error.message });
     }
+    const hasLiveViewer = eventBus.hasActiveListeners(runId);
     eventBus.appendDone(runId, status);
-    if (status === "completed") {
+    const isDreamConversation =
+      conversation.kind === "automation" && conversation.title === "Dream";
+    const shouldPushCompletion =
+      status === "completed" &&
+      !isDreamConversation &&
+      !(run.triggerSource === "web" && hasLiveViewer);
+    if (shouldPushCompletion) {
       void sendPushToUser(run.userId, {
         title: conversation.title?.trim() || "OvO",
         body:

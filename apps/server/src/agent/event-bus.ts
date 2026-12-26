@@ -89,6 +89,10 @@ export class RunEventBus {
     return this.runs.get(runId)?.done ?? false;
   }
 
+  hasActiveListeners(runId: string): boolean {
+    return (this.runs.get(runId)?.listeners.size ?? 0) > 0;
+  }
+
   subscribe(runId: string, listener: Listener): () => void {
     const channel = this.channel(runId);
     channel.listeners.add(listener);
