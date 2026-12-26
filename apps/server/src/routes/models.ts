@@ -465,10 +465,26 @@ modelRoutes.post("/api/models/test-connection", async (c) => {
   }
 });
 
+export type UsageBucket = "day" | "week" | "month";
+
+export function bucketDateKey(date: Date, bucket: UsageBucket): string {
+  if (bucket === "month") return date.toISOString().slice(0, 7);
+  if (bucket === "week") {
+    const utc = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+    const day = utc.getUTCDay() || 7; // Mon=1..Sun=7
+    utc.setUTCDate(utc.getUTCDate() - (day - 1));
+    return utc.toISOString().slice(0, 10);
+  }
+  return date.toISOString().slice(0, 10);
+}
+
 modelRoutes.get("/api/usage", async (c) => {
   try {
     const user = await requireUser(c);
     const days = Math.min(365, Math.max(1, parseQueryInt(c.req.query("days"), 30)));
+    const bucketRaw = (c.req.query("bucket") ?? "day").trim().toLowerCase();
+    const bucket: UsageBucket =
+      bucketRaw === "week" || bucketRaw === "month" ? bucketRaw : "day";
     const orgIdRaw = c.req.query("orgId")?.trim() || "";
     const isPersonalOnly = orgIdRaw === "personal";
     const orgId = orgIdRaw && !isPersonalOnly ? orgIdRaw : undefined;
@@ -523,6 +539,7 @@ modelRoutes.get("/api/usage", async (c) => {
       requests: rows.length,
     };
     const daily = new Map<string, { date: string; inputTokens: number; outputTokens: number; costUsd: number; requests: number }>();
+    const seriesMap = new Map<string, { period: string; inputTokens: number; outputTokens: number; costUsd: number; requests: number }>();
     const byModelMap = new Map<string, { modelId: string; provider: string; inputTokens: number; outputTokens: number; costUsd: number; requests: number }>();
     const bySourceMap = new Map<
       string,
@@ -570,6 +587,20 @@ modelRoutes.get("/api/usage", async (c) => {
       dayEntry.costUsd += row.costUsd;
       dayEntry.requests += 1;
       daily.set(day, dayEntry);
+
+      const period = bucketDateKey(row.createdAt, bucket);
+      const periodEntry = seriesMap.get(period) ?? {
+        period,
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        requests: 0,
+      };
+      periodEntry.inputTokens += row.inputTokens;
+      periodEntry.outputTokens += row.outputTokens;
+      periodEntry.costUsd += row.costUsd;
+      periodEntry.requests += 1;
+      seriesMap.set(period, periodEntry);
 
       const modelKey = `${row.provider}:${row.modelId}`;
       const modelEntry = byModelMap.get(modelKey) ?? {
@@ -623,8 +654,10 @@ modelRoutes.get("/api/usage", async (c) => {
     }
 
     return c.json({
+      bucket,
       totals,
       dailyHeatmap: [...daily.values()].sort((a, b) => a.date.localeCompare(b.date)),
+      series: [...seriesMap.values()].sort((a, b) => a.period.localeCompare(b.period)),
       byModel: [...byModelMap.values()].sort((a, b) => b.costUsd - a.costUsd),
       bySource: [...bySourceMap.values()].sort((a, b) => b.costUsd - a.costUsd),
       byUser: orgId ? [...byUserMap.values()].sort((a, b) => b.costUsd - a.costUsd) : [],

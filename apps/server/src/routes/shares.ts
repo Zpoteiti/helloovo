@@ -22,6 +22,7 @@ import {
   validateResourceShareTargets,
 } from "../security/access.js";
 import { isDefaultWorkspace } from "../workspaces/default.js";
+import { evictSandboxesForWorkspace } from "../agent/sandbox-registry.js";
 import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
 
 export const shareRoutes = new Hono();
@@ -161,6 +162,11 @@ shareRoutes.put("/api/shares/:resourceType/:resourceId", async (c) => {
         defaultRole,
       });
     });
+    if (resourceType === "workspace") {
+      await evictSandboxesForWorkspace(resourceId, {
+        excludeUserIds: allowed.ownerUserId ? new Set([allowed.ownerUserId]) : undefined,
+      });
+    }
     const shares = await listResourceSharesDetailed(resourceType, resourceId);
     return c.json({ ok: true, shares });
   } catch (error) {

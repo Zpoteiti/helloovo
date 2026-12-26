@@ -539,9 +539,19 @@ export interface UsageBySource {
   requests?: number;
 }
 
+export interface UsageSeriesPoint {
+  period: string;
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  requests: number;
+}
+
 export interface UsageResponse {
+  bucket?: "day" | "week" | "month";
   totals?: UsageTotals;
   dailyHeatmap?: HeatmapDay[];
+  series?: UsageSeriesPoint[];
   byModel?: UsageByModel[];
   bySource?: UsageBySource[];
   byUser?: UsageByUser[];

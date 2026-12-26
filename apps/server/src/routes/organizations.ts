@@ -19,6 +19,7 @@ import {
 import { generateOpaqueCode } from "../lib/crypto.js";
 import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
 import { getOrgRole as getMemberRole } from "../security/access.js";
+import { evictSandboxesForUser } from "../agent/sandbox-registry.js";
 
 export const organizationRoutes = new Hono();
 
@@ -504,6 +505,7 @@ organizationRoutes.post("/api/organizations/:id/leave", async (c) => {
         .where(and(eq(members.organizationId, orgId), eq(members.userId, user.id)));
       await cleanupMemberOrgShares(tx, orgId, user.id, groupIds);
     });
+    await evictSandboxesForUser(user.id);
     return c.json({ ok: true });
   } catch (error) {
     return handleRouteError(c, error);
@@ -622,6 +624,7 @@ organizationRoutes.delete("/api/organizations/:id/members/:userId", async (c) =>
         .where(and(eq(members.organizationId, orgId), eq(members.userId, targetUserId)));
       await cleanupMemberOrgShares(tx, orgId, targetUserId, groupIds);
     });
+    await evictSandboxesForUser(targetUserId);
     return c.json({ ok: true });
   } catch (error) {
     return handleRouteError(c, error);
@@ -719,6 +722,7 @@ organizationRoutes.delete("/api/organizations/:id/groups/:groupId/members/:userI
           eq(orgGroupMembers.userId, targetUserId),
         ),
       );
+    await evictSandboxesForUser(targetUserId);
     return c.json({ ok: true });
   } catch (error) {
     return handleRouteError(c, error);

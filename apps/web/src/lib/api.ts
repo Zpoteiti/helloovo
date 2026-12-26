@@ -311,13 +311,19 @@ export const api = {
     ),
 
   // Usage
-  getUsage: async (days = 30, orgId?: string): Promise<UsageResponse> => {
-    const params = new URLSearchParams({ days: String(days) });
+  getUsage: async (
+    days = 30,
+    orgId?: string,
+    bucket: "day" | "week" | "month" = "day",
+  ): Promise<UsageResponse> => {
+    const params = new URLSearchParams({ days: String(days), bucket });
     if (orgId) params.set("orgId", orgId);
     const raw = await request<Partial<UsageResponse>>(`/api/usage?${params.toString()}`);
     return {
+      bucket: raw.bucket ?? bucket,
       totals: raw.totals ?? {},
       dailyHeatmap: asArray(raw.dailyHeatmap),
+      series: asArray(raw.series),
       byModel: asArray(raw.byModel),
       bySource: asArray(raw.bySource),
       byUser: asArray(raw.byUser),

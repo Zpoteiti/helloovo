@@ -18,6 +18,7 @@ import {
   invalidateSkillsIndex,
   shouldInvalidateSkillsForPath,
 } from "../skills/registry.js";
+import { evictSandboxesForWorkspace } from "../agent/sandbox-registry.js";
 import { ApiHttpError, handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
 
 export const workspaceRoutes = new Hono();
@@ -448,6 +449,7 @@ workspaceRoutes.delete("/api/workspaces/:id", async (c) => {
         ),
       );
     await db.delete(workspaces).where(eq(workspaces.id, id));
+    await evictSandboxesForWorkspace(id);
     return c.json({ ok: true });
   } catch (error) {
     return handleRouteError(c, error);

@@ -26,10 +26,13 @@ import { UsageHeatmap } from "../components/usage/UsageHeatmap";
 import { PricingOverridesCard } from "../components/usage/PricingOverridesCard";
 
 const RANGES = [7, 30, 90] as const;
+const BUCKETS = ["day", "week", "month"] as const;
 
 export function UsagePage() {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const zh = lang === "zh";
   const [days, setDays] = useState<7 | 30 | 90>(30);
+  const [bucket, setBucket] = useState<"day" | "week" | "month">("day");
   const [orgId, setOrgId] = useState("");
 
   const isOrgScope = Boolean(orgId && orgId !== "personal");
@@ -40,8 +43,8 @@ export function UsagePage() {
     retry: false,
   });
   const usageQuery = useQuery({
-    queryKey: ["usage", days, orgId],
-    queryFn: () => api.getUsage(days, orgId || undefined),
+    queryKey: ["usage", days, orgId, bucket],
+    queryFn: () => api.getUsage(days, orgId || undefined, bucket),
     retry: false,
   });
 
@@ -185,9 +188,74 @@ export function UsagePage() {
                   <h2 className="text-sm font-semibold text-text">{t("usage.dailyActivity")}</h2>
                   <p className="mt-0.5 text-xs text-muted">{t("usage.dailyActivityDesc")}</p>
                 </div>
-                <Badge tone="default">{t("usage.membersCanView")}</Badge>
+                <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1 rounded-lg border border-border bg-surface2/50 p-0.5">
+                    {BUCKETS.map((b) => (
+                      <button
+                        key={b}
+                        type="button"
+                        onClick={() => setBucket(b)}
+                        className={cn(
+                          "cursor-pointer rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
+                          bucket === b
+                            ? "bg-accent/15 text-accent"
+                            : "text-muted hover:bg-surface3 hover:text-text",
+                        )}
+                      >
+                        {b === "day"
+                          ? zh
+                            ? "按日"
+                            : "Day"
+                          : b === "week"
+                            ? zh
+                              ? "按周"
+                              : "Week"
+                            : zh
+                              ? "按月"
+                              : "Month"}
+                      </button>
+                    ))}
+                  </div>
+                  <Badge tone="default">{t("usage.membersCanView")}</Badge>
+                </div>
               </div>
-              <UsageHeatmap data={data?.dailyHeatmap ?? []} days={days} />
+              {bucket === "day" ? (
+                <UsageHeatmap data={data?.dailyHeatmap ?? []} days={days} />
+              ) : (data?.series?.length ?? 0) === 0 ? (
+                <p className="py-8 text-center text-xs text-muted">{t("usage.noUsage")}</p>
+              ) : (
+                <div className="space-y-2">
+                  {(() => {
+                    const maxCost = Math.max(
+                      ...((data?.series ?? []).map((p) => p.costUsd || 0)),
+                      0.0001,
+                    );
+                    return (data?.series ?? []).map((point) => {
+                      const tokens = point.inputTokens + point.outputTokens;
+                      const pct = Math.max(2, Math.round((point.costUsd / maxCost) * 100));
+                      return (
+                        <div key={point.period} className="flex items-center gap-3 text-xs">
+                          <span className="w-24 shrink-0 font-mono text-[11px] text-muted">
+                            {point.period}
+                          </span>
+                          <div className="h-3 flex-1 overflow-hidden rounded-full bg-surface2">
+                            <div
+                              className="h-full rounded-full bg-accent/70"
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                          <span className="w-20 shrink-0 text-right font-mono text-[11px] text-text">
+                            {formatCost(point.costUsd)}
+                          </span>
+                          <span className="w-20 shrink-0 text-right text-[11px] text-faint">
+                            {formatCompactNumber(tokens)}
+                          </span>
+                        </div>
+                      );
+                    });
+                  })()}
+                </div>
+              )}
             </Card>
 
             <div className="grid gap-4 lg:grid-cols-2">

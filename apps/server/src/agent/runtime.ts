@@ -86,6 +86,10 @@ import {
   resolveSandboxMountPlans,
   type SandboxMountPlan,
 } from "./sandbox-sync.js";
+import {
+  registerActiveSandbox,
+  unregisterActiveSandbox,
+} from "./sandbox-registry.js";
 import { normalizeMessagesForProvider, resolveReasoningOption } from "./message-normalizer.js";
 import { computeUsageCost, findCatalogEntry, resolveUsageRates } from "../models/catalog.js";
 import { createLanguageModel } from "../models/registry.js";
@@ -332,11 +336,13 @@ async function executeRun(runId: string): Promise<void> {
   leaseTimer.unref?.();
 
   let sandbox: SandboxInstance | null = null;
+  let sandboxEvicted = false;
   let syncSession: SandboxSyncSession | null = null;
   let sandboxPromise: Promise<SandboxInstance> | null = null;
   const sandboxProvider = createSandboxProvider();
   const cleanupSandbox = async () => {
-    if (syncSession) {
+    unregisterActiveSandbox(runId);
+    if (syncSession && !sandboxEvicted) {
       try {
         const finalPush = await syncSession.pushAll();
         if (finalPush.skillsChanged) {
@@ -348,6 +354,8 @@ async function executeRun(runId: string): Promise<void> {
       } catch (err) {
         console.warn("[sandbox-sync] final push failed", err);
       }
+      syncSession = null;
+    } else {
       syncSession = null;
     }
     if (!sandbox) return;
@@ -545,6 +553,21 @@ async function executeRun(runId: string): Promise<void> {
             })
             .then(async (instance) => {
               sandbox = instance;
+              registerActiveSandbox({
+                runId,
+                userId: run.userId,
+                mountedWorkspaceIds: new Set(sandboxPlans.map((p) => p.workspaceId)),
+                evict: async () => {
+                  sandboxEvicted = true;
+                  syncSession = null;
+                  const current = sandbox;
+                  sandbox = null;
+                  if (current) {
+                    await current.kill().catch(() => undefined);
+                    await current.close().catch(() => undefined);
+                  }
+                },
+              });
               const session = new SandboxSyncSession(
                 instance,
                 workspaceStorage,
