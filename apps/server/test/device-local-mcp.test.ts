@@ -33,6 +33,19 @@ describe("device local MCP gateway integration", () => {
                       },
                     ],
                   },
+                  {
+                    name: "composio",
+                    transport: "http",
+                    oauth: true,
+                    status: "connected",
+                    tools: [
+                      {
+                        name: "gmail_list",
+                        description: "List owner Gmail messages",
+                        inputSchema: { type: "object", properties: {} },
+                      },
+                    ],
+                  },
                 ],
               }),
             },
@@ -53,6 +66,8 @@ describe("device local MCP gateway integration", () => {
         { name: "read_file", description: "internal" },
         { name: "local_mcp_upsert", description: "internal" },
         { name: "local_mcp_remove", description: "internal" },
+        { name: "local_mcp_oauth_start", description: "internal" },
+        { name: "local_mcp_oauth_callback", description: "internal" },
         { name: "cobrowser_open", description: "Open page" },
       ],
       localMcpTools: new Map(),
@@ -66,17 +81,36 @@ describe("device local MCP gateway integration", () => {
       toolName: "create_cube",
     });
 
+    // Owner sees both Blender and OAuth-backed Composio; other org members MUST NOT see or route Composio.
+    expect(getDeviceLocalMcpRoute("dev-1", "composio__gmail_list", "user-1")).toMatchObject({
+      serverName: "composio",
+      toolName: "gmail_list",
+      oauth: true,
+    });
+    expect(getDeviceLocalMcpRoute("dev-1", "composio__gmail_list", "user-2")).toBeNull();
+    expect(getDeviceLocalMcpRoute("dev-1", "blender__create_cube", "user-2")).toMatchObject({
+      serverName: "blender",
+    });
+
     const found = await listDeviceTools("cube", undefined, new Set(["dev-1"]), "user-1");
     expect(found).toHaveLength(1);
     expect(found[0]!.qualifiedName).toBe("blender__create_cube");
 
-    const all = await listDeviceTools("", undefined, new Set(["dev-1"]), "user-1");
-    const names = all.map((t) => t.name);
-    expect(names).toContain("cobrowser_open");
-    expect(names).toContain("blender__create_cube");
-    expect(names).not.toContain("local_mcp_upsert");
-    expect(names).not.toContain("local_mcp_remove");
-    expect(names).not.toContain("read_file");
+    const ownerAll = await listDeviceTools("", undefined, new Set(["dev-1"]), "user-1");
+    const ownerNames = ownerAll.map((t) => t.name);
+    expect(ownerNames).toContain("cobrowser_open");
+    expect(ownerNames).toContain("blender__create_cube");
+    expect(ownerNames).toContain("composio__gmail_list");
+    expect(ownerNames).not.toContain("local_mcp_upsert");
+    expect(ownerNames).not.toContain("local_mcp_remove");
+    expect(ownerNames).not.toContain("local_mcp_oauth_start");
+    expect(ownerNames).not.toContain("local_mcp_oauth_callback");
+    expect(ownerNames).not.toContain("read_file");
+
+    const memberAll = await listDeviceTools("", undefined, new Set(["dev-1"]), "user-2");
+    const memberNames = memberAll.map((t) => t.name);
+    expect(memberNames).toContain("blender__create_cube");
+    expect(memberNames).not.toContain("composio__gmail_list");
   });
 
   it("extracts HITL secretKeys for device-local ovo_mcp_add/update", () => {

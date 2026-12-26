@@ -1,4 +1,3 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import {
   createCipheriv,
   createDecipheriv,
@@ -315,286 +314,12 @@ export class EncryptedFileOAuthSecretStore implements OAuthSecretStore {
   }
 }
 
-function escapeHtml(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
-}
-
-function renderCallbackPage(title: string, message: string, ok: boolean): string {
-  const accent = ok ? "#14b8a6" : "#f97316";
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(title)}</title>
-<style>
-  html, body { height: 100%; margin: 0; }
-  body {
-    background: #0e1113;
-    color: #e6edf3;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-  main {
-    max-width: 520px;
-    padding: 32px 36px;
-    border: 1px solid #232a2f;
-    border-radius: 14px;
-    background: #14191c;
-    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
-  }
-  h1 { margin: 0 0 12px; font-size: 20px; color: ${accent}; }
-  p { margin: 0; line-height: 1.55; color: #b6c2cc; white-space: pre-wrap; word-break: break-word; }
-</style>
-</head>
-<body>
-<main>
-<h1>${escapeHtml(title)}</h1>
-<p>${escapeHtml(message)}</p>
-</main>
-</body>
-</html>`;
-}
-
-interface CallbackResult {
-  code: string;
-  state?: string;
-}
-
-interface Waiter {
-  expectedState?: string;
-  resolve: (result: CallbackResult) => void;
-  reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
-  settled: boolean;
-}
-
-/**
- * RFC 8252 ephemeral loopback redirect listener. Binds strictly to
- * 127.0.0.1 port 0 and closes as soon as the callback resolves / times out.
- */
-export class LoopbackCallbackServer {
-  private readonly server: Server;
-  private readonly listenPromise: Promise<void>;
-  private port: number | null = null;
-  private waiter: Waiter | null = null;
-  private earlyResult: { result?: CallbackResult; error?: Error } | null = null;
-  private closed = false;
-  private closePromise: Promise<void> | null = null;
-
-  constructor() {
-    this.server = createServer((req, res) => {
-      this.handleRequest(req, res);
-    });
-    this.listenPromise = new Promise<void>((resolve, reject) => {
-      const onError = (error: Error) => reject(error);
-      this.server.once("error", onError);
-      this.server.listen(0, "127.0.0.1", () => {
-        this.server.removeListener("error", onError);
-        const address = this.server.address();
-        if (address && typeof address === "object") {
-          this.port = address.port;
-        }
-        resolve();
-      });
-    });
-    this.listenPromise.catch(() => undefined);
-  }
-
-  async start(): Promise<void> {
-    await this.listenPromise;
-  }
-
-  get redirectUrl(): string {
-    if (this.port === null) {
-      throw new Error("Loopback callback server is not listening yet; call start() first");
-    }
-    return `http://127.0.0.1:${this.port}/callback`;
-  }
-
-  waitForCallback(
-    expectedState?: string,
-    timeoutMs = 180_000,
-  ): Promise<{ code: string; state?: string }> {
-    const promise = this.runWaitForCallback(expectedState, timeoutMs);
-    promise.catch(() => undefined);
-    return promise;
-  }
-
-  private async runWaitForCallback(
-    expectedState: string | undefined,
-    timeoutMs: number,
-  ): Promise<{ code: string; state?: string }> {
-    await this.start();
-    if (this.closed) throw new Error("Loopback callback server is closed");
-    if (this.earlyResult) {
-      const early = this.earlyResult;
-      this.earlyResult = null;
-      if (early.error) throw early.error;
-      if (!early.result) throw new Error("OAuth callback failed");
-      if (expectedState !== undefined && early.result.state !== expectedState) {
-        throw new Error("OAuth state mismatch");
-      }
-      return { code: early.result.code, state: early.result.state };
-    }
-    if (this.waiter) throw new Error("Another OAuth callback is already pending");
-    try {
-      return await new Promise<CallbackResult>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          if (!this.waiter || this.waiter.settled) return;
-          this.settleWaiter(undefined, new Error(`OAuth callback timed out after ${timeoutMs}ms`));
-        }, timeoutMs);
-        timer.unref?.();
-        this.waiter = { expectedState, resolve, reject, timer, settled: false };
-      });
-    } finally {
-      await this.close();
-    }
-  }
-
-  async close(): Promise<void> {
-    if (this.closePromise) return this.closePromise;
-    this.closed = true;
-    if (this.waiter && !this.waiter.settled) {
-      this.settleWaiter(undefined, new Error("Loopback callback server closed"));
-    }
-    this.closePromise = (async () => {
-      try {
-        await this.listenPromise;
-      } catch {
-        return;
-      }
-      if (!this.server.listening) return;
-      await new Promise<void>((resolve) => {
-        this.server.close(() => resolve());
-        this.server.closeAllConnections?.();
-      });
-    })();
-    return this.closePromise;
-  }
-
-  private settleWaiter(result?: CallbackResult, error?: Error): void {
-    const waiter = this.waiter;
-    if (!waiter || waiter.settled) return;
-    waiter.settled = true;
-    clearTimeout(waiter.timer);
-    this.waiter = null;
-    if (error) waiter.reject(error);
-    else if (result) waiter.resolve(result);
-  }
-
-  private respond(res: ServerResponse, status: number, html: string, onDone: () => void): void {
-    res.statusCode = status;
-    res.setHeader("Content-Type", "text/html; charset=utf-8");
-    res.setHeader("Cache-Control", "no-store");
-    res.setHeader("Connection", "close");
-    res.end(html, onDone);
-  }
-
-  private handleRequest(req: IncomingMessage, res: ServerResponse): void {
-    if (req.method !== "GET") {
-      this.respond(
-        res,
-        405,
-        renderCallbackPage("Method not allowed", "Use GET for the OAuth callback.", false),
-        () => undefined,
-      );
-      return;
-    }
-    let url: URL;
-    try {
-      url = new URL(req.url ?? "/", "http://127.0.0.1");
-    } catch {
-      this.respond(
-        res,
-        400,
-        renderCallbackPage("Invalid request", "Malformed callback URL.", false),
-        () => undefined,
-      );
-      return;
-    }
-    if (url.pathname !== "/callback") {
-      this.respond(
-        res,
-        404,
-        renderCallbackPage("Not found", "Unknown callback path.", false),
-        () => undefined,
-      );
-      return;
-    }
-    const params = url.searchParams;
-    const state = params.get("state") ?? undefined;
-    const fail = (status: number, title: string, message: string, error: Error): void => {
-      const deliver = () => {
-        if (this.waiter && !this.waiter.settled) this.settleWaiter(undefined, error);
-        else if (!this.waiter) this.earlyResult = { error };
-      };
-      this.respond(res, status, renderCallbackPage(title, message, false), deliver);
-    };
-    if (params.has("error")) {
-      const errorCode = params.get("error") ?? "authorization_error";
-      const description = params.get("error_description") ?? "";
-      const message = description
-        ? `The authorization server returned: ${errorCode} (${description})`
-        : `The authorization server returned: ${errorCode}`;
-      fail(
-        400,
-        "Authorization failed",
-        message,
-        new Error(`OAuth authorization error: ${errorCode}${description ? ` (${description})` : ""}`),
-      );
-      return;
-    }
-    const waiter = this.waiter;
-    if (waiter && waiter.expectedState !== undefined && state !== waiter.expectedState) {
-      fail(
-        400,
-        "Authorization failed",
-        "The OAuth state parameter did not match this authorization request.",
-        new Error("OAuth state mismatch"),
-      );
-      return;
-    }
-    const code = params.get("code");
-    if (!code) {
-      fail(
-        400,
-        "Authorization failed",
-        "The callback did not include an authorization code.",
-        new Error("OAuth callback missing authorization code"),
-      );
-      return;
-    }
-    const result: CallbackResult = { code, ...(state !== undefined ? { state } : {}) };
-    const deliver = () => {
-      if (this.waiter && !this.waiter.settled) this.settleWaiter(result);
-      else if (!this.waiter) this.earlyResult = { result };
-    };
-    this.respond(
-      res,
-      200,
-      renderCallbackPage(
-        "Authorization complete",
-        "helloovo daemon can now close this tab and continue connecting to your MCP server.",
-        true,
-      ),
-      deliver,
-    );
-  }
-}
-
 export interface LocalOAuthClientProviderOptions {
   serverKey: string;
   serverName: string;
   redirectUrl: string;
   store: OAuthSecretStore;
+  fixedState?: string;
   openUrl?: (url: string) => void | Promise<void>;
   onAuthUrl?: (url: string) => void;
 }
@@ -604,6 +329,7 @@ export class LocalOAuthClientProvider implements OAuthClientProvider {
   private readonly serverName: string;
   private readonly _redirectUrl: string;
   private readonly store: OAuthSecretStore;
+  private readonly fixedState?: string;
   private readonly openUrl?: (url: string) => void | Promise<void>;
   private readonly onAuthUrl?: (url: string) => void;
   private cachedState: string | null = null;
@@ -613,6 +339,7 @@ export class LocalOAuthClientProvider implements OAuthClientProvider {
     this.serverName = options.serverName;
     this._redirectUrl = options.redirectUrl;
     this.store = options.store;
+    this.fixedState = options.fixedState;
     this.openUrl = options.openUrl;
     this.onAuthUrl = options.onAuthUrl;
   }
@@ -633,7 +360,15 @@ export class LocalOAuthClientProvider implements OAuthClientProvider {
 
   async clientInformation(): Promise<OAuthClientInformationMixed | undefined> {
     const all = await this.store.load();
-    return all[this.serverKey]?.clientInformation;
+    const info = all[this.serverKey]?.clientInformation;
+    if (!info) return undefined;
+    // Discard stale DCR entries whose registered redirect_uris do not include
+    // the current fixed Server-Relayed callback URL.
+    const uris = (info as { redirect_uris?: unknown }).redirect_uris;
+    if (Array.isArray(uris) && !uris.includes(this._redirectUrl)) {
+      return undefined;
+    }
+    return info;
   }
 
   async saveClientInformation(clientInformation: OAuthClientInformationMixed): Promise<void> {
@@ -669,6 +404,7 @@ export class LocalOAuthClientProvider implements OAuthClientProvider {
   }
 
   state(): string {
+    if (this.fixedState) return this.fixedState;
     if (!this.cachedState) this.cachedState = randomBytes(24).toString("base64url");
     return this.cachedState;
   }
@@ -701,6 +437,7 @@ export interface LocalMcpToolInfo {
 export interface LocalMcpServerListResult {
   name: string;
   transport: LocalMcpTransport;
+  oauth?: boolean;
   status: "connected" | "error" | "auth_required" | "disabled";
   error?: string;
   authUrl?: string;
@@ -710,9 +447,19 @@ export interface LocalMcpServerListResult {
 export interface LocalMcpAuthorizeResult {
   ok: boolean;
   status: string;
+  state?: string;
   tools?: string[];
   authUrl?: string;
   error?: string;
+}
+
+interface PendingAuthSession {
+  serverName: string;
+  server: LocalMcpServerConfig;
+  provider: LocalOAuthClientProvider;
+  transport: Transport;
+  client: Client;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 interface ConnectedServer {
@@ -888,7 +635,10 @@ function safeMcpError(error: unknown): string {
 export class LocalMcpManager {
   private clients = new Map<string, ConnectedServer>();
   private authUrls = new Map<string, string>();
+  private pendingAuth = new Map<string, PendingAuthSession>();
+  private pendingStateByServer = new Map<string, string>();
   private configPath: string;
+  private oauthRedirectUrl?: string;
   private readonly env?: Record<string, string>;
   private readonly oauthStore: OAuthSecretStore;
   private readonly openExternalUrl?: (url: string) => void | Promise<void>;
@@ -899,7 +649,7 @@ export class LocalMcpManager {
       this.configPath =
         typeof configPathOrOptions === "string" ? configPathOrOptions : configPathOrOptions();
       this.oauthStore = new EncryptedFileOAuthSecretStore(defaultOAuthTokensPath());
-      this.authTimeoutMs = 180_000;
+      this.authTimeoutMs = 10 * 60_000;
       return;
     }
     const options = configPathOrOptions;
@@ -910,11 +660,15 @@ export class LocalMcpManager {
     this.oauthStore =
       options.oauthSecretStore ??
       new EncryptedFileOAuthSecretStore(options.oauthTokensPath ?? defaultOAuthTokensPath());
-    this.authTimeoutMs = options.authTimeoutMs ?? 180_000;
+    this.authTimeoutMs = options.authTimeoutMs ?? 10 * 60_000;
   }
 
   setConfigPath(p: string): void {
     this.configPath = p;
+  }
+
+  setOAuthRedirectUrl(url: string | undefined): void {
+    this.oauthRedirectUrl = url;
   }
 
   private createTransport(
@@ -947,8 +701,7 @@ export class LocalMcpManager {
     server: LocalMcpServerConfig,
     options: {
       redirectUrl: string;
-      interactive: boolean;
-      openExternalUrl?: (url: string) => void | Promise<void>;
+      fixedState?: string;
       onAuthUrl?: (url: string) => void;
     },
   ): LocalOAuthClientProvider {
@@ -956,24 +709,41 @@ export class LocalMcpManager {
       serverKey: server.name,
       serverName: server.name,
       redirectUrl: options.redirectUrl,
+      fixedState: options.fixedState,
       store: this.oauthStore,
       onAuthUrl: (url) => {
         this.authUrls.set(server.name, url);
         options.onAuthUrl?.(url);
       },
-      openUrl: options.interactive
-        ? async (url) => {
-            const opener = options.openExternalUrl ?? this.openExternalUrl;
-            if (opener) await opener(url);
-          }
-        : () => {
-            const authUrl = this.authUrls.get(server.name);
-            throw new AuthRequiredError(
-              `MCP server "${server.name}" requires OAuth authorization`,
-              authUrl,
-            );
-          },
+      openUrl: () => {
+        const authUrl = this.authUrls.get(server.name);
+        throw new AuthRequiredError(
+          `MCP server "${server.name}" requires OAuth authorization`,
+          authUrl,
+        );
+      },
     });
+  }
+
+  private async clearPendingAuthByState(state: string): Promise<PendingAuthSession | undefined> {
+    const pending = this.pendingAuth.get(state);
+    if (!pending) return undefined;
+    this.pendingAuth.delete(state);
+    clearTimeout(pending.timer);
+    if (this.pendingStateByServer.get(pending.serverName) === state) {
+      this.pendingStateByServer.delete(pending.serverName);
+    }
+    return pending;
+  }
+
+  private async cancelPendingAuthForServer(serverName: string): Promise<void> {
+    const prevState = this.pendingStateByServer.get(serverName);
+    if (!prevState) return;
+    const pending = await this.clearPendingAuthByState(prevState);
+    if (pending) {
+      await pending.transport.close().catch(() => undefined);
+      await pending.client.close().catch(() => undefined);
+    }
   }
 
   private async evictClient(name: string): Promise<void> {
@@ -992,12 +762,17 @@ export class LocalMcpManager {
       await this.evictClient(server.name);
     }
     if (server.disabled) throw new Error(`Local MCP server "${server.name}" is disabled`);
-    const authProvider = server.oauth
-      ? this.createOAuthProvider(server, {
-          redirectUrl: "http://127.0.0.1/callback",
-          interactive: false,
-        })
-      : undefined;
+    let authProvider: LocalOAuthClientProvider | undefined;
+    if (server.oauth) {
+      const stored = await this.oauthStore.load();
+      if (!stored[server.name]?.tokens?.access_token) {
+        // Never perform DCR with a placeholder callback URL during passive connect.
+        throw new AuthRequiredError(`MCP server "${server.name}" requires OAuth authorization`);
+      }
+      authProvider = this.createOAuthProvider(server, {
+        redirectUrl: this.oauthRedirectUrl ?? "https://app.helloovo.com/api/mcp/oauth/callback",
+      });
+    }
     const transport = this.createTransport(server, authProvider);
     const client = new Client({ name: "helloovo-daemon", version: "0.1.0" });
     try {
@@ -1032,6 +807,7 @@ export class LocalMcpManager {
         results.push({
           name: server.name,
           transport: server.transport,
+          ...(server.oauth ? { oauth: true } : {}),
           status: "disabled",
           tools: [],
         });
@@ -1043,6 +819,7 @@ export class LocalMcpManager {
         results.push({
           name: server.name,
           transport: server.transport,
+          ...(server.oauth ? { oauth: true } : {}),
           status: "connected",
           tools: normalizeLocalMcpTools(listed.tools),
         });
@@ -1051,17 +828,16 @@ export class LocalMcpManager {
           results.push({
             name: server.name,
             transport: server.transport,
+            oauth: true,
             status: "auth_required",
             error: err.message,
-            ...(err.authUrl || this.authUrls.get(server.name)
-              ? { authUrl: err.authUrl ?? this.authUrls.get(server.name) }
-              : {}),
             tools: [],
           });
         } else {
           results.push({
             name: server.name,
             transport: server.transport,
+            ...(server.oauth ? { oauth: true } : {}),
             status: "error",
             error: safeMcpError(err),
             tools: [],
@@ -1083,6 +859,7 @@ export class LocalMcpManager {
         server: {
           name: normalized.name,
           transport: normalized.transport,
+          ...(normalized.oauth ? { oauth: true } : {}),
           status: "disabled",
           tools: [],
         },
@@ -1096,6 +873,7 @@ export class LocalMcpManager {
         server: {
           name: normalized.name,
           transport: normalized.transport,
+          ...(normalized.oauth ? { oauth: true } : {}),
           status: "connected",
           tools: normalizeLocalMcpTools(listed.tools),
         },
@@ -1107,11 +885,9 @@ export class LocalMcpManager {
           server: {
             name: normalized.name,
             transport: normalized.transport,
+            oauth: true,
             status: "auth_required",
             error: err.message,
-            ...(err.authUrl || this.authUrls.get(normalized.name)
-              ? { authUrl: err.authUrl ?? this.authUrls.get(normalized.name) }
-              : {}),
             tools: [],
           },
         };
@@ -1121,6 +897,7 @@ export class LocalMcpManager {
         server: {
           name: normalized.name,
           transport: normalized.transport,
+          ...(normalized.oauth ? { oauth: true } : {}),
           status: "error",
           error: safeMcpError(err),
           tools: [],
@@ -1132,6 +909,7 @@ export class LocalMcpManager {
   async removeServer(name: string): Promise<{ ok: true; removed: boolean; name: string }> {
     const safeName = validateLocalMcpServerName(name);
     const removed = await removeLocalMcpEntry(this.configPath, safeName);
+    await this.cancelPendingAuthForServer(safeName);
     await this.evictClient(safeName);
     this.authUrls.delete(safeName);
     return { ok: true, removed, name: safeName };
@@ -1151,15 +929,18 @@ export class LocalMcpManager {
   }
 
   /**
-   * Run the interactive loopback OAuth 2.1 authorization flow for one remote
-   * server declared with `"oauth": true` in mcp.json.
+   * Start Server-Relayed OAuth 2.1 + PKCE authorization for a remote local MCP
+   * server. PKCE `code_verifier` stays strictly on this device; the server
+   * relays `(code, state)` back over WSS to `completeAuthorization`.
    */
-  async authorizeServer(
+  async startAuthorization(
     name: string,
     options: {
-      timeoutMs?: number;
+      redirectUrl: string;
+      state?: string;
+      ttlMs?: number;
       openExternalUrl?: (url: string) => void | Promise<void>;
-    } = {},
+    },
   ): Promise<LocalMcpAuthorizeResult> {
     const { servers, errors } = await loadLocalMcpConfig(this.configPath);
     const server = servers.find((s) => s.name === name);
@@ -1188,124 +969,133 @@ export class LocalMcpManager {
       };
     }
 
-    const existing = this.clients.get(name);
-    if (existing) {
-      await existing.transport.close().catch(() => undefined);
-      await existing.client.close().catch(() => undefined);
-      this.clients.delete(name);
-    }
+    await this.cancelPendingAuthForServer(name);
+    await this.evictClient(name);
 
-    const loopback = new LoopbackCallbackServer();
-    let callbackPromise: Promise<{ code: string; state?: string }> | null = null;
+    const state = options.state ?? randomBytes(24).toString("base64url");
     let authUrl: string | undefined;
-    const timeoutMs = options.timeoutMs ?? this.authTimeoutMs;
+    const provider = this.createOAuthProvider(server, {
+      redirectUrl: options.redirectUrl,
+      fixedState: state,
+      onAuthUrl: (url) => {
+        authUrl = url;
+      },
+    });
+    const transport = this.createTransport(server, provider);
+    const client = new Client({ name: "helloovo-daemon", version: "0.1.0" });
     try {
-      await loopback.start();
-      const provider = this.createOAuthProvider(server, {
-        redirectUrl: loopback.redirectUrl,
-        interactive: true,
-        openExternalUrl: options.openExternalUrl ?? this.openExternalUrl,
-        onAuthUrl: (url) => {
-          authUrl = url;
-        },
+      await client.connect(transport);
+      const listed = await client.listTools();
+      const tools = normalizeLocalMcpTools(listed.tools);
+      this.clients.set(name, {
+        client,
+        transport,
+        configFingerprint: fingerprintLocalMcpConfig(server),
+        authProvider: provider,
       });
-      const expectedState = provider.state();
-      callbackPromise = loopback.waitForCallback(expectedState, timeoutMs);
-      callbackPromise.catch(() => undefined);
-
-      const transport = this.createTransport(server, provider);
-      const client = new Client({ name: "helloovo-daemon", version: "0.1.0" });
-      let needsAuth = false;
-      try {
-        await client.connect(transport);
-      } catch (err) {
-        if (err instanceof AuthRequiredError || err instanceof UnauthorizedError) {
-          needsAuth = true;
-          authUrl = authUrl ?? (err instanceof AuthRequiredError ? err.authUrl : undefined) ?? this.authUrls.get(name);
-        } else {
+      return {
+        ok: true,
+        status: "connected",
+        tools: tools.map((tool) => tool.name),
+      };
+    } catch (err) {
+      if (err instanceof AuthRequiredError || err instanceof UnauthorizedError) {
+        const resolvedUrl =
+          authUrl ?? (err instanceof AuthRequiredError ? err.authUrl : undefined) ?? this.authUrls.get(name);
+        if (!resolvedUrl) {
           await transport.close().catch(() => undefined);
           await client.close().catch(() => undefined);
-          return { ok: false, status: "error", error: safeMcpError(err), ...(authUrl ? { authUrl } : {}) };
+          return { ok: false, status: "error", error: "OAuth provider did not return an authorization URL" };
         }
-      }
-
-      if (!needsAuth) {
-        const listed = await client.listTools();
-        const tools = normalizeLocalMcpTools(listed.tools);
-        this.clients.set(name, {
-          client,
-          transport,
-          configFingerprint: fingerprintLocalMcpConfig(server),
-          authProvider: provider,
-        });
+        const ttlMs = options.ttlMs ?? this.authTimeoutMs;
+        const timer = setTimeout(() => {
+          void this.clearPendingAuthByState(state).then(async (expired) => {
+            if (!expired) return;
+            await expired.transport.close().catch(() => undefined);
+            await expired.client.close().catch(() => undefined);
+          });
+        }, ttlMs);
+        timer.unref?.();
+        this.pendingAuth.set(state, { serverName: name, server, provider, transport, client, timer });
+        this.pendingStateByServer.set(name, state);
+        if (options.openExternalUrl ?? this.openExternalUrl) {
+          await Promise.resolve((options.openExternalUrl ?? this.openExternalUrl)?.(resolvedUrl)).catch(
+            () => undefined,
+          );
+        }
         return {
           ok: true,
-          status: "connected",
-          tools: tools.map((tool) => tool.name),
-          ...(authUrl ? { authUrl } : {}),
+          status: "auth_required",
+          state,
+          authUrl: resolvedUrl,
         };
       }
-
-      let callback: { code: string; state?: string };
-      try {
-        callback = await callbackPromise;
-      } catch (err) {
-        await transport.close().catch(() => undefined);
-        await client.close().catch(() => undefined);
-        const message = safeMcpError(err);
-        return {
-          ok: false,
-          status: /timed out/i.test(message) ? "auth_required" : "error",
-          error: message,
-          ...(authUrl ? { authUrl } : {}),
-        };
-      }
-
-      try {
-        const finishAuth = (transport as { finishAuth?: (code: string) => Promise<void> }).finishAuth;
-        if (typeof finishAuth !== "function") {
-          throw new Error("Transport does not support OAuth finishAuth");
-        }
-        await finishAuth.call(transport, callback.code);
-      } catch (err) {
-        await transport.close().catch(() => undefined);
-        await client.close().catch(() => undefined);
-        return { ok: false, status: "error", error: safeMcpError(err), ...(authUrl ? { authUrl } : {}) };
-      }
-
       await transport.close().catch(() => undefined);
       await client.close().catch(() => undefined);
+      return { ok: false, status: "error", error: safeMcpError(err) };
+    }
+  }
 
-      const freshTransport = this.createTransport(server, provider);
-      const freshClient = new Client({ name: "helloovo-daemon", version: "0.1.0" });
-      try {
-        await freshClient.connect(freshTransport);
-        const listed = await freshClient.listTools();
-        const tools = normalizeLocalMcpTools(listed.tools);
-        this.clients.set(name, {
-          client: freshClient,
-          transport: freshTransport,
-          configFingerprint: fingerprintLocalMcpConfig(server),
-          authProvider: provider,
-        });
-        return {
-          ok: true,
-          status: "connected",
-          tools: tools.map((tool) => tool.name),
-          ...(authUrl ? { authUrl } : {}),
-        };
-      } catch (err) {
-        await freshTransport.close().catch(() => undefined);
-        await freshClient.close().catch(() => undefined);
-        return { ok: false, status: "error", error: safeMcpError(err), ...(authUrl ? { authUrl } : {}) };
+  /**
+   * Complete a Server-Relayed OAuth authorization using the local in-memory
+   * `PendingAuthSession` and device-only PKCE `code_verifier`.
+   */
+  async completeAuthorization(state: string, code: string): Promise<LocalMcpAuthorizeResult> {
+    const pending = await this.clearPendingAuthByState(state);
+    if (!pending) {
+      return {
+        ok: false,
+        status: "error",
+        error: "OAuth session expired or not found on this device; please restart authorization.",
+      };
+    }
+    const { serverName, server, provider, transport, client } = pending;
+    try {
+      const finishAuth = (transport as { finishAuth?: (authCode: string) => Promise<void> }).finishAuth;
+      if (typeof finishAuth !== "function") {
+        throw new Error("Transport does not support OAuth finishAuth");
       }
-    } finally {
-      await loopback.close().catch(() => undefined);
-      await callbackPromise?.catch(() => undefined);
+      await finishAuth.call(transport, code);
+    } catch (err) {
+      await transport.close().catch(() => undefined);
+      await client.close().catch(() => undefined);
+      return { ok: false, status: "error", error: safeMcpError(err) };
+    }
+    await transport.close().catch(() => undefined);
+    await client.close().catch(() => undefined);
+
+    const freshTransport = this.createTransport(server, provider);
+    const freshClient = new Client({ name: "helloovo-daemon", version: "0.1.0" });
+    try {
+      await freshClient.connect(freshTransport);
+      const listed = await freshClient.listTools();
+      const tools = normalizeLocalMcpTools(listed.tools);
+      this.clients.set(serverName, {
+        client: freshClient,
+        transport: freshTransport,
+        configFingerprint: fingerprintLocalMcpConfig(server),
+        authProvider: provider,
+      });
+      return {
+        ok: true,
+        status: "connected",
+        tools: tools.map((tool) => tool.name),
+      };
+    } catch (err) {
+      await freshTransport.close().catch(() => undefined);
+      await freshClient.close().catch(() => undefined);
+      return { ok: false, status: "error", error: safeMcpError(err) };
     }
   }
 
   async close(): Promise<void> {
+    for (const pending of [...this.pendingAuth.values()]) {
+      clearTimeout(pending.timer);
+      await pending.transport.close().catch(() => {});
+      await pending.client.close().catch(() => {});
+    }
+    this.pendingAuth.clear();
+    this.pendingStateByServer.clear();
     for (const { client, transport } of this.clients.values()) {
       await transport.close().catch(() => {});
       await client.close().catch(() => {});

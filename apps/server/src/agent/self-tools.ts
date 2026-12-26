@@ -8,6 +8,7 @@ import {
   ProviderKindSchema,
   ReasoningTierSchema,
 } from "@helloovo/shared";
+import { config } from "../config.js";
 import { db } from "../db/index.js";
 import {
   automationJobs,
@@ -36,6 +37,7 @@ import {
   unwrapMcpJsonResult,
   updateLiveDeviceName,
 } from "../mcp/device-gateway.js";
+import { registerDeviceOAuthRelayState, startMcpOAuth } from "../mcp/oauth.js";
 import { findCatalogEntry } from "../models/catalog.js";
 import {
   syncCronSchedule,
@@ -886,10 +888,43 @@ export async function callSelfConfigTool(
             ...(body.disabled !== undefined ? { disabled: body.disabled } : {}),
           });
           await refreshDeviceLocalMcpTools(dev.deviceId);
+          const parsed = unwrapDeviceJson(raw);
+          const serverOut = parsed.server as { status?: string; name?: string } | undefined;
+          let authorizeUrl: string | undefined;
+          let authNote: string | undefined;
+          if (body.oauth && serverOut?.status === "auth_required") {
+            try {
+              const redirectUrl = `${config.publicBaseUrl.replace(/\/+$/, "")}/api/mcp/oauth/callback`;
+              const { state, ttlMs } = await registerDeviceOAuthRelayState({
+                userId,
+                deviceId: dev.deviceId,
+                serverName: body.name,
+                redirectUri: redirectUrl,
+              });
+              const startRaw = await callDeviceTool(dev.deviceId, "local_mcp_oauth_start", {
+                name: body.name,
+                redirectUrl,
+                state,
+                ttlMs,
+              });
+              const startParsed = unwrapDeviceJson(startRaw);
+              if (typeof startParsed.authUrl === "string" && startParsed.authUrl) {
+                authorizeUrl = startParsed.authUrl;
+                authNote =
+                  "Open authorizeUrl in any browser within 10 minutes. helloovo relays the callback back to the target device over WSS (PKCE code_verifier and tokens stay on that device).";
+              } else if (startParsed.error) {
+                authNote = `Could not start OAuth automatically: ${String(startParsed.error)}. Retry from Devices → Local MCP.`;
+              }
+            } catch (err) {
+              authNote = `Could not start OAuth automatically: ${err instanceof Error ? err.message : String(err)}. Retry from Devices → Local MCP.`;
+            }
+          }
           return {
             ok: true,
             targetDevice: dev.deviceName,
-            ...unwrapDeviceJson(raw),
+            ...parsed,
+            ...(authorizeUrl ? { authorizeUrl } : {}),
+            ...(authNote ? { note: authNote } : {}),
           };
         }
         const body = z
@@ -937,7 +972,37 @@ export async function callSelfConfigTool(
             orgId: mcpServers.orgId,
             enabled: mcpServers.enabled,
           });
-        return { ok: true, server: created };
+        let authorizeUrl: string | undefined;
+        let authNote: string | undefined;
+        if (created && body.authType === "oauth") {
+          const [fullServer] = await db
+            .select()
+            .from(mcpServers)
+            .where(eq(mcpServers.id, created.id))
+            .limit(1);
+          if (fullServer) {
+            try {
+              const redirectUri = `${config.publicBaseUrl.replace(/\/+$/, "")}/api/mcp/oauth/callback`;
+              const started = await startMcpOAuth({
+                userId,
+                server: fullServer,
+                redirectUri,
+                allowMetadataUpdate: true,
+              });
+              authorizeUrl = started.authorizeUrl;
+              authNote =
+                "Share authorizeUrl with the user to complete OAuth (10-minute link). Tokens are stored per user and isolated from other members.";
+            } catch (err) {
+              authNote = `MCP server saved, but OAuth discovery failed (${err instanceof Error ? err.message : String(err)}). Complete authorization in MCP & Skills.`;
+            }
+          }
+        }
+        return {
+          ok: true,
+          server: created,
+          ...(authorizeUrl ? { authorizeUrl } : {}),
+          ...(authNote ? { note: authNote } : {}),
+        };
       }
 
       case "ovo_mcp_update": {

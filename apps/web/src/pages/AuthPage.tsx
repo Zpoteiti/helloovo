@@ -58,6 +58,10 @@ export function AuthPage() {
 
   useEffect(() => {
     if (!isLoading && me) {
+      if (nextPath?.startsWith("/api/")) {
+        window.location.assign(nextPath);
+        return;
+      }
       navigate(nextPath ?? (me.needsSetup ? "/setup" : "/"), { replace: true });
     }
   }, [me, isLoading, navigate, nextPath]);
@@ -73,9 +77,17 @@ export function AuthPage() {
     try {
       const nextMe = await api.getMe();
       queryClient.setQueryData(["me"], nextMe);
+      if (nextPath?.startsWith("/api/")) {
+        window.location.assign(nextPath);
+        return;
+      }
       navigate(nextPath ?? (nextMe.needsSetup ? "/setup" : "/"), { replace: true });
     } catch {
       await queryClient.invalidateQueries({ queryKey: ["me"] });
+      if (nextPath?.startsWith("/api/")) {
+        window.location.assign(nextPath);
+        return;
+      }
       navigate(nextPath ?? "/", { replace: true });
     }
   };

@@ -31,6 +31,7 @@ export interface DeviceToolInfo {
 export interface LocalMcpRoute {
   serverName: string;
   toolName: string;
+  oauth?: boolean;
   description?: string;
   inputSchema?: unknown;
 }
@@ -47,6 +48,8 @@ export const INTERNAL_DEVICE_RPC_TOOLS = new Set([
   "exec_kill",
   "local_mcp_upsert",
   "local_mcp_remove",
+  "local_mcp_oauth_start",
+  "local_mcp_oauth_callback",
   "file_manifest",
   "file_pull_batch",
   "file_push_batch",
@@ -258,10 +261,15 @@ export function resolveConnectedDevice(
 export function getDeviceLocalMcpRoute(
   deviceId: string,
   toolName: string,
+  requesterUserId?: string,
 ): LocalMcpRoute | null {
   const conn = connections.get(deviceId);
   if (!conn) return null;
-  return conn.localMcpTools?.get(toolName) ?? null;
+  const route = conn.localMcpTools?.get(toolName) ?? null;
+  if (!route) return null;
+  // Hard isolation: OAuth-authenticated local MCP tools belong strictly to the device owner.
+  if (route.oauth && requesterUserId && conn.userId !== requesterUserId) return null;
+  return route;
 }
 
 export function unwrapMcpJsonResult(raw: unknown): Record<string, unknown> {
@@ -307,12 +315,14 @@ export async function refreshDeviceLocalMcpTools(deviceId: string): Promise<void
       if (!srv || typeof srv !== "object") continue;
       const entry = srv as {
         name?: unknown;
+        oauth?: unknown;
         status?: unknown;
         tools?: unknown;
       };
       if (entry.status !== "connected" || typeof entry.name !== "string" || !entry.name) {
         continue;
       }
+      const isOAuth = entry.oauth === true;
       const tools = Array.isArray(entry.tools) ? entry.tools : [];
       for (const t of tools) {
         if (!t || typeof t !== "object") continue;
@@ -328,6 +338,7 @@ export async function refreshDeviceLocalMcpTools(deviceId: string): Promise<void
         next.set(qualified, {
           serverName: entry.name,
           toolName: tool.name,
+          ...(isOAuth ? { oauth: true } : {}),
           description: typeof tool.description === "string" ? tool.description : undefined,
           inputSchema: tool.inputSchema,
         });
@@ -405,6 +416,10 @@ export async function listDeviceTools(
     }
     if (conn.localMcpTools) {
       for (const [key, route] of conn.localMcpTools.entries()) {
+        // Hard isolation: never expose a device owner's OAuth-backed local MCP tools to other org members.
+        if (route.oauth && preferredOwnerUserId && conn.userId !== preferredOwnerUserId) {
+          continue;
+        }
         const haystack = `${key} ${route.serverName} ${route.toolName} ${route.description ?? ""} ${conn.name} ${conn.ownerName}`.toLowerCase();
         if (needle && !haystack.includes(needle)) continue;
         out.push({

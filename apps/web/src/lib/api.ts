@@ -351,6 +351,7 @@ export const api = {
       servers: Array<{
         name: string;
         transport: "stdio" | "http" | "sse";
+        oauth?: boolean;
         status: "connected" | "error" | "auth_required" | "disabled";
         error?: string;
         authUrl?: string;
@@ -380,6 +381,17 @@ export const api = {
       method: "PUT",
       body: input,
     }),
+  startDeviceLocalMcpOAuth: (deviceId: string, name: string) =>
+    request<{
+      ok: boolean;
+      status: string;
+      authUrl?: string;
+      tools?: string[];
+      error?: string;
+    }>(
+      `/api/devices/${encodeURIComponent(deviceId)}/local-mcp/${encodeURIComponent(name)}/oauth/start`,
+      { method: "POST", body: {} },
+    ),
   deleteDeviceLocalMcp: (deviceId: string, name: string) =>
     request<{ ok: boolean; removed: boolean }>(
       `/api/devices/${encodeURIComponent(deviceId)}/local-mcp/${encodeURIComponent(name)}`,

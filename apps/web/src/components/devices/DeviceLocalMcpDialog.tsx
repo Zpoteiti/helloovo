@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plug, Plus, Trash2 } from "lucide-react";
+import { ExternalLink, Plug, Plus, Trash2 } from "lucide-react";
 import { api, errorText } from "../../lib/api";
 import { useI18n } from "../../lib/i18n";
 import { Badge, Button, Field, InlineAlert, Input, Modal, Select, Spinner } from "../ui";
@@ -24,9 +24,11 @@ export function DeviceLocalMcpDialog({
   const [command, setCommand] = useState("uvx");
   const [argsText, setArgsText] = useState("");
   const [url, setUrl] = useState("");
+  const [oauth, setOauth] = useState(false);
   const [cwd, setCwd] = useState("");
   const [saving, setSaving] = useState(false);
   const [busyName, setBusyName] = useState<string | null>(null);
+  const [authUrlByName, setAuthUrlByName] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -72,11 +74,12 @@ export function DeviceLocalMcpDialog({
               args,
               ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
             }
-          : { url: url.trim() }),
+          : { url: url.trim(), ...(oauth ? { oauth: true } : {}) }),
       });
       setName("");
       setArgsText("");
       setUrl("");
+      setOauth(false);
       setCwd("");
       setNotice(
         res.server.status === "connected"
@@ -92,6 +95,35 @@ export function DeviceLocalMcpDialog({
       setError(errorText(err, zh ? "保存失败" : "Failed to save server"));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleAuthorize = async (serverName: string) => {
+    setError(null);
+    setNotice(null);
+    setBusyName(serverName);
+    try {
+      const res = await api.startDeviceLocalMcpOAuth(deviceId, serverName);
+      if (res.status === "connected") {
+        setNotice(zh ? `${serverName} 已连接` : `${serverName} connected`);
+        refresh();
+        return;
+      }
+      if (res.authUrl) {
+        setAuthUrlByName((prev) => ({ ...prev, [serverName]: res.authUrl! }));
+        window.open(res.authUrl, "_blank", "noopener,noreferrer");
+        setNotice(
+          zh
+            ? `请在打开的浏览器完成 ${serverName} 授权（10 分钟内有效，支持跨设备回调）。`
+            : `Finish authorizing ${serverName} in your browser (valid for 10 min, relayed over WSS).`,
+        );
+      } else if (res.error) {
+        setError(res.error);
+      }
+    } catch (err) {
+      setError(errorText(err, zh ? "发起授权失败" : "Failed to start OAuth"));
+    } finally {
+      setBusyName(null);
     }
   };
 
@@ -185,20 +217,47 @@ export function DeviceLocalMcpDialog({
                     {srv.error ? (
                       <p className="text-[11px] text-danger">{srv.error}</p>
                     ) : null}
+                    {authUrlByName[srv.name] ? (
+                      <a
+                        href={authUrlByName[srv.name]}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-accent underline underline-offset-2"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        {zh ? "打开授权页面" : "Open authorization page"}
+                      </a>
+                    ) : null}
                   </div>
-                  <Button
-                    size="iconSm"
-                    variant="ghost"
-                    disabled={busyName === srv.name}
-                    onClick={() => void handleDelete(srv.name)}
-                    title={zh ? "移除" : "Remove"}
-                  >
-                    {busyName === srv.name ? (
-                      <Spinner className="h-3.5 w-3.5" />
-                    ) : (
-                      <Trash2 className="h-3.5 w-3.5" />
-                    )}
-                  </Button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {srv.oauth && srv.status !== "connected" ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={busyName === srv.name}
+                        onClick={() => void handleAuthorize(srv.name)}
+                      >
+                        {busyName === srv.name ? (
+                          <Spinner className="h-3.5 w-3.5" />
+                        ) : (
+                          zh ? "授权" : "Authorize"
+                        )}
+                      </Button>
+                    ) : null}
+                    <Button
+                      size="iconSm"
+                      variant="ghost"
+                      disabled={busyName === srv.name}
+                      onClick={() => void handleDelete(srv.name)}
+                      title={zh ? "移除" : "Remove"}
+                    >
+                      {busyName === srv.name ? (
+                        <Spinner className="h-3.5 w-3.5" />
+                      ) : (
+                        <Trash2 className="h-3.5 w-3.5" />
+                      )}
+                    </Button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -255,13 +314,28 @@ export function DeviceLocalMcpDialog({
               </Field>
             </>
           ) : (
-            <Field label={zh ? "端点 URL（支持 localhost）" : "Endpoint URL (localhost allowed)"}>
-              <Input
-                value={url}
-                onChange={(e) => setUrl(e.target.value)}
-                placeholder="http://127.0.0.1:8765/mcp"
-              />
-            </Field>
+            <div className="space-y-2.5">
+              <Field label={zh ? "端点 URL（支持 localhost）" : "Endpoint URL (localhost allowed)"}>
+                <Input
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder="https://connect.composio.dev/mcp"
+                />
+              </Field>
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-muted">
+                <input
+                  type="checkbox"
+                  checked={oauth}
+                  onChange={(e) => setOauth(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-border accent-accent"
+                />
+                <span>
+                  {zh
+                    ? "启用 OAuth 2.1（通过服务器中继回调，Token 仅存此设备）"
+                    : "Enable OAuth 2.1 (Server-Relayed callback; tokens stay on this device)"}
+                </span>
+              </label>
+            </div>
           )}
           <div className="flex justify-end gap-2">
             <Button variant="ghost" onClick={onClose}>

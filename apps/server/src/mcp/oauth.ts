@@ -9,6 +9,12 @@ import {
   listSharedResourceIds,
   loadAccessContext,
 } from "../security/access.js";
+import {
+  callDeviceTool,
+  getDeviceConnections,
+  refreshDeviceLocalMcpTools,
+  unwrapMcpJsonResult,
+} from "./device-gateway.js";
 import { cloudMcpHub } from "./cloud-hub.js";
 
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
@@ -229,26 +235,47 @@ export async function startMcpOAuth(input: {
   return { authorizeUrl: authorizeUrl.toString() };
 }
 
-export async function completeMcpOAuth(input: {
+export async function registerDeviceOAuthRelayState(input: {
   userId: string;
-  state: string;
-  code: string;
-}): Promise<{ serverId: string }> {
-  const now = new Date();
-  const [consumed] = await db
-    .delete(mcpOauthStates)
-    .where(
-      and(
-        eq(mcpOauthStates.stateHash, sha256Hex(input.state)),
-        eq(mcpOauthStates.userId, input.userId),
-        gt(mcpOauthStates.expiresAt, now),
-      ),
-    )
-    .returning();
-  if (!consumed) {
-    throw new Error("Invalid, mismatched, or expired OAuth state");
-  }
+  deviceId: string;
+  serverName: string;
+  redirectUri: string;
+}): Promise<{ state: string; ttlMs: number }> {
+  const state = generateToken(24);
+  await db.insert(mcpOauthStates).values({
+    id: crypto.randomUUID(),
+    stateHash: sha256Hex(state),
+    mcpServerId: null,
+    targetDeviceId: input.deviceId,
+    targetServerName: input.serverName,
+    userId: input.userId,
+    encryptedCodeVerifier: null,
+    tokenEndpoint: null,
+    clientId: null,
+    encryptedClientSecret: null,
+    redirectUri: input.redirectUri,
+    expiresAt: new Date(Date.now() + OAUTH_STATE_TTL_MS),
+  });
+  return { state, ttlMs: OAUTH_STATE_TTL_MS };
+}
 
+export type OAuthCallbackOutcome =
+  | { kind: "cloud"; serverId: string }
+  | { kind: "device"; deviceId: string; serverName: string; tools: string[] }
+  | { kind: "device_offline"; deviceId: string; serverName: string };
+
+async function exchangeCloudOAuthState(
+  consumed: typeof mcpOauthStates.$inferSelect,
+  input: { userId: string; code: string; now: Date },
+): Promise<{ serverId: string }> {
+  if (
+    !consumed.mcpServerId ||
+    !consumed.tokenEndpoint ||
+    !consumed.clientId ||
+    !consumed.encryptedCodeVerifier
+  ) {
+    throw new Error("Malformed cloud OAuth state");
+  }
   await assertSafeHttpsCredentialUrl(consumed.tokenEndpoint, { requireHttps: true });
   const form = new URLSearchParams({
     grant_type: "authorization_code",
@@ -301,7 +328,7 @@ export async function completeMcpOAuth(input: {
           : "Bearer",
       scope: typeof tokenJson.scope === "string" ? tokenJson.scope : null,
       expiresAt,
-      updatedAt: now,
+      updatedAt: input.now,
     })
     .onConflictDoUpdate({
       target: [mcpOauthTokens.mcpServerId, mcpOauthTokens.userId],
@@ -316,11 +343,75 @@ export async function completeMcpOAuth(input: {
             : "Bearer",
         scope: typeof tokenJson.scope === "string" ? tokenJson.scope : null,
         expiresAt,
-        updatedAt: now,
+        updatedAt: input.now,
       },
     });
   await cloudMcpHub.invalidateUserServer(input.userId, consumed.mcpServerId);
   return { serverId: consumed.mcpServerId };
+}
+
+export async function routeMcpOAuthCallback(input: {
+  userId: string;
+  state: string;
+  code: string;
+}): Promise<OAuthCallbackOutcome> {
+  const now = new Date();
+  const [consumed] = await db
+    .delete(mcpOauthStates)
+    .where(
+      and(
+        eq(mcpOauthStates.stateHash, sha256Hex(input.state)),
+        eq(mcpOauthStates.userId, input.userId),
+        gt(mcpOauthStates.expiresAt, now),
+      ),
+    )
+    .returning();
+  if (!consumed) {
+    throw new Error("Invalid, mismatched, or expired OAuth state");
+  }
+  if (consumed.targetDeviceId && consumed.targetServerName) {
+    const conn = getDeviceConnections().get(consumed.targetDeviceId);
+    if (!conn || conn.userId !== input.userId) {
+      return {
+        kind: "device_offline",
+        deviceId: consumed.targetDeviceId,
+        serverName: consumed.targetServerName,
+      };
+    }
+    const raw = await callDeviceTool(consumed.targetDeviceId, "local_mcp_oauth_callback", {
+      state: input.state,
+      code: input.code,
+    });
+    const parsed = unwrapMcpJsonResult(raw);
+    if (parsed.ok === false || parsed.status !== "connected") {
+      throw new Error(String(parsed.error ?? "Device failed to finish OAuth authorization"));
+    }
+    await refreshDeviceLocalMcpTools(consumed.targetDeviceId);
+    return {
+      kind: "device",
+      deviceId: consumed.targetDeviceId,
+      serverName: consumed.targetServerName,
+      tools: Array.isArray(parsed.tools) ? parsed.tools.map(String) : [],
+    };
+  }
+  const cloud = await exchangeCloudOAuthState(consumed, {
+    userId: input.userId,
+    code: input.code,
+    now,
+  });
+  return { kind: "cloud", serverId: cloud.serverId };
+}
+
+export async function completeMcpOAuth(input: {
+  userId: string;
+  state: string;
+  code: string;
+}): Promise<{ serverId: string }> {
+  const outcome = await routeMcpOAuthCallback(input);
+  if (outcome.kind !== "cloud") {
+    throw new Error("OAuth state belongs to a device relay flow");
+  }
+  return { serverId: outcome.serverId };
 }
 
 export async function refreshOAuthTokenRow(

@@ -11,7 +11,6 @@ import {
   EncryptedFileOAuthSecretStore,
   FileOAuthSecretStore,
   LocalMcpManager,
-  LoopbackCallbackServer,
   loadLocalMcpConfig,
   type PersistedOAuthEntry,
 } from "../src/local-mcp.js";
@@ -258,36 +257,6 @@ describe("loopback OAuth callback server and encrypted token store", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
-  it("binds 127.0.0.1 ephemeral port and validates state", async () => {
-    const server = new LoopbackCallbackServer();
-    await server.start();
-    try {
-      expect(server.redirectUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/callback$/);
-      const waiting = server.waitForCallback("expected-state");
-      const response = await fetch(
-        `${server.redirectUrl}?code=auth-code-123&state=expected-state`,
-      );
-      expect(response.status).toBe(200);
-      await expect(waiting).resolves.toEqual({ code: "auth-code-123", state: "expected-state" });
-      await expect(fetch(server.redirectUrl)).rejects.toThrow();
-    } finally {
-      await server.close();
-    }
-  });
-
-  it("rejects a mismatched state with HTTP 400", async () => {
-    const server = new LoopbackCallbackServer();
-    await server.start();
-    try {
-      const waiting = server.waitForCallback("expected-state");
-      const response = await fetch(`${server.redirectUrl}?code=c&state=wrong-state`);
-      expect(response.status).toBe(400);
-      await expect(waiting).rejects.toThrow(/state mismatch/i);
-    } finally {
-      await server.close();
-    }
-  });
-
   it("encrypts tokens at rest with mode 0600 and no plaintext secrets", async () => {
     const tokensPath = path.join(dir, "nested", "mcp-oauth-tokens.json");
     const store = new EncryptedFileOAuthSecretStore(tokensPath);
@@ -404,13 +373,14 @@ describe("LocalMcpManager discovery and OAuth 2.1 flow", () => {
     }
   });
 
-  it("runs loopback PKCE OAuth 2.1 end-to-end and persists encrypted tokens", async () => {
+  it("runs Server-Relayed PKCE OAuth 2.1 end-to-end without loopback listener or fake DCR", async () => {
     const fake = await startFakeMcpServer({ oauth: true });
     const manager = new LocalMcpManager({
       configPath,
       oauthTokensPath: tokensPath,
       authTimeoutMs: 10_000,
     });
+    const fixedRedirect = "https://dev.helloovo.com/api/mcp/oauth/callback";
     try {
       await writeFile(
         configPath,
@@ -422,31 +392,51 @@ describe("LocalMcpManager discovery and OAuth 2.1 flow", () => {
         "utf8",
       );
 
+      // Seed a stale portless DCR entry to verify automatic discard/re-registration.
+      const store = new EncryptedFileOAuthSecretStore(tokensPath);
+      await store.save({
+        remote: {
+          clientInformation: {
+            client_id: "stale-client",
+            redirect_uris: ["http://127.0.0.1/callback"],
+          },
+        },
+      });
+
+      // Passive list() must return auth_required + oauth:true without emitting a fake authUrl.
       const before = await manager.list();
       const beforeServer = before.servers[0]!;
       expect(beforeServer.status).toBe("auth_required");
+      expect(beforeServer.oauth).toBe(true);
       expect(beforeServer.tools).toEqual([]);
-      expect(beforeServer.authUrl).toContain("state=");
-      expect(beforeServer.authUrl).toContain("code_challenge=");
-      expect(beforeServer.authUrl).toContain("code_challenge_method=S256");
+      expect(beforeServer.authUrl).toBeUndefined();
 
-      const outcome = await manager.authorizeServer("remote", {
-        timeoutMs: 10_000,
-        openExternalUrl: async (url) => {
-          const authUrl = new URL(url);
-          const state = authUrl.searchParams.get("state") ?? "";
-          const redirectUri = authUrl.searchParams.get("redirect_uri") ?? "";
-          expect(authUrl.searchParams.get("code_challenge_method")).toBe("S256");
-          expect(authUrl.searchParams.get("code_challenge")).toBeTruthy();
-          await fetch(`${redirectUri}?code=test-auth-code&state=${encodeURIComponent(state)}`);
-        },
+      const started = await manager.startAuthorization("remote", {
+        redirectUrl: fixedRedirect,
+        state: "server-relayed-state-1234567890",
       });
-      expect(outcome).toMatchObject({ ok: true, status: "connected", tools: ["remote_echo"] });
-      expect(outcome.authUrl).toContain("/authorize?");
+      expect(started.ok).toBe(true);
+      expect(started.status).toBe("auth_required");
+      expect(started.state).toBe("server-relayed-state-1234567890");
+      const authUrl = new URL(started.authUrl!);
+      expect(authUrl.searchParams.get("redirect_uri")).toBe(fixedRedirect);
+      expect(authUrl.searchParams.get("state")).toBe("server-relayed-state-1234567890");
+      expect(authUrl.searchParams.get("code_challenge_method")).toBe("S256");
+      expect(authUrl.searchParams.get("code_challenge")).toBeTruthy();
+
+      const bad = await manager.completeAuthorization("wrong-state-1234567890", "test-auth-code");
+      expect(bad.ok).toBe(false);
+
+      const completed = await manager.completeAuthorization(
+        "server-relayed-state-1234567890",
+        "test-auth-code",
+      );
+      expect(completed).toMatchObject({ ok: true, status: "connected", tools: ["remote_echo"] });
 
       const after = await manager.list();
       const afterServer = after.servers[0]!;
       expect(afterServer.status).toBe("connected");
+      expect(afterServer.oauth).toBe(true);
       expect(afterServer.tools[0]!.inputSchema).toMatchObject({
         type: "object",
         required: ["text"],
@@ -455,7 +445,6 @@ describe("LocalMcpManager discovery and OAuth 2.1 flow", () => {
       const rawTokens = await readFile(tokensPath, "utf8");
       expect(rawTokens).not.toContain("valid-access-token");
       expect(rawTokens).not.toContain("valid-refresh-token");
-      const store = new EncryptedFileOAuthSecretStore(tokensPath);
       const persisted = await store.load();
       expect(persisted.remote?.tokens?.access_token).toBe("valid-access-token");
       expect(persisted.remote?.clientInformation?.client_id).toBe("daemon-test-client");

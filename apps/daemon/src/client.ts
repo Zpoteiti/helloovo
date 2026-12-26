@@ -155,11 +155,14 @@ export function buildMcpServer(
   const server = new McpServer({ name: "helloovo-daemon", version: "0.1.0" });
   const roots = config.workspaceRoots;
   const resolveCwd = (cwd?: string) => resolveSafePath(roots, cwd ?? ".");
+  if (config.serverUrl) {
+    localMcp.setOAuthRedirectUrl(`${config.serverUrl.replace(/\/+$/, "")}/api/mcp/oauth/callback`);
+  }
 
   server.registerTool(
     "read_file",
     {
-      description: "Read a text file (line-paged) or parse .xlsx/.xlsm/.pdf/.docx documents.",
+      description: "Read a text file (line-paged), image, or native PDF (<= 20 MiB).",
       inputSchema: {
         path: z.string(),
         offset: z.number().int().optional(),
@@ -317,6 +320,56 @@ export function buildMcpServer(
           server.sendToolListChanged();
         } catch {
           // best effort
+        }
+        return res;
+      }),
+  );
+  server.registerTool(
+    "local_mcp_oauth_start",
+    {
+      description: "Internal Server-Relayed OAuth RPC: start local PKCE authorization without leaving code_verifier off-device.",
+      inputSchema: {
+        name: z.string(),
+        redirectUrl: z.string().url(),
+        state: z.string().min(16),
+        ttlMs: z.number().int().positive().max(3_600_000).optional(),
+      },
+    },
+    (args) =>
+      wrap(async () => {
+        const res = await localMcp.startAuthorization(args.name, {
+          redirectUrl: args.redirectUrl,
+          state: args.state,
+          ttlMs: args.ttlMs,
+        });
+        if (res.status === "connected") {
+          try {
+            server.sendToolListChanged();
+          } catch {
+            // best effort
+          }
+        }
+        return res;
+      }),
+  );
+  server.registerTool(
+    "local_mcp_oauth_callback",
+    {
+      description: "Internal Server-Relayed OAuth RPC: exchange relayed code using local PKCE code_verifier.",
+      inputSchema: {
+        state: z.string().min(16),
+        code: z.string().min(1),
+      },
+    },
+    (args) =>
+      wrap(async () => {
+        const res = await localMcp.completeAuthorization(args.state, args.code);
+        if (res.ok && res.status === "connected") {
+          try {
+            server.sendToolListChanged();
+          } catch {
+            // best effort
+          }
         }
         return res;
       }),

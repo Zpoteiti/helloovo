@@ -1162,16 +1162,12 @@ async function listLocalMcp(): Promise<LocalMcpListResult> {
   };
 }
 
-async function authorizeLocalMcp(name: string): Promise<LocalMcpAuthResult> {
-  if (!localMcpManager) {
-    return { ok: false, status: "error", error: "Local MCP manager unavailable" };
-  }
-  localMcpManager.setConfigPath(localMcpConfigPath());
-  return await localMcpManager.authorizeServer(name, {
-    openExternalUrl: async (url) => {
-      if (isSafeExternalUrl(url)) await shell.openExternal(url);
-    },
-  });
+async function authorizeLocalMcp(_name: string): Promise<LocalMcpAuthResult> {
+  return {
+    ok: false,
+    status: "error",
+    error: "Local MCP OAuth now uses Server-Relayed OAuth via the Devices page.",
+  };
 }
 
 // ---------------------------------------------------------------------------

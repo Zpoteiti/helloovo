@@ -9,8 +9,8 @@ import { encryptAtRest } from "../lib/crypto.js";
 import { assertSafeOutboundUrl } from "../lib/safe-fetch.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
 import {
-  completeMcpOAuth,
   listUserConnectedOAuthServerIds,
+  routeMcpOAuthCallback,
   startMcpOAuth,
 } from "../mcp/oauth.js";
 import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
@@ -179,8 +179,15 @@ mcpRoutes.post("/api/mcp/:id/oauth/start", async (c) => {
 
 mcpRoutes.get("/api/mcp/oauth/callback", async (c) => {
   const base = config.publicBaseUrl.replace(/\/+$/, "");
+  let user;
   try {
-    const user = await requireUser(c);
+    user = await requireUser(c);
+  } catch {
+    const reqUrl = new URL(c.req.url);
+    const nextPath = `/api/mcp/oauth/callback${reqUrl.search}`;
+    return c.redirect(`${base}/auth?next=${encodeURIComponent(nextPath)}`, 302);
+  }
+  try {
     const state = c.req.query("state") ?? "";
     const code = c.req.query("code") ?? "";
     const oauthErr = c.req.query("error");
@@ -190,12 +197,24 @@ mcpRoutes.get("/api/mcp/oauth/callback", async (c) => {
     if (!state || !code) {
       return c.redirect(`${base}/mcp?oauth=error&reason=missing_params`, 302);
     }
-    const { serverId } = await completeMcpOAuth({
+    const outcome = await routeMcpOAuthCallback({
       userId: user.id,
       state,
       code,
     });
-    return c.redirect(`${base}/mcp?oauth=connected&server=${encodeURIComponent(serverId)}`, 302);
+    if (outcome.kind === "device_offline") {
+      return c.html(
+        `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>helloovo</title><style>body{background:#0b0f12;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}main{max-width:460px;padding:28px;border-radius:14px;border:1px solid #243038;background:#10161a}h1{margin:0 0 10px;font-size:18px;color:#f59e0b}p{margin:0;color:#9fb0bb;line-height:1.55;font-size:13px}</style></head><body><main><h1>Device offline</h1><p>The target device went offline before authorization could finish for "${outcome.serverName.replace(/[<>&"']/g, "")}". Bring the device back online and restart authorization from Devices.</p></main></body></html>`,
+        503,
+      );
+    }
+    if (outcome.kind === "device") {
+      return c.redirect(
+        `${base}/devices?oauth=connected&device=${encodeURIComponent(outcome.deviceId)}&server=${encodeURIComponent(outcome.serverName)}`,
+        302,
+      );
+    }
+    return c.redirect(`${base}/mcp?oauth=connected&server=${encodeURIComponent(outcome.serverId)}`, 302);
   } catch (error) {
     const msg = error instanceof Error ? error.message : "oauth_failed";
     return c.redirect(`${base}/mcp?oauth=error&reason=${encodeURIComponent(msg.slice(0, 120))}`, 302);

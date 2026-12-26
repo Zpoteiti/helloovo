@@ -32,6 +32,7 @@ import {
   unwrapMcpJsonResult,
   updateLiveDeviceName,
 } from "../mcp/device-gateway.js";
+import { registerDeviceOAuthRelayState } from "../mcp/oauth.js";
 import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
 
 export const deviceRoutes = new Hono();
@@ -362,6 +363,62 @@ deviceRoutes.put("/api/devices/:id/local-mcp", async (c) => {
       return c.json({ error: { code: ErrorCodes.VALIDATION_ERROR, message: String((raw as { content?: Array<{ text?: string }> })?.content?.[0]?.text ?? "Failed to update local MCP server") } }, 400);
     }
     await refreshDeviceLocalMcpTools(id);
+    return c.json(parsed);
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+deviceRoutes.post("/api/devices/:id/local-mcp/:name/oauth/start", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    const name = c.req.param("name");
+    const [device] = await db
+      .select()
+      .from(devices)
+      .where(and(eq(devices.id, id), isNull(devices.revokedAt)))
+      .limit(1);
+    if (!device) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Device not found" } }, 404);
+    }
+    if (device.ownerUserId !== user.id) {
+      return c.json(
+        { error: { code: ErrorCodes.FORBIDDEN, message: "Only the device owner can authorize local MCP servers" } },
+        403,
+      );
+    }
+    if (!getDeviceConnections().has(id)) {
+      return c.json({ error: { code: ErrorCodes.CONFLICT, message: "Device is offline" } }, 409);
+    }
+    const redirectUrl = `${config.publicBaseUrl.replace(/\/+$/, "")}/api/mcp/oauth/callback`;
+    const { state, ttlMs } = await registerDeviceOAuthRelayState({
+      userId: user.id,
+      deviceId: id,
+      serverName: name,
+      redirectUri: redirectUrl,
+    });
+    const raw = await callDeviceTool(id, "local_mcp_oauth_start", {
+      name,
+      redirectUrl,
+      state,
+      ttlMs,
+    });
+    const parsed = parseMcpToolJson(raw);
+    if (parsed.status === "connected") {
+      await refreshDeviceLocalMcpTools(id);
+    }
+    if (parsed.ok === false || (raw as { isError?: boolean })?.isError) {
+      return c.json(
+        {
+          error: {
+            code: ErrorCodes.VALIDATION_ERROR,
+            message: String(parsed.error ?? "Failed to start local MCP OAuth"),
+          },
+        },
+        400,
+      );
+    }
     return c.json(parsed);
   } catch (error) {
     return handleRouteError(c, error);

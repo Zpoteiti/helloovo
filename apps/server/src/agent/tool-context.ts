@@ -192,7 +192,7 @@ export function createSharedToolCallbacks(
             { code: "device_offline" },
           );
         }
-        const localRoute = getDeviceLocalMcpRoute(resolved.device.deviceId, toolName);
+        const localRoute = getDeviceLocalMcpRoute(resolved.device.deviceId, toolName, userId);
         if (localRoute) {
           return callDeviceTool(resolved.device.deviceId, "local_mcp_call", {
             server: localRoute.serverName,
@@ -200,11 +200,18 @@ export function createSharedToolCallbacks(
             arguments: args,
           });
         }
+        const rawRoute = getDeviceLocalMcpRoute(resolved.device.deviceId, toolName);
+        if (rawRoute?.oauth && getDeviceConnections().get(resolved.device.deviceId)?.userId !== userId) {
+          throw Object.assign(
+            new Error("This OAuth-authenticated local MCP server is restricted to the device owner."),
+            { code: "forbidden" },
+          );
+        }
         return callDeviceTool(resolved.device.deviceId, toolName, args);
       }
       const matched = await matchDeviceTool(userId, toolName, allowedDeviceIds);
       if (matched) {
-        const localRoute = getDeviceLocalMcpRoute(matched.deviceId, matched.name);
+        const localRoute = getDeviceLocalMcpRoute(matched.deviceId, matched.name, userId);
         if (localRoute) {
           return callDeviceTool(matched.deviceId, "local_mcp_call", {
             server: localRoute.serverName,

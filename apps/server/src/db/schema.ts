@@ -931,15 +931,19 @@ export const mcpOauthStates = pgTable(
   {
     id: id(),
     stateHash: text("state_hash").notNull(),
-    mcpServerId: text("mcp_server_id")
-      .notNull()
-      .references(() => mcpServers.id, { onDelete: "cascade" }),
+    mcpServerId: text("mcp_server_id").references(() => mcpServers.id, {
+      onDelete: "cascade",
+    }),
+    targetDeviceId: text("target_device_id").references(() => devices.id, {
+      onDelete: "cascade",
+    }),
+    targetServerName: text("target_server_name"),
     userId: text("user_id")
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
-    encryptedCodeVerifier: text("encrypted_code_verifier").notNull(),
-    tokenEndpoint: text("token_endpoint").notNull(),
-    clientId: text("client_id").notNull(),
+    encryptedCodeVerifier: text("encrypted_code_verifier"),
+    tokenEndpoint: text("token_endpoint"),
+    clientId: text("client_id"),
     encryptedClientSecret: text("encrypted_client_secret"),
     redirectUri: text("redirect_uri").notNull(),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
