@@ -44,6 +44,12 @@ import {
   extractCobrowserScreenshot,
   type ToolContext,
 } from "./tools.js";
+import {
+  SELF_CONFIG_TOOLS,
+  callSelfConfigTool,
+  isSelfConfigTool,
+  searchSelfConfigTools,
+} from "./self-tools.js";
 import { listAvailableSkillsForUser, loadSkillForUser } from "../skills/registry.js";
 import { createSandboxProvider, type SandboxInstance } from "./sandbox.js";
 import { normalizeMessagesForProvider, resolveReasoningOption } from "./message-normalizer.js";
@@ -251,6 +257,7 @@ async function attachDynamicTrailingContext(input: {
       mcpNamespaces,
       devices: deviceSummaries,
       skills: availableSkills,
+      selfConfigToolCount: input.isGroupChannel ? 0 : SELF_CONFIG_TOOLS.length,
     });
     return appendTrailingUserContext(input.history, dynamicContext);
   } catch (error) {
@@ -483,6 +490,13 @@ async function executeRun(runId: string): Promise<void> {
         const expiresAt = new Date(Date.now() + APPROVAL_TIMEOUT_MS);
         const payload = `${runId}:${approvalInput.toolCallId}:${run.userId}:${expiresAt.toISOString()}`;
         const signature = signApprovalPayload(payload);
+        const argsWithSecretMeta: Record<string, unknown> = approvalInput.requiresSecret
+          ? {
+              ...approvalInput.args,
+              requiresSecret: true,
+              secretFields: approvalInput.secretFields ?? ["apiKey"],
+            }
+          : approvalInput.args;
         await db.insert(pendingApprovals).values({
           id: approvalId,
           runId,
@@ -490,7 +504,7 @@ async function executeRun(runId: string): Promise<void> {
           toolCallId: approvalInput.toolCallId,
           toolName: approvalInput.toolName,
           targetDevice: approvalInput.targetDevice ?? null,
-          argumentsJson: approvalInput.args,
+          argumentsJson: argsWithSecretMeta,
           requiredApproverUserId: run.userId,
           hmacSignature: signature,
           status: "pending",
@@ -506,7 +520,7 @@ async function executeRun(runId: string): Promise<void> {
           toolCallId: approvalInput.toolCallId,
           toolName: approvalInput.toolName,
           targetDevice: approvalInput.targetDevice ?? null,
-          argsSummary: approvalInput.args,
+          argsSummary: argsWithSecretMeta,
           requiredApproverUserId: run.userId,
           expiresAt: expiresAt.toISOString(),
         });
@@ -557,9 +571,16 @@ async function executeRun(runId: string): Promise<void> {
           .set({
             status,
             decisionReason: decision.reason ?? null,
+            secretValuesEncrypted: null,
             resolvedAt: new Date(),
           })
           .where(and(eq(pendingApprovals.id, approvalId), eq(pendingApprovals.status, "pending")));
+        if (decision.secretValues) {
+          await db
+            .update(pendingApprovals)
+            .set({ secretValuesEncrypted: null })
+            .where(eq(pendingApprovals.id, approvalId));
+        }
         if (!cancelledOrSuperseded) {
           await db
             .update(agentRuns)
@@ -578,7 +599,11 @@ async function executeRun(runId: string): Promise<void> {
             decidedByUserId: decision.approved ? run.userId : null,
           });
         }
-        return { approved: decision.approved, reason: decision.reason };
+        return {
+          approved: decision.approved,
+          reason: decision.reason,
+          secretValues: decision.secretValues,
+        };
       },
       loadSkill: async (skillId) => {
         const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
@@ -644,7 +669,15 @@ async function executeRun(runId: string): Promise<void> {
             });
           }
         }
+        const selfConfigTools = isGroupChannel
+          ? []
+          : searchSelfConfigTools(query).map((tool) => ({
+              name: tool.name,
+              description: tool.description,
+              inputSchema: tool.inputSchema,
+            }));
         return [
+          ...selfConfigTools,
           ...channelTools,
           ...deviceTools.map((tool) => ({
             name: tool.qualifiedName,
@@ -711,7 +744,19 @@ async function executeRun(runId: string): Promise<void> {
         }
         return null;
       },
-      mcpCallTool: async (toolName, args, targetDevice) => {
+      mcpCallTool: async (toolName, args, targetDevice, secretValues) => {
+        if (isSelfConfigTool(toolName)) {
+          if (isGroupChannel) {
+            return {
+              ok: false,
+              error: {
+                code: "forbidden",
+                message: "Self-config tools are disabled in group chats.",
+              },
+            };
+          }
+          return callSelfConfigTool(run.userId, toolName, args, secretValues);
+        }
         if (toolName === READ_CHANNEL_ATTACHMENT_TOOL.name) {
           const requestedConversationId =
             typeof args.conversation_id === "string" && args.conversation_id

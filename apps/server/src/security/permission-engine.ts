@@ -199,6 +199,17 @@ export const COBROWSER_READ_TOOLS = new Set([
   "cobrowser_wait",
 ]);
 
+export const SELF_CONFIG_READ_TOOLS = new Set([
+  "ovo_profile_get",
+  "ovo_models_list",
+  "ovo_mcp_list",
+  "ovo_skill_list",
+  "ovo_automation_list",
+  "ovo_org_list",
+  "ovo_channel_list",
+  "ovo_device_list",
+]);
+
 export const COBROWSER_INTERACTIVE_TOOLS = new Set([
   "cobrowser_open",
   "cobrowser_tabs_open",
@@ -221,7 +232,8 @@ export function classifyTool(toolName: string): ToolRiskClass {
       "skill",
       "read_channel_attachment",
     ].includes(toolName) ||
-    COBROWSER_READ_TOOLS.has(toolName)
+    COBROWSER_READ_TOOLS.has(toolName) ||
+    SELF_CONFIG_READ_TOOLS.has(toolName)
   ) {
     return "read";
   }

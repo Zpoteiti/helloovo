@@ -1,0 +1,1259 @@
+import { and, desc, eq, inArray, isNull, or } from "drizzle-orm";
+import { z } from "zod";
+import {
+  DreamConfigSchema,
+  HeartbeatConfigSchema,
+  ModelCapabilitySchema,
+  PermissionModeSchema,
+  ProviderKindSchema,
+  ReasoningTierSchema,
+} from "@helloovo/shared";
+import { db } from "../db/index.js";
+import {
+  automationJobs,
+  channelConnections,
+  channelConversationBindings,
+  devices,
+  invitations,
+  mcpServers,
+  members,
+  modelEndpoints,
+  orgGroups,
+  organizations,
+  providerCredentials,
+  skills,
+  userPreferences,
+  users,
+} from "../db/schema.js";
+import { encryptAtRest, generateOpaqueCode } from "../lib/crypto.js";
+import { assertSafeOutboundUrl } from "../lib/safe-fetch.js";
+import { cloudMcpHub } from "../mcp/cloud-hub.js";
+import { getDeviceConnections, updateLiveDeviceName } from "../mcp/device-gateway.js";
+import { findCatalogEntry } from "../models/catalog.js";
+import {
+  syncCronSchedule,
+  syncDreamSchedule,
+  syncHeartbeatSchedule,
+  unscheduleCron,
+} from "../scheduler/boss.js";
+import { listAccessibleDeviceIds } from "../security/access.js";
+import { BUILTIN_SKILLS } from "../skills/registry.js";
+
+export interface SelfConfigToolDef {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+const EMPTY_OBJ = {
+  type: "object",
+  properties: {},
+  additionalProperties: false,
+};
+
+export const SELF_CONFIG_TOOLS: readonly SelfConfigToolDef[] = [
+  {
+    name: "ovo_profile_get",
+    description:
+      "Read the current user's profile preferences (name, timezone, language, lastUsedModel, favoriteModels).",
+    inputSchema: EMPTY_OBJ,
+  },
+  {
+    name: "ovo_profile_update",
+    description: "Update the user's name, timezone, or language (en/zh).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        timezone: { type: "string", description: "IANA timezone, e.g. Asia/Shanghai or UTC." },
+        language: { type: "string", enum: ["en", "zh"] },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_models_list",
+    description:
+      "List all accessible provider credentials across Personal and joined organizations (no API keys returned), plus lastUsedModel and favoriteModels.",
+    inputSchema: EMPTY_OBJ,
+  },
+  {
+    name: "ovo_models_set_default",
+    description:
+      "Set the user's global cross-channel default chat model (and optional validated reasoning tier).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        credentialId: { type: "string" },
+        modelId: { type: "string" },
+        reasoning: { type: "string" },
+      },
+      required: ["credentialId", "modelId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_models_set_favorites",
+    description:
+      "Replace the user's synced favorite model list (format: '<credentialId>:<modelId>').",
+    inputSchema: {
+      type: "object",
+      properties: {
+        favorites: {
+          type: "array",
+          items: { type: "string" },
+          description: "Array of '<credentialId>:<modelId>' strings.",
+        },
+      },
+      required: ["favorites"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_model_add_credential",
+    description:
+      "Add a Personal or Organization model provider credential (BYOK). NEVER pass apiKey in arguments — calling this tool automatically opens a secure HITL password modal for the user to enter apiKey.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        label: { type: "string", description: "Display label, e.g. Google or OpenRouter." },
+        provider: {
+          type: "string",
+          enum: ["openai", "anthropic", "google", "openai_compatible"],
+        },
+        capability: {
+          type: "string",
+          enum: ["chat", "fast_decision", "voice_realtime"],
+        },
+        baseUrl: { type: "string", description: "Optional HTTPS base URL for custom/compatible endpoints." },
+        modelIds: { type: "array", items: { type: "string" } },
+        monthlyBudgetUsd: { type: "number" },
+        supportsVision: { type: "boolean" },
+        orgId: { type: "string", description: "Optional org ID (requires owner/admin role)." },
+      },
+      required: ["label", "provider"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_model_delete_credential",
+    description:
+      "Delete a personal model credential or an organization credential (requires org owner/admin).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        credentialId: { type: "string" },
+      },
+      required: ["credentialId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_mcp_list",
+    description: "List Personal and joined-organization remote MCP servers (no secrets returned).",
+    inputSchema: EMPTY_OBJ,
+  },
+  {
+    name: "ovo_mcp_add",
+    description:
+      "Add a Personal or Organization HTTP/SSE MCP server. NEVER pass bearer secrets in arguments — when authType is 'bearer', calling this tool automatically opens a secure HITL password modal to collect the token.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Namespace slug/name, e.g. github or notion." },
+        url: { type: "string", description: "Public HTTPS/HTTP MCP endpoint URL." },
+        transport: { type: "string", enum: ["http", "sse"] },
+        authType: { type: "string", enum: ["none", "bearer", "oauth"] },
+        orgId: { type: "string", description: "Optional organization ID (requires owner/admin role)." },
+      },
+      required: ["name", "url", "transport", "authType"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_mcp_update",
+    description: "Update an MCP server's name, url, or enabled flag (owner or org owner/admin).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        serverId: { type: "string" },
+        name: { type: "string" },
+        url: { type: "string" },
+        enabled: { type: "boolean" },
+      },
+      required: ["serverId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_mcp_delete",
+    description: "Delete a personal or organization MCP server (owner or org owner/admin).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        serverId: { type: "string" },
+      },
+      required: ["serverId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_skill_list",
+    description: "List all built-in and custom user skills (including enabled flag and source).",
+    inputSchema: EMPTY_OBJ,
+  },
+  {
+    name: "ovo_skill_upsert",
+    description:
+      "Create or update a custom reusable skill for the user (saved with source='agent' so it appears in MCP & Skills and becomes loadable via the skill tool).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Optional existing custom skill ID to update." },
+        name: { type: "string" },
+        description: { type: "string" },
+        category: { type: "string" },
+        content: { type: "string", description: "Full Markdown instructions for the skill." },
+        enabled: { type: "boolean" },
+      },
+      required: ["name", "description", "content"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_skill_toggle",
+    description: "Enable or disable a custom user skill.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        enabled: { type: "boolean" },
+      },
+      required: ["id", "enabled"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_skill_delete",
+    description: "Delete a custom user skill.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_automation_list",
+    description: "List current Heartbeat, Dream, and Cron automation configurations.",
+    inputSchema: EMPTY_OBJ,
+  },
+  {
+    name: "ovo_heartbeat_set",
+    description: "Configure the user's periodic Heartbeat check (interval, enabled, prompt, quietHours).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+        interval: { type: "string", enum: ["15m", "30m", "1h", "2h", "4h", "6h", "12h", "24h"] },
+        prompt: { type: "string" },
+        quietHours: {
+          type: "object",
+          properties: {
+            start: { type: "string" },
+            end: { type: "string" },
+          },
+          additionalProperties: false,
+        },
+        targetChannel: { type: "string" },
+      },
+      required: ["enabled", "interval"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_dream_set",
+    description: "Configure the user's daily Dream memory consolidation schedule.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+        timeOfDay: { type: "string", description: "HH:MM 24h format, e.g. 03:00." },
+        timezone: { type: "string" },
+      },
+      required: ["enabled", "timeOfDay"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_cron_create",
+    description: "Create a scheduled Cron automation job.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        cronExpression: { type: "string", description: "5-field cron expression, e.g. '0 9 * * *'." },
+        timezone: { type: "string" },
+        prompt: { type: "string" },
+        permissionMode: { type: "string", enum: ["read_only", "ask", "turbo"] },
+      },
+      required: ["cronExpression", "prompt"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_cron_delete",
+    description: "Delete a Cron automation job owned by the user.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        jobId: { type: "string" },
+      },
+      required: ["jobId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_org_list",
+    description: "List joined organizations, roles, members, groups, and org channel bindings.",
+    inputSchema: EMPTY_OBJ,
+  },
+  {
+    name: "ovo_org_create",
+    description: "Create a new organization (the current user becomes owner).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+      },
+      required: ["name"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_org_invite_create",
+    description: "Create a 7-day invite code for an organization (owner/admin only).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        orgId: { type: "string" },
+        role: { type: "string", enum: ["member", "admin"] },
+        email: { type: "string" },
+      },
+      required: ["orgId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_org_group_create",
+    description: "Create an access group inside an organization (owner/admin only).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        orgId: { type: "string" },
+        name: { type: "string" },
+      },
+      required: ["orgId", "name"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_org_group_delete",
+    description: "Delete an access group inside an organization (owner/admin only).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        orgId: { type: "string" },
+        groupId: { type: "string" },
+      },
+      required: ["orgId", "groupId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_channel_list",
+    description: "List connected Personal and Organization IM channels (no tokens returned).",
+    inputSchema: EMPTY_OBJ,
+  },
+  {
+    name: "ovo_device_list",
+    description: "List all accessible owned and shared devices with live online/offline status.",
+    inputSchema: EMPTY_OBJ,
+  },
+  {
+    name: "ovo_device_rename",
+    description: "Rename a device owned by the current user.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        deviceId: { type: "string" },
+        name: { type: "string" },
+      },
+      required: ["deviceId", "name"],
+      additionalProperties: false,
+    },
+  },
+];
+
+const SELF_CONFIG_TOOL_NAMES = new Set(SELF_CONFIG_TOOLS.map((tool) => tool.name));
+
+export function isSelfConfigTool(toolName: string): boolean {
+  return SELF_CONFIG_TOOL_NAMES.has(toolName);
+}
+
+export function searchSelfConfigTools(query: string): SelfConfigToolDef[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [...SELF_CONFIG_TOOLS];
+  return SELF_CONFIG_TOOLS.filter((tool) =>
+    `${tool.name} ${tool.description}`.toLowerCase().includes(needle),
+  );
+}
+
+/**
+ * Determine which secret fields must be collected via the HITL password modal
+ * before executing a self-config tool. Secrets are NEVER passed in tool args.
+ */
+export function getSelfConfigSecretFields(
+  toolName: string,
+  args: Record<string, unknown>,
+): string[] {
+  if (toolName === "ovo_model_add_credential") {
+    return ["apiKey"];
+  }
+  if (toolName === "ovo_mcp_add" && String(args.authType ?? "").toLowerCase() === "bearer") {
+    return ["secret"];
+  }
+  return [];
+}
+
+function slugifyOrg(name: string): string {
+  const base = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+  return `${base || "org"}-${generateOpaqueCode(6).toLowerCase()}`;
+}
+
+async function getOrgRole(userId: string, orgId: string): Promise<string | null> {
+  const [row] = await db
+    .select({ role: members.role })
+    .from(members)
+    .where(and(eq(members.userId, userId), eq(members.organizationId, orgId)))
+    .limit(1);
+  return row?.role ?? null;
+}
+
+async function listUserOrgIds(userId: string): Promise<string[]> {
+  const rows = await db
+    .select({ orgId: members.organizationId })
+    .from(members)
+    .where(eq(members.userId, userId));
+  return rows.map((row) => row.orgId);
+}
+
+function fail(code: string, message: string) {
+  return { ok: false, error: { code, message } };
+}
+
+export async function callSelfConfigTool(
+  userId: string,
+  toolName: string,
+  rawArgs: Record<string, unknown>,
+  secretValues?: Record<string, string>,
+): Promise<unknown> {
+  try {
+    switch (toolName) {
+      case "ovo_profile_get": {
+        const [userRow] = await db
+          .select({ id: users.id, name: users.name, email: users.email })
+          .from(users)
+          .where(eq(users.id, userId))
+          .limit(1);
+        const [prefs] = await db
+          .select()
+          .from(userPreferences)
+          .where(eq(userPreferences.userId, userId))
+          .limit(1);
+        return {
+          ok: true,
+          user: userRow ?? null,
+          timezone: prefs?.timezone ?? "UTC",
+          language: prefs?.language ?? "en",
+          lastUsedModel: prefs?.lastUsedModelJson ?? null,
+          favoriteModels: prefs?.favoriteModelsJson ?? [],
+        };
+      }
+
+      case "ovo_profile_update": {
+        const body = z
+          .object({
+            name: z.string().trim().min(1).max(120).optional(),
+            timezone: z.string().trim().min(1).max(100).optional(),
+            language: z.enum(["en", "zh"]).optional(),
+          })
+          .parse(rawArgs);
+        if (body.name) {
+          await db
+            .update(users)
+            .set({ name: body.name, updatedAt: new Date() })
+            .where(eq(users.id, userId));
+        }
+        const update: Record<string, unknown> = { updatedAt: new Date() };
+        if (body.timezone) update.timezone = body.timezone;
+        if (body.language) update.language = body.language;
+        await db
+          .insert(userPreferences)
+          .values({
+            userId,
+            timezone: body.timezone ?? "UTC",
+            language: body.language ?? "en",
+          })
+          .onConflictDoUpdate({
+            target: userPreferences.userId,
+            set: update,
+          });
+        return { ok: true, updated: body };
+      }
+
+      case "ovo_models_list": {
+        const orgIds = await listUserOrgIds(userId);
+        const cond = [eq(providerCredentials.userId, userId)];
+        if (orgIds.length > 0) cond.push(inArray(providerCredentials.orgId, orgIds));
+        const rows = await db
+          .select({
+            id: providerCredentials.id,
+            label: providerCredentials.label,
+            provider: providerCredentials.provider,
+            capability: providerCredentials.capability,
+            baseUrl: providerCredentials.baseUrl,
+            modelIds: providerCredentials.modelIdsJson,
+            monthlyBudgetUsd: providerCredentials.monthlyBudgetUsd,
+            orgId: providerCredentials.orgId,
+          })
+          .from(providerCredentials)
+          .where(or(...cond))
+          .orderBy(desc(providerCredentials.createdAt));
+        const [prefs] = await db
+          .select({
+            lastUsedModelJson: userPreferences.lastUsedModelJson,
+            favoriteModelsJson: userPreferences.favoriteModelsJson,
+          })
+          .from(userPreferences)
+          .where(eq(userPreferences.userId, userId))
+          .limit(1);
+        return {
+          ok: true,
+          credentials: rows,
+          lastUsedModel: prefs?.lastUsedModelJson ?? null,
+          favoriteModels: prefs?.favoriteModelsJson ?? [],
+        };
+      }
+
+      case "ovo_models_set_default": {
+        const body = z
+          .object({
+            credentialId: z.string().min(1),
+            modelId: z.string().trim().min(1),
+            reasoning: ReasoningTierSchema.optional(),
+          })
+          .parse(rawArgs);
+        const [cred] = await db
+          .select()
+          .from(providerCredentials)
+          .where(eq(providerCredentials.id, body.credentialId))
+          .limit(1);
+        if (!cred) return fail("not_found", "Credential not found");
+        if (cred.capability !== "chat") {
+          return fail("capability_mismatch", `Credential capability is ${cred.capability}, expected chat`);
+        }
+        if (cred.userId !== userId) {
+          const role = cred.orgId ? await getOrgRole(userId, cred.orgId) : null;
+          if (!role) return fail("forbidden", "Credential is not accessible");
+        }
+        const allowed = findCatalogEntry(body.modelId)?.reasoningLevels ?? [];
+        const reasoning = body.reasoning ?? "provider-default";
+        if (reasoning !== "provider-default" && allowed.length > 0 && !allowed.includes(reasoning)) {
+          return fail(
+            "validation_error",
+            `Reasoning "${reasoning}" not supported by ${body.modelId}. Allowed: ${allowed.join(", ")}`,
+          );
+        }
+        const ref = { credentialId: cred.id, modelId: body.modelId, reasoning };
+        await db
+          .insert(userPreferences)
+          .values({ userId, lastUsedModelJson: ref })
+          .onConflictDoUpdate({
+            target: userPreferences.userId,
+            set: { lastUsedModelJson: ref, updatedAt: new Date() },
+          });
+        return { ok: true, lastUsedModel: ref };
+      }
+
+      case "ovo_models_set_favorites": {
+        const body = z
+          .object({
+            favorites: z.array(z.string().trim().min(1).max(300)).max(50),
+          })
+          .parse(rawArgs);
+        const deduped = [...new Set(body.favorites)];
+        await db
+          .insert(userPreferences)
+          .values({ userId, favoriteModelsJson: deduped })
+          .onConflictDoUpdate({
+            target: userPreferences.userId,
+            set: { favoriteModelsJson: deduped, updatedAt: new Date() },
+          });
+        return { ok: true, favoriteModels: deduped };
+      }
+
+      case "ovo_model_add_credential": {
+        const body = z
+          .object({
+            label: z.string().trim().min(1).max(120),
+            provider: ProviderKindSchema,
+            capability: ModelCapabilitySchema.default("chat"),
+            baseUrl: z.string().url().nullable().optional(),
+            modelIds: z.array(z.string().trim().min(1)).optional(),
+            monthlyBudgetUsd: z.number().nonnegative().nullable().optional(),
+            supportsVision: z.boolean().optional(),
+            orgId: z.string().min(1).optional(),
+          })
+          .parse(rawArgs);
+        if (body.baseUrl) assertSafeOutboundUrl(body.baseUrl);
+        if (body.orgId) {
+          const role = await getOrgRole(userId, body.orgId);
+          if (!role || !["owner", "admin"].includes(role)) {
+            return fail("forbidden", "Organization owner/admin role required");
+          }
+        }
+        const apiKey = secretValues?.apiKey?.trim();
+        if (!apiKey) {
+          return fail("secret_required", "API key was not supplied through the secure HITL modal");
+        }
+        const [created] = await db
+          .insert(providerCredentials)
+          .values({
+            userId: body.orgId ? null : userId,
+            orgId: body.orgId ?? null,
+            label: body.label,
+            provider: body.provider,
+            capability: body.capability,
+            baseUrl: body.baseUrl ?? null,
+            encryptedApiKey: encryptAtRest(apiKey),
+            modelIdsJson: body.modelIds ?? [],
+            monthlyBudgetUsd: body.monthlyBudgetUsd ?? null,
+          })
+          .returning({
+            id: providerCredentials.id,
+            label: providerCredentials.label,
+            provider: providerCredentials.provider,
+            capability: providerCredentials.capability,
+            orgId: providerCredentials.orgId,
+          });
+        if (created && body.supportsVision !== undefined) {
+          await db.insert(modelEndpoints).values({
+            credentialId: created.id,
+            modelId: "*",
+            capability: body.capability,
+            supportsVision: body.supportsVision,
+          });
+        }
+        return { ok: true, credential: created };
+      }
+
+      case "ovo_model_delete_credential": {
+        const body = z.object({ credentialId: z.string().min(1) }).parse(rawArgs);
+        const [row] = await db
+          .select()
+          .from(providerCredentials)
+          .where(eq(providerCredentials.id, body.credentialId))
+          .limit(1);
+        if (!row) return fail("not_found", "Credential not found");
+        if (row.userId !== userId) {
+          const role = row.orgId ? await getOrgRole(userId, row.orgId) : null;
+          if (!role || !["owner", "admin"].includes(role)) {
+            return fail("forbidden", "Not allowed to delete this credential");
+          }
+        }
+        await db.delete(providerCredentials).where(eq(providerCredentials.id, row.id));
+        return { ok: true, deletedId: row.id };
+      }
+
+      case "ovo_mcp_list": {
+        const orgIds = await listUserOrgIds(userId);
+        const cond = [eq(mcpServers.ownerUserId, userId)];
+        if (orgIds.length > 0) cond.push(inArray(mcpServers.orgId, orgIds));
+        const rows = await db
+          .select({
+            id: mcpServers.id,
+            name: mcpServers.name,
+            url: mcpServers.url,
+            transport: mcpServers.transport,
+            authType: mcpServers.authType,
+            orgId: mcpServers.orgId,
+            enabled: mcpServers.enabled,
+          })
+          .from(mcpServers)
+          .where(or(...cond));
+        return { ok: true, servers: rows };
+      }
+
+      case "ovo_mcp_add": {
+        const body = z
+          .object({
+            name: z.string().trim().min(1).max(120),
+            url: z.string().url(),
+            transport: z.enum(["http", "sse"]),
+            authType: z.enum(["none", "bearer", "oauth"]),
+            orgId: z.string().min(1).optional(),
+          })
+          .parse(rawArgs);
+        assertSafeOutboundUrl(body.url);
+        if (body.orgId) {
+          const role = await getOrgRole(userId, body.orgId);
+          if (!role || !["owner", "admin"].includes(role)) {
+            return fail("forbidden", "Organization owner/admin role required");
+          }
+        }
+        const bearerSecret = secretValues?.secret?.trim();
+        if (body.authType === "bearer" && !bearerSecret) {
+          return fail("secret_required", "Bearer token was not supplied through the secure HITL modal");
+        }
+        const [created] = await db
+          .insert(mcpServers)
+          .values({
+            ownerUserId: body.orgId ? null : userId,
+            orgId: body.orgId ?? null,
+            name: body.name,
+            url: body.url,
+            transport: body.transport,
+            authType: body.authType,
+            encryptedSecret:
+              body.authType === "bearer" && bearerSecret
+                ? encryptAtRest(bearerSecret)
+                : null,
+          })
+          .returning({
+            id: mcpServers.id,
+            name: mcpServers.name,
+            url: mcpServers.url,
+            transport: mcpServers.transport,
+            authType: mcpServers.authType,
+            orgId: mcpServers.orgId,
+            enabled: mcpServers.enabled,
+          });
+        return { ok: true, server: created };
+      }
+
+      case "ovo_mcp_update": {
+        const body = z
+          .object({
+            serverId: z.string().min(1),
+            name: z.string().trim().min(1).max(120).optional(),
+            url: z.string().url().optional(),
+            enabled: z.boolean().optional(),
+          })
+          .parse(rawArgs);
+        const [row] = await db
+          .select()
+          .from(mcpServers)
+          .where(eq(mcpServers.id, body.serverId))
+          .limit(1);
+        if (!row) return fail("not_found", "MCP server not found");
+        if (row.ownerUserId !== userId) {
+          const role = row.orgId ? await getOrgRole(userId, row.orgId) : null;
+          if (!role || !["owner", "admin"].includes(role)) {
+            return fail("forbidden", "Not allowed to update this MCP server");
+          }
+        }
+        if (body.url) assertSafeOutboundUrl(body.url);
+        const [updated] = await db
+          .update(mcpServers)
+          .set({
+            ...(body.name !== undefined ? { name: body.name } : {}),
+            ...(body.url !== undefined ? { url: body.url } : {}),
+            ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
+            updatedAt: new Date(),
+          })
+          .where(eq(mcpServers.id, row.id))
+          .returning({
+            id: mcpServers.id,
+            name: mcpServers.name,
+            url: mcpServers.url,
+            enabled: mcpServers.enabled,
+          });
+        await cloudMcpHub.invalidateServer(row.id);
+        return { ok: true, server: updated };
+      }
+
+      case "ovo_mcp_delete": {
+        const body = z.object({ serverId: z.string().min(1) }).parse(rawArgs);
+        const [row] = await db
+          .select()
+          .from(mcpServers)
+          .where(eq(mcpServers.id, body.serverId))
+          .limit(1);
+        if (!row) return fail("not_found", "MCP server not found");
+        if (row.ownerUserId !== userId) {
+          const role = row.orgId ? await getOrgRole(userId, row.orgId) : null;
+          if (!role || !["owner", "admin"].includes(role)) {
+            return fail("forbidden", "Not allowed to delete this MCP server");
+          }
+        }
+        await db.delete(mcpServers).where(eq(mcpServers.id, row.id));
+        await cloudMcpHub.invalidateServer(row.id);
+        return { ok: true, deletedId: row.id };
+      }
+
+      case "ovo_skill_list": {
+        const customRows = await db
+          .select({
+            id: skills.id,
+            name: skills.name,
+            description: skills.description,
+            category: skills.category,
+            source: skills.source,
+            enabled: skills.enabled,
+          })
+          .from(skills)
+          .where(eq(skills.ownerUserId, userId))
+          .orderBy(desc(skills.updatedAt));
+        return {
+          ok: true,
+          builtin: BUILTIN_SKILLS.map(({ id, name, description, category }) => ({
+            id,
+            name,
+            description,
+            category,
+            source: "builtin",
+            enabled: true,
+          })),
+          custom: customRows,
+        };
+      }
+
+      case "ovo_skill_upsert": {
+        const body = z
+          .object({
+            id: z.string().min(1).optional(),
+            name: z.string().trim().min(1).max(80),
+            description: z.string().trim().max(500).default(""),
+            category: z.string().trim().max(40).default("Custom"),
+            content: z.string().max(20_000),
+            enabled: z.boolean().optional(),
+          })
+          .parse(rawArgs);
+        if (body.id) {
+          const [existing] = await db
+            .select()
+            .from(skills)
+            .where(and(eq(skills.id, body.id), eq(skills.ownerUserId, userId)))
+            .limit(1);
+          if (!existing) return fail("not_found", "Custom skill not found");
+          const [updated] = await db
+            .update(skills)
+            .set({
+              name: body.name,
+              description: body.description,
+              category: body.category || "Custom",
+              content: body.content,
+              source: "agent",
+              ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
+              updatedAt: new Date(),
+            })
+            .where(eq(skills.id, existing.id))
+            .returning();
+          return { ok: true, skill: updated };
+        }
+        const [byName] = await db
+          .select()
+          .from(skills)
+          .where(and(eq(skills.ownerUserId, userId), eq(skills.name, body.name)))
+          .limit(1);
+        if (byName) {
+          const [updated] = await db
+            .update(skills)
+            .set({
+              description: body.description,
+              category: body.category || "Custom",
+              content: body.content,
+              source: "agent",
+              ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
+              updatedAt: new Date(),
+            })
+            .where(eq(skills.id, byName.id))
+            .returning();
+          return { ok: true, skill: updated };
+        }
+        const [created] = await db
+          .insert(skills)
+          .values({
+            ownerUserId: userId,
+            name: body.name,
+            description: body.description,
+            category: body.category || "Custom",
+            content: body.content,
+            source: "agent",
+            enabled: body.enabled ?? true,
+          })
+          .returning();
+        return { ok: true, skill: created };
+      }
+
+      case "ovo_skill_toggle": {
+        const body = z.object({ id: z.string().min(1), enabled: z.boolean() }).parse(rawArgs);
+        const [existing] = await db
+          .select({ id: skills.id })
+          .from(skills)
+          .where(and(eq(skills.id, body.id), eq(skills.ownerUserId, userId)))
+          .limit(1);
+        if (!existing) return fail("not_found", "Custom skill not found");
+        const [updated] = await db
+          .update(skills)
+          .set({ enabled: body.enabled, updatedAt: new Date() })
+          .where(eq(skills.id, existing.id))
+          .returning({ id: skills.id, name: skills.name, enabled: skills.enabled });
+        return { ok: true, skill: updated };
+      }
+
+      case "ovo_skill_delete": {
+        const body = z.object({ id: z.string().min(1) }).parse(rawArgs);
+        const [existing] = await db
+          .select({ id: skills.id })
+          .from(skills)
+          .where(and(eq(skills.id, body.id), eq(skills.ownerUserId, userId)))
+          .limit(1);
+        if (!existing) return fail("not_found", "Custom skill not found");
+        await db.delete(skills).where(eq(skills.id, existing.id));
+        return { ok: true, deletedId: existing.id };
+      }
+
+      case "ovo_automation_list": {
+        const [prefs] = await db
+          .select({ heartbeatJson: userPreferences.heartbeatJson, dreamJson: userPreferences.dreamJson })
+          .from(userPreferences)
+          .where(eq(userPreferences.userId, userId))
+          .limit(1);
+        const crons = await db
+          .select()
+          .from(automationJobs)
+          .where(and(eq(automationJobs.userId, userId), eq(automationJobs.kind, "cron")))
+          .orderBy(desc(automationJobs.createdAt));
+        return {
+          ok: true,
+          heartbeat: prefs?.heartbeatJson ?? null,
+          dream: prefs?.dreamJson ?? null,
+          crons,
+        };
+      }
+
+      case "ovo_heartbeat_set": {
+        const body = HeartbeatConfigSchema.parse(rawArgs);
+        await db
+          .insert(userPreferences)
+          .values({ userId, heartbeatJson: body })
+          .onConflictDoUpdate({
+            target: userPreferences.userId,
+            set: { heartbeatJson: body, updatedAt: new Date() },
+          });
+        await syncHeartbeatSchedule(userId, body.interval);
+        return { ok: true, heartbeat: body };
+      }
+
+      case "ovo_dream_set": {
+        const body = DreamConfigSchema.parse(rawArgs);
+        await db
+          .insert(userPreferences)
+          .values({ userId, dreamJson: body })
+          .onConflictDoUpdate({
+            target: userPreferences.userId,
+            set: { dreamJson: body, updatedAt: new Date() },
+          });
+        await syncDreamSchedule(userId, body);
+        return { ok: true, dream: body };
+      }
+
+      case "ovo_cron_create": {
+        const body = z
+          .object({
+            name: z.string().max(120).optional(),
+            cronExpression: z.string().min(5).max(120),
+            timezone: z.string().max(80).optional(),
+            prompt: z.string().min(1),
+            permissionMode: PermissionModeSchema.optional(),
+          })
+          .parse(rawArgs);
+        const [created] = await db
+          .insert(automationJobs)
+          .values({
+            userId,
+            kind: "cron",
+            name: body.name ?? null,
+            cronExpression: body.cronExpression,
+            timezone: body.timezone ?? "UTC",
+            prompt: body.prompt,
+            permissionMode: body.permissionMode ?? "read_only",
+          })
+          .returning();
+        if (created) {
+          await syncCronSchedule({
+            jobId: created.id,
+            cronExpression: created.cronExpression ?? body.cronExpression,
+            timezone: created.timezone,
+          });
+        }
+        return { ok: true, cron: created };
+      }
+
+      case "ovo_cron_delete": {
+        const body = z.object({ jobId: z.string().min(1) }).parse(rawArgs);
+        const [row] = await db
+          .select({ id: automationJobs.id })
+          .from(automationJobs)
+          .where(
+            and(
+              eq(automationJobs.id, body.jobId),
+              eq(automationJobs.userId, userId),
+              eq(automationJobs.kind, "cron"),
+            ),
+          )
+          .limit(1);
+        if (!row) return fail("not_found", "Cron job not found");
+        await db.delete(automationJobs).where(eq(automationJobs.id, row.id));
+        await unscheduleCron(row.id);
+        return { ok: true, deletedId: row.id };
+      }
+
+      case "ovo_org_list": {
+        const memberships = await db
+          .select({ orgId: members.organizationId, role: members.role })
+          .from(members)
+          .where(eq(members.userId, userId));
+        if (memberships.length === 0) return { ok: true, organizations: [] };
+        const orgIds = memberships.map((m) => m.orgId);
+        const orgRows = await db
+          .select()
+          .from(organizations)
+          .where(inArray(organizations.id, orgIds));
+        const groups = await db
+          .select()
+          .from(orgGroups)
+          .where(inArray(orgGroups.orgId, orgIds));
+        const memberRows = await db
+          .select({
+            orgId: members.organizationId,
+            userId: members.userId,
+            role: members.role,
+            name: users.name,
+            email: users.email,
+          })
+          .from(members)
+          .innerJoin(users, eq(users.id, members.userId))
+          .where(inArray(members.organizationId, orgIds));
+        const roleMap = new Map(memberships.map((m) => [m.orgId, m.role]));
+        return {
+          ok: true,
+          organizations: orgRows.map((org) => ({
+            id: org.id,
+            name: org.name,
+            slug: org.slug,
+            role: roleMap.get(org.id) ?? "member",
+            groups: groups.filter((g) => g.orgId === org.id),
+            members: memberRows.filter((m) => m.orgId === org.id),
+          })),
+        };
+      }
+
+      case "ovo_org_create": {
+        const body = z.object({ name: z.string().trim().min(1).max(120) }).parse(rawArgs);
+        const orgId = crypto.randomUUID();
+        const now = new Date();
+        const [created] = await db
+          .insert(organizations)
+          .values({ id: orgId, name: body.name, slug: slugifyOrg(body.name), createdAt: now })
+          .returning();
+        await db.insert(members).values({
+          id: crypto.randomUUID(),
+          organizationId: orgId,
+          userId,
+          role: "owner",
+          createdAt: now,
+        });
+        return { ok: true, organization: { ...created, role: "owner" } };
+      }
+
+      case "ovo_org_invite_create": {
+        const body = z
+          .object({
+            orgId: z.string().min(1),
+            role: z.enum(["member", "admin"]).default("member"),
+            email: z.string().email().optional(),
+          })
+          .parse(rawArgs);
+        const role = await getOrgRole(userId, body.orgId);
+        if (!role || !["owner", "admin"].includes(role)) {
+          return fail("forbidden", "Organization owner/admin role required");
+        }
+        const code = `OVO-${generateOpaqueCode(8)}`;
+        const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+        await db.insert(invitations).values({
+          id: code,
+          organizationId: body.orgId,
+          email: body.email ?? "invite@placeholder.local",
+          role: body.role,
+          status: "pending",
+          expiresAt,
+          inviterId: userId,
+          createdAt: new Date(),
+        });
+        return { ok: true, inviteCode: code, role: body.role, expiresAt: expiresAt.toISOString() };
+      }
+
+      case "ovo_org_group_create": {
+        const body = z
+          .object({
+            orgId: z.string().min(1),
+            name: z.string().trim().min(1).max(80),
+          })
+          .parse(rawArgs);
+        const role = await getOrgRole(userId, body.orgId);
+        if (!role || !["owner", "admin"].includes(role)) {
+          return fail("forbidden", "Organization owner/admin role required");
+        }
+        const [created] = await db
+          .insert(orgGroups)
+          .values({ id: crypto.randomUUID(), orgId: body.orgId, name: body.name })
+          .returning();
+        return { ok: true, group: created };
+      }
+
+      case "ovo_org_group_delete": {
+        const body = z
+          .object({
+            orgId: z.string().min(1),
+            groupId: z.string().min(1),
+          })
+          .parse(rawArgs);
+        const role = await getOrgRole(userId, body.orgId);
+        if (!role || !["owner", "admin"].includes(role)) {
+          return fail("forbidden", "Organization owner/admin role required");
+        }
+        await db
+          .delete(orgGroups)
+          .where(and(eq(orgGroups.id, body.groupId), eq(orgGroups.orgId, body.orgId)));
+        return { ok: true, deletedGroupId: body.groupId };
+      }
+
+      case "ovo_channel_list": {
+        const orgIds = await listUserOrgIds(userId);
+        const cond = [eq(channelConnections.userId, userId)];
+        if (orgIds.length > 0) cond.push(inArray(channelConnections.orgId, orgIds));
+        const conns = await db
+          .select({
+            id: channelConnections.id,
+            channelType: channelConnections.channelType,
+            name: channelConnections.name,
+            status: channelConnections.status,
+            orgId: channelConnections.orgId,
+          })
+          .from(channelConnections)
+          .where(or(...cond));
+        const bindingCond =
+          orgIds.length > 0
+            ? inArray(channelConversationBindings.orgId, orgIds)
+            : undefined;
+        const orgBindings = bindingCond
+          ? await db
+              .select({
+                id: channelConversationBindings.id,
+                orgId: channelConversationBindings.orgId,
+                channelType: channelConversationBindings.channelType,
+                platformConversationId: channelConversationBindings.platformConversationId,
+              })
+              .from(channelConversationBindings)
+              .where(bindingCond)
+          : [];
+        return { ok: true, connections: conns, orgBindings };
+      }
+
+      case "ovo_device_list": {
+        const allowedIds = await listAccessibleDeviceIds(userId);
+        if (allowedIds.size === 0) return { ok: true, devices: [] };
+        const rows = await db
+          .select({
+            id: devices.id,
+            name: devices.name,
+            ownerUserId: devices.ownerUserId,
+            platform: devices.platform,
+          })
+          .from(devices)
+          .where(and(inArray(devices.id, [...allowedIds]), isNull(devices.revokedAt)));
+        const live = getDeviceConnections();
+        return {
+          ok: true,
+          devices: rows.map((row) => ({
+            ...row,
+            online: live.has(row.id),
+            shared: row.ownerUserId !== userId,
+          })),
+        };
+      }
+
+      case "ovo_device_rename": {
+        const body = z
+          .object({
+            deviceId: z.string().min(1),
+            name: z.string().trim().min(1).max(80),
+          })
+          .parse(rawArgs);
+        const [existing] = await db
+          .select()
+          .from(devices)
+          .where(and(eq(devices.id, body.deviceId), isNull(devices.revokedAt)))
+          .limit(1);
+        if (!existing || existing.ownerUserId !== userId) {
+          return fail("forbidden", "Device not found or not owned by user");
+        }
+        const owned = await db
+          .select({ id: devices.id, name: devices.name })
+          .from(devices)
+          .where(and(eq(devices.ownerUserId, userId), isNull(devices.revokedAt)));
+        if (
+          owned.some(
+            (d) =>
+              d.id !== existing.id &&
+              d.name.toLowerCase() === body.name.toLowerCase(),
+          )
+        ) {
+          return fail("conflict", `You already have a device named "${body.name}"`);
+        }
+        const [updated] = await db
+          .update(devices)
+          .set({ name: body.name, updatedAt: new Date() })
+          .where(eq(devices.id, existing.id))
+          .returning({ id: devices.id, name: devices.name });
+        updateLiveDeviceName(existing.id, body.name);
+        return { ok: true, device: updated };
+      }
+
+      default:
+        return fail("tool_not_found", `Unknown self-config tool: ${toolName}`);
+    }
+  } catch (error) {
+    if (error instanceof z.ZodError) {
+      return fail(
+        "validation_error",
+        error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "),
+      );
+    }
+    return fail(
+      error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
+        ? (error as { code: string }).code
+        : "self_config_error",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+}

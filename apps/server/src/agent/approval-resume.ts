@@ -40,6 +40,7 @@ import {
   executeFrozenTool,
   type ToolContext,
 } from "./tools.js";
+import { callSelfConfigTool, isSelfConfigTool } from "./self-tools.js";
 import { startApprovalResumeRun } from "./runtime.js";
 
 const FROZEN_TOOL_NAME_SET = new Set<string>(FROZEN_TOOL_NAMES);
@@ -319,7 +320,25 @@ async function executeApprovedTool(
       }
       return null;
     },
-    mcpCallTool: async (toolName, args, targetDevice) => {
+    mcpCallTool: async (toolName, args, targetDevice, secretValues) => {
+      if (isSelfConfigTool(toolName)) {
+        let resolvedSecrets = secretValues;
+        if (!resolvedSecrets && approval.secretValuesEncrypted) {
+          try {
+            resolvedSecrets = JSON.parse(
+              decryptAtRest(approval.secretValuesEncrypted),
+            ) as Record<string, string>;
+          } catch {
+            resolvedSecrets = undefined;
+          }
+          await db
+            .update(pendingApprovals)
+            .set({ secretValuesEncrypted: null })
+            .where(eq(pendingApprovals.id, approval.id))
+            .catch(() => undefined);
+        }
+        return callSelfConfigTool(run.userId, toolName, args, resolvedSecrets);
+      }
       const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
       if (targetDevice) {
         const resolved = resolveConnectedDevice(targetDevice, allowedDeviceIds, run.userId);

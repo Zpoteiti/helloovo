@@ -7,6 +7,7 @@ import { appendMessage } from "../db/conversation-repo.js";
 export interface ApprovalDecision {
   approved: boolean;
   reason?: string;
+  secretValues?: Record<string, string>;
 }
 
 interface Waiter {

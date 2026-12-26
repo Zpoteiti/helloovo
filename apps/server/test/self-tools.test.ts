@@ -1,0 +1,142 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  SELF_CONFIG_TOOLS,
+  getSelfConfigSecretFields,
+  isSelfConfigTool,
+  searchSelfConfigTools,
+} from "../src/agent/self-tools.js";
+import { executeFrozenTool, type ToolContext } from "../src/agent/tools.js";
+import { PermissionEngine, SELF_CONFIG_READ_TOOLS } from "../src/security/permission-engine.js";
+import { resolveSkillCandidates } from "../src/skills/registry.js";
+import { buildTrailingDynamicContext } from "../src/agent/device-updates.js";
+
+function baseCtx(overrides: Partial<ToolContext> = {}): ToolContext {
+  return {
+    runId: "run-1",
+    conversationId: "conv-1",
+    userId: "user-1",
+    permissionMode: "ask",
+    unattended: false,
+    triggerSource: "web",
+    workspacePrefix: "ws",
+    storage: { write: vi.fn(async () => undefined) } as never,
+    sandboxProvider: {
+      enabled: false,
+      kind: "disabled",
+      create: async () => {
+        throw new Error("disabled");
+      },
+    },
+    getSandbox: async () => {
+      throw new Error("disabled");
+    },
+    emit: () => ({}) as never,
+    requestApproval: vi.fn(async () => ({ approved: true })),
+    ...overrides,
+  };
+}
+
+describe("self-config deferred toolset", () => {
+  it("exposes discovery via searchSelfConfigTools and gates self-config skill out of group chats", () => {
+    expect(SELF_CONFIG_TOOLS.length).toBeGreaterThanOrEqual(20);
+    expect(isSelfConfigTool("ovo_mcp_add")).toBe(true);
+    expect(isSelfConfigTool("ovo_model_add_credential")).toBe(true);
+    expect(isSelfConfigTool("nonexistent_tool")).toBe(false);
+
+    expect(searchSelfConfigTools("cron").map((t) => t.name)).toContain("ovo_cron_create");
+    expect(searchSelfConfigTools("dream").map((t) => t.name)).toContain("ovo_dream_set");
+    expect(searchSelfConfigTools("heartbeat").map((t) => t.name)).toContain("ovo_heartbeat_set");
+    expect(searchSelfConfigTools("group").map((t) => t.name)).toContain("ovo_org_group_create");
+
+    const dmSkills = resolveSkillCandidates({ custom: [], hasCobrowser: false, isGroupChannel: false });
+    const groupSkills = resolveSkillCandidates({ custom: [], hasCobrowser: false, isGroupChannel: true });
+    expect(dmSkills.some((s) => s.id === "self-config")).toBe(true);
+    expect(groupSkills.some((s) => s.id === "self-config")).toBe(false);
+
+    const dynamic = buildTrailingDynamicContext({ selfConfigToolCount: SELF_CONFIG_TOOLS.length });
+    expect(dynamic).toContain(`Deferred self-config tools via tool_search: self_config (${SELF_CONFIG_TOOLS.length})`);
+  });
+
+  it("classifies read vs mutating self-config tools strictly in the permission engine", () => {
+    const engine = new PermissionEngine();
+    for (const toolName of SELF_CONFIG_READ_TOOLS) {
+      expect(engine.evaluate({ mode: "read_only", toolName }).verdict).toBe("allow");
+      expect(engine.evaluate({ mode: "ask", toolName }).verdict).toBe("allow");
+    }
+    for (const toolName of [
+      "ovo_mcp_add",
+      "ovo_mcp_delete",
+      "ovo_model_add_credential",
+      "ovo_skill_upsert",
+      "ovo_cron_create",
+      "ovo_heartbeat_set",
+      "ovo_dream_set",
+      "ovo_org_create",
+      "ovo_org_group_create",
+    ]) {
+      expect(engine.evaluate({ mode: "ask", toolName }).verdict).toBe("ask");
+      expect(engine.evaluate({ mode: "read_only", toolName }).verdict).toBe("deny");
+      expect(engine.evaluate({ mode: "ask", toolName, unattended: true }).verdict).toBe("deny");
+    }
+  });
+
+  it("collects BYOK/bearer secrets strictly via HITL modal even in turbo mode and blocks unattended", async () => {
+    expect(getSelfConfigSecretFields("ovo_model_add_credential", {})).toEqual(["apiKey"]);
+    expect(getSelfConfigSecretFields("ovo_mcp_add", { authType: "bearer" })).toEqual(["secret"]);
+    expect(getSelfConfigSecretFields("ovo_mcp_add", { authType: "none" })).toEqual([]);
+
+    const secret = "sk-super-secret-value";
+    const requestApproval = vi.fn(async () => ({
+      approved: true,
+      secretValues: { apiKey: secret },
+    }));
+    const mcpCallTool = vi.fn(async () => ({ ok: true, id: "cred-1" }));
+    const emit = vi.fn((payload) => payload as never);
+
+    const res = await executeFrozenTool(
+      baseCtx({
+        permissionMode: "turbo",
+        requestApproval,
+        mcpCallTool,
+        emit,
+      }),
+      "call_tool",
+      {
+        tool_name: "ovo_model_add_credential",
+        arguments: { label: "Google", provider: "google" },
+      },
+      "call-secret-1",
+    );
+    expect(requestApproval).toHaveBeenCalledWith(
+      expect.objectContaining({
+        toolName: "ovo_model_add_credential",
+        requiresSecret: true,
+        secretFields: ["apiKey"],
+      }),
+    );
+    expect(mcpCallTool).toHaveBeenCalledWith(
+      "ovo_model_add_credential",
+      { label: "Google", provider: "google" },
+      undefined,
+      { apiKey: secret },
+    );
+    expect(JSON.stringify(res)).not.toContain(secret);
+    expect(JSON.stringify(emit.mock.calls)).not.toContain(secret);
+
+    const unattendedRes = await executeFrozenTool(
+      baseCtx({
+        permissionMode: "turbo",
+        unattended: true,
+        requestApproval: vi.fn(async () => ({ approved: true })),
+        mcpCallTool: vi.fn(async () => ({ ok: true })),
+      }),
+      "call_tool",
+      {
+        tool_name: "ovo_model_add_credential",
+        arguments: { label: "Google", provider: "google" },
+      },
+      "call-secret-2",
+    );
+    expect(unattendedRes).toMatchObject({ ok: false, error: { code: "forbidden" } });
+  });
+});

@@ -20,6 +20,7 @@ import {
   searchMemoryChunks,
   updateMemoryDocument,
 } from "../memory/service.js";
+import { getSelfConfigSecretFields } from "./self-tools.js";
 
 export { READ_CHANNEL_ATTACHMENT_TOOL } from "../channels/attachments.js";
 
@@ -62,7 +63,13 @@ export interface ToolContext {
     toolName: string;
     targetDevice?: string | null;
     args: Record<string, unknown>;
-  }) => Promise<{ approved: boolean; reason?: string }>;
+    requiresSecret?: boolean;
+    secretFields?: string[];
+  }) => Promise<{
+    approved: boolean;
+    reason?: string;
+    secretValues?: Record<string, string>;
+  }>;
   managedRules?: PolicyRule[];
   savedApprovals?: Array<SavedApproval | string>;
   searchFn?: typeof searxngSearch;
@@ -87,6 +94,7 @@ export interface ToolContext {
     toolName: string,
     args: Record<string, unknown>,
     targetDevice?: string,
+    secretValues?: Record<string, string>,
   ) => Promise<unknown>;
   loadSkill?: (
     id: string,
@@ -258,7 +266,11 @@ function relativeToPrefix(ctx: Pick<ToolContext, "workspacePrefix">, key: string
 
 type ToolExecute = (
   input: unknown,
-  opts: { toolCallId: string; signal?: AbortSignal },
+  opts: {
+    toolCallId: string;
+    signal?: AbortSignal;
+    secretValues?: Record<string, string>;
+  },
 ) => Promise<unknown>;
 
 async function persistScreenshotImage(
@@ -329,6 +341,8 @@ async function executeWithPolicy(
     unwrappedName?: string;
     unwrappedArgs?: Record<string, unknown>;
     targetDevice?: string | null;
+    requiresSecret?: boolean;
+    secretFields?: string[];
   } = {},
 ): Promise<unknown> {
   const started = Date.now();
@@ -401,13 +415,25 @@ async function executeWithPolicy(
       started,
     );
   }
+  const requiresSecret = opts.requiresSecret === true && (opts.secretFields?.length ?? 0) > 0;
+  if (requiresSecret && ctx.unattended) {
+    return finalizeAndEmit(
+      ctx,
+      toolCallId,
+      toolName,
+      errorResult("forbidden", "Secret input requires an interactive approval"),
+      started,
+    );
+  }
   const preApproved = ctx.preApprovedToolCallIds?.has(toolCallId) === true;
-  if (decision.verdict === "ask" && !preApproved) {
+  let secretValues: Record<string, string> | undefined;
+  if ((decision.verdict === "ask" || requiresSecret) && !(preApproved && !requiresSecret)) {
     const approval = await ctx.requestApproval({
       toolCallId,
       toolName: policyName,
       targetDevice,
       args: policyArgs,
+      ...(requiresSecret ? { requiresSecret: true, secretFields: opts.secretFields } : {}),
     });
     if (!approval.approved) {
       return finalizeAndEmit(
@@ -418,11 +444,13 @@ async function executeWithPolicy(
         started,
       );
     }
+    secretValues = approval.secretValues;
   }
   try {
     const result = await handler(args, {
       toolCallId,
       signal: undefined,
+      secretValues,
     });
     return finalizeAndEmit(ctx, toolCallId, toolName, result, started);
   } catch (error) {
@@ -987,27 +1015,36 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           }
         }
       }
+      const secretFields = getSelfConfigSecretFields(toolName, unwrappedArgs);
       return executeWithPolicy(
         ctx,
         execOpts.toolCallId,
         "call_tool",
         raw,
-        async () => {
+        async (_args, policyOpts) => {
           if (!toolName) return errorResult("validation_error", "tool_name is required");
           if (!ctx.mcpCallTool) {
             return errorResult("tool_unavailable", "MCP hub is not available");
           }
-          const result = await ctx.mcpCallTool(
-            toolName,
-            unwrappedArgs,
-            targetDevice ?? undefined,
-          );
+          const result = policyOpts.secretValues
+            ? await ctx.mcpCallTool(
+                toolName,
+                unwrappedArgs,
+                targetDevice ?? undefined,
+                policyOpts.secretValues,
+              )
+            : await ctx.mcpCallTool(
+                toolName,
+                unwrappedArgs,
+                targetDevice ?? undefined,
+              );
           return { ok: true, result };
         },
         {
           unwrappedName: toolName,
           unwrappedArgs,
           targetDevice,
+          ...(secretFields.length > 0 ? { requiresSecret: true, secretFields } : {}),
         },
       );
     },

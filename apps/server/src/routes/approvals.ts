@@ -173,6 +173,9 @@ approvalRoutes.post("/api/approvals/:id/decision", async (c) => {
     const resolvedInMemory = approvalManager.resolve(id, {
       approved: status === "approved",
       reason: expired ? "approval_expired" : body.reason,
+      ...(status === "approved" && body.secretValues
+        ? { secretValues: body.secretValues }
+        : {}),
     });
     eventBus.append(approval.runId, {
       type: "approval_resolved",

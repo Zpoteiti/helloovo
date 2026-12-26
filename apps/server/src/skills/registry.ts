@@ -37,8 +37,38 @@ export interface LoadedSkill {
 }
 
 export const CO_BROWSER_SKILL_ID = "co-browser";
+export const SELF_CONFIG_SKILL_ID = "self-config";
 
 export const BUILTIN_SKILLS: readonly BuiltinSkill[] = [
+  {
+    id: "self-config",
+    name: "Self-Config",
+    description:
+      "Manage helloovo itself for the user via deferred ovo_* tools: configure personal/org models and BYOK keys (via HITL secret modal), MCP servers, custom skills, Heartbeat/Dream/Cron automations, organizations/groups/invites, channels, and devices. Load this skill before modifying helloovo settings.",
+    category: "Setup",
+    source: "builtin",
+    promptHint:
+      "Use tool_search/call_tool with ovo_* self-config tools; collect API keys/tokens strictly via HITL password modal.",
+    content: `# Self-Config (Manage helloovo)
+
+You can directly inspect and configure almost everything a user can control in helloovo through deferred \`ovo_*\` tools (discovered via \`tool_search\` and invoked via \`call_tool\`). Do NOT tell the user to go click around Settings manually when a tool can do it for them.
+
+## Tool groups (\`tool_search\`)
+
+- **Profile & Models**: \`ovo_profile_get\`, \`ovo_profile_update\`, \`ovo_models_list\`, \`ovo_models_set_default\`, \`ovo_models_set_favorites\`, \`ovo_model_add_credential\`, \`ovo_model_delete_credential\`
+- **MCP Servers**: \`ovo_mcp_list\`, \`ovo_mcp_add\`, \`ovo_mcp_update\`, \`ovo_mcp_delete\`
+- **Skills**: \`ovo_skill_list\`, \`ovo_skill_upsert\`, \`ovo_skill_toggle\`, \`ovo_skill_delete\`
+- **Automations**: \`ovo_automation_list\`, \`ovo_heartbeat_set\`, \`ovo_dream_set\`, \`ovo_cron_create\`, \`ovo_cron_delete\`
+- **Organizations & Groups**: \`ovo_org_list\`, \`ovo_org_create\`, \`ovo_org_invite_create\`, \`ovo_org_group_create\`, \`ovo_org_group_delete\`
+- **Channels & Devices**: \`ovo_channel_list\`, \`ovo_device_list\`, \`ovo_device_rename\`
+
+## Security rules
+
+- **NEVER ask the user to paste API keys, OAuth tokens, or bearer secrets in plain chat.**
+- For \`ovo_model_add_credential\` or \`ovo_mcp_add\` (\`authType: "bearer"\`), call the tool with metadata only — the server automatically opens a secure HITL password modal for the user to enter \`apiKey\` / \`secret\`.
+- Read tools (\`*_list\`, \`ovo_profile_get\`) run automatically. Mutating tools require human approval in \`ask\` mode and are blocked in \`read_only\` / unattended runs.
+- For org-scoped mutations (\`orgId\`), verify the user has \`owner\` or \`admin\` role first using \`ovo_org_list\`.`,
+  },
   {
     id: "co-browser",
     name: "Co-Browser",
@@ -271,6 +301,7 @@ export function resolveSkillCandidates(input: {
 
   for (const skill of builtins) {
     if (skill.id === CO_BROWSER_SKILL_ID && !input.hasCobrowser) continue;
+    if (skill.id === SELF_CONFIG_SKILL_ID && input.isGroupChannel) continue;
     out.push({
       id: skill.id,
       name: skill.name,
