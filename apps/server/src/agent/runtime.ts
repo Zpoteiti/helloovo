@@ -87,6 +87,7 @@ import { createLanguageModel } from "../models/registry.js";
 import { workspaceStorage } from "../storage/index.js";
 import { decryptAtRest, signApprovalPayload } from "../lib/crypto.js";
 import {
+  INTERNAL_DEVICE_RPC_TOOLS,
   getDeviceConnections,
   listDeviceTools,
 } from "../mcp/device-gateway.js";
@@ -190,17 +191,6 @@ async function attachDynamicTrailingContext(input: {
               ),
             )
         : [];
-    const builtinDeviceTools = new Set([
-      "read_file",
-      "write_file",
-      "edit_file",
-      "list_dir",
-      "glob",
-      "grep",
-      "exec",
-      "exec_poll",
-      "exec_kill",
-    ]);
     const connections = getDeviceConnections();
     const deviceSummaries = accessibleDevices
       .map((device) => {
@@ -212,7 +202,7 @@ async function attachDynamicTrailingContext(input: {
         const groupCounts = new Map<string, number>();
         if (conn) {
           for (const tool of conn.tools) {
-            if (builtinDeviceTools.has(tool.name)) continue;
+            if (INTERNAL_DEVICE_RPC_TOOLS.has(tool.name)) continue;
             const group = tool.name.startsWith("cobrowser_")
               ? "cobrowser"
               : tool.name.startsWith("local_mcp_")
@@ -221,6 +211,14 @@ async function attachDynamicTrailingContext(input: {
                   ? tool.name.split("__")[0] || tool.name
                   : tool.name.split("_")[0] || tool.name;
             groupCounts.set(group, (groupCounts.get(group) ?? 0) + 1);
+          }
+          if (conn.localMcpTools) {
+            for (const route of conn.localMcpTools.values()) {
+              groupCounts.set(
+                route.serverName,
+                (groupCounts.get(route.serverName) ?? 0) + 1,
+              );
+            }
           }
         }
         const deferredToolGroups = [...groupCounts.entries()]

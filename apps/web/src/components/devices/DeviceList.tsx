@@ -4,6 +4,7 @@ import {
   Laptop,
   Monitor,
   Pencil,
+  Plug,
   Server,
   Share2,
   Trash2,
@@ -16,6 +17,7 @@ import { formatDateTime } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import type { Device } from "../../lib/types";
 import { ResourceShareDialog } from "../ResourceShareDialog";
+import { DeviceLocalMcpDialog } from "./DeviceLocalMcpDialog";
 import { Badge, Button, EmptyState, InlineAlert, Input, Spinner, cn } from "../ui";
 
 const RESERVED_NAMES = new Set(["server", "cloud", "sandbox"]);
@@ -53,6 +55,7 @@ export function DeviceList({
   const [draftName, setDraftName] = useState("");
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [shareDevice, setShareDevice] = useState<Device | null>(null);
+  const [localMcpDevice, setLocalMcpDevice] = useState<Device | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -297,6 +300,12 @@ export function DeviceList({
                   <Share2 className="h-3.5 w-3.5" />
                   {lang === "zh" ? "管理共享" : "Manage sharing"}
                 </Button>
+                {isOnline ? (
+                  <Button size="sm" variant="secondary" onClick={() => setLocalMcpDevice(device)}>
+                    <Plug className="h-3.5 w-3.5" />
+                    {lang === "zh" ? "本地 MCP" : "Local MCP"}
+                  </Button>
+                ) : null}
                 <span className="text-[11px] text-faint">{t("devices.shareHint")}</span>
               </div>
             ) : null}
@@ -311,6 +320,14 @@ export function DeviceList({
           resourceId={shareDevice.id}
           resourceName={shareDevice.name}
           onSaved={refresh}
+        />
+      ) : null}
+      {localMcpDevice ? (
+        <DeviceLocalMcpDialog
+          open={Boolean(localMcpDevice)}
+          onClose={() => setLocalMcpDevice(null)}
+          deviceId={localMcpDevice.id}
+          deviceName={localMcpDevice.name}
         />
       ) : null}
     </div>

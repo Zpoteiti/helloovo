@@ -28,7 +28,15 @@ import {
 import { encryptAtRest, generateOpaqueCode } from "../lib/crypto.js";
 import { assertSafeHttpsCredentialUrl } from "../lib/safe-fetch.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
-import { getDeviceConnections, updateLiveDeviceName } from "../mcp/device-gateway.js";
+import {
+  callDeviceTool,
+  createAmbiguousDeviceError,
+  getDeviceConnections,
+  refreshDeviceLocalMcpTools,
+  resolveConnectedDevice,
+  unwrapMcpJsonResult,
+  updateLiveDeviceName,
+} from "../mcp/device-gateway.js";
 import { findCatalogEntry } from "../models/catalog.js";
 import {
   syncCronSchedule,
@@ -163,50 +171,81 @@ export const SELF_CONFIG_TOOLS: readonly SelfConfigToolDef[] = [
   },
   {
     name: "ovo_mcp_list",
-    description: "List Personal and joined-organization remote MCP servers (no secrets returned).",
-    inputSchema: EMPTY_OBJ,
+    description:
+      "List Personal and joined-organization remote MCP servers (no secrets returned). Pass targetDevice to list local MCP servers (~/.helloovo/mcp.json) on one of your online paired devices.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        targetDevice: {
+          type: "string",
+          description: "Optional paired device name or ID owned by the user to inspect its local MCP servers.",
+        },
+      },
+      additionalProperties: false,
+    },
   },
   {
     name: "ovo_mcp_add",
     description:
-      "Add a Personal or Organization HTTP/SSE MCP server. NEVER pass bearer secrets in arguments — when authType is 'bearer', calling this tool automatically opens a secure HITL password modal to collect the token.",
+      "Add a cloud HTTP/SSE MCP server, OR pass targetDevice to add a local stdio/http/sse MCP server to ~/.helloovo/mcp.json on one of your paired devices. NEVER pass secrets in arguments: for cloud bearer servers set authType='bearer'; for device local servers pass secretKeys (env var names for stdio or header names for http/sse) and the server opens a secure HITL password modal.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Namespace slug/name, e.g. github or notion." },
-        url: { type: "string", description: "Public HTTPS/HTTP MCP endpoint URL." },
-        transport: { type: "string", enum: ["http", "sse"] },
-        authType: { type: "string", enum: ["none", "bearer", "oauth"] },
-        orgId: { type: "string", description: "Optional organization ID (requires owner/admin role)." },
+        name: { type: "string", description: "Namespace slug/name, e.g. github, notion, or blender." },
+        transport: { type: "string", enum: ["http", "sse", "stdio"] },
+        url: { type: "string", description: "MCP endpoint URL (required for http/sse; localhost allowed only with targetDevice)." },
+        authType: { type: "string", enum: ["none", "bearer", "oauth"], description: "Cloud auth type (defaults to 'none' when targetDevice is set)." },
+        orgId: { type: "string", description: "Optional organization ID for cloud servers (requires owner/admin role)." },
+        targetDevice: { type: "string", description: "Optional online device name or ID owned by the user for local stdio/http/sse MCP." },
+        command: { type: "string", description: "Executable for local stdio MCP (e.g. 'uvx', 'npx', 'python3'). Requires targetDevice." },
+        args: { type: "array", items: { type: "string" }, description: "Arguments for local stdio MCP command." },
+        cwd: { type: "string", description: "Optional working directory for local stdio MCP." },
+        env: { type: "object", additionalProperties: { type: "string" }, description: "Non-secret environment variables for local stdio MCP." },
+        headers: { type: "object", additionalProperties: { type: "string" }, description: "Non-secret headers for local http/sse MCP." },
+        oauth: { type: "boolean", description: "Enable loopback OAuth 2.1 for device-local http/sse MCP." },
+        disabled: { type: "boolean" },
+        secretKeys: { type: "array", items: { type: "string" }, description: "Optional secret env/header names to collect via secure HITL password modal." },
       },
-      required: ["name", "url", "transport", "authType"],
+      required: ["name", "transport"],
       additionalProperties: false,
     },
   },
   {
     name: "ovo_mcp_update",
-    description: "Update an MCP server's name, url, or enabled flag (owner or org owner/admin).",
+    description:
+      "Update a cloud MCP server's name/url/enabled flag, OR pass targetDevice + name to update/disable a local MCP server on one of your paired devices.",
     inputSchema: {
       type: "object",
       properties: {
-        serverId: { type: "string" },
+        serverId: { type: "string", description: "Cloud MCP server ID (omit when targetDevice is set)." },
+        targetDevice: { type: "string", description: "Optional online device name or ID owned by the user." },
         name: { type: "string" },
+        transport: { type: "string", enum: ["http", "sse", "stdio"] },
         url: { type: "string" },
+        command: { type: "string" },
+        args: { type: "array", items: { type: "string" } },
+        cwd: { type: "string" },
+        env: { type: "object", additionalProperties: { type: "string" } },
+        headers: { type: "object", additionalProperties: { type: "string" } },
+        oauth: { type: "boolean" },
         enabled: { type: "boolean" },
+        disabled: { type: "boolean" },
+        secretKeys: { type: "array", items: { type: "string" } },
       },
-      required: ["serverId"],
       additionalProperties: false,
     },
   },
   {
     name: "ovo_mcp_delete",
-    description: "Delete a personal or organization MCP server (owner or org owner/admin).",
+    description:
+      "Delete a cloud MCP server (by serverId), OR pass targetDevice + name to remove a local MCP server from one of your paired devices.",
     inputSchema: {
       type: "object",
       properties: {
-        serverId: { type: "string" },
+        serverId: { type: "string", description: "Cloud MCP server ID (omit when targetDevice is set)." },
+        targetDevice: { type: "string", description: "Optional online device name or ID owned by the user." },
+        name: { type: "string", description: "Local MCP server name to remove when targetDevice is set." },
       },
-      required: ["serverId"],
       additionalProperties: false,
     },
   },
@@ -435,10 +474,41 @@ export function getSelfConfigSecretFields(
   if (toolName === "ovo_model_add_credential") {
     return ["apiKey"];
   }
-  if (toolName === "ovo_mcp_add" && String(args.authType ?? "").toLowerCase() === "bearer") {
-    return ["secret"];
+  if (toolName === "ovo_mcp_add" || toolName === "ovo_mcp_update") {
+    if (typeof args.targetDevice === "string" && args.targetDevice.trim()) {
+      if (Array.isArray(args.secretKeys)) {
+        return args.secretKeys
+          .filter((k): k is string => typeof k === "string" && /^[a-zA-Z0-9_.-]{1,64}$/.test(k.trim()))
+          .map((k) => k.trim());
+      }
+      return [];
+    }
+    if (toolName === "ovo_mcp_add" && String(args.authType ?? "").toLowerCase() === "bearer") {
+      return ["secret"];
+    }
   }
   return [];
+}
+
+const unwrapDeviceJson = unwrapMcpJsonResult;
+
+async function resolveOwnedOnlineDevice(
+  userId: string,
+  targetDevice: string,
+): Promise<{ ok: true; deviceId: string; deviceName: string } | { ok: false; code: string; message: string }> {
+  const allowedDeviceIds = await listAccessibleDeviceIds(userId);
+  const resolved = resolveConnectedDevice(targetDevice, allowedDeviceIds, userId);
+  if (resolved.status === "ambiguous") {
+    return { ok: false, code: "device_ambiguous", message: createAmbiguousDeviceError(targetDevice, resolved.candidates).message };
+  }
+  if (resolved.status !== "ok") {
+    return { ok: false, code: "device_offline", message: `Device "${targetDevice}" is offline or not accessible` };
+  }
+  const conn = getDeviceConnections().get(resolved.device.deviceId);
+  if (!conn || conn.userId !== userId) {
+    return { ok: false, code: "forbidden", message: "Only the device owner may inspect or modify local MCP servers" };
+  }
+  return { ok: true, deviceId: resolved.device.deviceId, deviceName: resolved.device.name };
 }
 
 function slugifyOrg(name: string): string {
@@ -737,6 +807,15 @@ export async function callSelfConfigTool(
       }
 
       case "ovo_mcp_list": {
+        const targetDevice =
+          typeof rawArgs.targetDevice === "string" ? rawArgs.targetDevice.trim() : "";
+        if (targetDevice) {
+          const dev = await resolveOwnedOnlineDevice(userId, targetDevice);
+          if (!dev.ok) return fail(dev.code, dev.message);
+          const raw = await callDeviceTool(dev.deviceId, "local_mcp_list", {});
+          const parsed = unwrapDeviceJson(raw);
+          return { ok: true, targetDevice: dev.deviceName, ...parsed };
+        }
         const orgIds = await listUserOrgIds(userId);
         const cond = [eq(mcpServers.ownerUserId, userId)];
         if (orgIds.length > 0) cond.push(inArray(mcpServers.orgId, orgIds));
@@ -756,6 +835,55 @@ export async function callSelfConfigTool(
       }
 
       case "ovo_mcp_add": {
+        const targetDevice =
+          typeof rawArgs.targetDevice === "string" ? rawArgs.targetDevice.trim() : "";
+        if (targetDevice) {
+          const body = z
+            .object({
+              name: z.string().trim().min(1).max(64),
+              transport: z.enum(["stdio", "http", "sse"]),
+              command: z.string().min(1).optional(),
+              args: z.array(z.string()).optional(),
+              cwd: z.string().optional(),
+              env: z.record(z.string(), z.string()).optional(),
+              url: z.string().url().optional(),
+              headers: z.record(z.string(), z.string()).optional(),
+              oauth: z.boolean().optional(),
+              disabled: z.boolean().optional(),
+              secretKeys: z.array(z.string()).optional(),
+            })
+            .parse(rawArgs);
+          const dev = await resolveOwnedOnlineDevice(userId, targetDevice);
+          if (!dev.ok) return fail(dev.code, dev.message);
+          const mergedEnv = { ...(body.env ?? {}) };
+          const mergedHeaders = { ...(body.headers ?? {}) };
+          if (secretValues && body.secretKeys) {
+            for (const key of body.secretKeys) {
+              const val = secretValues[key];
+              if (typeof val !== "string" || !val) continue;
+              if (body.transport === "stdio") mergedEnv[key] = val;
+              else mergedHeaders[key] = val;
+            }
+          }
+          const raw = await callDeviceTool(dev.deviceId, "local_mcp_upsert", {
+            name: body.name,
+            transport: body.transport,
+            ...(body.command ? { command: body.command } : {}),
+            ...(body.args ? { args: body.args } : {}),
+            ...(body.cwd ? { cwd: body.cwd } : {}),
+            ...(Object.keys(mergedEnv).length > 0 ? { env: mergedEnv } : {}),
+            ...(body.url ? { url: body.url } : {}),
+            ...(Object.keys(mergedHeaders).length > 0 ? { headers: mergedHeaders } : {}),
+            ...(body.oauth !== undefined ? { oauth: body.oauth } : {}),
+            ...(body.disabled !== undefined ? { disabled: body.disabled } : {}),
+          });
+          await refreshDeviceLocalMcpTools(dev.deviceId);
+          return {
+            ok: true,
+            targetDevice: dev.deviceName,
+            ...unwrapDeviceJson(raw),
+          };
+        }
         const body = z
           .object({
             name: z.string().trim().min(1).max(120),
@@ -805,6 +933,58 @@ export async function callSelfConfigTool(
       }
 
       case "ovo_mcp_update": {
+        const targetDevice =
+          typeof rawArgs.targetDevice === "string" ? rawArgs.targetDevice.trim() : "";
+        if (targetDevice) {
+          const body = z
+            .object({
+              name: z.string().trim().min(1).max(64),
+              transport: z.enum(["stdio", "http", "sse"]),
+              command: z.string().min(1).optional(),
+              args: z.array(z.string()).optional(),
+              cwd: z.string().optional(),
+              env: z.record(z.string(), z.string()).optional(),
+              url: z.string().url().optional(),
+              headers: z.record(z.string(), z.string()).optional(),
+              oauth: z.boolean().optional(),
+              enabled: z.boolean().optional(),
+              disabled: z.boolean().optional(),
+              secretKeys: z.array(z.string()).optional(),
+            })
+            .parse(rawArgs);
+          const dev = await resolveOwnedOnlineDevice(userId, targetDevice);
+          if (!dev.ok) return fail(dev.code, dev.message);
+          const mergedEnv = { ...(body.env ?? {}) };
+          const mergedHeaders = { ...(body.headers ?? {}) };
+          if (secretValues && body.secretKeys) {
+            for (const key of body.secretKeys) {
+              const val = secretValues[key];
+              if (typeof val !== "string" || !val) continue;
+              if (body.transport === "stdio") mergedEnv[key] = val;
+              else mergedHeaders[key] = val;
+            }
+          }
+          const disabled =
+            body.disabled !== undefined
+              ? body.disabled
+              : body.enabled !== undefined
+                ? !body.enabled
+                : undefined;
+          const raw = await callDeviceTool(dev.deviceId, "local_mcp_upsert", {
+            name: body.name,
+            transport: body.transport,
+            ...(body.command ? { command: body.command } : {}),
+            ...(body.args ? { args: body.args } : {}),
+            ...(body.cwd ? { cwd: body.cwd } : {}),
+            ...(Object.keys(mergedEnv).length > 0 ? { env: mergedEnv } : {}),
+            ...(body.url ? { url: body.url } : {}),
+            ...(Object.keys(mergedHeaders).length > 0 ? { headers: mergedHeaders } : {}),
+            ...(body.oauth !== undefined ? { oauth: body.oauth } : {}),
+            ...(disabled !== undefined ? { disabled } : {}),
+          });
+          await refreshDeviceLocalMcpTools(dev.deviceId);
+          return { ok: true, targetDevice: dev.deviceName, ...unwrapDeviceJson(raw) };
+        }
         const body = z
           .object({
             serverId: z.string().min(1),
@@ -850,6 +1030,18 @@ export async function callSelfConfigTool(
       }
 
       case "ovo_mcp_delete": {
+        const targetDevice =
+          typeof rawArgs.targetDevice === "string" ? rawArgs.targetDevice.trim() : "";
+        if (targetDevice) {
+          const body = z.object({ name: z.string().trim().min(1).max(64) }).parse(rawArgs);
+          const dev = await resolveOwnedOnlineDevice(userId, targetDevice);
+          if (!dev.ok) return fail(dev.code, dev.message);
+          const raw = await callDeviceTool(dev.deviceId, "local_mcp_remove", {
+            name: body.name,
+          });
+          await refreshDeviceLocalMcpTools(dev.deviceId);
+          return { ok: true, targetDevice: dev.deviceName, ...unwrapDeviceJson(raw) };
+        }
         const body = z.object({ serverId: z.string().min(1) }).parse(rawArgs);
         const [row] = await db
           .select()

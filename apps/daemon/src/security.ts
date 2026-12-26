@@ -3,7 +3,24 @@ import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 import { isReservedCloudTarget } from "@helloovo/shared";
 
-export const SAFE_ENV_WHITELIST = ["PATH", "HOME", "USER", "LANG", "TERM", "TMPDIR"] as const;
+export const SAFE_ENV_WHITELIST = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LANG",
+  "TERM",
+  "TMPDIR",
+  // Windows runtime essentials for uv / uvx / python / node / npx stdio servers
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "PATHEXT",
+  "PROGRAMFILES",
+  "TEMP",
+  "TMP",
+] as const;
 
 export function buildSanitizedEnv(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const env: Record<string, string> = {};

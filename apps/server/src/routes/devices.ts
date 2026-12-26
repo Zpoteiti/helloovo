@@ -25,8 +25,11 @@ import {
 } from "../security/access.js";
 import { getServerFingerprint } from "../security/server-identity.js";
 import {
+  callDeviceTool,
   closeDeviceConnection,
   getDeviceConnections,
+  refreshDeviceLocalMcpTools,
+  unwrapMcpJsonResult,
   updateLiveDeviceName,
 } from "../mcp/device-gateway.js";
 import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
@@ -287,6 +290,107 @@ deviceRoutes.patch("/api/devices/:id", async (c) => {
         isShared: false,
       }),
     );
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+const localMcpUpsertSchema = z.object({
+  name: z.string().trim().min(1).max(64),
+  transport: z.enum(["stdio", "http", "sse"]),
+  command: z.string().min(1).optional(),
+  args: z.array(z.string()).optional(),
+  cwd: z.string().optional(),
+  env: z.record(z.string(), z.string()).optional(),
+  url: z.string().url().optional(),
+  headers: z.record(z.string(), z.string()).optional(),
+  oauth: z.boolean().optional(),
+  disabled: z.boolean().optional(),
+});
+
+function parseMcpToolJson(raw: unknown): Record<string, unknown> {
+  return unwrapMcpJsonResult(raw);
+}
+
+deviceRoutes.get("/api/devices/:id/local-mcp", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    const [device] = await db
+      .select()
+      .from(devices)
+      .where(and(eq(devices.id, id), isNull(devices.revokedAt)))
+      .limit(1);
+    if (!device) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Device not found" } }, 404);
+    }
+    if (device.ownerUserId !== user.id) {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Only the device owner can view local MCP servers" } }, 403);
+    }
+    if (!getDeviceConnections().has(id)) {
+      return c.json({ error: { code: ErrorCodes.CONFLICT, message: "Device is offline" } }, 409);
+    }
+    const raw = await callDeviceTool(id, "local_mcp_list", {});
+    return c.json(parseMcpToolJson(raw));
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+deviceRoutes.put("/api/devices/:id/local-mcp", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    const [device] = await db
+      .select()
+      .from(devices)
+      .where(and(eq(devices.id, id), isNull(devices.revokedAt)))
+      .limit(1);
+    if (!device) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Device not found" } }, 404);
+    }
+    if (device.ownerUserId !== user.id) {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Only the device owner can configure local MCP servers" } }, 403);
+    }
+    if (!getDeviceConnections().has(id)) {
+      return c.json({ error: { code: ErrorCodes.CONFLICT, message: "Device is offline" } }, 409);
+    }
+    const body = await parseJsonBody(c, localMcpUpsertSchema);
+    const raw = await callDeviceTool(id, "local_mcp_upsert", body);
+    const parsed = parseMcpToolJson(raw);
+    if (parsed.ok === false || (raw as { isError?: boolean })?.isError) {
+      return c.json({ error: { code: ErrorCodes.VALIDATION_ERROR, message: String((raw as { content?: Array<{ text?: string }> })?.content?.[0]?.text ?? "Failed to update local MCP server") } }, 400);
+    }
+    await refreshDeviceLocalMcpTools(id);
+    return c.json(parsed);
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+deviceRoutes.delete("/api/devices/:id/local-mcp/:name", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    const name = c.req.param("name");
+    const [device] = await db
+      .select()
+      .from(devices)
+      .where(and(eq(devices.id, id), isNull(devices.revokedAt)))
+      .limit(1);
+    if (!device) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Device not found" } }, 404);
+    }
+    if (device.ownerUserId !== user.id) {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Only the device owner can remove local MCP servers" } }, 403);
+    }
+    if (!getDeviceConnections().has(id)) {
+      return c.json({ error: { code: ErrorCodes.CONFLICT, message: "Device is offline" } }, 409);
+    }
+    const raw = await callDeviceTool(id, "local_mcp_remove", { name });
+    const parsed = parseMcpToolJson(raw);
+    await refreshDeviceLocalMcpTools(id);
+    return c.json(parsed);
   } catch (error) {
     return handleRouteError(c, error);
   }

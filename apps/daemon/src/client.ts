@@ -273,6 +273,53 @@ export function buildMcpServer(
     },
     (args) => wrap(() => localMcp.call(args.server, args.tool, args.arguments ?? {})),
   );
+  server.registerTool(
+    "local_mcp_upsert",
+    {
+      description: "Add or update a local MCP server in ~/.helloovo/mcp.json and probe its tools.",
+      inputSchema: {
+        name: z.string(),
+        transport: z.enum(["stdio", "http", "sse"]),
+        command: z.string().optional(),
+        args: z.array(z.string()).optional(),
+        cwd: z.string().optional(),
+        env: z.record(z.string(), z.string()).optional(),
+        url: z.string().url().optional(),
+        headers: z.record(z.string(), z.string()).optional(),
+        oauth: z.boolean().optional(),
+        disabled: z.boolean().optional(),
+      },
+    },
+    (args) =>
+      wrap(async () => {
+        const res = await localMcp.upsertServer(args);
+        try {
+          server.sendToolListChanged();
+        } catch {
+          // best effort when notifying connected server
+        }
+        return res;
+      }),
+  );
+  server.registerTool(
+    "local_mcp_remove",
+    {
+      description: "Remove a local MCP server from ~/.helloovo/mcp.json and close its connection.",
+      inputSchema: {
+        name: z.string(),
+      },
+    },
+    (args) =>
+      wrap(async () => {
+        const res = await localMcp.removeServer(args.name);
+        try {
+          server.sendToolListChanged();
+        } catch {
+          // best effort
+        }
+        return res;
+      }),
+  );
   for (const extra of extraTools) {
     server.registerTool(
       extra.name,

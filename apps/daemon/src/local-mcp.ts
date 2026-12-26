@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import {
   createCipheriv,
   createDecipheriv,
+  createHash,
   randomBytes,
 } from "node:crypto";
 import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -717,6 +718,7 @@ export interface LocalMcpAuthorizeResult {
 interface ConnectedServer {
   client: Client;
   transport: Transport;
+  configFingerprint: string;
   authProvider?: LocalOAuthClientProvider;
 }
 
@@ -744,6 +746,138 @@ export function normalizeLocalMcpTools(
       inputSchema: schema,
     };
   });
+}
+
+const LOCAL_MCP_NAME_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const RESERVED_LOCAL_MCP_NAMES = new Set([
+  "read_file",
+  "write_file",
+  "edit_file",
+  "list_dir",
+  "glob",
+  "grep",
+  "exec",
+  "exec_poll",
+  "exec_kill",
+  "file_manifest",
+  "file_pull_batch",
+  "file_push_batch",
+]);
+
+export function validateLocalMcpServerName(name: string): string {
+  const trimmed = name.trim();
+  if (!LOCAL_MCP_NAME_RE.test(trimmed)) {
+    throw new Error(
+      `Invalid local MCP server name "${name}": use 1-64 characters of letters, digits, ".", "_", or "-"`,
+    );
+  }
+  const lower = trimmed.toLowerCase();
+  if (
+    RESERVED_LOCAL_MCP_NAMES.has(lower) ||
+    lower.startsWith("local_mcp_") ||
+    lower.startsWith("cobrowser_") ||
+    lower.startsWith("ovo_")
+  ) {
+    throw new Error(`Reserved local MCP server name "${name}" is not allowed`);
+  }
+  return trimmed;
+}
+
+export function fingerprintLocalMcpConfig(server: LocalMcpServerConfig): string {
+  const canonical = JSON.stringify({
+    transport: server.transport,
+    url: server.url ?? null,
+    headers: server.headers
+      ? Object.entries(server.headers).sort(([a], [b]) => a.localeCompare(b))
+      : null,
+    command: server.command ?? null,
+    args: server.args ?? [],
+    env: server.env
+      ? Object.entries(server.env).sort(([a], [b]) => a.localeCompare(b))
+      : null,
+    cwd: server.cwd ?? null,
+    oauth: Boolean(server.oauth),
+    disabled: Boolean(server.disabled),
+  });
+  return createHash("sha256").update(canonical).digest("hex").slice(0, 16);
+}
+
+async function readRawMcpJsonMap(
+  configPath: string,
+): Promise<{ root: Record<string, unknown>; servers: Record<string, unknown> }> {
+  let raw: string;
+  try {
+    raw = await readFile(configPath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { root: {}, servers: {} };
+    }
+    throw err;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Invalid JSON in ${configPath}: ${(err as Error).message}`);
+  }
+  if (!isPlainObject(parsed)) {
+    throw new Error(`Expected JSON object in ${configPath}`);
+  }
+  if (isPlainObject(parsed.mcpServers)) {
+    return { root: parsed, servers: { ...parsed.mcpServers } };
+  }
+  if (isPlainObject(parsed.servers)) {
+    const rest = { ...parsed };
+    delete rest.servers;
+    return { root: rest, servers: { ...parsed.servers } };
+  }
+  return { root: {}, servers: { ...parsed } };
+}
+
+export async function upsertLocalMcpEntry(
+  configPath: string,
+  entry: Record<string, unknown> & { name: string },
+): Promise<LocalMcpServerConfig> {
+  const safeName = validateLocalMcpServerName(entry.name);
+  const errors: string[] = [];
+  const normalized = normalizeEntry(safeName, entry, errors);
+  if (!normalized) {
+    throw new Error(errors.join("; ") || `Invalid local MCP server entry "${safeName}"`);
+  }
+  const { root, servers } = await readRawMcpJsonMap(configPath);
+  const stored: Record<string, unknown> = {
+    transport: normalized.transport,
+    ...(normalized.transport === "stdio"
+      ? {
+          command: normalized.command,
+          args: normalized.args,
+          ...(normalized.env ? { env: normalized.env } : {}),
+          ...(normalized.cwd ? { cwd: normalized.cwd } : {}),
+        }
+      : {
+          url: normalized.url,
+          ...(normalized.headers ? { headers: normalized.headers } : {}),
+          ...(normalized.oauth ? { oauth: true } : {}),
+        }),
+    ...(normalized.disabled ? { disabled: true } : {}),
+  };
+  servers[safeName] = stored;
+  const nextDoc = { ...root, mcpServers: servers };
+  await writeSecretFileAtomic(configPath, `${JSON.stringify(nextDoc, null, 2)}\n`);
+  return normalized;
+}
+
+export async function removeLocalMcpEntry(
+  configPath: string,
+  name: string,
+): Promise<boolean> {
+  const safeName = validateLocalMcpServerName(name);
+  const { root, servers } = await readRawMcpJsonMap(configPath);
+  if (!(safeName in servers)) return false;
+  delete servers[safeName];
+  const nextDoc = { ...root, mcpServers: servers };
+  await writeSecretFileAtomic(configPath, `${JSON.stringify(nextDoc, null, 2)}\n`);
+  return true;
 }
 
 function safeMcpError(error: unknown): string {
@@ -842,9 +976,21 @@ export class LocalMcpManager {
     });
   }
 
+  private async evictClient(name: string): Promise<void> {
+    const existing = this.clients.get(name);
+    if (!existing) return;
+    this.clients.delete(name);
+    await existing.transport.close().catch(() => {});
+    await existing.client.close().catch(() => {});
+  }
+
   private async connect(server: LocalMcpServerConfig): Promise<Client> {
+    const fp = fingerprintLocalMcpConfig(server);
     const existing = this.clients.get(server.name);
-    if (existing) return existing.client;
+    if (existing && existing.configFingerprint === fp) return existing.client;
+    if (existing) {
+      await this.evictClient(server.name);
+    }
     if (server.disabled) throw new Error(`Local MCP server "${server.name}" is disabled`);
     const authProvider = server.oauth
       ? this.createOAuthProvider(server, {
@@ -868,12 +1014,18 @@ export class LocalMcpManager {
       }
       throw err;
     }
-    this.clients.set(server.name, { client, transport, authProvider });
+    this.clients.set(server.name, { client, transport, configFingerprint: fp, authProvider });
     return client;
   }
 
   async list(): Promise<{ servers: LocalMcpServerListResult[]; errors: string[] }> {
     const { servers, errors } = await loadLocalMcpConfig(this.configPath);
+    const activeNames = new Set(servers.filter((s) => !s.disabled).map((s) => s.name));
+    for (const cachedName of [...this.clients.keys()]) {
+      if (!activeNames.has(cachedName)) {
+        await this.evictClient(cachedName);
+      }
+    }
     const results: LocalMcpServerListResult[] = [];
     for (const server of servers) {
       if (server.disabled) {
@@ -918,6 +1070,71 @@ export class LocalMcpManager {
       }
     }
     return { servers: results, errors };
+  }
+
+  async upsertServer(
+    entry: Record<string, unknown> & { name: string },
+  ): Promise<{ ok: true; server: LocalMcpServerListResult }> {
+    const normalized = await upsertLocalMcpEntry(this.configPath, entry);
+    await this.evictClient(normalized.name);
+    if (normalized.disabled) {
+      return {
+        ok: true,
+        server: {
+          name: normalized.name,
+          transport: normalized.transport,
+          status: "disabled",
+          tools: [],
+        },
+      };
+    }
+    try {
+      const client = await this.connect(normalized);
+      const listed = await client.listTools();
+      return {
+        ok: true,
+        server: {
+          name: normalized.name,
+          transport: normalized.transport,
+          status: "connected",
+          tools: normalizeLocalMcpTools(listed.tools),
+        },
+      };
+    } catch (err) {
+      if (err instanceof AuthRequiredError) {
+        return {
+          ok: true,
+          server: {
+            name: normalized.name,
+            transport: normalized.transport,
+            status: "auth_required",
+            error: err.message,
+            ...(err.authUrl || this.authUrls.get(normalized.name)
+              ? { authUrl: err.authUrl ?? this.authUrls.get(normalized.name) }
+              : {}),
+            tools: [],
+          },
+        };
+      }
+      return {
+        ok: true,
+        server: {
+          name: normalized.name,
+          transport: normalized.transport,
+          status: "error",
+          error: safeMcpError(err),
+          tools: [],
+        },
+      };
+    }
+  }
+
+  async removeServer(name: string): Promise<{ ok: true; removed: boolean; name: string }> {
+    const safeName = validateLocalMcpServerName(name);
+    const removed = await removeLocalMcpEntry(this.configPath, safeName);
+    await this.evictClient(safeName);
+    this.authUrls.delete(safeName);
+    return { ok: true, removed, name: safeName };
   }
 
   async call(serverName: string, toolName: string, args: Record<string, unknown> = {}) {
@@ -1015,7 +1232,12 @@ export class LocalMcpManager {
       if (!needsAuth) {
         const listed = await client.listTools();
         const tools = normalizeLocalMcpTools(listed.tools);
-        this.clients.set(name, { client, transport, authProvider: provider });
+        this.clients.set(name, {
+          client,
+          transport,
+          configFingerprint: fingerprintLocalMcpConfig(server),
+          authProvider: provider,
+        });
         return {
           ok: true,
           status: "connected",
@@ -1060,7 +1282,12 @@ export class LocalMcpManager {
         await freshClient.connect(freshTransport);
         const listed = await freshClient.listTools();
         const tools = normalizeLocalMcpTools(listed.tools);
-        this.clients.set(name, { client: freshClient, transport: freshTransport, authProvider: provider });
+        this.clients.set(name, {
+          client: freshClient,
+          transport: freshTransport,
+          configFingerprint: fingerprintLocalMcpConfig(server),
+          authProvider: provider,
+        });
         return {
           ok: true,
           status: "connected",

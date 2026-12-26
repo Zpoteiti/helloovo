@@ -340,6 +340,45 @@ export const api = {
     request<Device>(`/api/devices/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
   deleteDevice: (id: string) =>
     request<{ ok: boolean }>(`/api/devices/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  getDeviceLocalMcp: (deviceId: string) =>
+    request<{
+      servers: Array<{
+        name: string;
+        transport: "stdio" | "http" | "sse";
+        status: "connected" | "error" | "auth_required" | "disabled";
+        error?: string;
+        authUrl?: string;
+        tools: Array<{ name: string; description?: string }>;
+      }>;
+      errors?: string[];
+    }>(`/api/devices/${encodeURIComponent(deviceId)}/local-mcp`),
+  upsertDeviceLocalMcp: (
+    deviceId: string,
+    input: {
+      name: string;
+      transport: "stdio" | "http" | "sse";
+      command?: string;
+      args?: string[];
+      cwd?: string;
+      env?: Record<string, string>;
+      url?: string;
+      headers?: Record<string, string>;
+      oauth?: boolean;
+      disabled?: boolean;
+    },
+  ) =>
+    request<{
+      ok: boolean;
+      server: { name: string; status: string; error?: string; tools: Array<{ name: string }> };
+    }>(`/api/devices/${encodeURIComponent(deviceId)}/local-mcp`, {
+      method: "PUT",
+      body: input,
+    }),
+  deleteDeviceLocalMcp: (deviceId: string, name: string) =>
+    request<{ ok: boolean; removed: boolean }>(
+      `/api/devices/${encodeURIComponent(deviceId)}/local-mcp/${encodeURIComponent(name)}`,
+      { method: "DELETE" },
+    ),
 
   // Workspaces
   getWorkspaces: async (): Promise<Workspace[]> => {

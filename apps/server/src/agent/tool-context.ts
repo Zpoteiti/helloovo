@@ -12,6 +12,7 @@ import {
   callDeviceTool,
   createAmbiguousDeviceError,
   getDeviceConnections,
+  getDeviceLocalMcpRoute,
   listDeviceTools,
   resolveConnectedDevice,
 } from "../mcp/device-gateway.js";
@@ -191,10 +192,26 @@ export function createSharedToolCallbacks(
             { code: "device_offline" },
           );
         }
+        const localRoute = getDeviceLocalMcpRoute(resolved.device.deviceId, toolName);
+        if (localRoute) {
+          return callDeviceTool(resolved.device.deviceId, "local_mcp_call", {
+            server: localRoute.serverName,
+            tool: localRoute.toolName,
+            arguments: args,
+          });
+        }
         return callDeviceTool(resolved.device.deviceId, toolName, args);
       }
       const matched = await matchDeviceTool(userId, toolName, allowedDeviceIds);
       if (matched) {
+        const localRoute = getDeviceLocalMcpRoute(matched.deviceId, matched.name);
+        if (localRoute) {
+          return callDeviceTool(matched.deviceId, "local_mcp_call", {
+            server: localRoute.serverName,
+            tool: localRoute.toolName,
+            arguments: args,
+          });
+        }
         return callDeviceTool(matched.deviceId, matched.name, args);
       }
       const servers = await listAccessibleMcpServers(userId);

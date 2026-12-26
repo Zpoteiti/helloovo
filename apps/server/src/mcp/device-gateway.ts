@@ -2,6 +2,7 @@ import { and, eq, gt, isNull } from "drizzle-orm";
 import type { MiddlewareHandler } from "hono";
 import { upgradeWebSocket } from "@hono/node-server";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { McpWebSocketTransport, type WebSocketLike } from "@helloovo/mcp-ws-transport";
 import {
   PairDeviceHandshakeSchema,
@@ -27,6 +28,30 @@ export interface DeviceToolInfo {
   inputSchema?: unknown;
 }
 
+export interface LocalMcpRoute {
+  serverName: string;
+  toolName: string;
+  description?: string;
+  inputSchema?: unknown;
+}
+
+export const INTERNAL_DEVICE_RPC_TOOLS = new Set([
+  "read_file",
+  "write_file",
+  "edit_file",
+  "list_dir",
+  "glob",
+  "grep",
+  "exec",
+  "exec_poll",
+  "exec_kill",
+  "local_mcp_upsert",
+  "local_mcp_remove",
+  "file_manifest",
+  "file_pull_batch",
+  "file_push_batch",
+]);
+
 interface DeviceConnection {
   deviceId: string;
   userId: string;
@@ -35,6 +60,7 @@ interface DeviceConnection {
   client: Client;
   transport: McpWebSocketTransport;
   tools: DeviceToolInfo[];
+  localMcpTools: Map<string, LocalMcpRoute>;
   abort: AbortController;
   close: (code?: number, reason?: string) => void;
 }
@@ -229,6 +255,90 @@ export function resolveConnectedDevice(
   };
 }
 
+export function getDeviceLocalMcpRoute(
+  deviceId: string,
+  toolName: string,
+): LocalMcpRoute | null {
+  const conn = connections.get(deviceId);
+  if (!conn) return null;
+  return conn.localMcpTools?.get(toolName) ?? null;
+}
+
+export function unwrapMcpJsonResult(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== "object") return {};
+  const obj = raw as Record<string, unknown>;
+  if (Array.isArray(obj.content)) {
+    for (const item of obj.content) {
+      if (item && typeof item === "object" && (item as { type?: unknown }).type === "text") {
+        const txt = (item as { text?: unknown }).text;
+        if (typeof txt === "string") {
+          try {
+            const parsed = JSON.parse(txt);
+            if (parsed && typeof parsed === "object") return parsed as Record<string, unknown>;
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  }
+  return obj;
+}
+
+/**
+ * Refresh the device's local MCP tool catalog (`<server>__<tool>`) so local
+ * stdio/http/sse MCP tools participate directly in `tool_search` / `call_tool`
+ * without requiring a two-hop `local_mcp_list` -> `local_mcp_call`.
+ */
+export async function refreshDeviceLocalMcpTools(deviceId: string): Promise<void> {
+  const conn = connections.get(deviceId);
+  if (!conn) return;
+  try {
+    const raw = await conn.client.callTool(
+      { name: "local_mcp_list", arguments: {} },
+      undefined,
+      { signal: conn.abort.signal },
+    );
+    if (connections.get(deviceId) !== conn || conn.abort.signal.aborted) return;
+    const parsed = unwrapMcpJsonResult(raw);
+    const next = new Map<string, LocalMcpRoute>();
+    const servers = Array.isArray(parsed.servers) ? parsed.servers : [];
+    for (const srv of servers) {
+      if (!srv || typeof srv !== "object") continue;
+      const entry = srv as {
+        name?: unknown;
+        status?: unknown;
+        tools?: unknown;
+      };
+      if (entry.status !== "connected" || typeof entry.name !== "string" || !entry.name) {
+        continue;
+      }
+      const tools = Array.isArray(entry.tools) ? entry.tools : [];
+      for (const t of tools) {
+        if (!t || typeof t !== "object") continue;
+        const tool = t as {
+          name?: unknown;
+          description?: unknown;
+          inputSchema?: unknown;
+        };
+        if (typeof tool.name !== "string" || !tool.name) continue;
+        const qualified = tool.name.startsWith(`${entry.name}__`)
+          ? tool.name
+          : `${entry.name}__${tool.name}`;
+        next.set(qualified, {
+          serverName: entry.name,
+          toolName: tool.name,
+          description: typeof tool.description === "string" ? tool.description : undefined,
+          inputSchema: tool.inputSchema,
+        });
+      }
+    }
+    conn.localMcpTools = next;
+  } catch {
+    // Device may not support local_mcp_list or may be offline; leave existing catalog untouched.
+  }
+}
+
 export async function listDeviceTools(
   query?: string,
   targetDevice?: string,
@@ -282,6 +392,7 @@ export async function listDeviceTools(
     const hasCollision = (nameCounts.get(conn.name.toLowerCase()) ?? 0) > 1;
     const prefix = hasCollision ? `${conn.ownerName}/${conn.name}` : conn.name;
     for (const tool of conn.tools) {
+      if (INTERNAL_DEVICE_RPC_TOOLS.has(tool.name)) continue;
       const haystack = `${tool.name} ${tool.description ?? ""} ${conn.name} ${conn.ownerName}`.toLowerCase();
       if (needle && !haystack.includes(needle)) continue;
       out.push({
@@ -291,6 +402,21 @@ export async function listDeviceTools(
         ownerName: conn.ownerName,
         qualifiedName: `${prefix}__${tool.name}`,
       });
+    }
+    if (conn.localMcpTools) {
+      for (const [key, route] of conn.localMcpTools.entries()) {
+        const haystack = `${key} ${route.serverName} ${route.toolName} ${route.description ?? ""} ${conn.name} ${conn.ownerName}`.toLowerCase();
+        if (needle && !haystack.includes(needle)) continue;
+        out.push({
+          name: key,
+          description: route.description,
+          inputSchema: route.inputSchema,
+          deviceId: conn.deviceId,
+          deviceName: conn.name,
+          ownerName: conn.ownerName,
+          qualifiedName: hasCollision ? `${prefix}__${key}` : key,
+        });
+      }
     }
   }
   return out;
@@ -639,6 +765,7 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
           client,
           transport,
           tools: [],
+          localMcpTools: new Map(),
           abort: new AbortController(),
           close: (code, reason) => {
             ws.close(code ?? 1000, reason ?? "server_closed");
@@ -647,6 +774,21 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
         // Register immediately once MCP connects so /api/devices reflects online
         // status before listTools() round-trip completes.
         connections.set(resolvedDeviceId, liveConn);
+        client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
+          if (closed || connections.get(resolvedDeviceId) !== liveConn) return;
+          try {
+            const refreshed = await client.listTools();
+            if (closed || connections.get(resolvedDeviceId) !== liveConn) return;
+            liveConn.tools = (refreshed.tools ?? []).map((tool) => ({
+              name: tool.name,
+              description: tool.description,
+              inputSchema: tool.inputSchema,
+            }));
+          } catch {
+            // ignore transient refresh failure
+          }
+          await refreshDeviceLocalMcpTools(resolvedDeviceId);
+        });
         const toolsResult = await client.listTools();
         if (closed || connections.get(resolvedDeviceId) !== liveConn) {
           return;
@@ -660,6 +802,7 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
         if (closed || connections.get(resolvedDeviceId) !== liveConn) {
           return;
         }
+        void refreshDeviceLocalMcpTools(resolvedDeviceId);
         lastFrameAt = Date.now();
         clearHeartbeatTimer();
         heartbeatTimer = setInterval(() => {
