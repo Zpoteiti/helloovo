@@ -37,15 +37,7 @@ export const ApprovalDecisionChannelSchema = z.enum([
 ]);
 export type ApprovalDecisionChannel = z.infer<typeof ApprovalDecisionChannelSchema>;
 
-/**
- * Capability isolation: NO server STT-only Voice Step 1, NO server TTS.
- * OS dictation (e.g. Win+H) handles voice-to-text; Duplex voice uses `voice_realtime`.
- */
-export const ModelCapabilitySchema = z.enum([
-  "chat",
-  "fast_decision",
-  "voice_realtime",
-]);
+export const ModelCapabilitySchema = z.enum(["chat"]);
 export type ModelCapability = z.infer<typeof ModelCapabilitySchema>;
 
 export const ProviderKindSchema = z.enum([

@@ -348,7 +348,7 @@ export function ModelPicker({
             </button>
           </div>
 
-          {showCapabilityFilter ? (
+          {showCapabilityFilter && CAPABILITIES.length > 1 ? (
             <div className="flex flex-wrap items-center gap-1.5 border-b border-border/70 px-3 py-2">
               {CAPABILITIES.map((cap) => (
                 <button
@@ -366,11 +366,7 @@ export function ModelPicker({
                       : "border-border bg-surface2 text-muted hover:text-text",
                   )}
                 >
-                  {cap === "fast_decision"
-                    ? t("chat.capFast")
-                    : cap === "voice_realtime"
-                      ? t("chat.capVoice")
-                      : t("chat.capChat")}
+                  {t("chat.capChat")}
                 </button>
               ))}
               <span className="ml-auto hidden text-[10px] text-faint sm:inline">

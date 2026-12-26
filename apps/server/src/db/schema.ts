@@ -37,11 +37,7 @@ export const channelTypeEnum = pgEnum("channel_type", [
   "telegram",
   "discord",
 ]);
-export const modelCapabilityEnum = pgEnum("model_capability", [
-  "chat",
-  "fast_decision",
-  "voice_realtime",
-]);
+export const modelCapabilityEnum = pgEnum("model_capability", ["chat"]);
 export const providerKindEnum = pgEnum("provider_kind", [
   "openai",
   "anthropic",

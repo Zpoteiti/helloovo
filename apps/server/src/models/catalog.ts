@@ -152,21 +152,6 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
     supportsReasoning: false,
   }),
   entry({
-    modelId: "gpt-4o-realtime-preview",
-    provider: "openai",
-    litellmProvider: "openai",
-    contextWindow: 32_000,
-    maxOutputTokens: 4_096,
-    inputCostPerMillion: 40,
-    outputCostPerMillion: 80,
-    cacheReadCostPerMillion: 2.5,
-    cacheWriteCostPerMillion: null,
-    supportsVision: false,
-    supportsPdf: false,
-    supportsTools: true,
-    supportsReasoning: false,
-  }),
-  entry({
     modelId: "claude-sonnet-4-5",
     provider: "anthropic",
     litellmProvider: "anthropic",
@@ -227,21 +212,6 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
     supportsReasoning: true,
   }),
   entry({
-    modelId: "gemini-2.0-flash-live-001",
-    provider: "google",
-    litellmProvider: "gemini",
-    contextWindow: 32_768,
-    maxOutputTokens: 8_192,
-    inputCostPerMillion: 0.7,
-    outputCostPerMillion: 2.8,
-    cacheReadCostPerMillion: null,
-    cacheWriteCostPerMillion: null,
-    supportsVision: false,
-    supportsPdf: false,
-    supportsTools: true,
-    supportsReasoning: false,
-  }),
-  entry({
     modelId: "deepseek-chat",
     provider: "openai_compatible",
     litellmProvider: "deepseek",
@@ -295,8 +265,8 @@ function isRealtimeModel(
 }
 
 /**
- * Capability inference strictly separates voice_realtime from chat and
- * fast_decision. Realtime/live models never advertise chat capability.
+ * Capability inference for chat models. Realtime/live audio-only models are
+ * excluded from chat capabilities.
  */
 export function inferCapabilities(
   modelId: string,
@@ -307,13 +277,8 @@ export function inferCapabilities(
     supportedEndpoints?: string[];
   } = {},
 ): ModelCapability[] {
-  if (isRealtimeModel(modelId, hints)) return ["voice_realtime"];
-  const capabilities: ModelCapability[] = ["chat"];
-  const looksFast =
-    /(mini|nano|flash|haiku|small|instant|fast|lite)/.test(modelId.toLowerCase()) ||
-    (hints.inputCostPerMillion !== undefined && hints.inputCostPerMillion <= 0.5);
-  if (looksFast) capabilities.push("fast_decision");
-  return capabilities;
+  if (isRealtimeModel(modelId, hints)) return [];
+  return ["chat"];
 }
 
 export function mapLitellmProvider(provider: string | undefined): ProviderKind {
@@ -338,8 +303,8 @@ export function parseLitellmCatalog(
       ? info.supported_endpoints.filter((ep): ep is string => typeof ep === "string")
       : undefined;
     if (mode === "audio_transcription" || mode === "audio_speech") continue;
-    const isRealtime = isRealtimeModel(modelId, { mode, supportedEndpoints });
-    if (!["chat", "responses", "realtime"].includes(mode) && !isRealtime) continue;
+    if (isRealtimeModel(modelId, { mode, supportedEndpoints })) continue;
+    if (!["chat", "responses"].includes(mode)) continue;
     const inputPerToken = numberOrUndefined(info.input_cost_per_token);
     const outputPerToken = numberOrUndefined(info.output_cost_per_token);
     const cacheRead = numberOrUndefined(info.cache_read_input_token_cost);

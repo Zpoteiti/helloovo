@@ -337,7 +337,6 @@ export const api = {
       devices: asArray<Device>(raw.devices),
       serverUrl: raw.serverUrl ?? null,
       serverFingerprint: raw.serverFingerprint ?? null,
-      capabilitiesAvailable: raw.capabilitiesAvailable ?? {},
     };
   },
   createPairingCode: () =>

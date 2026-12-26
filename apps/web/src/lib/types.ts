@@ -240,10 +240,6 @@ export interface DevicesResponse {
   devices: Device[];
   serverUrl?: string | null;
   serverFingerprint?: string | null;
-  capabilitiesAvailable?: {
-    voiceRealtime?: boolean;
-    fastDecision?: boolean;
-  };
 }
 
 export interface PairingCodeResponse {

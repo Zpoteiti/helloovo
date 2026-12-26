@@ -25,7 +25,8 @@ import { eventBus } from "../agent/event-bus.js";
 import { startChannelRun } from "../agent/runtime.js";
 import { pickDefaultModelIdForCredential } from "../agent/run-resources.js";
 import { createLanguageModel } from "../models/registry.js";
-import { decideGroupEngagement } from "../security/fast-decision.js";
+import { generateText, Output } from "ai";
+import { z } from "zod";
 import { requireOrgMember } from "../security/access.js";
 import { workspaceStorage, type WorkspaceStorage } from "../storage/index.js";
 import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
@@ -655,7 +656,7 @@ export class ChannelIngressService {
     }
   }
 
-  private async resolveFastDecisionModel(
+  private async resolveSmartAutoModel(
     linkedUserId: string,
     orgId: string | null,
   ): Promise<Awaited<ReturnType<typeof createLanguageModel>> | null> {
@@ -667,7 +668,7 @@ export class ChannelIngressService {
         .from(providerCredentials)
         .where(
           and(
-            eq(providerCredentials.capability, "fast_decision"),
+            eq(providerCredentials.capability, "chat"),
             or(...conditions),
           ),
         )
@@ -700,7 +701,7 @@ export class ChannelIngressService {
           encryptedApiKey: credential.encryptedApiKey,
         },
         modelId,
-        { capability: "fast_decision" },
+        { capability: "chat" },
       );
     } catch {
       return null;
@@ -722,17 +723,33 @@ export class ChannelIngressService {
       }
     }
     try {
-      const model = await this.resolveFastDecisionModel(
+      const model = await this.resolveSmartAutoModel(
         input.linkedUserId,
         input.connection.orgId,
       );
-      const result = await decideGroupEngagement({
-        text: input.text,
-        displayName: input.event.displayName,
-        recentContext: input.conversation.title,
+      if (!model) return false;
+      const { output } = await generateText({
         model,
+        reasoning: "none",
+        output: Output.object({
+          schema: z.object({
+            reply: z.boolean(),
+            reason: z.string(),
+          }),
+        }),
+        prompt: [
+          "You are the group-chat engagement gate for OvO, a helpful assistant.",
+          "Decide whether OvO should reply to this unmentioned group message.",
+          "Reply true only when the message is clearly addressed to OvO, asks a question OvO can help with, or needs a concise clarification.",
+          "Never reply to idle chatter, bot-to-bot messages, or messages between other people.",
+          `Speaker: ${input.event.displayName ?? "unknown"}`,
+          input.conversation.title ? `Recent context: ${input.conversation.title.slice(0, 1500)}` : "",
+          `Message: ${input.text.slice(0, 2000)}`,
+        ]
+          .filter(Boolean)
+          .join("\n"),
       });
-      return result.verdict;
+      return output.reply;
     } catch {
       return false;
     }

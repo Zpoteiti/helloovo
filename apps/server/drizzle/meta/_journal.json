@@ -92,6 +92,13 @@
       "when": 1798287600000,
       "tag": "0012_mcp_oauth_relay",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1798298000000,
+      "tag": "0013_drop_unused_model_capabilities",
+      "breakpoints": true
     }
   ]
 }
