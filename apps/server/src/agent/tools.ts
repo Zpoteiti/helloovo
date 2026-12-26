@@ -27,7 +27,7 @@ import {
   type ToolResultImage,
   type TriggerSource,
 } from "@helloovo/shared";
-import { permissionEngine, type PolicyRule, type SavedApproval } from "../security/permission-engine.js";
+import { normalizeDeskDiveToolName, permissionEngine, type PolicyRule, type SavedApproval } from "../security/permission-engine.js";
 import type { WorkspaceStorage } from "../storage/index.js";
 import { fetchWebPage, searxngSearch, type SearchResult } from "./search.js";
 import type { SandboxInstance, SandboxProvider } from "./sandbox.js";
@@ -278,17 +278,88 @@ export function extractCobrowserScreenshot(output: unknown): ExtractedScreenshot
     candidate = outer;
   }
 
-  if (!candidate) return null;
-  const data = typeof candidate.data === "string" ? candidate.data : "";
-  const mime = typeof candidate.mime === "string" ? candidate.mime : "";
-  if (!data || !mime.startsWith("image/")) return null;
-  const format = candidate.format === "png" || mime === "image/png" ? "png" : "jpeg";
-  const metadata: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(candidate)) {
-    if (key === "data" || key === "base64") continue;
-    metadata[key] = value;
+  if (candidate) {
+    const data = typeof candidate.data === "string" ? candidate.data : "";
+    const mime = typeof candidate.mime === "string" ? candidate.mime : "";
+    if (!data || !mime.startsWith("image/")) return null;
+    const format = candidate.format === "png" || mime === "image/png" ? "png" : "jpeg";
+    const metadata: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(candidate)) {
+      if (key === "data" || key === "base64") continue;
+      metadata[key] = value;
+    }
+    return { data, mime, format, metadata };
   }
-  return { data, mime, format, metadata };
+
+  // Standard MCP image content block (e.g. DeskDive desktop_observe with include_image: true)
+  const contentBlocks =
+    inner && typeof inner === "object" && Array.isArray((inner as Record<string, unknown>).content)
+      ? ((inner as Record<string, unknown>).content as unknown[])
+      : Array.isArray(outer.content)
+        ? (outer.content as unknown[])
+        : null;
+  if (!contentBlocks) return null;
+
+  let mcpImage: { data: string; mime: string } | null = null;
+  const textParts: string[] = [];
+  for (const item of contentBlocks) {
+    if (!item || typeof item !== "object") continue;
+    const part = item as Record<string, unknown>;
+    if (part.type === "image" && typeof part.data === "string" && !mcpImage) {
+      const mime =
+        typeof part.mimeType === "string"
+          ? part.mimeType
+          : typeof part.mime === "string"
+            ? part.mime
+            : "";
+      if (part.data && mime.startsWith("image/")) {
+        mcpImage = { data: part.data, mime };
+      }
+    } else if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
+      textParts.push(part.text);
+    }
+  }
+  if (!mcpImage) return null;
+  const format = mcpImage.mime === "image/png" ? "png" : "jpeg";
+  const metadata: Record<string, unknown> = { source: "mcp" };
+  if (textParts.length > 0) {
+    const combined = textParts.join("\n");
+    try {
+      const parsed = JSON.parse(combined) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+          if (key === "data" || key === "base64") continue;
+          metadata[key] = value;
+        }
+      } else {
+        metadata.text = combined;
+      }
+    } catch {
+      metadata.text = combined;
+    }
+  }
+  return { data: mcpImage.data, mime: mcpImage.mime, format, metadata };
+}
+
+export const DESKDIVE_NON_VLM_FALLBACK_NOTE =
+  "Current model does not support vision; forced include_image: false and returned accessibility tree only. Use accessibility node IDs to act, or ask the user to switch to a vision-capable model for custom-rendered canvases.";
+
+export function adaptDeskDiveArgsForVision(
+  toolName: string,
+  args: Record<string, unknown>,
+  isVisionModel: boolean | undefined,
+): { args: Record<string, unknown>; downgraded: boolean } {
+  if (isVisionModel !== false) {
+    return { args, downgraded: false };
+  }
+  if (normalizeDeskDiveToolName(toolName) !== "desktop_observe") {
+    return { args, downgraded: false };
+  }
+  const alreadyDisabled = args.include_image === false;
+  return {
+    args: { ...args, include_image: false },
+    downgraded: !alreadyDisabled,
+  };
 }
 
 export async function offloadToolResult(
@@ -1613,19 +1684,26 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           if (!ctx.mcpCallTool) {
             return errorResult("tool_unavailable", "MCP hub is not available");
           }
+          const adapted = adaptDeskDiveArgsForVision(
+            toolName,
+            unwrappedArgs,
+            ctx.isVisionModel,
+          );
           const result = policyOpts.secretValues
             ? await ctx.mcpCallTool(
                 toolName,
-                unwrappedArgs,
+                adapted.args,
                 targetDevice ?? undefined,
                 policyOpts.secretValues,
               )
             : await ctx.mcpCallTool(
                 toolName,
-                unwrappedArgs,
+                adapted.args,
                 targetDevice ?? undefined,
               );
-          return { ok: true, result };
+          return adapted.downgraded
+            ? { ok: true, result, visionFallbackNote: DESKDIVE_NON_VLM_FALLBACK_NOTE }
+            : { ok: true, result };
         },
         {
           unwrappedName: toolName,
@@ -1640,27 +1718,34 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       if (!shot) {
         return { type: "json", value: (output ?? null) as never };
       }
+      const isMcpImage = shot.metadata.source === "mcp";
       if (ctx.isVisionModel === false) {
         return {
           type: "text",
           value: JSON.stringify({
             ...shot.metadata,
-            note: "Screenshot captured in Co-Browser; this model does not support inline vision.",
+            note: isMcpImage
+              ? "Screenshot omitted because this model does not support inline vision; use text/accessibility metadata above or switch to a vision-capable model."
+              : "Screenshot captured in Co-Browser; this model does not support inline vision.",
           }),
         };
       }
+      const filenamePrefix = isMcpImage ? "desktop-screenshot" : "cobrowser-screenshot";
+      const label = isMcpImage
+        ? "Screenshot captured (untrusted desktop/tool data):"
+        : "Screenshot captured (untrusted page data):";
       return {
         type: "content",
         value: [
           {
             type: "text",
-            text: `Screenshot captured (untrusted page data):\n${JSON.stringify(shot.metadata)}`,
+            text: `${label}\n${JSON.stringify(shot.metadata)}`,
           },
           {
             type: "file",
             mediaType: shot.mime,
             data: { type: "data", data: shot.data },
-            filename: shot.format === "png" ? "cobrowser-screenshot.png" : "cobrowser-screenshot.jpg",
+            filename: shot.format === "png" ? `${filenamePrefix}.png` : `${filenamePrefix}.jpg`,
           },
         ],
       };

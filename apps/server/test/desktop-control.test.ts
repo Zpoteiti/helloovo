@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  adaptDeskDiveArgsForVision,
+  extractCobrowserScreenshot,
+} from "../src/agent/tools.js";
+import {
   PermissionEngine,
   classifyTool,
   isRiskyDesktopAction,
@@ -125,5 +129,74 @@ describe("desktop-control built-in skill gating", () => {
       hasDesktopControl: true,
     });
     expect(visible.some((s) => s.id === DESKTOP_CONTROL_SKILL_ID)).toBe(true);
+  });
+});
+
+describe("DeskDive non-VLM graceful fallback & MCP image extraction", () => {
+  it("forces include_image: false on desktop_observe when model is non-VLM", () => {
+    const forcedTrue = adaptDeskDiveArgsForVision(
+      "deskdive__desktop_observe",
+      { include_image: true, app: "Photoshop" },
+      false,
+    );
+    expect(forcedTrue.downgraded).toBe(true);
+    expect(forcedTrue.args).toEqual({ include_image: false, app: "Photoshop" });
+
+    const forcedOmitted = adaptDeskDiveArgsForVision("desktop_observe", {}, false);
+    expect(forcedOmitted.downgraded).toBe(true);
+    expect(forcedOmitted.args).toEqual({ include_image: false });
+
+    const alreadyFalse = adaptDeskDiveArgsForVision(
+      "deskdive__desktop_observe",
+      { include_image: false },
+      false,
+    );
+    expect(alreadyFalse.downgraded).toBe(false);
+    expect(alreadyFalse.args).toEqual({ include_image: false });
+  });
+
+  it("leaves args untouched for VLM models or non-observe tools", () => {
+    const vlm = adaptDeskDiveArgsForVision(
+      "deskdive__desktop_observe",
+      { include_image: true },
+      true,
+    );
+    expect(vlm.downgraded).toBe(false);
+    expect(vlm.args).toEqual({ include_image: true });
+
+    const otherTool = adaptDeskDiveArgsForVision(
+      "deskdive__desktop_act",
+      { action: "click", node_id: "n1" },
+      false,
+    );
+    expect(otherTool.downgraded).toBe(false);
+    expect(otherTool.args).toEqual({ action: "click", node_id: "n1" });
+  });
+
+  it("extracts standard MCP image blocks alongside accessibility tree metadata", () => {
+    const sample = {
+      ok: true,
+      result: {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({ window: "Photoshop", nodes: [{ id: "n1", role: "button" }] }),
+          },
+          {
+            type: "image",
+            mimeType: "image/png",
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB",
+          },
+        ],
+      },
+    };
+    const shot = extractCobrowserScreenshot(sample);
+    expect(shot).not.toBeNull();
+    expect(shot?.mime).toBe("image/png");
+    expect(shot?.format).toBe("png");
+    expect(shot?.data).toBe("iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB");
+    expect(shot?.metadata.source).toBe("mcp");
+    expect(shot?.metadata.window).toBe("Photoshop");
+    expect(shot?.metadata.nodes).toEqual([{ id: "n1", role: "button" }]);
   });
 });
