@@ -3,6 +3,7 @@ import { Link } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Brain,
+  ChevronDown,
   Code2,
   FileText,
   FolderOpen,
@@ -31,8 +32,10 @@ import {
   PageHeader,
   Spinner,
   Textarea,
+  cn,
 } from "../components/ui";
 import { McpServerSection } from "../components/McpServerSection";
+import { DeviceMcpAccordion } from "../components/DeviceMcpAccordion";
 
 const SKILL_ICONS: Record<string, typeof Plug> = {
   composio: Plug,
@@ -75,6 +78,8 @@ export function McpPage() {
   const [resettingId, setResettingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [serverMcpOpen, setServerMcpOpen] = useState(true);
+  const [clientMcpOpen, setClientMcpOpen] = useState(true);
 
   const allSkills = skillsQuery.data ?? [];
   const customSkills = useMemo(
@@ -286,12 +291,62 @@ export function McpPage() {
       <div className="mx-auto w-full max-w-5xl space-y-6 px-4 py-6 sm:px-6">
         <PageHeader title={t("mcp.title")} subtitle={t("mcp.subtitle")} />
 
-        <Card className="p-5">
-          <div className="mb-4">
-            <h2 className="text-base font-semibold text-text">{t("mcp.personalTitle")}</h2>
-            <p className="mt-1 text-xs leading-relaxed text-muted">{t("mcp.personalDesc")}</p>
-          </div>
-          <McpServerSection scope="personal" orgId={null} />
+        <Card className="overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setServerMcpOpen((prev) => !prev)}
+            className="flex w-full cursor-pointer items-center justify-between gap-3 px-5 py-4 text-left transition-colors hover:bg-surface2/40"
+            aria-expanded={serverMcpOpen}
+          >
+            <div className="min-w-0">
+              <h2 className="text-base font-semibold text-text">
+                {zh ? "服务端 MCP" : "Server MCP"}
+              </h2>
+              <p className="mt-0.5 text-xs leading-relaxed text-muted">{t("mcp.personalDesc")}</p>
+            </div>
+            <ChevronDown
+              className={cn(
+                "h-4 w-4 shrink-0 text-faint transition-transform",
+                serverMcpOpen && "rotate-180",
+              )}
+            />
+          </button>
+          {serverMcpOpen ? (
+            <div className="border-t border-border/70 p-5">
+              <McpServerSection scope="personal" orgId={null} />
+            </div>
+          ) : null}
+        </Card>
+
+        <Card className="overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setClientMcpOpen((prev) => !prev)}
+            className="flex w-full cursor-pointer items-center justify-between gap-3 px-5 py-4 text-left transition-colors hover:bg-surface2/40"
+            aria-expanded={clientMcpOpen}
+          >
+            <div className="min-w-0">
+              <h2 className="text-base font-semibold text-text">
+                {zh ? "已配对设备 MCP" : "Paired Device MCP"}
+              </h2>
+              <p className="mt-0.5 text-xs leading-relaxed text-muted">
+                {zh
+                  ? "仅显示在线且已配置本地 MCP 的自有设备，点击设备展开查看或授权。"
+                  : "Online owned devices with configured local MCP servers. Click a device to expand."}
+              </p>
+            </div>
+            <ChevronDown
+              className={cn(
+                "h-4 w-4 shrink-0 text-faint transition-transform",
+                clientMcpOpen && "rotate-180",
+              )}
+            />
+          </button>
+          {clientMcpOpen ? (
+            <div className="border-t border-border/70 p-5">
+              <DeviceMcpAccordion />
+            </div>
+          ) : null}
         </Card>
 
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-surface2/40 px-4 py-3 text-xs text-muted">
