@@ -272,6 +272,105 @@ export async function listAccessibleDeviceIds(
   return ids;
 }
 
+export interface AccessibleWorkspaceInfo {
+  id: string;
+  name: string;
+  storagePrefix: string;
+  ownerUserId: string | null;
+  orgId: string | null;
+  role: ResourceRole;
+  writable: boolean;
+  isDefault: boolean;
+}
+
+/**
+ * List all workspaces accessible to the user across Personal, ALL joined orgs,
+ * and user/org/org_group shares, with their highest effective role and whether
+ * the user may write back to storage.
+ */
+export async function listAccessibleWorkspacesForUser(
+  userId: string,
+  database: Database = db,
+): Promise<AccessibleWorkspaceInfo[]> {
+  const accessCtx = await loadAccessContext(userId, database);
+  const targetConditions = [
+    and(
+      eq(resourceShares.targetType, "user"),
+      eq(resourceShares.targetId, userId),
+    ),
+  ];
+  if (accessCtx.orgIds.length > 0) {
+    targetConditions.push(
+      and(
+        eq(resourceShares.targetType, "org"),
+        inArray(resourceShares.targetId, accessCtx.orgIds),
+      ),
+    );
+  }
+  if (accessCtx.groupIds.length > 0) {
+    targetConditions.push(
+      and(
+        eq(resourceShares.targetType, "org_group"),
+        inArray(resourceShares.targetId, accessCtx.groupIds),
+      ),
+    );
+  }
+  const shareRows = await database
+    .select({
+      resourceId: resourceShares.resourceId,
+      role: resourceShares.role,
+    })
+    .from(resourceShares)
+    .where(
+      and(
+        eq(resourceShares.resourceType, "workspace"),
+        or(...targetConditions),
+      ),
+    );
+  const sharedRoleMap = new Map<string, ResourceRole[]>();
+  for (const row of shareRows) {
+    const list = sharedRoleMap.get(row.resourceId) ?? [];
+    list.push(row.role);
+    sharedRoleMap.set(row.resourceId, list);
+  }
+  const sharedIds = [...sharedRoleMap.keys()];
+  const wsConds = [eq(workspaces.ownerUserId, userId)];
+  if (accessCtx.orgIds.length > 0) wsConds.push(inArray(workspaces.orgId, accessCtx.orgIds));
+  if (sharedIds.length > 0) wsConds.push(inArray(workspaces.id, sharedIds));
+  const rows = await database
+    .select()
+    .from(workspaces)
+    .where(wsConds.length === 1 ? wsConds[0] : or(...wsConds));
+
+  const defaultPrefix = `users/${userId}/workspace`;
+  const result: AccessibleWorkspaceInfo[] = [];
+  for (const row of rows) {
+    const roles: Array<ResourceRole | null> = [...(sharedRoleMap.get(row.id) ?? [])];
+    if (row.ownerUserId === userId) roles.push("admin");
+    if (row.orgId && accessCtx.orgIds.includes(row.orgId)) roles.push("editor");
+    const role = pickHighestRole(roles);
+    if (!role) continue;
+    const isDefault =
+      row.orgId === null &&
+      row.ownerUserId === userId &&
+      row.storagePrefix === defaultPrefix;
+    result.push({
+      id: row.id,
+      name: row.name,
+      storagePrefix: row.storagePrefix,
+      ownerUserId: row.ownerUserId,
+      orgId: row.orgId,
+      role,
+      writable: roleAtLeast(role, "editor"),
+      isDefault,
+    });
+  }
+  return result.sort((a, b) => {
+    if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+    return a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+  });
+}
+
 /** Whether another user in a group chat may use this user's personal resource. */
 export function canGroupUsePersonalResource(input: {
   ownerUserId: string;

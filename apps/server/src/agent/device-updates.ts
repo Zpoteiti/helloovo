@@ -87,6 +87,12 @@ export function formatDeviceUpdates(
   return `<device_updates>\n${lines.join("\n")}\n</device_updates>`;
 }
 
+export interface SandboxWorkspaceSummary {
+  mountPath: string;
+  name: string;
+  writable: boolean;
+}
+
 export function buildTrailingDynamicContext(input: {
   deviceEvents?: DeviceStatusEventLike[];
   timezone?: string | null;
@@ -95,6 +101,7 @@ export function buildTrailingDynamicContext(input: {
   skills?: SkillSummary[];
   selfConfigToolCount?: number;
   defaultSubagentModel?: string | null;
+  sandboxWorkspaces?: SandboxWorkspaceSummary[];
 }): string | null {
   const blocks: string[] = [];
   const updates = formatDeviceUpdates(input.deviceEvents ?? [], {
@@ -108,6 +115,13 @@ export function buildTrailingDynamicContext(input: {
   const lines: string[] = [];
   if (input.defaultSubagentModel?.trim()) {
     lines.push(`Default subagent model: ${input.defaultSubagentModel.trim()}`);
+  }
+  const sbxWorkspaces = input.sandboxWorkspaces ?? [];
+  if (sbxWorkspaces.length > 0) {
+    const rendered = sbxWorkspaces
+      .map((ws) => `${ws.mountPath} (${ws.name}, ${ws.writable ? "read-write" : "read-only"})`)
+      .join(", ");
+    lines.push(`Synced cloud sandbox workspaces: ${rendered}`);
   }
   if (input.selfConfigToolCount && input.selfConfigToolCount > 0) {
     lines.push(

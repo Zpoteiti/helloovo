@@ -1,0 +1,224 @@
+import { createHash } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import {
+  SandboxSyncSession,
+  resolveSandboxMountPlans,
+} from "../src/agent/sandbox-sync.js";
+import type { AccessibleWorkspaceInfo } from "../src/security/access.js";
+import type { SandboxInstance } from "../src/agent/sandbox.js";
+import type { WorkspaceStorage } from "../src/storage/index.js";
+
+function sha(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+function makeFakeStorage(initial: Record<string, string>) {
+  const store = new Map<string, Buffer>(
+    Object.entries(initial).map(([k, v]) => [k, Buffer.from(v, "utf8")]),
+  );
+  const storage: Pick<WorkspaceStorage, "list" | "read" | "write" | "delete"> = {
+    async list(prefix) {
+      const p = prefix.endsWith("/") ? prefix : `${prefix}/`;
+      return [...store.entries()]
+        .filter(([k]) => k.startsWith(p))
+        .map(([key, buf]) => ({ key, size: buf.byteLength }));
+    },
+    async read(key) {
+      return store.get(key) ?? null;
+    },
+    async write(key, data) {
+      store.set(key, typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data));
+    },
+    async delete(key) {
+      store.delete(key);
+    },
+  };
+  return { store, storage };
+}
+
+function makeFakeSandbox() {
+  const fs = new Map<string, Buffer>();
+  const commands: string[] = [];
+  let scanOverride: ((cmd: string) => string | null) | null = null;
+  const sandbox: SandboxInstance = {
+    id: "sbx-sync-1",
+    async exec(cmd) {
+      commands.push(cmd);
+      if (scanOverride) {
+        const out = scanOverride(cmd);
+        if (out !== null) return { exitCode: 0, stdout: out, stderr: "" };
+      }
+      const cdMatch = cmd.match(/^if \[ -d '([^']+)' \]/);
+      if (cdMatch) {
+        const mount = cdMatch[1]!;
+        const prefix = `${mount}/`;
+        const lines: string[] = [];
+        for (const [abs, buf] of fs.entries()) {
+          if (!abs.startsWith(prefix)) continue;
+          const rel = abs.slice(prefix.length);
+          if (rel.includes("node_modules/") || rel.startsWith(".offload/")) continue;
+          lines.push(`${sha(buf.toString("utf8"))}\t${buf.byteLength}\t${rel}`);
+        }
+        return { exitCode: 0, stdout: lines.join("\n"), stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+    async readFile(p) {
+      const buf = fs.get(p);
+      if (!buf) throw new Error(`missing ${p}`);
+      return buf;
+    },
+    async writeFile(p, data) {
+      fs.set(p, typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data));
+    },
+    async listFiles() {
+      return [];
+    },
+    async renew() {},
+    async kill() {},
+    async close() {},
+  };
+  return {
+    fs,
+    commands,
+    sandbox,
+    setScanOverride(fn: (cmd: string) => string | null) {
+      scanOverride = fn;
+    },
+  };
+}
+
+describe("sandbox workspace sync", () => {
+  it("mounts Default at /workspace and disambiguates duplicate shared workspace names", () => {
+    const workspaces: AccessibleWorkspaceInfo[] = [
+      {
+        id: "default-1",
+        name: "Default",
+        storagePrefix: "users/u1/workspace",
+        ownerUserId: "u1",
+        orgId: null,
+        role: "admin",
+        writable: true,
+        isDefault: true,
+      },
+      {
+        id: "aaaaaa111111",
+        name: "Docs",
+        storagePrefix: "workspaces/aaaaaa111111",
+        ownerUserId: null,
+        orgId: "org-1",
+        role: "editor",
+        writable: true,
+        isDefault: false,
+      },
+      {
+        id: "bbbbbb222222",
+        name: "Docs",
+        storagePrefix: "workspaces/bbbbbb222222",
+        ownerUserId: null,
+        orgId: "org-2",
+        role: "viewer",
+        writable: false,
+        isDefault: false,
+      },
+    ];
+    const plans = resolveSandboxMountPlans(workspaces);
+    expect(plans.map((p) => p.mountPath)).toEqual([
+      "/workspace",
+      "/workspaces/docs-aaaaaa",
+      "/workspaces/docs-bbbbbb",
+    ]);
+    expect(plans[2]!.writable).toBe(false);
+  });
+
+  it("pulls default + shared workspaces, skips .offload, chmods read-only mounts, and pushes only writable deltas", async () => {
+    const { store, storage } = makeFakeStorage({
+      "users/u1/workspace/helloworld.ts": "console.log('hi');\n",
+      "users/u1/workspace/.offload/big.txt": "skip me",
+      "users/u1/workspace/old.txt": "delete me",
+      "workspaces/ws-rw/shared.md": "rw initial",
+      "workspaces/ws-ro/spec.md": "ro initial",
+    });
+    const { fs, commands, sandbox } = makeFakeSandbox();
+    const plans = resolveSandboxMountPlans([
+      {
+        id: "def",
+        name: "Default",
+        storagePrefix: "users/u1/workspace",
+        ownerUserId: "u1",
+        orgId: null,
+        role: "admin",
+        writable: true,
+        isDefault: true,
+      },
+      {
+        id: "ws-rw",
+        name: "Team RW",
+        storagePrefix: "workspaces/ws-rw",
+        ownerUserId: null,
+        orgId: "org-1",
+        role: "editor",
+        writable: true,
+        isDefault: false,
+      },
+      {
+        id: "ws-ro",
+        name: "Team RO",
+        storagePrefix: "workspaces/ws-ro",
+        ownerUserId: null,
+        orgId: "org-2",
+        role: "viewer",
+        writable: false,
+        isDefault: false,
+      },
+    ]);
+
+    const session = new SandboxSyncSession(sandbox, storage, plans);
+    const pulled = await session.pullAll();
+    expect(pulled.pulledFiles).toBe(4);
+    expect(fs.has("/workspace/.offload/big.txt")).toBe(false);
+    expect(fs.get("/workspace/helloworld.ts")?.toString()).toContain("hi");
+    expect(fs.get("/workspaces/team-rw/shared.md")?.toString()).toBe("rw initial");
+    expect(fs.get("/workspaces/team-ro/spec.md")?.toString()).toBe("ro initial");
+    expect(commands.some((c) => c.includes("chmod -R a-w '/workspaces/team-ro'"))).toBe(true);
+
+    // Simulate edits inside sandbox: create, modify, delete, and unauthorized edit in ro mount.
+    fs.set("/workspace/out.txt", Buffer.from("generated"));
+    fs.set("/workspace/helloworld.ts", Buffer.from("console.log('updated');\n"));
+    fs.delete("/workspace/old.txt");
+    fs.set("/workspaces/team-rw/shared.md", Buffer.from("rw edited"));
+    fs.set("/workspaces/team-ro/spec.md", Buffer.from("should NOT push"));
+    fs.set("/workspace/node_modules/pkg/index.js", Buffer.from("ignore"));
+
+    const pushed = await session.pushAll();
+    expect(pushed.pushedFiles).toBe(3);
+    expect(pushed.deletedFiles).toBe(1);
+    expect(store.get("users/u1/workspace/out.txt")?.toString()).toBe("generated");
+    expect(store.get("users/u1/workspace/helloworld.ts")?.toString()).toContain("updated");
+    expect(store.has("users/u1/workspace/old.txt")).toBe(false);
+    expect(store.get("workspaces/ws-rw/shared.md")?.toString()).toBe("rw edited");
+    expect(store.get("workspaces/ws-ro/spec.md")?.toString()).toBe("ro initial");
+    expect(store.has("users/u1/workspace/node_modules/pkg/index.js")).toBe(false);
+  });
+
+  it("mirrors live cloud writes into an already-pulled sandbox", async () => {
+    const { storage } = makeFakeStorage({});
+    const { fs, sandbox } = makeFakeSandbox();
+    const plans = resolveSandboxMountPlans([
+      {
+        id: "def",
+        name: "Default",
+        storagePrefix: "users/u1/workspace",
+        ownerUserId: "u1",
+        orgId: null,
+        role: "admin",
+        writable: true,
+        isDefault: true,
+      },
+    ]);
+    const session = new SandboxSyncSession(sandbox, storage, plans);
+    await session.pullAll();
+    await session.mirrorWrite("users/u1/workspace", "src/new.ts", "export const x = 1;\n");
+    expect(fs.get("/workspace/src/new.ts")?.toString()).toBe("export const x = 1;\n");
+  });
+});

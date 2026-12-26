@@ -70,6 +70,11 @@ import {
 } from "./self-tools.js";
 import { listAvailableSkillsForUser, loadSkillForUser } from "../skills/registry.js";
 import { createSandboxProvider, type SandboxInstance } from "./sandbox.js";
+import {
+  SandboxSyncSession,
+  resolveSandboxMountPlans,
+  type SandboxMountPlan,
+} from "./sandbox-sync.js";
 import { normalizeMessagesForProvider, resolveReasoningOption } from "./message-normalizer.js";
 import { computeUsageCost, findCatalogEntry, resolveUsageRates } from "../models/catalog.js";
 import { createLanguageModel } from "../models/registry.js";
@@ -86,7 +91,10 @@ import {
   buildTrailingDynamicContext,
   type DeviceStatusEventLike,
 } from "./device-updates.js";
-import { listAccessibleDeviceIds } from "../security/access.js";
+import {
+  listAccessibleDeviceIds,
+  listAccessibleWorkspacesForUser,
+} from "../security/access.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
 import { getMemoryDocuments } from "../memory/service.js";
 import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
@@ -135,6 +143,7 @@ async function attachDynamicTrailingContext(input: {
   timezone: string;
   isGroupChannel?: boolean;
   defaultSubagentModel?: string | null;
+  sandboxWorkspaces?: SandboxMountPlan[];
 }): Promise<ModelMessage[]> {
   try {
     const eventWindowEnd = new Date();
@@ -280,6 +289,11 @@ async function attachDynamicTrailingContext(input: {
       skills: availableSkills,
       selfConfigToolCount: input.isGroupChannel ? 0 : SELF_CONFIG_TOOLS.length,
       defaultSubagentModel: input.defaultSubagentModel,
+      sandboxWorkspaces: input.sandboxWorkspaces?.map((plan) => ({
+        mountPath: plan.mountPath,
+        name: plan.name,
+        writable: plan.writable,
+      })),
     });
     return appendTrailingUserContext(input.history, dynamicContext);
   } catch (error) {
@@ -310,25 +324,35 @@ async function executeRun(runId: string): Promise<void> {
   leaseTimer.unref?.();
 
   let sandbox: SandboxInstance | null = null;
+  let syncSession: SandboxSyncSession | null = null;
   let sandboxPromise: Promise<SandboxInstance> | null = null;
   const sandboxProvider = createSandboxProvider();
+  const cleanupSandbox = async () => {
+    if (syncSession) {
+      try {
+        await syncSession.pushAll();
+      } catch (err) {
+        console.warn("[sandbox-sync] final push failed", err);
+      }
+      syncSession = null;
+    }
+    if (!sandbox) return;
+    try {
+      await sandbox.kill();
+    } catch {
+      // best effort
+    }
+    try {
+      await sandbox.close();
+    } catch {
+      // best effort
+    }
+    sandbox = null;
+  };
   registerActiveRun(runId, {
     abort,
     leaseTimer,
-    killSandbox: async () => {
-      if (!sandbox) return;
-      try {
-        await sandbox.kill();
-      } catch {
-        // best effort
-      }
-      try {
-        await sandbox.close();
-      } catch {
-        // best effort
-      }
-      sandbox = null;
-    },
+    killSandbox: cleanupSandbox,
   });
 
   const finish = async (
@@ -337,19 +361,7 @@ async function executeRun(runId: string): Promise<void> {
   ) => {
     unregisterActiveRun(runId);
     clearRunWakeups(runId);
-    if (sandbox) {
-      try {
-        await sandbox.kill();
-      } catch {
-        // best effort
-      }
-      try {
-        await sandbox.close();
-      } catch {
-        // best effort
-      }
-      sandbox = null;
-    }
+    await cleanupSandbox();
     await db
       .update(agentRuns)
       .set({
@@ -437,7 +449,9 @@ async function executeRun(runId: string): Promise<void> {
 
     const defaultWs = await getOrCreateDefaultWorkspace(run.userId);
     const workspacePrefix = defaultWs.storagePrefix;
-    const accessiblePrefixes = await listAccessibleWorkspacePrefixes(run.userId);
+    const accessibleWorkspaces = await listAccessibleWorkspacesForUser(run.userId);
+    const accessiblePrefixes = accessibleWorkspaces.map((ws) => ws.storagePrefix);
+    const sandboxPlans = resolveSandboxMountPlans(accessibleWorkspaces);
     const savedApprovalRows = await db
       .select({
         toolPattern: savedApprovals.toolPattern,
@@ -475,6 +489,7 @@ async function executeRun(runId: string): Promise<void> {
       timezone: preference?.timezone ?? "UTC",
       isGroupChannel,
       defaultSubagentModel: defaultSubagentModelLabel,
+      sandboxWorkspaces: sandboxProvider.enabled && sandboxPlans.length > 0 ? sandboxPlans : undefined,
     });
     const toolImagesByCallId = new Map<string, ToolResultImage[]>();
     const ctx: ToolContext = {
@@ -506,8 +521,22 @@ async function executeRun(runId: string): Promise<void> {
               workspaceId: workspacePrefix,
               env: { OVO_WORKSPACE: "/workspace" },
             })
-            .then((instance) => {
+            .then(async (instance) => {
               sandbox = instance;
+              const session = new SandboxSyncSession(
+                instance,
+                workspaceStorage,
+                sandboxPlans,
+              );
+              syncSession = session;
+              try {
+                const pulled = await session.pullAll();
+                if (pulled.warnings.length > 0) {
+                  console.warn("[sandbox-sync] pull warnings", pulled.warnings);
+                }
+              } catch (err) {
+                console.warn("[sandbox-sync] initial pull failed", err);
+              }
               return instance;
             })
             .catch((error) => {
@@ -516,6 +545,19 @@ async function executeRun(runId: string): Promise<void> {
             });
         }
         return sandboxPromise;
+      },
+      onCloudFileWrite: async (relPath, data) => {
+        if (syncSession) {
+          await syncSession.mirrorWrite(workspacePrefix, relPath, data);
+        }
+      },
+      afterSandboxExec: async () => {
+        if (syncSession) {
+          const pushed = await syncSession.pushAll();
+          if (pushed.warnings.length > 0) {
+            console.warn("[sandbox-sync] push warnings", pushed.warnings);
+          }
+        }
       },
       emit: (payload) => emit(runId, payload),
       recordToolImages: (toolCallId, images) => {
@@ -1048,6 +1090,8 @@ async function executeRun(runId: string): Promise<void> {
           storage: workspaceStorage,
           sandboxProvider,
           getSandbox: ctx.getSandbox,
+          onCloudFileWrite: ctx.onCloudFileWrite,
+          afterSandboxExec: ctx.afterSandboxExec,
           callDeviceBuiltin: ctx.callDeviceBuiltin,
           savedApprovals: ctx.savedApprovals,
           isVisionModel: subSupportsVision,

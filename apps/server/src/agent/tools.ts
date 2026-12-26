@@ -82,6 +82,8 @@ export interface ToolContext {
   storage: WorkspaceStorage;
   sandboxProvider: SandboxProvider;
   getSandbox: () => Promise<SandboxInstance>;
+  onCloudFileWrite?: (relPath: string, data: string | Buffer) => Promise<void>;
+  afterSandboxExec?: () => Promise<void>;
   emit: (payload: RunEventInput) => RunStreamEvent;
   recordToolImages?: (toolCallId: string, images: ToolResultImage[]) => void;
   requestApproval: (input: {
@@ -767,6 +769,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       const path = String(args.path ?? "");
       const content = String(args.content ?? "");
       await ctx.storage.write(workspaceKey(ctx, path), content, "text/plain");
+      await ctx.onCloudFileWrite?.(path, content).catch(() => undefined);
       return { ok: true, path, bytes: Buffer.byteLength(content) };
     }),
   );
@@ -803,6 +806,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         }
         const updated = current.replace(oldText, newText);
         await ctx.storage.write(key, updated, "text/plain");
+        await ctx.onCloudFileWrite?.(path, updated).catch(() => undefined);
         return { ok: true, path, replaced: true };
       },
       (args) => ({
@@ -939,6 +943,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           workingDirectory: args.cwd ? String(args.cwd) : "/workspace",
           timeoutSeconds: Math.min(600, Math.max(1, Number(args.timeout_seconds ?? 120))),
         });
+        await ctx.afterSandboxExec?.().catch(() => undefined);
         return result;
       },
       (args) => ({
