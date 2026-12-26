@@ -36,10 +36,12 @@ describe("offline connect screen", () => {
     expect(url.startsWith("data:text/html;charset=utf-8,")).toBe(true);
   });
 
-  it("builds a server-address-only dialog without pairing code fields", () => {
+  it("builds a server-address-only dialog without pairing code fields and with keyboard shortcuts", () => {
     const serverHtml = buildServerAddressDialogHtml({ defaultServerUrl: "https://dev.helloovo.com" });
     expect(serverHtml).toContain("Change server address");
     expect(serverHtml).toContain("https://dev.helloovo.com");
     expect(serverHtml).not.toContain('id="code"');
+    expect(serverHtml).toContain('event.key === "Enter"');
+    expect(serverHtml).toContain('event.key === "Escape"');
   });
 });

@@ -334,6 +334,36 @@ async function loadShellInWindow(): Promise<void> {
   }
 }
 
+function showMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function toggleCobrowserFromShell(): void {
+  const wasWindowAlive = Boolean(mainWindow && !mainWindow.isDestroyed());
+  if (!cobrowser) {
+    showMainWindow();
+    return;
+  }
+  const nextVisible = !wasWindowAlive ? true : !cobrowser.isVisible();
+  if (nextVisible || !wasWindowAlive) {
+    showMainWindow();
+  }
+  cobrowser.setVisible(nextVisible);
+  pushCoBrowserStatus();
+}
+
+function dialogParentWindow(): BrowserWindow | undefined {
+  return mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()
+    ? mainWindow
+    : undefined;
+}
+
 function createWindow(): void {
   mainWindow = new BrowserWindow({
     width: 1440,
@@ -411,6 +441,8 @@ function createWindow(): void {
 
   mainWindow.on("closed", () => {
     mainWindow = null;
+    dragBounds = null;
+    cobrowser?.detach();
   });
 
   cobrowser?.attach(mainWindow);
@@ -424,7 +456,7 @@ function openDialogWindow(
   options: { width: number; height: number },
 ): Promise<string | null> {
   return new Promise((resolve) => {
-    const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const parent = dialogParentWindow();
     const win = new BrowserWindow({
       width: options.width,
       height: options.height,
@@ -506,8 +538,9 @@ function showMessageError(title: string, message: string): void {
     detail: message,
     buttons: ["OK"],
   };
-  const result = mainWindow
-    ? dialog.showMessageBox(mainWindow, options)
+  const parent = dialogParentWindow();
+  const result = parent
+    ? dialog.showMessageBox(parent, options)
     : dialog.showMessageBox(options);
   void result.catch(() => undefined);
 }
@@ -557,6 +590,61 @@ function pushDeviceStatus(detail?: string): void {
   }
 }
 
+let lastTrayMenuKey = "";
+
+function rebuildTrayMenu(force = false): void {
+  if (!tray) return;
+  const profile = getProfile(store, activeServerUrl);
+  const paired = Boolean(profile?.deviceToken);
+  const statusLabel = trayTooltip(deviceStatus, profile?.deviceName);
+  const cobrowserVisible = cobrowser?.isVisible() ?? false;
+  const key = `${statusLabel}|${paired ? "1" : "0"}|${cobrowserVisible ? "1" : "0"}`;
+  if (!force && key === lastTrayMenuKey) return;
+  lastTrayMenuKey = key;
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      {
+        label: statusLabel,
+        enabled: false,
+      },
+      { type: "separator" },
+      {
+        label: "Open helloovo",
+        click: () => {
+          showMainWindow();
+        },
+      },
+      {
+        label: "Change server address…",
+        click: () => {
+          void openServerAddressFlow();
+        },
+      },
+      {
+        label: cobrowserVisible ? "Hide Co-Browser" : "Show Co-Browser",
+        click: () => {
+          toggleCobrowserFromShell();
+        },
+      },
+      { type: "separator" },
+      {
+        label: "Unpair this device",
+        enabled: paired,
+        click: () => {
+          void unpairFromTray();
+        },
+      },
+      { type: "separator" },
+      {
+        label: "Quit helloovo",
+        click: () => {
+          app.quit();
+        },
+      },
+    ]),
+  );
+}
+
 function applyDeviceStatus(status: DeviceConnectionStatus, detail?: string): void {
   deviceStatus = status;
   if (detail) deviceLastError = detail;
@@ -573,6 +661,7 @@ function applyDeviceStatus(status: DeviceConnectionStatus, detail?: string): voi
       }
     }
     tray.setToolTip(trayTooltip(status, getProfile(store, activeServerUrl)?.deviceName));
+    rebuildTrayMenu();
   }
   pushDeviceStatus(detail);
 }
@@ -583,49 +672,9 @@ function createTray(): void {
   const image = nativeImage.createFromPath(iconPath);
   tray = new Tray(image.isEmpty() ? nativeImage.createEmpty() : image);
   tray.setToolTip(trayTooltip(deviceStatus));
-  tray.setContextMenu(
-    Menu.buildFromTemplate([
-      {
-        label: "Open helloovo",
-        click: () => {
-          if (!mainWindow) createWindow();
-          mainWindow?.show();
-          mainWindow?.focus();
-        },
-      },
-      {
-        label: "Change server address…",
-        click: () => {
-          void openServerAddressFlow();
-        },
-      },
-      {
-        label: "Toggle Co-Browser",
-        click: () => {
-          cobrowser?.toggleVisible();
-          pushCoBrowserStatus();
-        },
-      },
-      { type: "separator" },
-      {
-        label: "Unpair this device",
-        click: () => {
-          void unpairDevice();
-        },
-      },
-      { type: "separator" },
-      {
-        label: "Quit helloovo",
-        click: () => {
-          app.quit();
-        },
-      },
-    ]),
-  );
+  rebuildTrayMenu(true);
   tray.on("click", () => {
-    if (!mainWindow) createWindow();
-    mainWindow?.show();
-    mainWindow?.focus();
+    showMainWindow();
   });
 }
 
@@ -657,6 +706,7 @@ function pushCoBrowserStatus(): void {
   if (toolbarWc && !toolbarWc.isDestroyed()) {
     toolbarWc.send(IPC_CHANNELS.cobrowserStatusChanged, state);
   }
+  rebuildTrayMenu();
 }
 
 function initCobrowser(): void {
@@ -886,6 +936,7 @@ async function performPairFlow(
 function updateTrayTooltip(): void {
   if (!tray) return;
   tray.setToolTip(trayTooltip(deviceStatus, getProfile(store, activeServerUrl)?.deviceName));
+  rebuildTrayMenu();
 }
 
 function openServerAddressFlow(): Promise<{ ok: boolean; error?: string }> {
@@ -923,6 +974,7 @@ function openServerAddressFlow(): Promise<{ ok: boolean; error?: string }> {
         continue;
       }
       await setActiveServerUrl(validation.normalizedUrl);
+      showMainWindow();
       return { ok: true };
     }
     return { ok: false, error: errorText ?? "server_update_failed" };
@@ -1053,6 +1105,65 @@ async function unpairDevice(): Promise<{ ok: boolean }> {
   applyDeviceStatus("idle");
   updateTrayTooltip();
   return { ok: true };
+}
+
+async function unpairFromTray(): Promise<void> {
+  const targetServerUrl = activeServerUrl;
+  const profile = getProfile(store, targetServerUrl);
+  if (!profile?.deviceToken) return;
+  const parent = dialogParentWindow();
+  const options = {
+    type: "question" as const,
+    title: "Unpair this device",
+    message: `Unpair ${profile.deviceName || "this device"} and sign out?`,
+    detail: `This disconnects this computer from ${targetServerUrl} and clears the desktop app session.`,
+    buttons: ["Cancel", "Unpair & Sign out"],
+    defaultId: 0,
+    cancelId: 0,
+  };
+  const answer = await (parent
+    ? dialog.showMessageBox(parent, options)
+    : dialog.showMessageBox(options));
+  if (answer.response !== 1) return;
+
+  const sess =
+    mainWindow && !mainWindow.isDestroyed()
+      ? mainWindow.webContents.session
+      : session.defaultSession;
+  let origin: string | null = null;
+  try {
+    origin = new URL(targetServerUrl).origin;
+  } catch {
+    origin = null;
+  }
+  // Stop daemon first so revoking server-side does not race onRevoked.
+  stopDaemon();
+  if (origin && typeof sess.fetch === "function") {
+    const headers = { Origin: origin, "Content-Type": "application/json" };
+    if (profile.deviceId) {
+      await sess
+        .fetch(`${origin}/api/devices/${encodeURIComponent(profile.deviceId)}`, {
+          method: "DELETE",
+          headers: { Origin: origin },
+          signal: AbortSignal.timeout(5000),
+        })
+        .catch(() => undefined);
+    }
+    await sess
+      .fetch(`${origin}/api/auth/sign-out`, {
+        method: "POST",
+        headers,
+        body: "{}",
+        signal: AbortSignal.timeout(5000),
+      })
+      .catch(() => undefined);
+  }
+  await unpairDevice();
+  await clearMainSessionForOrigin(targetServerUrl);
+  if (origin && mainWindow && !mainWindow.isDestroyed()) {
+    showingOfflineScreen = false;
+    await mainWindow.loadURL(`${origin}/auth?tab=login`).catch(() => undefined);
+  }
 }
 
 async function setActiveServerUrl(raw: string): Promise<DeviceServerInfo> {
@@ -1483,11 +1594,7 @@ if (!gotSingleInstanceLock) {
   app.quit();
 } else {
   app.on("second-instance", (_event, argv) => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    showMainWindow();
     const link = extractDeepLinksFromArgv(argv)[0];
     if (link) {
       if (app.isReady()) void handleDeepLink(link);
@@ -1506,18 +1613,34 @@ if (!gotSingleInstanceLock) {
   });
 
   app.on("activate", () => {
-    if (!mainWindow) createWindow();
-    else mainWindow.show();
+    showMainWindow();
   });
 
   app.on("before-quit", () => {
     stopDaemon();
     void localMcpManager?.close().catch(() => undefined);
     localMcpManager = null;
-    cobrowser?.detach();
+    if (activeDialogWindow && !activeDialogWindow.isDestroyed()) {
+      try {
+        activeDialogWindow.close();
+      } catch {
+        // ignore
+      }
+      activeDialogWindow = null;
+    }
+    try {
+      cobrowser?.detach();
+    } catch {
+      // ignore
+    }
     cobrowser = null;
-    tray?.destroy();
+    try {
+      tray?.destroy();
+    } catch {
+      // ignore
+    }
     tray = null;
+    lastTrayMenuKey = "";
     try {
       globalShortcut.unregisterAll();
     } catch {
@@ -1565,8 +1688,7 @@ if (!gotSingleInstanceLock) {
 
     try {
       globalShortcut.register("CommandOrControl+Shift+B", () => {
-        cobrowser?.toggleVisible();
-        pushCoBrowserStatus();
+        toggleCobrowserFromShell();
       });
     } catch {
       // shortcut registration is best effort

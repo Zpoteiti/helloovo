@@ -230,12 +230,61 @@ export class CobrowserManager {
 
   // -- window attachment / layout -------------------------------------------------
 
-  attach(hostWindow: BrowserWindow): void {
-    if (this.hostWindow) {
-      this.hostWindow.removeListener("resize", this._onHostResize);
+  private _isViewAlive(view: WebContentsView | null | undefined): view is WebContentsView {
+    if (!view) return false;
+    try {
+      return !view.webContents.isDestroyed();
+    } catch {
+      return false;
+    }
+  }
+
+  private _detachHostListeners(): void {
+    const win = this.hostWindow;
+    if (win && !win.isDestroyed()) {
+      win.removeListener("resize", this._onHostResize);
       if (this.hostDidFinishLoadListener) {
-        this.hostWindow.webContents.removeListener("did-finish-load", this.hostDidFinishLoadListener);
+        try {
+          if (!win.webContents.isDestroyed()) {
+            win.webContents.removeListener("did-finish-load", this.hostDidFinishLoadListener);
+          }
+        } catch {
+          // webContents already destroyed
+        }
       }
+    }
+    this.hostDidFinishLoadListener = null;
+  }
+
+  attach(hostWindow: BrowserWindow): void {
+    if (hostWindow.isDestroyed()) return;
+    if (this.hostWindow && this.hostWindow !== hostWindow) {
+      if (!this.hostWindow.isDestroyed()) {
+        for (const tab of this.tabs) this._detachView(tab);
+        this._detachToolbarView();
+      } else {
+        for (const tab of this.tabs) tab.attached = false;
+        this.toolbarAttached = false;
+      }
+    }
+    this._detachHostListeners();
+    if (this.toolbarView && !this._isViewAlive(this.toolbarView)) {
+      this.toolbarView = null;
+      this.toolbarAttached = false;
+    }
+    for (let i = this.tabs.length - 1; i >= 0; i -= 1) {
+      const tab = this.tabs[i];
+      if (!tab || !this._isViewAlive(tab.view)) {
+        if (tab && this.activeTabId === tab.id) this.activeTabId = null;
+        if (tab && this._inspectTabId === tab.id) {
+          this._inspectTabId = null;
+          this._inspectActive = false;
+        }
+        this.tabs.splice(i, 1);
+      }
+    }
+    if (!this.activeTabId && this.tabs.length > 0) {
+      this.activeTabId = this.tabs[0]!.id;
     }
     this.hostWindow = hostWindow;
     hostWindow.on("resize", this._onHostResize);
@@ -253,14 +302,7 @@ export class CobrowserManager {
   }
 
   detach(): void {
-    const win = this.hostWindow;
-    if (win && !win.isDestroyed()) {
-      win.removeListener("resize", this._onHostResize);
-      if (this.hostDidFinishLoadListener && !win.webContents.isDestroyed()) {
-        win.webContents.removeListener("did-finish-load", this.hostDidFinishLoadListener);
-      }
-    }
-    this.hostDidFinishLoadListener = null;
+    this._detachHostListeners();
     for (const tab of this.tabs) {
       this._detachView(tab);
       try {
@@ -282,8 +324,11 @@ export class CobrowserManager {
       }
       this.toolbarView = null;
     }
+    this.toolbarAttached = false;
+    this.visible = false;
+    this.agentLabel = null;
+    this.viewportBounds = null;
     this.hostWindow = null;
-    void this._syncHostChrome();
     this._emitState();
   }
 
@@ -296,7 +341,7 @@ export class CobrowserManager {
     this.visible = next;
     if (!next) {
       this._resetInspectFor(this._activeTab());
-    } else if (this.tabs.length === 0) {
+    } else if (this.tabs.length === 0 && this.hostWindow && !this.hostWindow.isDestroyed()) {
       void this.newTab("about:blank").catch(() => undefined);
     }
     this._relayout();
@@ -341,7 +386,7 @@ export class CobrowserManager {
 
   private getLayout(): CobrowserLayout {
     const host = this.hostWindow;
-    if (!host) {
+    if (!host || host.isDestroyed()) {
       return computeCobrowserLayout({
         windowWidth: 0,
         windowHeight: 0,
@@ -387,23 +432,23 @@ export class CobrowserManager {
 
   private _relayout(): void {
     const host = this.hostWindow;
+    if (!host || host.isDestroyed()) return;
     const layout = this.getLayout();
     const active = this._activeTab();
-    if (!host) return;
     if (!this.visible) {
       for (const tab of this.tabs) this._detachView(tab);
       this._detachToolbarView();
       void this._syncHostChrome();
       return;
     }
-    if (this.toolbarView) {
+    if (this._isViewAlive(this.toolbarView)) {
       this.toolbarView.setBounds(layout.toolbar);
       if (!this.toolbarAttached) {
         host.contentView.addChildView(this.toolbarView);
         this.toolbarAttached = true;
       }
     }
-    if (active) {
+    if (active && this._isViewAlive(active.view)) {
       active.view.setBounds(layout.page);
       if (!active.attached) {
         host.contentView.addChildView(active.view);
@@ -419,7 +464,12 @@ export class CobrowserManager {
   private toolbarAttached = false;
 
   private _detachToolbarView(): void {
-    if (this.toolbarAttached && this.toolbarView && this.hostWindow) {
+    if (
+      this.toolbarAttached &&
+      this.toolbarView &&
+      this.hostWindow &&
+      !this.hostWindow.isDestroyed()
+    ) {
       try {
         this.hostWindow.contentView.removeChildView(this.toolbarView);
       } catch {
@@ -583,7 +633,11 @@ export class CobrowserManager {
   }
 
   private _ensureToolbarView(): void {
-    if (this.toolbarView || !this.hostWindow) return;
+    if (this._isViewAlive(this.toolbarView) || !this.hostWindow || this.hostWindow.isDestroyed()) {
+      return;
+    }
+    this.toolbarView = null;
+    this.toolbarAttached = false;
     const view = new WebContentsView({
       webPreferences: {
         ...(this.options.preloadPath ? { preload: this.options.preloadPath } : {}),
@@ -825,8 +879,11 @@ export class CobrowserManager {
       },
     );
     const menu = Menu.buildFromTemplate(template);
-    if (this.hostWindow) menu.popup({ window: this.hostWindow });
-    else menu.popup();
+    if (this.hostWindow && !this.hostWindow.isDestroyed()) {
+      menu.popup({ window: this.hostWindow });
+    } else {
+      menu.popup();
+    }
   }
 
   async newTab(url = "about:blank", afterTabId?: string): Promise<Tab> {
@@ -851,7 +908,7 @@ export class CobrowserManager {
   }
 
   private _detachView(tab: Tab): void {
-    if (tab.attached && this.hostWindow) {
+    if (tab.attached && this.hostWindow && !this.hostWindow.isDestroyed()) {
       try {
         this.hostWindow.contentView.removeChildView(tab.view);
       } catch {

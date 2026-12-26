@@ -92,12 +92,22 @@ export function buildServerAddressDialogHtml(input: ServerAddressDialogInput = {
         if (server) server.value = btn.getAttribute("data-url") || "";
       });
     });
+    function submit() {
+      var params = new URLSearchParams();
+      params.set("server", server ? String(server.value || "") : "");
+      location.href = submitBase + "?" + params.toString();
+    }
     if (cancel) cancel.addEventListener("click", function () { location.href = cancelUrl; });
-    if (next) {
-      next.addEventListener("click", function () {
-        var params = new URLSearchParams();
-        params.set("server", server ? String(server.value || "") : "");
-        location.href = submitBase + "?" + params.toString();
+    if (next) next.addEventListener("click", submit);
+    if (server) {
+      server.addEventListener("keydown", function (event) {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          submit();
+        } else if (event.key === "Escape") {
+          event.preventDefault();
+          location.href = cancelUrl;
+        }
       });
     }
   })();
