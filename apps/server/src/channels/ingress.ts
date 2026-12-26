@@ -1298,11 +1298,10 @@ export class ChannelIngressService {
             candidate.modelId === lastUsed.modelId,
         );
         if (match) {
-          // Never blindly forward reasoning_effort to IM runs.
           model = {
             credentialId: match.credentialId,
             modelId: match.modelId,
-            reasoning: "provider-default",
+            reasoning: lastUsed.reasoning ?? "provider-default",
           };
         }
       }

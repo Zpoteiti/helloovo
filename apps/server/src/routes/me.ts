@@ -22,6 +22,7 @@ export const meRoutes = new Hono();
 const patchMeSchema = z.object({
   timezone: z.string().min(1).max(100).optional(),
   lastUsedModel: ModelRefSchema.optional(),
+  favoriteModels: z.array(z.string().min(1).max(300)).max(50).optional(),
   name: z.string().min(1).max(120).optional(),
   language: z.string().min(1).max(32).optional(),
 });
@@ -82,6 +83,9 @@ meRoutes.get("/api/me", async (c) => {
       timezone: prefs?.timezone ?? "UTC",
       language: prefs?.language ?? "en",
       lastUsedModel: prefs?.lastUsedModelJson ?? null,
+      favoriteModels: Array.isArray(prefs?.favoriteModelsJson)
+        ? prefs.favoriteModelsJson
+        : [],
       hasAnyModel,
       hasAnyOrg,
       needsSetup: !hasAnyModel && !hasAnyOrg,
@@ -102,10 +106,15 @@ meRoutes.patch("/api/me", async (c) => {
         .set({ name: body.name, updatedAt: new Date() })
         .where(eq(users.id, user.id));
     }
+    const dedupedFavorites =
+      body.favoriteModels !== undefined
+        ? [...new Set(body.favoriteModels.map((item) => item.trim()).filter(Boolean))]
+        : undefined;
     const update: Record<string, unknown> = { updatedAt: new Date() };
     if (body.timezone) update.timezone = body.timezone;
     if (body.language) update.language = body.language;
     if (body.lastUsedModel) update.lastUsedModelJson = body.lastUsedModel;
+    if (dedupedFavorites !== undefined) update.favoriteModelsJson = dedupedFavorites;
     await db
       .insert(userPreferences)
       .values({
@@ -113,6 +122,7 @@ meRoutes.patch("/api/me", async (c) => {
         timezone: body.timezone ?? "UTC",
         language: body.language ?? "en",
         lastUsedModelJson: body.lastUsedModel ?? null,
+        favoriteModelsJson: dedupedFavorites ?? [],
       })
       .onConflictDoUpdate({
         target: userPreferences.userId,
@@ -135,6 +145,9 @@ meRoutes.patch("/api/me", async (c) => {
       timezone: prefs?.timezone ?? "UTC",
       language: prefs?.language ?? "en",
       lastUsedModel: prefs?.lastUsedModelJson ?? null,
+      favoriteModels: Array.isArray(prefs?.favoriteModelsJson)
+        ? prefs.favoriteModelsJson
+        : [],
     });
   } catch (error) {
     return handleRouteError(c, error);

@@ -97,6 +97,7 @@ export function pickDefaultModelIdForCredential(credential: {
 export async function resolveChatCredential(
   userId: string,
   modelRef: ModelRef | null,
+  options: { allowFallback?: boolean } = {},
 ) {
   if (modelRef) {
     const [row] = await db
@@ -104,15 +105,18 @@ export async function resolveChatCredential(
       .from(providerCredentials)
       .where(eq(providerCredentials.id, modelRef.credentialId))
       .limit(1);
+    let usable = false;
     if (!row) {
-      throw Object.assign(new Error("Model credential not found"), {
-        code: "not_found",
-      });
-    }
-    if (row.capability !== "chat") {
-      throw new CapabilityMismatchError(row.capability, "chat");
-    }
-    if (row.userId && row.userId !== userId) {
+      if (!options.allowFallback) {
+        throw Object.assign(new Error("Model credential not found"), {
+          code: "not_found",
+        });
+      }
+    } else if (row.capability !== "chat") {
+      if (!options.allowFallback) {
+        throw new CapabilityMismatchError(row.capability, "chat");
+      }
+    } else if (row.userId && row.userId !== userId) {
       const memberOrgIds = (
         await db
           .select({ orgId: members.organizationId })
@@ -120,12 +124,20 @@ export async function resolveChatCredential(
           .where(eq(members.userId, userId))
       ).map((item) => item.orgId);
       if (!row.orgId || !memberOrgIds.includes(row.orgId)) {
-        throw Object.assign(new Error("Model credential not accessible"), {
-          code: "forbidden",
-        });
+        if (!options.allowFallback) {
+          throw Object.assign(new Error("Model credential not accessible"), {
+            code: "forbidden",
+          });
+        }
+      } else {
+        usable = true;
       }
+    } else {
+      usable = true;
     }
-    return { credential: row, modelId: modelRef.modelId };
+    if (usable && row) {
+      return { credential: row, modelId: modelRef.modelId };
+    }
   }
   const [personal] = await db
     .select()

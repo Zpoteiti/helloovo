@@ -316,6 +316,37 @@ describe("3-tier /models menu", () => {
     expect(pickedFav?.selectedModel?.modelId).toBe("gemini-helium");
   });
 
+  it("accepts reasoning tier suffix (e.g. '1 high') and rejects unsupported levels", async () => {
+    const setDefaultModel = vi.fn(async () => undefined);
+    const list: ModelCandidate[] = [
+      candidate({
+        credentialId: "c1",
+        providerLabel: "Google",
+        providerId: "google",
+        modelId: "gemini-2.5-flash",
+      }),
+    ];
+    const menu = new ModelsMenuService({
+      channelKind: "wechat_ilink",
+      listCandidates: async () => list,
+      setDefaultModel,
+    });
+    await menu.handleSlashCommand({ key: "wx:1", userId: "u1", text: "/models" });
+
+    const invalid = await menu.handlePendingInput({ key: "wx:1", userId: "u1", text: "1 bogus" });
+    expect(invalid?.reply).toContain("Unknown reasoning level");
+    expect(setDefaultModel).not.toHaveBeenCalled();
+
+    const picked = await menu.handlePendingInput({ key: "wx:1", userId: "u1", text: "1 high" });
+    expect(picked?.selectedModel).toEqual({
+      credentialId: "c1",
+      modelId: "gemini-2.5-flash",
+      reasoning: "high",
+    });
+    expect(picked?.reply).toContain("reasoning: high");
+    expect(setDefaultModel).toHaveBeenCalledTimes(1);
+  });
+
   it("never swallows the no-model state silently", async () => {
     const setDefaultModel = vi.fn(async () => undefined);
     const menu = new ModelsMenuService({

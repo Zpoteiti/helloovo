@@ -1,9 +1,11 @@
 import { and, desc, eq, inArray, or } from "drizzle-orm";
 import {
+  ReasoningTierSchema,
   findProviderPresetForCredential,
   stripLitellmProviderPrefix,
   type ModelRef,
   type ProviderKind,
+  type ReasoningTier,
 } from "@helloovo/shared";
 import { db, type Database } from "../db/index.js";
 import {
@@ -14,7 +16,7 @@ import {
   providerCredentials,
   userPreferences,
 } from "../db/schema.js";
-import { getModelCatalog } from "../models/catalog.js";
+import { findCatalogEntry, getModelCatalog } from "../models/catalog.js";
 import { pickDefaultModelIdForCredential } from "../agent/run-resources.js";
 import type { ChannelKind } from "./types.js";
 
@@ -531,7 +533,7 @@ export class ModelsMenuService {
         `${i + 1}. ${star}${candidate.modelId} (${candidate.credentialLabel} · ${candidate.sourceLabel})`,
       );
     });
-    const hints = ["reply a number to switch"];
+    const hints = ["reply a number to switch (e.g. 1 high)"];
     if (page + 1 < totalPages) hints.push("n next");
     if (page > 0) hints.push("p previous");
     if (input.backStack.length > 0) hints.push("0 back");
@@ -568,21 +570,49 @@ export class ModelsMenuService {
     };
   }
 
+  private validateRequestedReasoning(
+    candidate: ModelCandidate,
+    rawReasoning: string | undefined,
+  ): { ok: true; reasoning: ReasoningTier } | { ok: false; reply: string } {
+    if (!rawReasoning) {
+      return { ok: true, reasoning: "provider-default" };
+    }
+    const parsed = ReasoningTierSchema.safeParse(rawReasoning.toLowerCase());
+    const allowed = findCatalogEntry(candidate.modelId)?.reasoningLevels ?? [];
+    if (!parsed.success) {
+      const choices = allowed.length > 0 ? allowed : ReasoningTierSchema.options;
+      return {
+        ok: false,
+        reply: `Unknown reasoning level "${rawReasoning}". Supported for ${candidate.modelId}: ${choices.join(", ")}.`,
+      };
+    }
+    if (allowed.length > 0 && !allowed.includes(parsed.data)) {
+      return {
+        ok: false,
+        reply: `Reasoning level "${parsed.data}" is not supported by ${candidate.modelId}. Supported: ${allowed.join(", ")}.`,
+      };
+    }
+    return { ok: true, reasoning: parsed.data };
+  }
+
   private async selectCandidate(
     key: string,
     userId: string,
     candidate: ModelCandidate,
+    reasoning: ReasoningTier = "provider-default",
   ): Promise<MenuResult> {
     const model: ModelRef = {
       credentialId: candidate.credentialId,
       modelId: candidate.modelId,
-      reasoning: "provider-default",
+      reasoning,
     };
     await this.deps.setDefaultModel(userId, model);
     this.states.delete(key);
+    const reasoningSuffix =
+      reasoning !== "provider-default" ? ` · reasoning: ${reasoning}` : "";
     return {
       handled: true,
-      reply: `✅ Switched model to ${candidate.modelId} (${candidate.credentialLabel} · ${candidate.sourceLabel})`,
+      reply: `✅ Switched model to ${candidate.modelId} (${candidate.credentialLabel} · ${candidate.sourceLabel})${reasoningSuffix}`,
       selectedModel: model,
     };
   }
@@ -705,6 +735,7 @@ export class ModelsMenuService {
       return null;
     }
     const index = Number(numeric[1]) - 1;
+    const requestedReasoning = numeric[2];
 
     if (frame.level === "root") {
       const optionCount = tree.favorites.length + tree.sources.length;
@@ -716,11 +747,13 @@ export class ModelsMenuService {
         };
       }
       if (index < tree.favorites.length) {
-        return this.selectCandidate(
-          input.key,
-          input.userId,
-          tree.favorites[index]!,
-        );
+        const fav = tree.favorites[index]!;
+        const validated = this.validateRequestedReasoning(fav, requestedReasoning);
+        if (!validated.ok) {
+          this.touch(state);
+          return { handled: true, reply: validated.reply };
+        }
+        return this.selectCandidate(input.key, input.userId, fav, validated.reasoning);
       }
       const source = tree.sources[index - tree.favorites.length]!;
       return this.renderFrame({
@@ -756,11 +789,13 @@ export class ModelsMenuService {
         };
       }
       if (index < tree.favorites.length) {
-        return this.selectCandidate(
-          input.key,
-          input.userId,
-          tree.favorites[index]!,
-        );
+        const fav = tree.favorites[index]!;
+        const validated = this.validateRequestedReasoning(fav, requestedReasoning);
+        if (!validated.ok) {
+          this.touch(state);
+          return { handled: true, reply: validated.reply };
+        }
+        return this.selectCandidate(input.key, input.userId, fav, validated.reasoning);
       }
       const provider = source.providers[index - tree.favorites.length]!;
       return this.renderFrame({
@@ -803,7 +838,17 @@ export class ModelsMenuService {
         reply: "Number out of range. Reply a listed number, or 0 to go back.",
       };
     }
-    return this.selectCandidate(input.key, input.userId, candidate);
+    const validated = this.validateRequestedReasoning(candidate, requestedReasoning);
+    if (!validated.ok) {
+      this.touch(state);
+      return { handled: true, reply: validated.reply };
+    }
+    return this.selectCandidate(
+      input.key,
+      input.userId,
+      candidate,
+      validated.reasoning,
+    );
   }
 }
 
@@ -861,11 +906,18 @@ export async function listCallableModelsForUser(
   }
 
   const [prefs] = await database
-    .select({ lastUsedModelJson: userPreferences.lastUsedModelJson })
+    .select({
+      lastUsedModelJson: userPreferences.lastUsedModelJson,
+      favoriteModelsJson: userPreferences.favoriteModelsJson,
+    })
     .from(userPreferences)
     .where(eq(userPreferences.userId, userId))
     .limit(1);
   const lastUsed = prefs?.lastUsedModelJson ?? null;
+  const favList = Array.isArray(prefs?.favoriteModelsJson)
+    ? prefs.favoriteModelsJson.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    : [];
+  const favSet = new Set(favList);
 
   const orderedCredentials = [...credentialRows].sort((a, b) => {
     const aScope = a.orgId ? 1 : 0;
@@ -947,6 +999,7 @@ export async function listCallableModelsForUser(
           lastUsed.credentialId === credential.id &&
           lastUsed.modelId === modelId,
       );
+      const isStarred = favSet.has(`${credential.id}:${modelId}`);
       candidates.push({
         credentialId: credential.id,
         credentialLabel,
@@ -959,7 +1012,7 @@ export async function listCallableModelsForUser(
         orgName,
         sourceId,
         sourceLabel,
-        favorite: isLast,
+        favorite: favSet.size > 0 ? isStarred : isLast,
         isLast,
       });
     }

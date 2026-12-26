@@ -8,6 +8,7 @@ import {
   Star,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { useAuth } from "../lib/auth";
 import { useClickOutside } from "../lib/hooks";
 import { useI18n } from "../lib/i18n";
 import { CAPABILITIES, providerLabel } from "../lib/models";
@@ -66,13 +67,16 @@ export function ModelPicker({
   buttonClassName?: string;
 }) {
   const { t } = useI18n();
+  const { me, setMe } = useAuth();
   const [open, setOpen] = useState(false);
   const [filterCapability, setFilterCapability] = useState<ModelCapability>(capability);
   const [sourceId, setSourceId] = useState<string | null>(null);
   const [credentialId, setCredentialId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [favOnly, setFavOnly] = useState(false);
-  const [favorites, setFavorites] = useState<Set<string>>(readFavorites);
+  const [favorites, setFavorites] = useState<Set<string>>(() =>
+    me?.favoriteModels?.length ? new Set(me.favoriteModels) : readFavorites(),
+  );
   const [customModel, setCustomModel] = useState("");
   const wrapperRef = useClickOutside<HTMLDivElement>(() => setOpen(false), open);
 
@@ -83,6 +87,12 @@ export function ModelPicker({
     setFavOnly(false);
     setCustomModel("");
   }, [open, capability]);
+
+  useEffect(() => {
+    if (me?.favoriteModels && me.favoriteModels.length > 0) {
+      setFavorites(new Set(me.favoriteModels));
+    }
+  }, [me?.favoriteModels]);
 
   useEffect(() => {
     writeFavorites(favorites);
@@ -178,12 +188,13 @@ export function ModelPicker({
     : undefined;
 
   const toggleFavorite = (key: string) => {
-    setFavorites((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
+    const next = new Set(favorites);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    setFavorites(next);
+    const list = Array.from(next);
+    if (me) setMe({ ...me, favoriteModels: list });
+    void api.patchMe({ favoriteModels: list }).catch(() => undefined);
   };
 
   const selectModel = (credential: ProviderCredential, modelId: string) => {

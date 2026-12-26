@@ -96,6 +96,7 @@ export const api = {
   patchMe: (input: {
     timezone?: string;
     lastUsedModel?: ModelRef | null;
+    favoriteModels?: string[];
     name?: string;
     language?: "en" | "zh";
   }) => request<MeResponse>("/api/me", { method: "PATCH", body: input }),

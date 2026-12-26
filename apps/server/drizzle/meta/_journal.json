@@ -36,6 +36,13 @@
       "when": 1798257000000,
       "tag": "0004_desktop_auth_codes",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1798260000000,
+      "tag": "0005_favorite_models",
+      "breakpoints": true
     }
   ]
 }

@@ -370,7 +370,11 @@ async function executeRun(runId: string): Promise<void> {
       conversation,
       preference: preference?.lastUsedModelJson ?? null,
     });
-    const { credential, modelId } = await resolveChatCredential(run.userId, modelRef);
+    const { credential, modelId } = await resolveChatCredential(
+      run.userId,
+      modelRef,
+      { allowFallback: !run.modelJson },
+    );
     const languageModel = createLanguageModel(
       {
         id: credential.id,
@@ -879,8 +883,14 @@ async function executeRun(runId: string): Promise<void> {
     };
 
     const tools = createFrozenTools(ctx);
+    const allowedReasoning = catalogEntry?.reasoningLevels ?? [];
+    const candidateReasoning = modelRef?.reasoning;
     const effectiveReasoning =
-      run.triggerSource === "im" ? undefined : modelRef?.reasoning;
+      candidateReasoning &&
+      candidateReasoning !== "provider-default" &&
+      (allowedReasoning.length === 0 || allowedReasoning.includes(candidateReasoning))
+        ? candidateReasoning
+        : undefined;
     const reasoningOption = resolveReasoningOption(effectiveReasoning);
     let totalSteps = 0;
 
