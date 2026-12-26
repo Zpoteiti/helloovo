@@ -91,6 +91,10 @@ describe("permission engine", () => {
       "kill -s SIGKILL 1234",
       "git push origin +main",
       "git push origin HEAD:+main",
+      "git -C /repo push --force origin main",
+      "git -c core.autocrlf=false reset --hard",
+      "kill -sKILL 1234",
+      "kill -s9 1234",
       "timeout 5 rm -rf /tmp/foo",
     ]) {
       expect(engine.evaluate({ mode: "ask", toolName: "exec", args: { command: riskyCmd } }).verdict, riskyCmd).toBe("ask");

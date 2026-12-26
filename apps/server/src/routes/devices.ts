@@ -231,8 +231,16 @@ deviceRoutes.patch("/api/devices/:id", async (c) => {
       }
       updates.name = trimmedName;
     }
-    if (body.sharedShares) {
-      for (const share of body.sharedShares) {
+    const dedupedShares = body.sharedShares
+      ? [
+          ...new Map(
+            body.sharedShares.map((share) => [`${share.targetType}:${share.targetId}`, share]),
+          ).values(),
+        ]
+      : undefined;
+    if (dedupedShares) {
+      let callerOrgIds: Set<string> | null = null;
+      for (const share of dedupedShares) {
         if (share.targetType === "org") {
           const [org] = await db
             .select({ id: organizations.id })
@@ -268,20 +276,35 @@ deviceRoutes.patch("/api/devices/:id", async (c) => {
             );
           }
         } else {
-          const [targetUser] = await db
-            .select({ id: users.id })
-            .from(users)
-            .where(eq(users.id, share.targetId))
-            .limit(1);
-          if (!targetUser) {
+          if (!callerOrgIds) {
+            const rows = await db
+              .select({ orgId: members.organizationId })
+              .from(members)
+              .where(eq(members.userId, user.id));
+            callerOrgIds = new Set(rows.map((r) => r.orgId));
+          }
+          const [sharedMember] =
+            callerOrgIds.size > 0
+              ? await db
+                  .select({ userId: members.userId })
+                  .from(members)
+                  .where(
+                    and(
+                      eq(members.userId, share.targetId),
+                      inArray(members.organizationId, [...callerOrgIds]),
+                    ),
+                  )
+                  .limit(1)
+              : [];
+          if (!sharedMember) {
             return c.json(
               {
                 error: {
-                  code: ErrorCodes.NOT_FOUND,
-                  message: `Share target user not found: ${share.targetId}`,
+                  code: ErrorCodes.FORBIDDEN,
+                  message: `Invalid or inaccessible user share target: ${share.targetId}`,
                 },
               },
-              404,
+              403,
             );
           }
         }
@@ -295,7 +318,7 @@ deviceRoutes.patch("/api/devices/:id", async (c) => {
           .set(updates)
           .where(eq(devices.id, id))
           .returning();
-        if (body.sharedShares) {
+        if (dedupedShares) {
           await tx
             .delete(resourceShares)
             .where(
@@ -304,7 +327,7 @@ deviceRoutes.patch("/api/devices/:id", async (c) => {
                 eq(resourceShares.resourceId, id),
               ),
             );
-          for (const share of body.sharedShares) {
+          for (const share of dedupedShares) {
             await tx.insert(resourceShares).values({
               resourceType: "device",
               resourceId: id,

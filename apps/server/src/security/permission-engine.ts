@@ -353,10 +353,49 @@ const PIPE_EXEC_TARGETS = new Set([
   "php",
 ]);
 
-function hasForcedGitPushRefspec(args: string[]): boolean {
-  if (args[0] !== "push") return false;
-  for (let i = 1; i < args.length; i += 1) {
+const GIT_GLOBAL_VALUE_FLAGS = new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--exec-path",
+  "--super-prefix",
+  "--config-env",
+]);
+
+function extractGitSubcommand(args: string[]): { subcmd: string; rest: string[] } | null {
+  let i = 0;
+  while (i < args.length) {
     const arg = args[i]!;
+    if (arg === "--") {
+      i += 1;
+      break;
+    }
+    if (!arg.startsWith("-")) break;
+    const eqIdx = arg.indexOf("=");
+    if (eqIdx > 0) {
+      i += 1;
+      continue;
+    }
+    if (GIT_GLOBAL_VALUE_FLAGS.has(arg)) {
+      i += 2;
+      continue;
+    }
+    // Attached short value flags like `-C/repo` or `-ck=v`.
+    if (arg.startsWith("-C") || arg.startsWith("-c")) {
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  const subcmd = args[i];
+  return subcmd ? { subcmd, rest: args.slice(i + 1) } : null;
+}
+
+function hasForcedGitPushRefspec(pushArgs: string[]): boolean {
+  for (let i = 0; i < pushArgs.length; i += 1) {
+    const arg = pushArgs[i]!;
     if (
       arg === "--force" ||
       arg === "--force-with-lease" ||
@@ -397,6 +436,7 @@ function isDestructiveUnwrapped(baseName: string, args: string[]): boolean {
     return args.some((a, i) => {
       if (a === "-9" || /^-(?:SIG)?KILL$/i.test(a)) return true;
       if (a === "-s" && /^(?:9|(?:SIG)?KILL)$/i.test(args[i + 1] ?? "")) return true;
+      if (/^-s(?:9|(?:SIG)?KILL)$/i.test(a)) return true;
       if (/^--signal=(?:9|(?:SIG)?KILL)$/i.test(a)) return true;
       return false;
     });
@@ -423,10 +463,13 @@ function isDestructiveUnwrapped(baseName: string, args: string[]): boolean {
     return true;
   }
   if (lower === "git") {
-    if (hasForcedGitPushRefspec(args)) return true;
-    if (args[0] === "reset" && args.includes("--hard")) return true;
-    if (args[0] === "clean" && args.some((a) => /^-[A-Za-z]*f/.test(a) || a === "--force")) {
-      return true;
+    const git = extractGitSubcommand(args);
+    if (git) {
+      if (git.subcmd === "push" && hasForcedGitPushRefspec(git.rest)) return true;
+      if (git.subcmd === "reset" && git.rest.includes("--hard")) return true;
+      if (git.subcmd === "clean" && git.rest.some((a) => /^-[A-Za-z]*f/.test(a) || a === "--force")) {
+        return true;
+      }
     }
   }
   if (lower === "docker") {

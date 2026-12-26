@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { and, desc, eq, isNull, ne } from "drizzle-orm";
+import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { ErrorCodes } from "@helloovo/shared";
 import { db } from "../db/index.js";
@@ -107,14 +107,20 @@ skillRoutes.patch("/api/skills/:id", async (c) => {
       return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Skill not found" } }, 404);
     }
     const body = await parseJsonBody(c, patchSkillSchema);
-    if (body.name !== undefined && body.name !== existing.name) {
+    if (body.name !== undefined && body.name.toLowerCase() !== existing.name.toLowerCase()) {
       const scopeCond = existing.orgId
         ? eq(skills.orgId, existing.orgId)
         : and(eq(skills.ownerUserId, user.id), isNull(skills.orgId));
       const [duplicate] = await db
         .select({ id: skills.id })
         .from(skills)
-        .where(and(scopeCond, eq(skills.name, body.name), ne(skills.id, id)))
+        .where(
+          and(
+            scopeCond,
+            sql`lower(${skills.name}) = ${body.name.toLowerCase()}`,
+            ne(skills.id, id),
+          ),
+        )
         .limit(1);
       if (duplicate) {
         return c.json(
@@ -129,11 +135,27 @@ skillRoutes.patch("/api/skills/:id", async (c) => {
     if (body.category !== undefined) updates.category = body.category || "Custom";
     if (body.content !== undefined) updates.content = body.content;
     if (body.enabled !== undefined) updates.enabled = body.enabled;
-    const [updated] = await db
-      .update(skills)
-      .set(updates)
-      .where(eq(skills.id, id))
-      .returning();
+    let updated: typeof skills.$inferSelect | undefined;
+    try {
+      [updated] = await db
+        .update(skills)
+        .set(updates)
+        .where(eq(skills.id, id))
+        .returning();
+    } catch (error) {
+      const pgCode =
+        error && typeof error === "object"
+          ? ((error as { code?: unknown; cause?: { code?: unknown } }).code ??
+            (error as { cause?: { code?: unknown } }).cause?.code)
+          : undefined;
+      if (pgCode === "23505") {
+        return c.json(
+          { error: { code: ErrorCodes.CONFLICT, message: "A skill with that name already exists" } },
+          409,
+        );
+      }
+      throw error;
+    }
     return c.json(sanitizeSkill(updated!));
   } catch (error) {
     return handleRouteError(c, error);

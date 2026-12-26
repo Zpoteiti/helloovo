@@ -168,16 +168,28 @@ export function parseNulScanOutput(stdout: string): Array<{
 
 const PYTHON_SAFE_READ_SCRIPT = [
   "import base64, errno, os, stat, sys",
-  "p = sys.argv[1]",
-  "limit = int(sys.argv[2])",
-  "flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)",
+  "mount = sys.argv[1]",
+  "rel = sys.argv[2]",
+  "limit = int(sys.argv[3])",
+  "parts = [s for s in rel.split('/') if s]",
+  "if not parts or any(s in ('.', '..') for s in parts):",
+  "    sys.exit(42)",
+  "nofollow = getattr(os, 'O_NOFOLLOW', 0)",
+  "odir = getattr(os, 'O_DIRECTORY', 0)",
+  "dir_fd = -1",
+  "fd = -1",
   "try:",
-  "    fd = os.open(p, flags)",
-  "except OSError as e:",
-  "    if e.errno == errno.ELOOP:",
-  "        sys.exit(42)",
-  "    raise",
-  "try:",
+  "    try:",
+  "        dir_fd = os.open(mount, os.O_RDONLY | odir | nofollow)",
+  "        for seg in parts[:-1]:",
+  "            nxt = os.open(seg, os.O_RDONLY | odir | nofollow, dir_fd=dir_fd)",
+  "            os.close(dir_fd)",
+  "            dir_fd = nxt",
+  "        fd = os.open(parts[-1], os.O_RDONLY | nofollow, dir_fd=dir_fd)",
+  "    except OSError as e:",
+  "        if e.errno in (errno.ELOOP, errno.ENOTDIR):",
+  "            sys.exit(42)",
+  "        raise",
   "    st = os.fstat(fd)",
   "    if not stat.S_ISREG(st.st_mode):",
   "        sys.exit(43)",
@@ -195,7 +207,10 @@ const PYTHON_SAFE_READ_SCRIPT = [
   "            sys.exit(44)",
   "    sys.stdout.write(base64.b64encode(b''.join(chunks)).decode('ascii'))",
   "finally:",
-  "    os.close(fd)",
+  "    if fd >= 0:",
+  "        os.close(fd)",
+  "    if dir_fd >= 0:",
+  "        os.close(dir_fd)",
 ].join("\n");
 
 type SafeReadResult =
@@ -204,11 +219,14 @@ type SafeReadResult =
 
 async function readSandboxFileNoFollow(
   sandbox: SandboxInstance,
-  absPath: string,
+  mountPath: string,
+  relPath: string,
   maxBytes: number,
 ): Promise<SafeReadResult> {
-  // Prefer atomic O_NOFOLLOW + fstat + bounded read inside the container via python3.
-  const cmd = `python3 -c ${shellQuote(PYTHON_SAFE_READ_SCRIPT)} ${shellQuote(absPath)} ${maxBytes}`;
+  const absPath = `${mountPath}/${relPath}`;
+  // Walk mountPath -> relPath segments with dir_fd + O_NOFOLLOW inside the
+  // container so neither parent directories nor the leaf can escape via symlink.
+  const cmd = `python3 -c ${shellQuote(PYTHON_SAFE_READ_SCRIPT)} ${shellQuote(mountPath)} ${shellQuote(relPath)} ${maxBytes}`;
   const res = await sandbox.exec(cmd, { workingDirectory: "/", timeoutSeconds: 30 });
   if (res.exitCode === 0) {
     const bytes = Buffer.from(res.stdout.trim(), "base64");
@@ -462,7 +480,6 @@ export class SandboxSyncSession {
         const records = parseNulScanOutput(scan.stdout);
         let truncated = records.length > SANDBOX_MAX_FILES_PER_WORKSPACE;
         const seen = new Set<string>();
-        const isSharedWorkspace = !plan.isDefault;
 
         for (const record of records.slice(0, SANDBOX_MAX_FILES_PER_WORKSPACE)) {
           const { hash, size, relPath } = record;
@@ -489,7 +506,8 @@ export class SandboxSyncSession {
           try {
             const readRes = await readSandboxFileNoFollow(
               this.sandbox,
-              `${plan.mountPath}/${relPath}`,
+              plan.mountPath,
+              relPath,
               SANDBOX_MAX_FILE_BYTES,
             );
             if (!readRes.ok) {
@@ -515,21 +533,19 @@ export class SandboxSyncSession {
               );
               continue;
             }
-            if (isSharedWorkspace) {
-              const currentRemote = await this.storage.read(storageKey);
-              if (currentRemote) {
-                const remoteHash = sha256Hex(currentRemote);
-                if (!prev || remoteHash !== prev.hash) {
-                  baseline.set(relPath, {
-                    hash: remoteHash,
-                    size: currentRemote.byteLength,
-                  });
-                  summary.skippedFiles += 1;
-                  summary.warnings.push(
-                    `${plan.mountPath}/${relPath}: conflict detected in shared workspace; kept newer remote copy`,
-                  );
-                  continue;
-                }
+            const currentRemote = await this.storage.read(storageKey);
+            if (currentRemote) {
+              const remoteHash = sha256Hex(currentRemote);
+              if (!prev || remoteHash !== prev.hash) {
+                baseline.set(relPath, {
+                  hash: remoteHash,
+                  size: currentRemote.byteLength,
+                });
+                summary.skippedFiles += 1;
+                summary.warnings.push(
+                  `${plan.mountPath}/${relPath}: conflict detected; kept newer remote copy`,
+                );
+                continue;
               }
             }
             await this.storage.write(storageKey, bytes);
@@ -550,23 +566,21 @@ export class SandboxSyncSession {
             if (seen.has(relPath)) continue;
             const storageKey = `${plan.storagePrefix}/${relPath}`;
             try {
-              if (isSharedWorkspace) {
-                const currentRemote = await this.storage.read(storageKey);
-                if (!currentRemote) {
-                  baseline.delete(relPath);
-                  continue;
-                }
-                const remoteHash = sha256Hex(currentRemote);
-                if (remoteHash !== prev.hash) {
-                  baseline.set(relPath, {
-                    hash: remoteHash,
-                    size: currentRemote.byteLength,
-                  });
-                  summary.warnings.push(
-                    `${plan.mountPath}/${relPath}: skipped delete because shared workspace copy changed remotely`,
-                  );
-                  continue;
-                }
+              const currentRemote = await this.storage.read(storageKey);
+              if (!currentRemote) {
+                baseline.delete(relPath);
+                continue;
+              }
+              const remoteHash = sha256Hex(currentRemote);
+              if (remoteHash !== prev.hash) {
+                baseline.set(relPath, {
+                  hash: remoteHash,
+                  size: currentRemote.byteLength,
+                });
+                summary.warnings.push(
+                  `${plan.mountPath}/${relPath}: skipped delete because remote copy changed`,
+                );
+                continue;
               }
               await this.storage.delete(storageKey);
               baseline.delete(relPath);

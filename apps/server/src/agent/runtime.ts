@@ -1684,6 +1684,13 @@ async function triggerBackgroundWakeupRun(conversationId: string): Promise<void>
   if (claimed.length === 0) return;
   const conversation = await findConversationById(conversationId);
   if (!conversation) return;
+  const recentMessages = await listMessages(conversationId);
+  if (countWakeupDepth(recentMessages) >= MAX_BACKGROUND_WAKEUP_DEPTH) {
+    console.warn(
+      `[tasks] wakeup chain depth limit (${MAX_BACKGROUND_WAKEUP_DEPTH}) reached for conversation ${conversationId}; skipping automatic wakeup run`,
+    );
+    return;
+  }
   await appendMessage({
     conversationId,
     role: "system_divider",
@@ -1716,13 +1723,6 @@ async function triggerBackgroundWakeupRun(conversationId: string): Promise<void>
     }),
     userId: claimed[0]!.userId,
   });
-  const recentMessages = (await listMessages(conversationId)).slice(-30);
-  if (countWakeupDepth(recentMessages) >= MAX_BACKGROUND_WAKEUP_DEPTH) {
-    console.warn(
-      `[tasks] wakeup chain depth limit (${MAX_BACKGROUND_WAKEUP_DEPTH}) reached for conversation ${conversationId}; skipping automatic wakeup run`,
-    );
-    return;
-  }
   const latest = claimed[claimed.length - 1]!;
   const runId = crypto.randomUUID();
   await db.insert(agentRuns).values({
