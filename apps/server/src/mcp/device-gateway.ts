@@ -223,12 +223,16 @@ export const rejectDeviceQueryToken: MiddlewareHandler = async (c, next) => {
 };
 
 const HANDSHAKE_TIMEOUT_MS = 10_000;
+const HEARTBEAT_INTERVAL_MS = 25_000;
+const HEARTBEAT_TIMEOUT_MS = 90_000;
 const MAX_HANDSHAKE_BYTES = 64 * 1024;
 
 export const deviceWebSocketHandler = upgradeWebSocket(() => {
   let wsLike: HonoWsLike | null = null;
   let handshakeStarted = false;
   let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let lastFrameAt = Date.now();
   let transport: McpWebSocketTransport | null = null;
   let deviceId: string | null = null;
   let closed = false;
@@ -240,8 +244,16 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
     }
   };
 
+  const clearHeartbeatTimer = () => {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  };
+
   const cleanup = () => {
     clearHandshakeTimer();
+    clearHeartbeatTimer();
     if (closed) return;
     closed = true;
     if (deviceId) {
@@ -272,6 +284,7 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
     },
 
     async onMessage(evt, ws) {
+      lastFrameAt = Date.now();
       const text = frameToText(evt.data);
       if (transport && wsLike) {
         wsLike.dispatchMessage(text);
@@ -427,6 +440,29 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
           },
         });
         await recordDeviceStatusEvent(resolvedDeviceId, hello.deviceName, "online");
+        lastFrameAt = Date.now();
+        clearHeartbeatTimer();
+        heartbeatTimer = setInterval(() => {
+          if (closed) {
+            clearHeartbeatTimer();
+            return;
+          }
+          if (Date.now() - lastFrameAt > HEARTBEAT_TIMEOUT_MS) {
+            try {
+              ws.close(4009, "heartbeat_timeout");
+            } catch {
+              // ignore
+            }
+            cleanup();
+            return;
+          }
+          try {
+            ws.send(JSON.stringify({ type: "ping" }));
+          } catch {
+            cleanup();
+          }
+        }, HEARTBEAT_INTERVAL_MS);
+        heartbeatTimer.unref?.();
       } catch (error) {
         const reason = error instanceof Error ? error.message : "handshake_failed";
         ws.close(4002, reason.slice(0, 120));
