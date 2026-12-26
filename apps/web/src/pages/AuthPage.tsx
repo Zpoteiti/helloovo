@@ -451,9 +451,9 @@ export function AuthPage() {
               }
             ).ovoDesktop.showManualPairing();
           }}
-          className="fixed right-6 bottom-5 cursor-pointer text-xs text-faint transition-colors hover:text-accent hover:underline"
+          className="fixed right-6 bottom-5 cursor-pointer text-sm font-medium text-muted underline decoration-border-strong underline-offset-4 transition-colors hover:text-accent hover:decoration-accent"
         >
-          {lang === "zh" ? "手动配对 / 切换服务器？" : "Pair manually?"}
+          {lang === "zh" ? "切换服务器 / 手动配对？" : "Switch server / Pair manually?"}
         </button>
       ) : null}
     </div>

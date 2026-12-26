@@ -422,11 +422,15 @@ function createWindow(): void {
   cobrowser?.attach(mainWindow);
 }
 
+let activeDialogWindow: BrowserWindow | null = null;
+let manualPairingInFlight: Promise<{ ok: boolean; error?: string }> | null = null;
+
 function openDialogWindow(
   dataUrl: string,
   options: { width: number; height: number },
 ): Promise<string | null> {
   return new Promise((resolve) => {
+    const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
     const win = new BrowserWindow({
       width: options.width,
       height: options.height,
@@ -437,7 +441,7 @@ function openDialogWindow(
       skipTaskbar: true,
       alwaysOnTop: true,
       backgroundColor: "#0e1113",
-      ...(mainWindow ? { parent: mainWindow } : {}),
+      ...(parent ? { parent, modal: true } : {}),
       webPreferences: {
         contextIsolation: true,
         nodeIntegration: false,
@@ -446,6 +450,7 @@ function openDialogWindow(
         spellcheck: false,
       },
     });
+    activeDialogWindow = win;
     win.setMenuBarVisibility(false);
     let settled = false;
     const timer = setTimeout(() => finish(null), 5 * 60 * 1000);
@@ -454,6 +459,7 @@ function openDialogWindow(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (activeDialogWindow === win) activeDialogWindow = null;
       if (!win.isDestroyed()) win.close();
       resolve(result);
     };
@@ -829,49 +835,62 @@ function updateTrayTooltip(): void {
   tray.setToolTip(trayTooltip(deviceStatus, getProfile(store, activeServerUrl)?.deviceName));
 }
 
-async function openManualPairingFlow(): Promise<{ ok: boolean; error?: string }> {
-  let errorText: string | null = null;
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const result = await openDialogWindow(
-      buildManualPairDialogDataUrl({
-        defaultServerUrl: activeServerUrl || DEFAULT_SERVER_URL,
-        error: errorText,
-      }),
-      { width: 540, height: 430 },
-    );
-    if (!result || !result.startsWith(DIALOG_SUBMIT_URL)) {
-      return { ok: false, error: "cancelled" };
+function openManualPairingFlow(): Promise<{ ok: boolean; error?: string }> {
+  if (manualPairingInFlight) {
+    if (activeDialogWindow && !activeDialogWindow.isDestroyed()) {
+      activeDialogWindow.show();
+      activeDialogWindow.focus();
     }
-    let parsed: URL;
-    try {
-      parsed = new URL(result);
-    } catch {
-      errorText = "invalid_pairing_request";
-      continue;
-    }
-    const serverUrl = parsed.searchParams.get("server") ?? "";
-    const code = (parsed.searchParams.get("code") ?? "").trim();
-    const validation = validateServerUrl(serverUrl);
-    if (!validation.ok) {
-      errorText = validation.error;
-      continue;
-    }
-    if (!code) {
-      await setActiveServerUrl(validation.normalizedUrl);
-      return { ok: true };
-    }
-    if (!PAIRING_CODE_RE.test(code)) {
-      errorText = "invalid_pairing_code: pairing code has an invalid format";
-      continue;
-    }
-    const outcome = await performPairFlow(validation.normalizedUrl, code, "manual");
-    if (!outcome.ok && outcome.error && outcome.error !== "cancelled") {
-      errorText = outcome.error;
-      continue;
-    }
-    return outcome;
+    return manualPairingInFlight;
   }
-  return { ok: false, error: errorText ?? "pairing_failed" };
+  const run = async (): Promise<{ ok: boolean; error?: string }> => {
+    let errorText: string | null = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const result = await openDialogWindow(
+        buildManualPairDialogDataUrl({
+          defaultServerUrl: activeServerUrl || DEFAULT_SERVER_URL,
+          error: errorText,
+        }),
+        { width: 540, height: 430 },
+      );
+      if (!result || !result.startsWith(DIALOG_SUBMIT_URL)) {
+        return { ok: false, error: "cancelled" };
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(result);
+      } catch {
+        errorText = "invalid_pairing_request";
+        continue;
+      }
+      const serverUrl = parsed.searchParams.get("server") ?? "";
+      const code = (parsed.searchParams.get("code") ?? "").trim();
+      const validation = validateServerUrl(serverUrl);
+      if (!validation.ok) {
+        errorText = validation.error;
+        continue;
+      }
+      if (!code) {
+        await setActiveServerUrl(validation.normalizedUrl);
+        return { ok: true };
+      }
+      if (!PAIRING_CODE_RE.test(code)) {
+        errorText = "invalid_pairing_code: pairing code has an invalid format";
+        continue;
+      }
+      const outcome = await performPairFlow(validation.normalizedUrl, code, "manual");
+      if (!outcome.ok && outcome.error && outcome.error !== "cancelled") {
+        errorText = outcome.error;
+        continue;
+      }
+      return outcome;
+    }
+    return { ok: false, error: errorText ?? "pairing_failed" };
+  };
+  manualPairingInFlight = run().finally(() => {
+    manualPairingInFlight = null;
+  });
+  return manualPairingInFlight;
 }
 
 async function handleDeepLink(rawUrl: string): Promise<void> {
@@ -1268,6 +1287,16 @@ function registerIpc(): void {
 // ---------------------------------------------------------------------------
 // App lifecycle
 // ---------------------------------------------------------------------------
+
+// Match X11 WM_CLASS and Wayland app_id with StartupWMClass=helloovo so
+// Linux docks associate running windows with the installed .desktop icon.
+app.setName("helloovo");
+if (process.platform === "linux") {
+  app.commandLine.appendSwitch("class", "helloovo");
+  (app as unknown as { setDesktopName?: (name: string) => void }).setDesktopName?.(
+    "helloovo.desktop",
+  );
+}
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {

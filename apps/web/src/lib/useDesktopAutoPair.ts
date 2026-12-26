@@ -11,6 +11,7 @@ interface DesktopDeviceBridge {
     serverUrl: string;
     pairingCode: string;
   }) => Promise<{ paired?: boolean } | null>;
+  onDeviceStatus?: (callback: () => void) => () => void;
 }
 
 const ATTEMPT_KEY_PREFIX = "ovo:desktop-autopair:";
@@ -30,6 +31,15 @@ function getBridge(): DesktopDeviceBridge | null {
 export function useDesktopAutoPair(enabled: boolean): void {
   const queryClient = useQueryClient();
   const runningRef = useRef(false);
+
+  useEffect(() => {
+    if (!enabled) return;
+    const bridge = getBridge();
+    if (!bridge?.onDeviceStatus) return;
+    return bridge.onDeviceStatus(() => {
+      void queryClient.invalidateQueries({ queryKey: ["devices"] });
+    });
+  }, [enabled, queryClient]);
 
   useEffect(() => {
     if (!enabled || runningRef.current) return;

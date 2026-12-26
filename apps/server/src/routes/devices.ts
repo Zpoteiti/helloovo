@@ -18,7 +18,7 @@ import {
 } from "../db/schema.js";
 import { generateOpaqueCode, sha256Hex } from "../lib/crypto.js";
 import { getServerFingerprint } from "../security/server-identity.js";
-import { closeDeviceConnection } from "../mcp/device-gateway.js";
+import { closeDeviceConnection, getDeviceConnections } from "../mcp/device-gateway.js";
 import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
 
 export const deviceRoutes = new Hono();
@@ -37,6 +37,7 @@ const patchDeviceSchema = z.object({
 });
 
 function sanitizeDevice(row: typeof devices.$inferSelect) {
+  const online = getDeviceConnections().has(row.id);
   return {
     id: row.id,
     name: row.name,
@@ -46,7 +47,8 @@ function sanitizeDevice(row: typeof devices.$inferSelect) {
     lastSeenAt: row.lastSeenAt,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
-    online: false,
+    online,
+    status: online ? "online" : "offline",
   };
 }
 

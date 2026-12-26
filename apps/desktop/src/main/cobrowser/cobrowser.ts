@@ -253,17 +253,18 @@ export class CobrowserManager {
   }
 
   detach(): void {
-    if (this.hostWindow) {
-      this.hostWindow.removeListener("resize", this._onHostResize);
-      if (this.hostDidFinishLoadListener) {
-        this.hostWindow.webContents.removeListener("did-finish-load", this.hostDidFinishLoadListener);
+    const win = this.hostWindow;
+    if (win && !win.isDestroyed()) {
+      win.removeListener("resize", this._onHostResize);
+      if (this.hostDidFinishLoadListener && !win.webContents.isDestroyed()) {
+        win.webContents.removeListener("did-finish-load", this.hostDidFinishLoadListener);
       }
     }
     this.hostDidFinishLoadListener = null;
     for (const tab of this.tabs) {
       this._detachView(tab);
       try {
-        tab.view.webContents.close();
+        if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close();
       } catch {
         // already destroyed
       }
@@ -275,7 +276,7 @@ export class CobrowserManager {
     if (this.toolbarView) {
       this._detachToolbarView();
       try {
-        this.toolbarView.webContents.close();
+        if (!this.toolbarView.webContents.isDestroyed()) this.toolbarView.webContents.close();
       } catch {
         // already destroyed
       }
