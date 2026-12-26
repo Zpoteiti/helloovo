@@ -59,7 +59,7 @@ async function matchDeviceTool(
   );
 }
 
-export interface SharedToolCallbacksOptions {
+interface SharedToolCallbacksOptions {
   userId: string;
   conversationId: string;
   isGroupChannel?: boolean;

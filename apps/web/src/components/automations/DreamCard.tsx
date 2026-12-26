@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { MoonStar } from "lucide-react";
-import { api, ApiError } from "../../lib/api";
+import { api, errorText } from "../../lib/api";
 import { useI18n } from "../../lib/i18n";
 import type { DreamConfig, ModelRef } from "../../lib/types";
 import { ModelPicker } from "../ModelPicker";
@@ -38,7 +38,7 @@ export function DreamCard({ config }: { config?: DreamConfig | null }) {
       await queryClient.invalidateQueries({ queryKey: ["automations"] });
       window.setTimeout(() => setSaved(false), 2500);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("common.error"));
+      setError(errorText(err, t("common.error")));
     } finally {
       setSaving(false);
     }

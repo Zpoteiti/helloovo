@@ -7,16 +7,6 @@ const RiskDecisionSchema = z.object({
   reason: z.string(),
 });
 
-const StepDoneSchema = z.object({
-  done: z.boolean(),
-  reason: z.string(),
-});
-
-const NeedsReplanSchema = z.object({
-  needsReplan: z.boolean(),
-  reason: z.string(),
-});
-
 const GroupEngagementSchema = z.object({
   reply: z.boolean(),
   reason: z.string(),
@@ -87,50 +77,6 @@ export async function decideRisk(input: RiskInput): Promise<FastDecisionResult> 
     return {
       verdict: true,
       reason: `fast_decision failed (fail-closed): ${error instanceof Error ? error.message : String(error)}`,
-      source: "fail_closed",
-    };
-  }
-}
-
-export async function decideStepDone(input: {
-  goal: string;
-  observation: string;
-  model: LanguageModel;
-}): Promise<FastDecisionResult> {
-  try {
-    const { output } = await generateText({
-      model: input.model,
-      reasoning: "none",
-      output: Output.object({ schema: StepDoneSchema }),
-      prompt: `Goal: ${input.goal}\nObservation: ${input.observation.slice(0, 2000)}\nIs this single step complete?`,
-    });
-    return { verdict: output.done, reason: output.reason, source: "model" };
-  } catch (error) {
-    return {
-      verdict: false,
-      reason: `decideStepDone failed: ${error instanceof Error ? error.message : String(error)}`,
-      source: "fail_closed",
-    };
-  }
-}
-
-export async function decideNeedsReplan(input: {
-  goal: string;
-  error: string;
-  model: LanguageModel;
-}): Promise<FastDecisionResult> {
-  try {
-    const { output } = await generateText({
-      model: input.model,
-      reasoning: "none",
-      output: Output.object({ schema: NeedsReplanSchema }),
-      prompt: `Goal: ${input.goal}\nError: ${input.error.slice(0, 2000)}\nDoes the agent need to replan?`,
-    });
-    return { verdict: output.needsReplan, reason: output.reason, source: "model" };
-  } catch (error) {
-    return {
-      verdict: true,
-      reason: `decideNeedsReplan failed (fail-closed): ${error instanceof Error ? error.message : String(error)}`,
       source: "fail_closed",
     };
   }

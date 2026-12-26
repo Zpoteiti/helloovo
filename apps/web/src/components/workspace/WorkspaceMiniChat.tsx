@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { MessageCircle, PanelRightClose, Send, Sparkles } from "lucide-react";
-import { api, ApiError } from "../../lib/api";
+import { api, errorText } from "../../lib/api";
 import { useI18n } from "../../lib/i18n";
 import { streamRun } from "../../lib/sse";
 import type { FileEntry, Workspace } from "../../lib/types";
@@ -119,7 +119,7 @@ export function WorkspaceMiniChat({
       }
       updateLast((message) => ({ ...message, streaming: false }));
     } catch (error) {
-      const message = error instanceof ApiError ? error.message : t("workspace.askOvoError");
+      const message = errorText(error, t("workspace.askOvoError"));
       updateLast((item) => ({ ...item, error: message, streaming: false }));
     } finally {
       setSending(false);

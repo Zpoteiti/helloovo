@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Trash2, UserPlus, Users, X } from "lucide-react";
-import { api, ApiError } from "../../lib/api";
+import { api, errorText } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { useI18n } from "../../lib/i18n";
 import type { Organization, OrgGroup, OrgMember } from "../../lib/types";
@@ -76,7 +76,7 @@ export function OrgMembersGroups({ org }: { org: Organization }) {
       const res = await api.createOrgInvite(org.id, inviteRole);
       setInvite({ code: res.code ?? res.inviteCode, url: res.url });
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("common.error"));
+      setError(errorText(err, t("common.error")));
     } finally {
       setGenerating(false);
     }
@@ -92,7 +92,7 @@ export function OrgMembersGroups({ org }: { org: Organization }) {
       setNewGroup("");
       await queryClient.invalidateQueries({ queryKey: ["orgGroups", org.id] });
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("common.error"));
+      setError(errorText(err, t("common.error")));
     } finally {
       setCreatingGroup(false);
     }
@@ -105,7 +105,7 @@ export function OrgMembersGroups({ org }: { org: Organization }) {
       setConfirmGroupId(null);
       await queryClient.invalidateQueries({ queryKey: ["orgGroups", org.id] });
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("common.error"));
+      setError(errorText(err, t("common.error")));
     }
   };
 

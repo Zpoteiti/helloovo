@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useNavigate } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ArrowRight, Building2, Check, Cpu, Sparkles } from "lucide-react";
-import { api, ApiError } from "../lib/api";
+import { api, errorText } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useI18n } from "../lib/i18n";
 import { OvOLogo } from "../components/Logo";
@@ -33,7 +33,7 @@ export function SetupPage() {
       await refetch();
       setStep(2);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("common.error"));
+      setError(errorText(err, t("common.error")));
     } finally {
       setJoining(false);
     }

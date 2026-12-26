@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link, Navigate, useLocation } from "react-router";
 import { ExternalLink, ShieldCheck } from "lucide-react";
-import { api, ApiError } from "../lib/api";
+import { api, errorText } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useI18n } from "../lib/i18n";
 import { OvOLogo } from "../components/Logo";
@@ -61,13 +61,7 @@ export function DesktopAuthorizePage() {
       setRedirectUrl(parsed.toString());
       window.location.assign(parsed.toString());
     } catch (err) {
-      setError(
-        err instanceof ApiError
-          ? err.message
-          : err instanceof Error
-            ? err.message
-            : "Authorization failed",
-      );
+      setError(errorText(err, "Authorization failed"));
     } finally {
       setBusy(false);
     }

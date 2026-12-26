@@ -10,7 +10,7 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import { api, ApiError } from "../../lib/api";
+import { api, errorText } from "../../lib/api";
 import { formatDateTime } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import type { Device } from "../../lib/types";
@@ -82,7 +82,7 @@ export function DeviceList({
       setNotice(t("devices.deviceUpdated"));
       refresh();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("common.error"));
+      setError(errorText(err, t("common.error")));
     } finally {
       setBusyId(null);
     }
@@ -99,7 +99,7 @@ export function DeviceList({
       setNotice(t("devices.deviceUpdated"));
       refresh();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("common.error"));
+      setError(errorText(err, t("common.error")));
     } finally {
       setBusyId(null);
     }
@@ -114,7 +114,7 @@ export function DeviceList({
       setNotice(t("devices.deviceRemoved"));
       refresh();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("common.error"));
+      setError(errorText(err, t("common.error")));
     } finally {
       setBusyId(null);
     }

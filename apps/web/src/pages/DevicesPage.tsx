@@ -17,7 +17,7 @@ import {
   TriangleAlert,
   Zap,
 } from "lucide-react";
-import { api, ApiError } from "../lib/api";
+import { api, errorText } from "../lib/api";
 import { detectPlatform } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import type { PairingCodeResponse } from "../lib/types";
@@ -74,7 +74,7 @@ export function DevicesPage() {
       setPairing(res);
       setNow(Date.now());
     } catch (err) {
-      setPairError(err instanceof ApiError ? err.message : t("common.error"));
+      setPairError(errorText(err, t("common.error")));
     } finally {
       setGenerating(false);
     }

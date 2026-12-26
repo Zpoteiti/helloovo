@@ -12,7 +12,7 @@ export {
   type FormattedTextPage,
 } from "@helloovo/shared";
 
-export interface ExtractedReadImage {
+interface ExtractedReadImage {
   path: string;
   mime: string;
   format: "png" | "jpeg" | "gif" | "webp";

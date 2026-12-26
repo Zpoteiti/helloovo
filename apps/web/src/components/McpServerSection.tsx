@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { KeyRound, Plug, Plus, Trash2, X } from "lucide-react";
-import { api, ApiError } from "../lib/api";
+import { api, errorText } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import type { McpServer } from "../lib/types";
 import {
@@ -70,7 +70,7 @@ export function McpServerSection({
       setNotice(t("mcp.serverAdded"));
       refresh();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("common.error"));
+      setError(errorText(err, t("common.error")));
     } finally {
       setSaving(false);
     }
@@ -85,7 +85,7 @@ export function McpServerSection({
       setNotice(t("mcp.serverDeleted"));
       refresh();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("common.error"));
+      setError(errorText(err, t("common.error")));
     } finally {
       setBusyId(null);
     }
