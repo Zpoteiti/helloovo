@@ -4,7 +4,11 @@ import { db } from "../db/index.js";
 import { mcpOauthStates, mcpOauthTokens, mcpServers } from "../db/schema.js";
 import { decryptAtRest, encryptAtRest, generateToken, sha256Hex } from "../lib/crypto.js";
 import { assertSafeHttpsCredentialUrl, safeFetch } from "../lib/safe-fetch.js";
-import { listSharedResourceIds, loadAccessContext } from "../security/access.js";
+import {
+  AccessDeniedError,
+  listSharedResourceIds,
+  loadAccessContext,
+} from "../security/access.js";
 import { cloudMcpHub } from "./cloud-hub.js";
 
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
@@ -144,16 +148,29 @@ export async function startMcpOAuth(input: {
   userId: string;
   server: typeof mcpServers.$inferSelect;
   redirectUri: string;
+  allowMetadataUpdate?: boolean;
 }): Promise<{ authorizeUrl: string }> {
+  const canUpdateMeta = input.allowMetadataUpdate ?? true;
   const existingMeta = (input.server.oauthMetadataJson ?? {}) as Partial<OAuthMetadata>;
-  const discovered =
-    existingMeta.authorizationEndpoint && existingMeta.tokenEndpoint
-      ? (existingMeta as OAuthMetadata)
-      : await discoverOAuthMetadata(input.server.url);
+  const hasEndpoints = Boolean(existingMeta.authorizationEndpoint && existingMeta.tokenEndpoint);
+  if (!canUpdateMeta && (!hasEndpoints || !existingMeta.clientId)) {
+    throw new AccessDeniedError(
+      "OAuth metadata must be configured by the MCP server owner or org admin first.",
+    );
+  }
+  const discovered = hasEndpoints
+    ? (existingMeta as OAuthMetadata)
+    : await discoverOAuthMetadata(input.server.url);
 
   let clientId = existingMeta.clientId;
   let encryptedClientSecret = existingMeta.encryptedClientSecret;
+  let metadataChanged = !hasEndpoints;
   if (!clientId) {
+    if (!canUpdateMeta) {
+      throw new AccessDeniedError(
+        "OAuth client registration must be completed by the MCP server owner or org admin first.",
+      );
+    }
     if (!discovered.registrationEndpoint) {
       throw new Error(
         "MCP OAuth server does not support dynamic client registration; please configure a Client ID.",
@@ -167,19 +184,22 @@ export async function startMcpOAuth(input: {
     if (registered.clientSecret) {
       encryptedClientSecret = encryptAtRest(registered.clientSecret);
     }
+    metadataChanged = true;
   }
 
-  await db
-    .update(mcpServers)
-    .set({
-      oauthMetadataJson: {
-        ...discovered,
-        clientId,
-        ...(encryptedClientSecret ? { encryptedClientSecret } : {}),
-      },
-      updatedAt: new Date(),
-    })
-    .where(eq(mcpServers.id, input.server.id));
+  if (canUpdateMeta && metadataChanged) {
+    await db
+      .update(mcpServers)
+      .set({
+        oauthMetadataJson: {
+          ...discovered,
+          clientId,
+          ...(encryptedClientSecret ? { encryptedClientSecret } : {}),
+        },
+        updatedAt: new Date(),
+      })
+      .where(eq(mcpServers.id, input.server.id));
+  }
 
   const state = generateToken(32);
   const { codeVerifier, codeChallenge } = createPkcePair();
@@ -299,7 +319,7 @@ export async function completeMcpOAuth(input: {
         updatedAt: now,
       },
     });
-  await cloudMcpHub.invalidateServer(consumed.mcpServerId);
+  await cloudMcpHub.invalidateUserServer(input.userId, consumed.mcpServerId);
   return { serverId: consumed.mcpServerId };
 }
 
@@ -358,6 +378,7 @@ export async function refreshOAuthTokenRow(
       updatedAt: new Date(),
     })
     .where(eq(mcpOauthTokens.id, row.id));
+  await cloudMcpHub.invalidateUserServer(row.userId, server.id);
   return json.access_token;
 }
 

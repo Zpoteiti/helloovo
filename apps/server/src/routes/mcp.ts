@@ -15,6 +15,7 @@ import {
 } from "../mcp/oauth.js";
 import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
 import {
+  getOrgRole,
   listSharedResourceIds,
   requireOrgMember,
   resolveResourceRole,
@@ -160,11 +161,15 @@ mcpRoutes.post("/api/mcp/:id/oauth/start", async (c) => {
         400,
       );
     }
+    const orgRole = server.orgId ? await getOrgRole(user.id, server.orgId) : null;
+    const canConfigureMetadata =
+      server.ownerUserId === user.id || orgRole === "owner" || orgRole === "admin";
     const redirectUri = `${config.publicBaseUrl.replace(/\/+$/, "")}/api/mcp/oauth/callback`;
     const { authorizeUrl } = await startMcpOAuth({
       userId: user.id,
       server,
       redirectUri,
+      allowMetadataUpdate: canConfigureMetadata,
     });
     return c.json({ authorizeUrl });
   } catch (error) {

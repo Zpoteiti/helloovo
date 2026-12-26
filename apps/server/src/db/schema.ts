@@ -322,9 +322,9 @@ export const resourceShares = pgTable(
     id: id(),
     resourceType: resourceTypeEnum("resource_type").notNull(),
     resourceId: text("resource_id").notNull(),
-    ownerUserId: text("owner_user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
+    ownerUserId: text("owner_user_id").references(() => users.id, {
+      onDelete: "cascade",
+    }),
     targetType: shareTargetTypeEnum("target_type").notNull(),
     targetId: text("target_id").notNull(),
     role: resourceRoleEnum("role").notNull().default("viewer"),
@@ -581,7 +581,6 @@ export const providerCredentials = pgTable(
     encryptedApiKey: text("encrypted_api_key").notNull(),
     capability: modelCapabilityEnum("capability").notNull(),
     modelIdsJson: jsonb("model_ids_json").$type<string[]>().notNull().default([]),
-    monthlyBudgetUsd: numeric("monthly_budget_usd", { mode: "number" }),
     createdByUserId: text("created_by_user_id").references(() => users.id, {
       onDelete: "set null",
     }),

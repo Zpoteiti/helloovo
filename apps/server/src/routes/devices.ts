@@ -254,7 +254,8 @@ deviceRoutes.patch("/api/devices/:id", async (c) => {
           .returning();
         if (validatedShares) {
           await replaceResourceSharesInTx(tx, {
-            userId: user.id,
+            actorUserId: user.id,
+            ownerUserId: device.ownerUserId,
             resourceType: "device",
             resourceId: id,
             shares: validatedShares,

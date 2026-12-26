@@ -545,7 +545,8 @@ export async function validateResourceShareTargets(
 export async function replaceResourceSharesInTx(
   tx: Pick<Database, "delete" | "insert">,
   input: {
-    userId: string;
+    actorUserId: string;
+    ownerUserId: string | null;
     resourceType: ResourceType;
     resourceId: string;
     shares: ShareEntryInput[];
@@ -564,11 +565,11 @@ export async function replaceResourceSharesInTx(
     await tx.insert(resourceShares).values({
       resourceType: input.resourceType,
       resourceId: input.resourceId,
-      ownerUserId: input.userId,
+      ownerUserId: input.ownerUserId,
       targetType: share.targetType,
       targetId: share.targetId,
       role: share.role ?? input.defaultRole ?? "viewer",
-      createdByUserId: input.userId,
+      createdByUserId: input.actorUserId,
     });
   }
 }

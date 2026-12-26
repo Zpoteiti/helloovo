@@ -9,6 +9,11 @@ import {
 } from "../db/schema.js";
 import { startAutomationRun, reapStaleRuns } from "../agent/runtime.js";
 
+export function truncateDigestTail(lines: string[], maxChars = 10_000): string {
+  const joined = lines.join("\n");
+  return joined.length > maxChars ? joined.slice(-maxChars) : joined;
+}
+
 async function collectRecentNonGroupDigest(userId: string): Promise<string> {
   const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
   const convRows = await db
@@ -59,7 +64,7 @@ async function collectRecentNonGroupDigest(userId: string): Promise<string> {
     if (!text) continue;
     lines.push(`[${titleMap.get(row.conversationId) ?? "chat"}] ${row.role}: ${text}`);
   }
-  return lines.join("\n").slice(0, 10_000);
+  return truncateDigestTail(lines);
 }
 
 async function getOrCreateAutomationConversation(

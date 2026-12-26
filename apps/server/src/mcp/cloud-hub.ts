@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -11,6 +12,7 @@ export interface CloudMcpTool {
 
 interface CachedClient {
   key: string;
+  tokenFingerprint: string;
   client: Client;
   transport: StreamableHTTPClientTransport | SSEClientTransport;
   tools: CloudMcpTool[];
@@ -27,6 +29,10 @@ export interface CloudMcpConnectionParams {
 }
 
 const MAX_CLIENTS = 64;
+
+function tokenFingerprint(token?: string): string {
+  return token ? createHash("sha256").update(token).digest("hex").slice(0, 16) : "";
+}
 
 function cacheKey(params: CloudMcpConnectionParams): string {
   // Per-user key isolates OAuth/bearer tokens between users even for shared servers.
@@ -63,6 +69,7 @@ async function createClient(params: CloudMcpConnectionParams): Promise<CachedCli
   }));
   return {
     key: cacheKey(params),
+    tokenFingerprint: tokenFingerprint(params.bearerToken),
     client,
     transport,
     tools,
@@ -75,8 +82,14 @@ export class CloudMcpHub {
 
   async connect(params: CloudMcpConnectionParams): Promise<CloudMcpTool[]> {
     const key = cacheKey(params);
+    const fp = tokenFingerprint(params.bearerToken);
     const existing = this.clients.get(key);
-    if (existing) return existing.tools;
+    if (existing && existing.tokenFingerprint === fp) return existing.tools;
+    if (existing) {
+      this.clients.delete(key);
+      await existing.client.close().catch(() => undefined);
+      await existing.transport.close().catch(() => undefined);
+    }
     const cached = await createClient(params);
     if (this.clients.size >= MAX_CLIENTS) {
       const oldest = [...this.clients.entries()].sort(
@@ -94,8 +107,14 @@ export class CloudMcpHub {
 
   private async getOrConnect(params: CloudMcpConnectionParams): Promise<CachedClient> {
     const key = cacheKey(params);
+    const fp = tokenFingerprint(params.bearerToken);
     const existing = this.clients.get(key);
-    if (existing) return existing;
+    if (existing && existing.tokenFingerprint === fp) return existing;
+    if (existing) {
+      this.clients.delete(key);
+      await existing.client.close().catch(() => undefined);
+      await existing.transport.close().catch(() => undefined);
+    }
     const cached = await createClient(params);
     this.clients.set(key, cached);
     return cached;
@@ -121,6 +140,16 @@ export class CloudMcpHub {
   ): Promise<unknown> {
     const entry = await this.getOrConnect(params);
     return entry.client.callTool({ name: toolName, arguments: args });
+  }
+
+  async invalidateUserServer(userId: string, serverId: string): Promise<void> {
+    const prefix = `${userId}:${serverId}:`;
+    for (const [key, entry] of this.clients.entries()) {
+      if (!key.startsWith(prefix)) continue;
+      this.clients.delete(key);
+      await entry.client.close().catch(() => undefined);
+      await entry.transport.close().catch(() => undefined);
+    }
   }
 
   async invalidateServer(serverId: string): Promise<void> {

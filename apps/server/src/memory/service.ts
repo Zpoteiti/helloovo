@@ -1,4 +1,4 @@
-import { and, desc, eq, ilike, or, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, or, type SQL } from "drizzle-orm";
 import { db, type Database } from "../db/index.js";
 import {
   memoryChunks,
@@ -172,7 +172,7 @@ export async function ensureMemoryDocuments(
       )
       .limit(1);
     if (!existing) {
-      await database
+      const [inserted] = await database
         .insert(memoryDocuments)
         .values({
           userId,
@@ -180,7 +180,25 @@ export async function ensureMemoryDocuments(
           content: docKey === "MEMORY.md" ? DEFAULT_MEMORY_SEED : "",
           version: 1,
         })
-        .onConflictDoNothing();
+        .onConflictDoNothing()
+        .returning();
+      if (inserted && docKey === "MEMORY.md" && inserted.content.trim()) {
+        const slices = splitMemoryIntoChunks(inserted.content);
+        if (slices.length > 0) {
+          await database.insert(memoryChunks).values(
+            slices.map((slice) => ({
+              documentId: inserted.id,
+              userId,
+              chunkIndex: slice.chunkIndex,
+              content: slice.content,
+              metadataJson: {
+                docKey,
+                ...(slice.heading ? { heading: slice.heading } : {}),
+              },
+            })),
+          );
+        }
+      }
     }
   }
 }
@@ -333,7 +351,8 @@ export async function searchMemoryChunks(
     .select()
     .from(memoryChunks)
     .where(and(eq(memoryChunks.userId, userId), or(...patterns)))
-    .limit(60);
+    .orderBy(desc(memoryChunks.createdAt), asc(memoryChunks.chunkIndex))
+    .limit(200);
 
   return rows
     .map((row) => {

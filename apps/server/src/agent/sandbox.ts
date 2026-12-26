@@ -19,7 +19,12 @@ export interface SandboxInstance {
   readonly id: string;
   exec(
     command: string,
-    opts?: { workingDirectory?: string; timeoutSeconds?: number; env?: Record<string, string> },
+    opts?: {
+      workingDirectory?: string;
+      timeoutSeconds?: number;
+      env?: Record<string, string>;
+      signal?: AbortSignal;
+    },
   ): Promise<SandboxExecResult>;
   readFile(path: string): Promise<Buffer>;
   writeFile(path: string, data: string | Uint8Array): Promise<void>;
@@ -159,24 +164,52 @@ class OpenSandboxInstanceHandle implements SandboxInstance {
 
   async exec(
     command: string,
-    opts: { workingDirectory?: string; timeoutSeconds?: number; env?: Record<string, string> } = {},
+    opts: {
+      workingDirectory?: string;
+      timeoutSeconds?: number;
+      env?: Record<string, string>;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<SandboxExecResult> {
-    const execution = await this.sandbox.commands.run(command, {
-      workingDirectory: opts.workingDirectory ?? "/workspace",
-      timeoutSeconds: opts.timeoutSeconds ?? 120,
-      envs: opts.env,
-    });
-    const stdout = (execution.logs.stdout ?? []).map((line) => line.text).join("");
-    const stderr = (execution.logs.stderr ?? []).map((line) => line.text).join("");
-    let exitCode = 0;
-    if (typeof execution.exitCode === "number") exitCode = execution.exitCode;
-    else if (execution.error) exitCode = execution.error.exitCode ?? 1;
-    return {
-      exitCode,
-      stdout,
-      stderr,
-      timedOut: execution.error?.name?.toLowerCase().includes("timeout") ?? false,
+    let commandId: string | undefined;
+    const interruptCommand = () => {
+      if (commandId) {
+        void this.sandbox.commands.interrupt(commandId).catch(() => undefined);
+      }
     };
+    opts.signal?.addEventListener("abort", interruptCommand, { once: true });
+    try {
+      const execution = await this.sandbox.commands.run(
+        command,
+        {
+          workingDirectory: opts.workingDirectory ?? "/workspace",
+          timeoutSeconds: opts.timeoutSeconds ?? 120,
+          envs: opts.env,
+        },
+        opts.signal
+          ? {
+              onInit: (init) => {
+                commandId = init.id;
+                if (opts.signal?.aborted) interruptCommand();
+              },
+            }
+          : undefined,
+        opts.signal,
+      );
+      const stdout = (execution.logs.stdout ?? []).map((line) => line.text).join("");
+      const stderr = (execution.logs.stderr ?? []).map((line) => line.text).join("");
+      let exitCode = 0;
+      if (typeof execution.exitCode === "number") exitCode = execution.exitCode;
+      else if (execution.error) exitCode = execution.error.exitCode ?? 1;
+      return {
+        exitCode,
+        stdout,
+        stderr,
+        timedOut: execution.error?.name?.toLowerCase().includes("timeout") ?? false,
+      };
+    } finally {
+      opts.signal?.removeEventListener("abort", interruptCommand);
+    }
   }
 
   async readFile(path: string): Promise<Buffer> {

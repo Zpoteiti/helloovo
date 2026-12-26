@@ -1,23 +1,139 @@
 import { Hono } from "hono";
-import { and, eq, gt, inArray } from "drizzle-orm";
+import { and, eq, gt, inArray, notInArray, or } from "drizzle-orm";
 import { z } from "zod";
 import { ErrorCodes } from "@helloovo/shared";
 import { db } from "../db/index.js";
 import {
   channelConversationBindings,
   invitations,
+  mcpServers,
   members,
   orgGroupMembers,
   orgGroups,
   organizations,
+  providerCredentials,
   resourceShares,
   users,
+  workspaces,
 } from "../db/schema.js";
 import { generateOpaqueCode } from "../lib/crypto.js";
 import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
 import { getOrgRole as getMemberRole } from "../security/access.js";
 
 export const organizationRoutes = new Hono();
+
+async function cleanupMemberOrgShares(
+  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+  orgId: string,
+  targetUserId: string,
+  orgGroupIds: string[],
+): Promise<void> {
+  // Remove shares owned by the departing user targeting this org or its groups.
+  const orgTargetConds = [
+    and(eq(resourceShares.targetType, "org"), eq(resourceShares.targetId, orgId)),
+  ];
+  if (orgGroupIds.length > 0) {
+    orgTargetConds.push(
+      and(
+        eq(resourceShares.targetType, "org_group"),
+        inArray(resourceShares.targetId, orgGroupIds),
+      ),
+    );
+  }
+  await tx
+    .delete(resourceShares)
+    .where(
+      and(
+        eq(resourceShares.ownerUserId, targetUserId),
+        or(...orgTargetConds),
+      ),
+    );
+
+  // Remove direct user shares between targetUserId and anyone who no longer
+  // shares any organization with them after this removal.
+  const remainingOrgs = await tx
+    .select({ orgId: members.organizationId })
+    .from(members)
+    .where(eq(members.userId, targetUserId));
+  const keepUserIds = new Set<string>([targetUserId]);
+  if (remainingOrgs.length > 0) {
+    const coMembers = await tx
+      .select({ userId: members.userId })
+      .from(members)
+      .where(
+        inArray(
+          members.organizationId,
+          remainingOrgs.map((r) => r.orgId),
+        ),
+      );
+    for (const row of coMembers) keepUserIds.add(row.userId);
+  }
+  const keepList = [...keepUserIds];
+  await tx
+    .delete(resourceShares)
+    .where(
+      and(
+        eq(resourceShares.targetType, "user"),
+        or(
+          and(
+            eq(resourceShares.targetId, targetUserId),
+            notInArray(resourceShares.ownerUserId, keepList),
+          ),
+          and(
+            eq(resourceShares.ownerUserId, targetUserId),
+            notInArray(resourceShares.targetId, keepList),
+          ),
+        ),
+      ),
+    );
+
+  // Also remove direct user shares granted to the departing user on resources
+  // owned directly by this organization (where ownerUserId is null).
+  const [orgWs, orgMcps, orgCreds] = await Promise.all([
+    tx.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.orgId, orgId)),
+    tx.select({ id: mcpServers.id }).from(mcpServers).where(eq(mcpServers.orgId, orgId)),
+    tx
+      .select({ id: providerCredentials.id })
+      .from(providerCredentials)
+      .where(eq(providerCredentials.orgId, orgId)),
+  ]);
+  const orgOwnedConds = [];
+  if (orgWs.length > 0) {
+    orgOwnedConds.push(
+      and(
+        eq(resourceShares.resourceType, "workspace"),
+        inArray(resourceShares.resourceId, orgWs.map((r) => r.id)),
+      ),
+    );
+  }
+  if (orgMcps.length > 0) {
+    orgOwnedConds.push(
+      and(
+        eq(resourceShares.resourceType, "mcp_server"),
+        inArray(resourceShares.resourceId, orgMcps.map((r) => r.id)),
+      ),
+    );
+  }
+  if (orgCreds.length > 0) {
+    orgOwnedConds.push(
+      and(
+        eq(resourceShares.resourceType, "provider_credential"),
+        inArray(resourceShares.resourceId, orgCreds.map((r) => r.id)),
+      ),
+    );
+  }
+  if (orgOwnedConds.length > 0) {
+    await tx
+      .delete(resourceShares)
+      .where(
+        and(
+          eq(resourceShares.targetType, "user"),
+          eq(resourceShares.targetId, targetUserId),
+          or(...orgOwnedConds),
+        ),
+      );
+  }
+}
 
 const createOrgSchema = z.object({
   name: z.string().min(1).max(120),
@@ -372,28 +488,21 @@ organizationRoutes.post("/api/organizations/:id/leave", async (c) => {
         .select({ id: orgGroups.id })
         .from(orgGroups)
         .where(eq(orgGroups.orgId, orgId));
-      if (groups.length > 0) {
+      const groupIds = groups.map((g) => g.id);
+      if (groupIds.length > 0) {
         await tx
           .delete(orgGroupMembers)
           .where(
             and(
               eq(orgGroupMembers.userId, user.id),
-              inArray(orgGroupMembers.groupId, groups.map((g) => g.id)),
+              inArray(orgGroupMembers.groupId, groupIds),
             ),
           );
       }
       await tx
-        .delete(resourceShares)
-        .where(
-          and(
-            eq(resourceShares.targetType, "user"),
-            eq(resourceShares.targetId, user.id),
-            eq(resourceShares.ownerUserId, user.id),
-          ),
-        );
-      await tx
         .delete(members)
         .where(and(eq(members.organizationId, orgId), eq(members.userId, user.id)));
+      await cleanupMemberOrgShares(tx, orgId, user.id, groupIds);
     });
     return c.json({ ok: true });
   } catch (error) {
@@ -497,19 +606,21 @@ organizationRoutes.delete("/api/organizations/:id/members/:userId", async (c) =>
         .select({ id: orgGroups.id })
         .from(orgGroups)
         .where(eq(orgGroups.orgId, orgId));
-      if (groups.length > 0) {
+      const groupIds = groups.map((g) => g.id);
+      if (groupIds.length > 0) {
         await tx
           .delete(orgGroupMembers)
           .where(
             and(
               eq(orgGroupMembers.userId, targetUserId),
-              inArray(orgGroupMembers.groupId, groups.map((g) => g.id)),
+              inArray(orgGroupMembers.groupId, groupIds),
             ),
           );
       }
       await tx
         .delete(members)
         .where(and(eq(members.organizationId, orgId), eq(members.userId, targetUserId)));
+      await cleanupMemberOrgShares(tx, orgId, targetUserId, groupIds);
     });
     return c.json({ ok: true });
   } catch (error) {

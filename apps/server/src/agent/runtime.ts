@@ -1351,24 +1351,34 @@ async function executeRun(runId: string): Promise<void> {
         };
 
         void (async () => {
+          let activeRemoteJobId: string | null = null;
           try {
             if (isCloud) {
               const sbx = await ctx.getSandbox();
               await sbx.renew(Math.ceil(timeoutMs / 1000) + 120).catch(() => undefined);
+              let onAbort: (() => void) | undefined;
               const abortPromise = new Promise<never>((_, reject) => {
-                taskAbort.signal.addEventListener(
-                  "abort",
-                  () => reject(Object.assign(new Error("cancelled"), { code: "cancelled" })),
-                  { once: true },
-                );
+                onAbort = () =>
+                  reject(Object.assign(new Error("cancelled"), { code: "cancelled" }));
+                if (taskAbort.signal.aborted) {
+                  onAbort();
+                  return;
+                }
+                taskAbort.signal.addEventListener("abort", onAbort, { once: true });
               });
-              const res = await Promise.race([
-                sbx.exec(execInput.command, {
-                  workingDirectory: execInput.cwd ?? "/workspace",
-                  timeoutSeconds: Math.ceil(timeoutMs / 1000),
-                }),
-                abortPromise,
-              ]);
+              let res;
+              try {
+                res = await Promise.race([
+                  sbx.exec(execInput.command, {
+                    workingDirectory: execInput.cwd ?? "/workspace",
+                    timeoutSeconds: Math.ceil(timeoutMs / 1000),
+                    signal: taskAbort.signal,
+                  }),
+                  abortPromise,
+                ]);
+              } finally {
+                if (onAbort) taskAbort.signal.removeEventListener("abort", onAbort);
+              }
               await ctx.afterSandboxExec?.().catch(() => undefined);
               const combined = [
                 `exit_code: ${res.exitCode}`,
@@ -1385,26 +1395,6 @@ async function executeRun(runId: string): Promise<void> {
               );
               return;
             }
-            const unwrapMcpPayload = (res: unknown): Record<string, unknown> => {
-              if (!res || typeof res !== "object") return {};
-              const obj = res as Record<string, unknown>;
-              if (Array.isArray(obj.content)) {
-                for (const item of obj.content) {
-                  if (item && typeof item === "object" && (item as { type?: unknown }).type === "text") {
-                    const txt = (item as { text?: unknown }).text;
-                    if (typeof txt === "string") {
-                      try {
-                        const parsed = JSON.parse(txt);
-                        if (parsed && typeof parsed === "object") return parsed as Record<string, unknown>;
-                      } catch {
-                        // ignore
-                      }
-                    }
-                  }
-                }
-              }
-              return obj;
-            };
             const startedRaw = await sharedCallbacks.callDeviceBuiltin!(
               target,
               "exec",
@@ -1421,6 +1411,7 @@ async function executeRun(runId: string): Promise<void> {
               await finishExec("failed", "", "missing_job_id", "Device did not return a background jobId");
               return;
             }
+            activeRemoteJobId = jobId;
             await db
               .update(backgroundTasks)
               .set({ remoteJobId: jobId, updatedAt: new Date() })
@@ -1432,6 +1423,8 @@ async function executeRun(runId: string): Promise<void> {
             let stderrAcc = "";
             const deadline = Date.now() + timeoutMs + 30_000;
             let delayMs = 1500;
+            let consecutivePollErrors = 0;
+            const MAX_CONSECUTIVE_POLL_ERRORS = 5;
             for (;;) {
               if (taskAbort.signal.aborted) {
                 await sharedCallbacks
@@ -1449,11 +1442,31 @@ async function executeRun(runId: string): Promise<void> {
               }
               await new Promise((r) => setTimeout(r, delayMs));
               delayMs = Math.min(5000, Math.round(delayMs * 1.4));
-              const pollRaw = await sharedCallbacks.callDeviceBuiltin!(
-                target,
-                "exec_poll",
-                { jobId, offset: { stdout: outOffset, stderr: errOffset } },
-              );
+              let pollRaw: unknown;
+              try {
+                pollRaw = await sharedCallbacks.callDeviceBuiltin!(
+                  target,
+                  "exec_poll",
+                  { jobId, offset: { stdout: outOffset, stderr: errOffset } },
+                );
+                consecutivePollErrors = 0;
+              } catch (pollErr) {
+                consecutivePollErrors += 1;
+                if (consecutivePollErrors < MAX_CONSECUTIVE_POLL_ERRORS) {
+                  continue;
+                }
+                await sharedCallbacks
+                  .callDeviceBuiltin!(target, "exec_kill", { jobId })
+                  .catch(() => undefined);
+                const msg = pollErr instanceof Error ? pollErr.message : String(pollErr);
+                await finishExec(
+                  "failed",
+                  `${stdoutAcc}\n${stderrAcc}`.trim(),
+                  "poll_failed",
+                  `Failed polling remote exec after ${consecutivePollErrors} attempts: ${msg}`,
+                );
+                return;
+              }
               const poll = unwrapMcpPayload(pollRaw) as {
                 status?: string;
                 exitCode?: number | null;
@@ -1486,6 +1499,11 @@ async function executeRun(runId: string): Promise<void> {
               }
             }
           } catch (error) {
+            if (activeRemoteJobId) {
+              await sharedCallbacks
+                .callDeviceBuiltin!(target, "exec_kill", { jobId: activeRemoteJobId })
+                .catch(() => undefined);
+            }
             if (taskAbort.signal.aborted) {
               await finishExec("cancelled", "", "cancelled", "Background exec was cancelled");
               return;
@@ -1544,11 +1562,12 @@ async function executeRun(runId: string): Promise<void> {
             row.remoteJobId
           ) {
             try {
-              const poll = (await sharedCallbacks.callDeviceBuiltin!(
+              const pollRaw = await sharedCallbacks.callDeviceBuiltin!(
                 row.targetDevice,
                 "exec_poll",
                 { jobId: row.remoteJobId },
-              )) as { stdout?: string; stderr?: string };
+              );
+              const poll = unwrapMcpPayload(pollRaw) as { stdout?: string; stderr?: string };
               liveOutput = [poll.stdout, poll.stderr].filter(Boolean).join("\n").slice(-2000) || undefined;
             } catch {
               // ignore transient poll error
@@ -2382,6 +2401,27 @@ export async function cancelRun(runId: string): Promise<boolean> {
 
 export async function activeRunCount(): Promise<number> {
   return countActiveRuns();
+}
+
+export function unwrapMcpPayload(res: unknown): Record<string, unknown> {
+  if (!res || typeof res !== "object") return {};
+  const obj = res as Record<string, unknown>;
+  if (Array.isArray(obj.content)) {
+    for (const item of obj.content) {
+      if (item && typeof item === "object" && (item as { type?: unknown }).type === "text") {
+        const txt = (item as { text?: unknown }).text;
+        if (typeof txt === "string") {
+          try {
+            const parsed = JSON.parse(txt);
+            if (parsed && typeof parsed === "object") return parsed as Record<string, unknown>;
+          } catch {
+            // ignore non-JSON text payloads
+          }
+        }
+      }
+    }
+  }
+  return obj;
 }
 
 export { reapStaleRuns };

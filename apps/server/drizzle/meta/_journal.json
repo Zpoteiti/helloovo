@@ -64,6 +64,13 @@
       "when": 1798263000000,
       "tag": "0008_mcp_oauth_and_exec_tasks",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1798264000000,
+      "tag": "0009_drop_monthly_budget_and_nullable_share_owner",
+      "breakpoints": true
     }
   ]
 }

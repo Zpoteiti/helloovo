@@ -153,7 +153,8 @@ shareRoutes.put("/api/shares/:resourceType/:resourceId", async (c) => {
     const defaultRole = resourceType === "device" ? "operator" : "viewer";
     await db.transaction(async (tx) => {
       await replaceResourceSharesInTx(tx, {
-        userId: user.id,
+        actorUserId: user.id,
+        ownerUserId: allowed.ownerUserId,
         resourceType,
         resourceId,
         shares: validation.deduped,
