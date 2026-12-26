@@ -60,6 +60,7 @@ import {
   DIALOG_RETRY_URL,
   DIALOG_SUBMIT_URL,
   buildManualPairDialogDataUrl,
+  buildServerAddressDialogDataUrl,
   buildOfflineConnectDataUrl,
   buildPairingConfirmDataUrl,
 } from "./pairing";
@@ -901,6 +902,51 @@ function updateTrayTooltip(): void {
   tray.setToolTip(trayTooltip(deviceStatus, getProfile(store, activeServerUrl)?.deviceName));
 }
 
+function openServerAddressFlow(): Promise<{ ok: boolean; error?: string }> {
+  if (manualPairingInFlight) {
+    if (activeDialogWindow && !activeDialogWindow.isDestroyed()) {
+      activeDialogWindow.show();
+      activeDialogWindow.focus();
+    }
+    return manualPairingInFlight;
+  }
+  const run = async (): Promise<{ ok: boolean; error?: string }> => {
+    let errorText: string | null = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const result = await openDialogWindow(
+        buildServerAddressDialogDataUrl({
+          defaultServerUrl: activeServerUrl || DEFAULT_SERVER_URL,
+          error: errorText,
+        }),
+        { width: 520, height: 340 },
+      );
+      if (!result || !result.startsWith(DIALOG_SUBMIT_URL)) {
+        return { ok: false, error: "cancelled" };
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(result);
+      } catch {
+        errorText = "invalid_server_url";
+        continue;
+      }
+      const serverUrl = parsed.searchParams.get("server") ?? "";
+      const validation = validateServerUrl(serverUrl);
+      if (!validation.ok) {
+        errorText = validation.error;
+        continue;
+      }
+      await setActiveServerUrl(validation.normalizedUrl);
+      return { ok: true };
+    }
+    return { ok: false, error: errorText ?? "server_update_failed" };
+  };
+  manualPairingInFlight = run().finally(() => {
+    manualPairingInFlight = null;
+  });
+  return manualPairingInFlight;
+}
+
 function openManualPairingFlow(): Promise<{ ok: boolean; error?: string }> {
   if (manualPairingInFlight) {
     if (activeDialogWindow && !activeDialogWindow.isDestroyed()) {
@@ -917,7 +963,7 @@ function openManualPairingFlow(): Promise<{ ok: boolean; error?: string }> {
           defaultServerUrl: activeServerUrl || DEFAULT_SERVER_URL,
           error: errorText,
         }),
-        { width: 540, height: 430 },
+        { width: 540, height: 420 },
       );
       if (!result || !result.startsWith(DIALOG_SUBMIT_URL)) {
         return { ok: false, error: "cancelled" };
@@ -936,12 +982,8 @@ function openManualPairingFlow(): Promise<{ ok: boolean; error?: string }> {
         errorText = validation.error;
         continue;
       }
-      if (!code) {
-        await setActiveServerUrl(validation.normalizedUrl);
-        return { ok: true };
-      }
-      if (!PAIRING_CODE_RE.test(code)) {
-        errorText = "invalid_pairing_code: pairing code has an invalid format";
+      if (!code || !PAIRING_CODE_RE.test(code)) {
+        errorText = "invalid_pairing_code: enter a valid one-time pairing code";
         continue;
       }
       const outcome = await performPairFlow(validation.normalizedUrl, code, "manual");
@@ -1269,6 +1311,12 @@ function registerIpc(): void {
   ipcMain.handle(IPC_CHANNELS.pairingShowManual, async (event) => {
     assertTrustedMainSender(event);
     const result = await openManualPairingFlow();
+    return { ok: result.ok };
+  });
+
+  ipcMain.handle(IPC_CHANNELS.pairingShowServerAddress, async (event) => {
+    assertTrustedMainSender(event);
+    const result = await openServerAddressFlow();
     return { ok: result.ok };
   });
 

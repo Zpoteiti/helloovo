@@ -28,16 +28,7 @@ export interface ManualPairDialogInput {
   error?: string | null;
 }
 
-export function buildManualPairDialogHtml(input: ManualPairDialogInput = {}): string {
-  const defaultServer = escapeHtml(input.defaultServerUrl ?? "https://app.helloovo.com");
-  const error = input.error ? escapeHtml(input.error) : "";
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="${DIALOG_CSP}" />
-<title>helloovo pairing</title>
-<style>
+const DIALOG_FORM_STYLE = `
   :root { color-scheme: dark; }
   html, body { margin: 0; padding: 0; background: #0e1113; color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
   .wrap { box-sizing: border-box; min-height: 100vh; padding: 22px 24px; display: flex; flex-direction: column; gap: 14px; border: 1px solid #2a3338; background: #10161a; }
@@ -53,27 +44,94 @@ export function buildManualPairDialogHtml(input: ManualPairDialogInput = {}): st
   button { border-radius: 10px; padding: 9px 14px; font-size: 12px; font-weight: 700; cursor: pointer; border: 1px solid transparent; }
   #cancel { background: rgba(51, 65, 85, 0.75); color: #e2e8f0; border-color: #475569; }
   #next { background: #14b8a6; color: #042f2e; }
-</style>
+`;
+
+function renderPresetChips(presets: Array<{ label: string; url: string }>): string {
+  return presets
+    .map(
+      (preset) =>
+        `<button class="chip" type="button" data-url="${escapeHtml(preset.url)}">${escapeHtml(preset.label)}</button>`,
+    )
+    .join("");
+}
+
+export function buildServerAddressDialogHtml(input: ManualPairDialogInput = {}): string {
+  const defaultServer = escapeHtml(input.defaultServerUrl ?? "https://app.helloovo.com");
+  const error = input.error ? escapeHtml(input.error) : "";
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="${DIALOG_CSP}" />
+<title>Change server address</title>
+<style>${DIALOG_FORM_STYLE}</style>
 </head>
 <body>
   <div class="wrap">
-    <h1>Connect to a server or pair manually</h1>
-    <p>Enter a self-hosted / dev server URL. Leave the pairing code blank to open its login page directly, or enter a one-time code to pair immediately.</p>
+    <h1>Change server address</h1>
+    <p>Switch to a self-hosted, dev, or local helloovo server URL. The login screen will reload from that server.</p>
     ${error ? `<div class="error" role="alert">${error}</div>` : ""}
     <label>Server URL
       <input id="server" type="url" autocomplete="off" spellcheck="false" value="${defaultServer}" placeholder="https://app.helloovo.com" />
     </label>
-    <div class="chips">
-      <button class="chip" type="button" data-url="https://app.helloovo.com">app.helloovo.com</button>
-      <button class="chip" type="button" data-url="https://dev.helloovo.com">dev.helloovo.com</button>
-      <button class="chip" type="button" data-url="http://127.0.0.1:8080">localhost:8080</button>
+    <div class="chips">${renderPresetChips(DEFAULT_SERVER_PRESETS)}</div>
+    <div class="footer">
+      <button id="cancel" type="button">Cancel</button>
+      <button id="next" type="button">Save &amp; Open</button>
     </div>
-    <label>One-time pairing code (optional)
+  </div>
+  <script>
+  (function () {
+    var submitBase = ${safeJsonLiteral(DIALOG_SUBMIT_URL)};
+    var cancelUrl = ${safeJsonLiteral(DIALOG_CANCEL_URL)};
+    var cancel = document.getElementById("cancel");
+    var next = document.getElementById("next");
+    var server = document.getElementById("server");
+    document.querySelectorAll(".chip").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        if (server) server.value = btn.getAttribute("data-url") || "";
+      });
+    });
+    if (cancel) cancel.addEventListener("click", function () { location.href = cancelUrl; });
+    if (next) {
+      next.addEventListener("click", function () {
+        var params = new URLSearchParams();
+        params.set("server", server ? String(server.value || "") : "");
+        location.href = submitBase + "?" + params.toString();
+      });
+    }
+  })();
+  </script>
+</body>
+</html>`;
+}
+
+export function buildManualPairDialogHtml(input: ManualPairDialogInput = {}): string {
+  const defaultServer = escapeHtml(input.defaultServerUrl ?? "https://app.helloovo.com");
+  const error = input.error ? escapeHtml(input.error) : "";
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="${DIALOG_CSP}" />
+<title>Pair manually</title>
+<style>${DIALOG_FORM_STYLE}</style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Pair manually</h1>
+    <p>Enter the server URL and a one-time pairing code generated in Devices to pair this computer directly.</p>
+    ${error ? `<div class="error" role="alert">${error}</div>` : ""}
+    <label>Server URL
+      <input id="server" type="url" autocomplete="off" spellcheck="false" value="${defaultServer}" placeholder="https://app.helloovo.com" />
+    </label>
+    <div class="chips">${renderPresetChips(DEFAULT_SERVER_PRESETS)}</div>
+    <label>One-time pairing code
       <input id="code" type="text" autocomplete="off" spellcheck="false" placeholder="ABCD1234" />
     </label>
     <div class="footer">
       <button id="cancel" type="button">Cancel</button>
-      <button id="next" type="button">Continue</button>
+      <button id="next" type="button">Pair</button>
     </div>
   </div>
   <script>
@@ -179,6 +237,10 @@ export function buildPairingConfirmHtml(input: PairingConfirmInput): string {
   </script>
 </body>
 </html>`;
+}
+
+export function buildServerAddressDialogDataUrl(input: ManualPairDialogInput = {}): string {
+  return `data:text/html;charset=utf-8,${encodeURIComponent(buildServerAddressDialogHtml(input))}`;
 }
 
 export function buildManualPairDialogDataUrl(input: ManualPairDialogInput = {}): string {

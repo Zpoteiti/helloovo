@@ -57,6 +57,9 @@ const api = {
   showManualPairing: (): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke(IPC_CHANNELS.pairingShowManual),
 
+  showServerAddressDialog: (): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke(IPC_CHANNELS.pairingShowServerAddress),
+
   getDeviceState: (): Promise<DeviceState | null> =>
     ipcRenderer.invoke(IPC_CHANNELS.deviceGetState),
 

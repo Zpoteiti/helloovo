@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   DIALOG_CONNECT_URL,
   DIALOG_RETRY_URL,
+  buildManualPairDialogHtml,
   buildOfflineConnectDataUrl,
   buildOfflineConnectHtml,
+  buildServerAddressDialogHtml,
 } from "../src/main/pairing";
 
 describe("offline connect screen", () => {
@@ -34,5 +36,17 @@ describe("offline connect screen", () => {
   it("encodes safely as a self-contained data URL", () => {
     const url = buildOfflineConnectDataUrl({ serverUrl: "https://dev.helloovo.com" });
     expect(url.startsWith("data:text/html;charset=utf-8,")).toBe(true);
+  });
+
+  it("separates server address dialog from manual pairing dialog", () => {
+    const serverHtml = buildServerAddressDialogHtml({ defaultServerUrl: "https://dev.helloovo.com" });
+    expect(serverHtml).toContain("Change server address");
+    expect(serverHtml).toContain("https://dev.helloovo.com");
+    expect(serverHtml).not.toContain('id="code"');
+
+    const pairHtml = buildManualPairDialogHtml({ defaultServerUrl: "https://dev.helloovo.com" });
+    expect(pairHtml).toContain("Pair manually");
+    expect(pairHtml).toContain('id="code"');
+    expect(pairHtml).not.toContain("(optional)");
   });
 });
