@@ -20,6 +20,28 @@ interface ExtractedReadImage {
   sizeBytes: number;
 }
 
+export const MAX_READ_PDF_BYTES = 20 * 1024 * 1024;
+
+interface ExtractedReadPdf {
+  path: string;
+  mime: "application/pdf";
+  data: string;
+  sizeBytes: number;
+}
+
+export function extractReadPdf(output: unknown): ExtractedReadPdf | null {
+  if (!output || typeof output !== "object") return null;
+  const rec = output as Record<string, unknown>;
+  if (rec.ok === false || rec.type !== "pdf") return null;
+  if (typeof rec.data !== "string" || !rec.data) return null;
+  return {
+    path: String(rec.path ?? "document.pdf"),
+    mime: "application/pdf",
+    data: rec.data,
+    sizeBytes: typeof rec.sizeBytes === "number" ? rec.sizeBytes : 0,
+  };
+}
+
 export function extractReadImage(output: unknown): ExtractedReadImage | null {
   if (!output || typeof output !== "object") return null;
   const outer = output as Record<string, unknown>;

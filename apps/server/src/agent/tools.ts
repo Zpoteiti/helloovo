@@ -4,8 +4,10 @@ import { parseDocument } from "@helloovo/doc-parser";
 import {
   DOC_EXTENSIONS,
   MAX_READ_IMAGE_BYTES,
+  MAX_READ_PDF_BYTES,
   detectImageMime,
   extractReadImage,
+  extractReadPdf,
   findSimilarNames,
   formatDirectoryPage,
   formatTextPage,
@@ -690,14 +692,54 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     }
 
     const ext = path.posix.extname(cleanedPath.toLowerCase());
+    if (ext === ".pdf" && ctx.isVisionModel !== false) {
+      if (data.byteLength > MAX_READ_PDF_BYTES) {
+        return errorResult(
+          "media_too_large",
+          `PDF exceeds ${Math.round(MAX_READ_PDF_BYTES / (1024 * 1024))} MB native limit: ${rawPath}. Use exec in the cloud sandbox with Python (pypdf) to inspect or split specific pages.`,
+        );
+      }
+      return {
+        ok: true,
+        type: "pdf",
+        path: cleanedPath,
+        mime: "application/pdf",
+        sizeBytes: data.byteLength,
+        data: data.toString("base64"),
+      };
+    }
     if (DOC_EXTENSIONS.has(ext)) {
-      const parsed = await parseDocument(data, path.posix.basename(cleanedPath));
+      let parsed;
+      try {
+        parsed = await parseDocument(data, path.posix.basename(cleanedPath));
+      } catch (error) {
+        if (ext === ".pdf") {
+          return {
+            ok: true,
+            path: cleanedPath,
+            format: "pdf",
+            sizeBytes: data.byteLength,
+            truncated: false,
+            text: "",
+            note: `This model does not support native PDF input and text extraction failed (${error instanceof Error ? error.message : String(error)}). Use exec in the cloud sandbox with Python (pypdf) to inspect or OCR this PDF.`,
+          };
+        }
+        throw error;
+      }
       const page = formatTextPage(cleanedPath, parsed.text, { offset, limit });
+      const isSpreadsheet = ext === ".xlsx" || ext === ".xlsm" || ext === ".xls";
+      const note =
+        ext === ".pdf"
+          ? "This model does not support native PDF input; showing bounded text extraction. For scanned or complex PDFs, use exec in the cloud sandbox with Python (pypdf)."
+          : isSpreadsheet
+            ? "Showing bounded text preview. For statistics, pivot tables, charts, or large spreadsheets, use exec in the cloud sandbox with Python (pandas / openpyxl)."
+            : undefined;
       return {
         ...page,
         format: parsed.format,
         metadata: parsed.metadata,
         truncated: page.truncated || parsed.truncated,
+        ...(note ? { note } : {}),
       };
     }
 
@@ -728,7 +770,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
 
   const readFile = tool({
     description:
-      "Read a file or directory from the workspace or a paired device. Supports text (1-based <line>: <content>, offset/limit capped at 2000 lines / 50 KB), PDF/DOCX/XLSX documents, directories, and images (for vision models).",
+      "Read a file or directory from the workspace or a paired device. Supports text (1-based <line>: <content>, offset/limit capped at 2000 lines / 50 KB), images (PNG/JPEG/GIF/WebP), native PDFs (<= 20 MiB for vision/PDF-capable models), directories, and bounded doc previews. For complex Excel/CSV analysis, charts, or scanned/large PDFs, use exec in the cloud sandbox with Python (pandas/openpyxl/pypdf).",
     inputSchema: jsonSchema({
       type: "object",
       properties: {
@@ -751,6 +793,37 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       );
     },
     toModelOutput: ({ output }) => {
+      const pdf = extractReadPdf(output);
+      if (pdf) {
+        if (ctx.isVisionModel === false) {
+          return {
+            type: "text",
+            value: JSON.stringify({
+              ok: true,
+              type: "pdf",
+              path: pdf.path,
+              mime: pdf.mime,
+              sizeBytes: pdf.sizeBytes,
+              note: "PDF file read, but this model does not support native PDF input. Use exec in the cloud sandbox with Python (pypdf) instead.",
+            }),
+          };
+        }
+        return {
+          type: "content",
+          value: [
+            {
+              type: "text",
+              text: `PDF read successfully: ${pdf.path} [${pdf.mime}, ${pdf.sizeBytes} bytes]`,
+            },
+            {
+              type: "file",
+              mediaType: pdf.mime,
+              data: { type: "data", data: pdf.data },
+              filename: path.posix.basename(pdf.path),
+            },
+          ],
+        };
+      }
       const img = extractReadImage(output);
       if (!img) {
         return { type: "json", value: (output ?? null) as never };

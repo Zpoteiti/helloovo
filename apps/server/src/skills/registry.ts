@@ -173,16 +173,16 @@ Use \`web_search\` and \`web_fetch\` to verify fresh external facts privately th
   {
     id: "documents",
     name: "Documents",
-    description: "Read and parse Excel, PDF, and Word documents with bounded streaming memory.",
+    description: "Read images, native PDFs (<= 20 MiB), and analyze complex Excel/CSV/PDF files via Python in the cloud sandbox.",
     category: "Files",
     source: "builtin",
-    promptHint: "Use read_file on workspace documents; spreadsheets and PDFs are parsed automatically.",
-    content: `# Documents
+    promptHint: "Use read_file directly for text, images, and PDFs (<= 20 MiB); use exec with Python (pandas/openpyxl/pypdf) for complex tables, charts, or scanned PDFs.",
+    content: `# Documents & Media
 
-Use \`glob\` to locate documents in the workspace and \`read_file\` with \`offset\`/\`limit\` pagination to read them without blowing context limits.
-
-- Start with a bounded slice (\`limit: 200\`) to inspect structure before pulling more pages or rows.
-- For large spreadsheets or PDFs, summarize section-by-section and reference exact paths/lines or headings.`,
+- **Text, images (PNG/JPEG/GIF/WebP), and PDFs (<= 20 MiB)**: call \`read_file\` directly. Vision/PDF-capable models receive images and PDFs natively as multimodal attachments.
+- **Complex Excel / CSV / statistics / pivot tables / charts**: do NOT pull entire spreadsheets into text context. Use \`exec\` in the cloud sandbox with Python (\`pandas\`, \`openpyxl\`) to inspect sheets, compute aggregations, or generate charts cleanly.
+- **Scanned, oversized (> 20 MiB), or complex PDFs**: use \`exec\` in the cloud sandbox with Python (\`pypdf\` / OCR tooling) to extract targeted pages or split sections before reading.
+- Always paginate text outputs (\`offset\`/\`limit\`) and cite exact file paths, sheet names, or page numbers.`,
   },
   {
     id: "coding-cli",
