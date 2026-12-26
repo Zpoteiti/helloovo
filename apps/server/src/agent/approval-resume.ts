@@ -43,7 +43,9 @@ import {
 import { callSelfConfigTool, isSelfConfigTool } from "./self-tools.js";
 import { startApprovalResumeRun } from "./runtime.js";
 
-const FROZEN_TOOL_NAME_SET = new Set<string>(FROZEN_TOOL_NAMES);
+function isFrozenToolName(name: string): boolean {
+  return (FROZEN_TOOL_NAMES as readonly string[]).includes(name);
+}
 
 export type ApprovalResumeOutcome =
   | "executed"
@@ -478,7 +480,7 @@ async function executeApprovedTool(
     approval.argumentsJson && typeof approval.argumentsJson === "object"
       ? approval.argumentsJson
       : {};
-  const isFrozenBuiltin = FROZEN_TOOL_NAME_SET.has(approval.toolName);
+  const isFrozenBuiltin = isFrozenToolName(approval.toolName);
   const toolName = isFrozenBuiltin ? approval.toolName : "call_tool";
   const input = isFrozenBuiltin
     ? {
