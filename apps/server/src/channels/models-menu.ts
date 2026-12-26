@@ -966,7 +966,7 @@ export async function listCallableModelsForUser(
                 : entry.provider === credential.provider;
             if (!matchesPreset) continue;
             const stripped = stripLitellmProviderPrefix(entry.modelId, entry.litellmProvider);
-            if (/(robotics|deep-research|tts|embedding|whisper|imagen|veo)/i.test(stripped)) continue;
+            if (/(robotics|deep-research)/i.test(stripped)) continue;
             modelIds.push(stripped);
           }
         }

@@ -35,12 +35,41 @@ describe("litellm catalog parsing", () => {
     for (const modelId of [
       "gemini-2.0-flash-live",
       "gemini-2.5-audio-preview",
+      "gemini-3.1-flash-live-preview",
+      "gemini-3.5-live-translate-preview",
       "gemini-live-1",
     ]) {
       expect(parseLitellmCatalog({
         [modelId]: { litellm_provider: "gemini", mode: "chat" },
       })[0]?.capabilities).toEqual(inferCapabilities(modelId));
+      expect(inferCapabilities(modelId)).toEqual(["voice_realtime"]);
     }
+  });
+
+  it("uses authoritative LiteLLM mode and supported_endpoints before regex fallback", () => {
+    const entries = parseLitellmCatalog({
+      "vendor/unnamed-duplex-voice-v1": {
+        litellm_provider: "gemini",
+        mode: "realtime",
+      },
+      "vendor/endpoint-only-voice-v2": {
+        litellm_provider: "openai",
+        mode: "chat",
+        supported_endpoints: ["/v1/realtime"],
+      },
+      "openai/gpt-realtime-whisper": {
+        litellm_provider: "openai",
+        mode: "audio_transcription",
+        supported_endpoints: ["/v1/realtime", "/v1/realtime/transcription_sessions"],
+      },
+    });
+    expect(entries.find((e) => e.modelId.endsWith("unnamed-duplex-voice-v1"))?.capabilities).toEqual([
+      "voice_realtime",
+    ]);
+    expect(entries.find((e) => e.modelId.endsWith("endpoint-only-voice-v2"))?.capabilities).toEqual([
+      "voice_realtime",
+    ]);
+    expect(entries.find((e) => e.modelId.endsWith("gpt-realtime-whisper"))).toBeUndefined();
   });
 
   it("parses optional >200k tier pricing fields per million", () => {

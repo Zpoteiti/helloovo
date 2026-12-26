@@ -70,12 +70,20 @@ export function deriveReasoningLevels(
 const LITELLM_CATALOG_URL =
   "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 
-function entry(input: Omit<CatalogEntry, "capabilities" | "source"> & { source?: CatalogEntry["source"] }): CatalogEntry {
+const REALTIME_FALLBACK_RE =
+  /(realtime|native-audio|(?:^|[-_/])live(?:[-_/]|$)|audio-preview)/;
+
+function entry(
+  input: Omit<CatalogEntry, "capabilities" | "source"> & { source?: CatalogEntry["source"] },
+  hints: { mode?: string; supportedEndpoints?: string[] } = {},
+): CatalogEntry {
   return {
     ...input,
     capabilities: inferCapabilities(input.modelId, {
       supportsVision: input.supportsVision,
       inputCostPerMillion: input.inputCostPerMillion,
+      mode: hints.mode,
+      supportedEndpoints: hints.supportedEndpoints,
     }),
     source: input.source ?? "builtin",
   };
@@ -253,20 +261,43 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
 ];
 
 /**
+ * Check whether a model is a realtime/live bidirectional voice model.
+ * Authoritative LiteLLM metadata (`mode`, `supported_endpoints`) wins over
+ * name-based fallback heuristics.
+ */
+function isRealtimeModel(
+  modelId: string,
+  hints: { mode?: string; supportedEndpoints?: string[] } = {},
+): boolean {
+  const mode = hints.mode?.toLowerCase().trim();
+  if (mode === "realtime") return true;
+  if (
+    hints.supportedEndpoints?.some((ep) =>
+      ep.toLowerCase().trim().startsWith("/v1/realtime"),
+    )
+  ) {
+    return true;
+  }
+  return REALTIME_FALLBACK_RE.test(modelId.toLowerCase());
+}
+
+/**
  * Capability inference strictly separates voice_realtime from chat and
  * fast_decision. Realtime/live models never advertise chat capability.
  */
 export function inferCapabilities(
   modelId: string,
-  hints: { supportsVision?: boolean; inputCostPerMillion?: number } = {},
+  hints: {
+    supportsVision?: boolean;
+    inputCostPerMillion?: number;
+    mode?: string;
+    supportedEndpoints?: string[];
+  } = {},
 ): ModelCapability[] {
-  const lower = modelId.toLowerCase();
-  const isRealtime =
-    /(realtime|native-audio|live-0|live-1|-live$|audio-preview)/.test(lower);
-  if (isRealtime) return ["voice_realtime"];
+  if (isRealtimeModel(modelId, hints)) return ["voice_realtime"];
   const capabilities: ModelCapability[] = ["chat"];
   const looksFast =
-    /(mini|nano|flash|haiku|small|instant|fast|lite)/.test(lower) ||
+    /(mini|nano|flash|haiku|small|instant|fast|lite)/.test(modelId.toLowerCase()) ||
     (hints.inputCostPerMillion !== undefined && hints.inputCostPerMillion <= 0.5);
   if (looksFast) capabilities.push("fast_decision");
   return capabilities;
@@ -289,9 +320,12 @@ export function parseLitellmCatalog(
   for (const [modelId, value] of Object.entries(raw)) {
     if (!value || typeof value !== "object") continue;
     const info = value as Record<string, unknown>;
-    const mode = typeof info.mode === "string" ? info.mode : "chat";
-    const lower = modelId.toLowerCase();
-    const isRealtime = /(realtime|native-audio|live-0|live-1|-live$|audio-preview)/.test(lower);
+    const mode = typeof info.mode === "string" ? info.mode.toLowerCase().trim() : "chat";
+    const supportedEndpoints = Array.isArray(info.supported_endpoints)
+      ? info.supported_endpoints.filter((ep): ep is string => typeof ep === "string")
+      : undefined;
+    if (mode === "audio_transcription" || mode === "audio_speech") continue;
+    const isRealtime = isRealtimeModel(modelId, { mode, supportedEndpoints });
     if (!["chat", "responses", "realtime"].includes(mode) && !isRealtime) continue;
     const inputPerToken = numberOrUndefined(info.input_cost_per_token);
     const outputPerToken = numberOrUndefined(info.output_cost_per_token);
@@ -320,37 +354,40 @@ export function parseLitellmCatalog(
         ? info.default_reasoning_effort.toLowerCase().trim()
         : null;
     entries.push(
-      entry({
-        modelId,
-        provider,
-        litellmProvider: rawLitellmProvider,
-        contextWindow: numberOrUndefined(info.max_input_tokens) ?? numberOrUndefined(info.max_tokens) ?? null,
-        maxOutputTokens: numberOrUndefined(info.max_output_tokens) ?? null,
-        inputCostPerMillion: (inputPerToken ?? 0) * 1_000_000,
-        outputCostPerMillion: (outputPerToken ?? 0) * 1_000_000,
-        cacheReadCostPerMillion:
-          cacheRead !== undefined ? cacheRead * 1_000_000 : null,
-        cacheWriteCostPerMillion:
-          cacheWrite !== undefined ? cacheWrite * 1_000_000 : null,
-        ...(inputAbove200k !== undefined
-          ? { inputCostPerMillionAbove200k: inputAbove200k * 1_000_000 }
-          : {}),
-        ...(outputAbove200k !== undefined
-          ? { outputCostPerMillionAbove200k: outputAbove200k * 1_000_000 }
-          : {}),
-        ...(cacheReadAbove200k !== undefined
-          ? { cacheReadCostPerMillionAbove200k: cacheReadAbove200k * 1_000_000 }
-          : {}),
-        ...(cacheWriteAbove200k !== undefined
-          ? { cacheWriteCostPerMillionAbove200k: cacheWriteAbove200k * 1_000_000 }
-          : {}),
-        supportsVision: Boolean(info.supports_vision),
-        supportsTools: Boolean(info.supports_function_calling ?? true),
-        supportsReasoning,
-        reasoningLevels: deriveReasoningLevels(info, supportsReasoning),
-        defaultReasoningEffort,
-        source: "litellm",
-      }),
+      entry(
+        {
+          modelId,
+          provider,
+          litellmProvider: rawLitellmProvider,
+          contextWindow: numberOrUndefined(info.max_input_tokens) ?? numberOrUndefined(info.max_tokens) ?? null,
+          maxOutputTokens: numberOrUndefined(info.max_output_tokens) ?? null,
+          inputCostPerMillion: (inputPerToken ?? 0) * 1_000_000,
+          outputCostPerMillion: (outputPerToken ?? 0) * 1_000_000,
+          cacheReadCostPerMillion:
+            cacheRead !== undefined ? cacheRead * 1_000_000 : null,
+          cacheWriteCostPerMillion:
+            cacheWrite !== undefined ? cacheWrite * 1_000_000 : null,
+          ...(inputAbove200k !== undefined
+            ? { inputCostPerMillionAbove200k: inputAbove200k * 1_000_000 }
+            : {}),
+          ...(outputAbove200k !== undefined
+            ? { outputCostPerMillionAbove200k: outputAbove200k * 1_000_000 }
+            : {}),
+          ...(cacheReadAbove200k !== undefined
+            ? { cacheReadCostPerMillionAbove200k: cacheReadAbove200k * 1_000_000 }
+            : {}),
+          ...(cacheWriteAbove200k !== undefined
+            ? { cacheWriteCostPerMillionAbove200k: cacheWriteAbove200k * 1_000_000 }
+            : {}),
+          supportsVision: Boolean(info.supports_vision),
+          supportsTools: Boolean(info.supports_function_calling ?? true),
+          supportsReasoning,
+          reasoningLevels: deriveReasoningLevels(info, supportsReasoning),
+          defaultReasoningEffort,
+          source: "litellm",
+        },
+        { mode, supportedEndpoints },
+      ),
     );
   }
   return entries;
