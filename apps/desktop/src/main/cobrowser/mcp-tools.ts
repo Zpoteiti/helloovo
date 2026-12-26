@@ -32,9 +32,10 @@ export function createCobrowserToolDefinitions(
     {
       name: "cobrowser_snapshot",
       description:
-        "Return a condensed accessibility tree with stable element ref IDs (e1, e2, ...) and bounding-box coordinates for canvas clicks and typing.",
+        "Return a condensed accessibility tree with stable element ref IDs (e1, e2, ...) and bounding-box coordinates for canvas clicks and typing. Pass interactive: true on dense pages to keep only clickable/editable controls.",
       inputSchema: {
         tabId: tabId.optional(),
+        interactive: z.boolean().optional().describe("When true, include only interactive controls (links, buttons, inputs, tabs)."),
         maxNodes: z.number().int().min(1).max(500).optional().describe("Maximum nodes to return."),
       },
       handler: (args) => call("snapshot", args),
@@ -92,7 +93,7 @@ export function createCobrowserToolDefinitions(
     {
       name: "cobrowser_screenshot",
       description:
-        "Capture the active Co-Browser tab as an image. Returns base64 image data plus mime/format/width/height/byte metadata.",
+        "Capture the active Co-Browser tab as an image. Returns base64 image data in `data` plus mime/format/width/height/byte metadata.",
       inputSchema: {
         quality: z.number().int().min(1).max(100).optional().describe("JPEG quality 1-100."),
         tabId: tabId.optional(),

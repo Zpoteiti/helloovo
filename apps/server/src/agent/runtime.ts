@@ -38,7 +38,12 @@ import {
   cancelPendingApprovalsForConversation,
 } from "./approvals.js";
 import { eventBus, type RunEventInput } from "./event-bus.js";
-import { createFrozenTools, type ToolContext } from "./tools.js";
+import {
+  createFrozenTools,
+  extractCobrowserScreenshot,
+  type ToolContext,
+} from "./tools.js";
+import { listAvailableSkillsForUser, loadSkillForUser } from "../skills/registry.js";
 import { createSandboxProvider, type SandboxInstance } from "./sandbox.js";
 import { normalizeMessagesForProvider, resolveReasoningOption } from "./message-normalizer.js";
 import { computeUsageCost, findCatalogEntry, resolveUsageRates } from "../models/catalog.js";
@@ -101,6 +106,7 @@ async function attachDynamicTrailingContext(input: {
   userId: string;
   lastDeviceEventAt: Date | null;
   timezone: string;
+  isGroupChannel?: boolean;
 }): Promise<ModelMessage[]> {
   try {
     const eventWindowEnd = new Date();
@@ -227,11 +233,23 @@ async function attachDynamicTrailingContext(input: {
       }))
       .sort((a, b) => a.name.localeCompare(b.name));
 
+    const hasCobrowser = deviceSummaries.some(
+      (device) =>
+        device.online &&
+        device.deferredToolGroups.some((group) => group.name === "cobrowser"),
+    );
+    const availableSkills = await listAvailableSkillsForUser({
+      userId: input.userId,
+      hasCobrowser,
+      isGroupChannel: input.isGroupChannel,
+    });
+
     const dynamicContext = buildTrailingDynamicContext({
       deviceEvents,
       timezone: input.timezone,
       mcpNamespaces,
       devices: deviceSummaries,
+      skills: availableSkills,
     });
     return appendTrailingUserContext(input.history, dynamicContext);
   } catch (error) {
@@ -408,6 +426,7 @@ async function executeRun(runId: string): Promise<void> {
       userId: run.userId,
       lastDeviceEventAt: conversation.lastDeviceEventAt,
       timezone: preference?.timezone ?? "UTC",
+      isGroupChannel,
     });
     const ctx: ToolContext = {
       runId,
@@ -551,6 +570,30 @@ async function executeRun(runId: string): Promise<void> {
           });
         }
         return { approved: decision.approved, reason: decision.reason };
+      },
+      loadSkill: async (skillId) => {
+        const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
+        const connections = getDeviceConnections();
+        const hasCobrowser = [...allowedDeviceIds].some((deviceId) => {
+          const conn = connections.get(deviceId);
+          return Boolean(conn?.tools.some((tool) => tool.name.startsWith("cobrowser_")));
+        });
+        const loaded = await loadSkillForUser({
+          userId: run.userId,
+          skillId,
+          hasCobrowser,
+          isGroupChannel,
+        });
+        if (!loaded) {
+          return {
+            ok: false,
+            error: {
+              code: "skill_not_found",
+              message: `Skill "${skillId}" is not available. Check <available_skills> for valid skill IDs.`,
+            },
+          };
+        }
+        return { ok: true, ...loaded };
       },
       callDeviceBuiltin: async (targetDevice, toolName, args) => {
         const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
@@ -996,14 +1039,25 @@ async function executeRun(runId: string): Promise<void> {
                 toolName: string;
                 output?: unknown;
               };
+              const shot = extractCobrowserScreenshot(toolResult.output);
+              const persistedOutput = shot
+                ? {
+                    type: "json",
+                    value: {
+                      ok: true,
+                      result: { ...shot.metadata, dataOmitted: true },
+                    },
+                  }
+                : toolResult.output &&
+                    typeof toolResult.output === "object" &&
+                    "type" in (toolResult.output as object)
+                  ? toolResult.output
+                  : { type: "json", value: toolResult.output ?? null };
               toolResultParts.push({
                 type: "tool-result",
                 toolCallId: toolResult.toolCallId,
                 toolName: toolResult.toolName,
-                output:
-                  toolResult.output && typeof toolResult.output === "object" && "type" in (toolResult.output as object)
-                    ? toolResult.output
-                    : { type: "json", value: toolResult.output ?? null },
+                output: persistedOutput,
               });
               break;
             }

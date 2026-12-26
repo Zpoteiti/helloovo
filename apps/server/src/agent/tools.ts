@@ -37,6 +37,7 @@ export const FROZEN_TOOL_NAMES = [
   "memory_search",
   "memory_save",
   "memory_update_doc",
+  "skill",
   "tool_search",
   "call_tool",
 ] as const;
@@ -85,6 +86,12 @@ export interface ToolContext {
     args: Record<string, unknown>,
     targetDevice?: string,
   ) => Promise<unknown>;
+  loadSkill?: (
+    id: string,
+  ) => Promise<
+    | { ok: true; id: string; name: string; source: string; content: string }
+    | { ok: false; error: { code: string; message: string } }
+  >;
   callDeviceBuiltin?: (
     targetDevice: string,
     toolName: string,
@@ -120,13 +127,82 @@ function isOkResult(result: unknown): boolean {
   return true;
 }
 
+export interface ExtractedScreenshot {
+  data: string;
+  mime: string;
+  format: "jpeg" | "png";
+  metadata: Record<string, unknown>;
+}
+
+/**
+ * Extract a Co-Browser screenshot payload from either a direct action result
+ * or an MCP `callTool` wrapper (`{ ok: true, result: { content: [{ text }] } }`).
+ */
+export function extractCobrowserScreenshot(output: unknown): ExtractedScreenshot | null {
+  if (!output || typeof output !== "object") return null;
+  const outer = output as Record<string, unknown>;
+  if (outer.ok === false) return null;
+
+  let candidate: Record<string, unknown> | null = null;
+  const inner = outer.result;
+  if (inner && typeof inner === "object") {
+    const innerObj = inner as Record<string, unknown>;
+    if (innerObj.action === "screenshot" && typeof innerObj.data === "string") {
+      candidate = innerObj;
+    } else if (innerObj.result && typeof innerObj.result === "object") {
+      const nested = innerObj.result as Record<string, unknown>;
+      if (nested.action === "screenshot" && typeof nested.data === "string") {
+        candidate = nested;
+      }
+    } else if (Array.isArray(innerObj.content)) {
+      for (const item of innerObj.content) {
+        if (!item || typeof item !== "object") continue;
+        const part = item as Record<string, unknown>;
+        if (part.type !== "text" || typeof part.text !== "string") continue;
+        try {
+          const parsed = JSON.parse(part.text) as Record<string, unknown>;
+          const parsedResult =
+            parsed && typeof parsed.result === "object" && parsed.result
+              ? (parsed.result as Record<string, unknown>)
+              : parsed;
+          if (
+            parsed.ok !== false &&
+            parsedResult.action === "screenshot" &&
+            typeof parsedResult.data === "string"
+          ) {
+            candidate = parsedResult;
+            break;
+          }
+        } catch {
+          // non-JSON text part
+        }
+      }
+    }
+  } else if (outer.action === "screenshot" && typeof outer.data === "string") {
+    candidate = outer;
+  }
+
+  if (!candidate) return null;
+  const data = typeof candidate.data === "string" ? candidate.data : "";
+  const mime = typeof candidate.mime === "string" ? candidate.mime : "";
+  if (!data || !mime.startsWith("image/")) return null;
+  const format = candidate.format === "png" || mime === "image/png" ? "png" : "jpeg";
+  const metadata: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(candidate)) {
+    if (key === "data" || key === "base64") continue;
+    metadata[key] = value;
+  }
+  return { data, mime, format, metadata };
+}
+
 export async function offloadToolResult(
   ctx: Pick<ToolContext, "workspacePrefix" | "storage">,
   toolCallId: string,
   toolName: string,
   result: unknown,
 ): Promise<unknown> {
-  if (toolName === "read_file") return result;
+  if (toolName === "read_file" || toolName === "skill") return result;
+  if (extractCobrowserScreenshot(result)) return result;
   const serialized =
     typeof result === "string" ? result : JSON.stringify(result ?? null);
   const bytes = Buffer.byteLength(serialized, "utf8");
@@ -144,6 +220,10 @@ export async function offloadToolResult(
 
 function summaryOf(result: unknown): string {
   try {
+    const shot = extractCobrowserScreenshot(result);
+    if (shot) {
+      return JSON.stringify({ ok: true, result: { ...shot.metadata, dataOmitted: true } }).slice(0, 1600);
+    }
     const text = typeof result === "string" ? result : JSON.stringify(result);
     return text.slice(0, 1600);
   } catch {
@@ -790,6 +870,31 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     },
   );
 
+  const skillTool = frozenTool(
+    ctx,
+    "skill",
+    "Load a specialized skill's full instructions into the current conversation when the task matches an entry in <available_skills>.",
+    {
+      type: "object",
+      properties: {
+        id: {
+          type: "string",
+          description: "The id of an available skill from <available_skills>.",
+        },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+    async (input) => {
+      const id = String(asRecord(input).id ?? "").trim();
+      if (!id) return errorResult("validation_error", "id is required");
+      if (!ctx.loadSkill) {
+        return errorResult("skill_unavailable", "Skill loader is not available");
+      }
+      return ctx.loadSkill(id);
+    },
+  );
+
   const toolSearchTool = frozenTool(
     ctx,
     "tool_search",
@@ -867,6 +972,36 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         },
       );
     },
+    toModelOutput: ({ output }) => {
+      const shot = extractCobrowserScreenshot(output);
+      if (!shot) {
+        return { type: "json", value: (output ?? null) as never };
+      }
+      if (ctx.isVisionModel === false) {
+        return {
+          type: "text",
+          value: JSON.stringify({
+            ...shot.metadata,
+            note: "Screenshot captured in Co-Browser; this model does not support inline vision.",
+          }),
+        };
+      }
+      return {
+        type: "content",
+        value: [
+          {
+            type: "text",
+            text: `Screenshot captured (untrusted page data):\n${JSON.stringify(shot.metadata)}`,
+          },
+          {
+            type: "file",
+            mediaType: shot.mime,
+            data: { type: "data", data: shot.data },
+            filename: shot.format === "png" ? "cobrowser-screenshot.png" : "cobrowser-screenshot.jpg",
+          },
+        ],
+      };
+    },
   });
 
   // Frozen top-level tool set: order is fixed per session for prompt-cache stability.
@@ -883,6 +1018,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     memory_search: memorySearchTool,
     memory_save: memorySaveTool,
     memory_update_doc: memoryUpdateDocTool,
+    skill: skillTool,
     tool_search: toolSearchTool,
     call_tool: callTool,
   } as const;

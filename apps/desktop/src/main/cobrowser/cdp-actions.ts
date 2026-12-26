@@ -224,6 +224,29 @@ export function planAction(action: string, payload: Record<string, unknown>): Ac
 
 const NOISY_ROLES = new Set(["generic", "none", "InlineTextBox", "LineBreak"]);
 
+const INTERACTIVE_ROLES = new Set([
+  "link",
+  "button",
+  "textbox",
+  "searchbox",
+  "combobox",
+  "checkbox",
+  "radio",
+  "tab",
+  "menuitem",
+  "menuitemcheckbox",
+  "menuitemradio",
+  "option",
+  "switch",
+  "slider",
+  "spinbutton",
+  "treeitem",
+]);
+
+export interface CondenseAxOptions {
+  interactive?: boolean;
+}
+
 function axString(value: unknown): string | undefined {
   if (!value || typeof value !== "object") return undefined;
   const raw = (value as { value?: unknown }).value;
@@ -295,9 +318,14 @@ export function boxModelToBounds(
  * Bounds may be present on the AX node or filled after DOM.getBoxModel by the
  * manager; the LLM receives exact coordinates alongside every ref.
  */
-export function condenseAxTree(axTree: unknown, maxNodes = 250): CondensedAxNode[] {
+export function condenseAxTree(
+  axTree: unknown,
+  maxNodes = 250,
+  options: CondenseAxOptions = {},
+): CondensedAxNode[] {
   const nodes = (axTree as { nodes?: Array<Record<string, unknown>> })?.nodes ?? [];
   const condensed: CondensedAxNode[] = [];
+  const interactiveOnly = options.interactive === true;
   for (const node of nodes) {
     if (condensed.length >= maxNodes) break;
     if (!node || typeof node !== "object") continue;
@@ -306,6 +334,7 @@ export function condenseAxTree(axTree: unknown, maxNodes = 250): CondensedAxNode
     const name = axString(node.name);
     const value = axString(node.value);
     const hasContent = name !== undefined || value !== undefined;
+    if (interactiveOnly && (!role || !INTERACTIVE_ROLES.has(role))) continue;
     if (role !== undefined && NOISY_ROLES.has(role) && !hasContent) continue;
     if (role === undefined && !hasContent) continue;
     const item: CondensedAxNode = {

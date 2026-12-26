@@ -192,6 +192,24 @@ function tokenizeShellWord(input: string): string[] {
 
 export type ToolRiskClass = "read" | "write" | "exec" | "network" | "message" | "external";
 
+export const COBROWSER_READ_TOOLS = new Set([
+  "cobrowser_tabs_list",
+  "cobrowser_snapshot",
+  "cobrowser_screenshot",
+  "cobrowser_wait",
+]);
+
+export const COBROWSER_INTERACTIVE_TOOLS = new Set([
+  "cobrowser_open",
+  "cobrowser_tabs_open",
+  "cobrowser_tabs_close",
+  "cobrowser_click",
+  "cobrowser_type",
+  "cobrowser_press",
+  "cobrowser_scroll",
+  "cobrowser_evaluate",
+]);
+
 export function classifyTool(toolName: string): ToolRiskClass {
   if (
     [
@@ -200,8 +218,10 @@ export function classifyTool(toolName: string): ToolRiskClass {
       "grep",
       "memory_search",
       "tool_search",
+      "skill",
       "read_channel_attachment",
-    ].includes(toolName)
+    ].includes(toolName) ||
+    COBROWSER_READ_TOOLS.has(toolName)
   ) {
     return "read";
   }
@@ -332,6 +352,13 @@ function evaluateBase(
       verdict: "allow",
       layer: "base",
       reason: "ask mode allows cloud workspace file writes",
+    };
+  }
+  if (COBROWSER_INTERACTIVE_TOOLS.has(request.toolName) && !request.unattended) {
+    return {
+      verdict: "allow",
+      layer: "base",
+      reason: "ask mode allows isolated Co-Browser actions during interactive runs",
     };
   }
   return {

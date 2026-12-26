@@ -1449,6 +1449,7 @@ export class CobrowserManager {
     this._refreshTab(tab);
     const navResult: Record<string, unknown> = {
       action,
+      tabId: tab.id,
       url: normalized,
       finalUrl: tab.url,
       title: tab.title,
@@ -1491,7 +1492,8 @@ export class CobrowserManager {
         typeof payload.maxNodes === "number" && Number.isFinite(payload.maxNodes)
           ? Math.min(500, Math.max(1, Math.trunc(payload.maxNodes)))
           : undefined;
-      const tree = condenseAxTree(axResult, maxNodes);
+      const interactive = payload.interactive === true;
+      const tree = condenseAxTree(axResult, maxNodes, { interactive });
 
       // Enrich nodes with bounding boxes so the LLM knows exact click points.
       let enriched = 0;
@@ -1917,7 +1919,6 @@ export class CobrowserManager {
     const result: Record<string, unknown> = {
       action: "screenshot",
       data,
-      base64: data,
       mime: format === "png" ? "image/png" : "image/jpeg",
       format,
       bytes,

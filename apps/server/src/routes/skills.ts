@@ -4,101 +4,12 @@ import { z } from "zod";
 import { ErrorCodes } from "@helloovo/shared";
 import { db } from "../db/index.js";
 import { skills } from "../db/schema.js";
+import { BUILTIN_SKILLS, type BuiltinSkill } from "../skills/registry.js";
 import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
 
+export { BUILTIN_SKILLS, type BuiltinSkill };
+
 export const skillRoutes = new Hono();
-
-export interface BuiltinSkill {
-  id: string;
-  name: string;
-  description: string;
-  category: string;
-  source: "builtin";
-  promptHint: string;
-}
-
-export const BUILTIN_SKILLS: readonly BuiltinSkill[] = [
-  {
-    id: "composio",
-    name: "Composio",
-    description: "Connect Gmail, Google Calendar, Notion, Slack, GitHub, and hundreds of apps via personal MCP servers.",
-    category: "Apps",
-    source: "builtin",
-    promptHint: "Direct the user to MCP & Skills to add their own OAuth-authenticated personal MCP URL.",
-  },
-  {
-    id: "web-search",
-    name: "Web Search",
-    description: "Search the web privately through your configured SearXNG instance.",
-    category: "Research",
-    source: "builtin",
-    promptHint: "Use web_search and web_fetch when the user asks for fresh external facts.",
-  },
-  {
-    id: "documents",
-    name: "Documents",
-    description: "Read and parse Excel, PDF, and Word documents with bounded streaming memory.",
-    category: "Files",
-    source: "builtin",
-    promptHint: "Use read_file on workspace documents; spreadsheets and PDFs are parsed automatically.",
-  },
-  {
-    id: "coding-cli",
-    name: "Coding CLI",
-    description: "Delegate heavy multi-file refactors to opencode run, claude -p, or codex via exec on a paired device.",
-    category: "Developer",
-    source: "builtin",
-    promptHint: "Use exec with ovo_target_device and background polling; omit --archived so sessions remain visible.",
-  },
-  {
-    id: "workspace",
-    name: "Workspace",
-    description: "Browse, edit, and organize files in your personal and shared workspaces.",
-    category: "Files",
-    source: "builtin",
-    promptHint: "Use glob, grep, read_file, write_file, and edit_file inside the cloud workspace.",
-  },
-  {
-    id: "co-browser",
-    name: "Co-Browser",
-    description: "Use a separate, isolated browser session on paired desktop devices.",
-    category: "Desktop",
-    source: "builtin",
-    promptHint: "Never hijack the user's primary browser profile; use the isolated co-browser session.",
-  },
-  {
-    id: "memory",
-    name: "Memory",
-    description: "Remember preferences and durable notes across conversations in MEMORY.md.",
-    category: "Personal",
-    source: "builtin",
-    promptHint: "Update MEMORY.md with durable preferences; never attempt to edit SOUL.md.",
-  },
-  {
-    id: "pair-client",
-    name: "pair-client",
-    description: "Walk the user through pairing a Linux headless CLI or Desktop client with a 10-minute code.",
-    category: "Setup",
-    source: "builtin",
-    promptHint: "Use a dynamic pairing link from /devices; never hardcode a server hostname.",
-  },
-  {
-    id: "configure-models",
-    name: "configure-models",
-    description: "Help connect Chat, Fast Decision, or Realtime Voice models without leaking API keys into chat.",
-    category: "Setup",
-    source: "builtin",
-    promptHint: "Always collect API keys via Settings -> Models or HITL secrets, never in plain chat.",
-  },
-  {
-    id: "daily-brief",
-    name: "daily-brief",
-    description: "Set up a personal Heartbeat or Cron brief in the user's configured timezone.",
-    category: "Automation",
-    source: "builtin",
-    promptHint: "Confirm the user's timezone first and send NO_ACTION when nothing noteworthy needs attention.",
-  },
-];
 
 const createSkillSchema = z.object({
   name: z.string().trim().min(1).max(80),

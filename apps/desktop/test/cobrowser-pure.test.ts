@@ -120,6 +120,10 @@ describe("AX tree condensation with refs + bounds", () => {
       },
     ]);
     expect(condenseAxTree(axPayload, 2).map((node) => node.ref)).toEqual(["e1", "e2"]);
+    expect(condenseAxTree(axPayload, 10, { interactive: true }).map((node) => node.role)).toEqual([
+      "button",
+      "textbox",
+    ]);
   });
 
   it("converts DOM.getBoxModel quads into bounds", () => {

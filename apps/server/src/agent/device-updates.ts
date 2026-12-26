@@ -1,3 +1,8 @@
+import {
+  formatAvailableSkillsBlock,
+  type SkillSummary,
+} from "../skills/registry.js";
+
 export interface DeviceStatusEventLike {
   deviceId: string;
   deviceName: string;
@@ -87,12 +92,16 @@ export function buildTrailingDynamicContext(input: {
   timezone?: string | null;
   mcpNamespaces?: McpNamespaceSummary[];
   devices?: AccessibleDeviceSummary[];
+  skills?: SkillSummary[];
 }): string | null {
   const blocks: string[] = [];
   const updates = formatDeviceUpdates(input.deviceEvents ?? [], {
     timezone: input.timezone,
   });
   if (updates) blocks.push(updates);
+
+  const skillsBlock = formatAvailableSkillsBlock(input.skills ?? []);
+  if (skillsBlock) blocks.push(skillsBlock);
 
   const lines: string[] = [];
   const namespaces = input.mcpNamespaces ?? [];
