@@ -465,24 +465,54 @@ export class CobrowserManager {
 
   private _ensureLauncherScript(): string {
     return `(() => {
-      if (document.getElementById(${JSON.stringify(LAUNCHER_ID)})) return true;
       if (location.protocol === "data:") return false;
       const existing = window.ovoDesktop;
       if (!existing || typeof existing.cobrowserSetVisible !== "function") return false;
-      const btn = document.createElement("button");
-      btn.id = ${JSON.stringify(LAUNCHER_ID)};
-      btn.type = "button";
-      btn.textContent = "🌐 Browser";
-      btn.title = "Open helloovo Co-Browser";
-      btn.style.cssText = "position:fixed;right:12px;top:62px;z-index:9998;display:flex;align-items:center;gap:6px;padding:6px 11px;border-radius:8px;border:1px solid #14b8a6;background:#0e1113;color:#f8fafc;font:600 12px -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.35);cursor:pointer;";
-      btn.addEventListener("click", () => { window.ovoDesktop.cobrowserSetVisible(true); });
-      document.body.appendChild(btn);
+      const id = ${JSON.stringify(LAUNCHER_ID)};
+      const observerKey = "__ovoCobrowserLauncherObserver";
+      const syncVisibility = () => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        const hasInline = Boolean(document.querySelector('[data-ovo-cobrowser-trigger="1"]'));
+        el.style.display = hasInline ? "none" : "flex";
+      };
+      let btn = document.getElementById(id);
+      if (!btn) {
+        btn = document.createElement("button");
+        btn.id = id;
+        btn.type = "button";
+        btn.textContent = "🌐 Browser";
+        btn.title = "Open helloovo Co-Browser";
+        btn.style.cssText = "position:fixed;right:12px;top:62px;z-index:9998;display:flex;align-items:center;gap:6px;padding:6px 11px;border-radius:8px;border:1px solid #14b8a6;background:#0e1113;color:#f8fafc;font:600 12px -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.35);cursor:pointer;";
+        btn.addEventListener("click", () => { window.ovoDesktop.cobrowserSetVisible(true); });
+        document.body.appendChild(btn);
+      }
+      syncVisibility();
+      if (!window[observerKey]) {
+        let scheduled = false;
+        const observer = new MutationObserver(() => {
+          if (scheduled) return;
+          scheduled = true;
+          requestAnimationFrame(() => {
+            scheduled = false;
+            syncVisibility();
+          });
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+        window[observerKey] = observer;
+      }
       return true;
     })()`;
   }
 
   private _removeLauncherScript(): string {
     return `(() => {
+      const observerKey = "__ovoCobrowserLauncherObserver";
+      const observer = window[observerKey];
+      if (observer && typeof observer.disconnect === "function") {
+        observer.disconnect();
+        delete window[observerKey];
+      }
       const el = document.getElementById(${JSON.stringify(LAUNCHER_ID)});
       if (el) el.remove();
       return true;

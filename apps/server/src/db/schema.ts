@@ -747,7 +747,12 @@ export const devices = pgTable(
     revokedAt: timestamp("revoked_at", { withTimezone: true }),
     ...timestamps(),
   },
-  (table) => [index("devices_owner_idx").on(table.ownerUserId)],
+  (table) => [
+    index("devices_owner_idx").on(table.ownerUserId),
+    uniqueIndex("devices_owner_lower_name_active_idx")
+      .on(table.ownerUserId, sql`lower(${table.name})`)
+      .where(sql`${table.revokedAt} IS NULL`),
+  ],
 );
 
 export const deviceStatusEvents = pgTable(

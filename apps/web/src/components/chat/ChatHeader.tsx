@@ -1,4 +1,4 @@
-import { Lock, MessageCircle } from "lucide-react";
+import { Globe, Lock, MessageCircle } from "lucide-react";
 import { useI18n } from "../../lib/i18n";
 import type { Device } from "../../lib/types";
 import { OvOLogo } from "../Logo";
@@ -64,6 +64,29 @@ export function ChatHeader({
             fastDecisionReady={fastDecisionReady}
           />
           <DevicesPopover devices={devices} loading={devicesLoading} />
+          {typeof window !== "undefined" &&
+          typeof (
+            window as unknown as {
+              ovoDesktop?: { cobrowserToggle?: () => Promise<unknown> };
+            }
+          ).ovoDesktop?.cobrowserToggle === "function" ? (
+            <button
+              type="button"
+              data-ovo-cobrowser-trigger="1"
+              onClick={() => {
+                void (
+                  window as unknown as {
+                    ovoDesktop: { cobrowserToggle: () => Promise<unknown> };
+                  }
+                ).ovoDesktop.cobrowserToggle();
+              }}
+              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-accent/40 bg-surface2 px-2.5 text-xs font-medium text-text transition-colors hover:border-accent hover:bg-accent/10 hover:text-accent"
+              title="Toggle helloovo Co-Browser"
+            >
+              <Globe className="h-3.5 w-3.5 text-accent" />
+              <span className="hidden sm:inline">Browser</span>
+            </button>
+          ) : null}
         </div>
       </header>
 

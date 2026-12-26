@@ -66,7 +66,16 @@ export interface ToolContext {
   mcpSearchTools?: (
     query: string,
     targetDevice?: string,
-  ) => Promise<Array<{ name: string; description?: string; inputSchema?: unknown; deviceId?: string }>>;
+  ) => Promise<
+    Array<{
+      name: string;
+      description?: string;
+      inputSchema?: unknown;
+      deviceId?: string;
+      deviceName?: string;
+      ownerName?: string;
+    }>
+  >;
   resolveMcpTool?: (
     toolName: string,
     targetDevice?: string,

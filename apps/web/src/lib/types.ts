@@ -219,6 +219,9 @@ export interface Device {
   status?: string | null;
   capabilities?: string[];
   sharedShares?: unknown;
+  ownerUserId?: string | null;
+  ownerName?: string | null;
+  isShared?: boolean;
   lastSeenAt?: string | null;
   createdAt?: string | null;
   appVersion?: string | null;

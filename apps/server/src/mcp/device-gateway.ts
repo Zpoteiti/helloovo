@@ -10,7 +10,7 @@ import {
   stripOvoTargetDevice,
 } from "@helloovo/shared";
 import { db } from "../db/index.js";
-import { devicePairingCodes, deviceStatusEvents, devices } from "../db/schema.js";
+import { devicePairingCodes, deviceStatusEvents, devices, users } from "../db/schema.js";
 import {
   buildDeviceHandshakePayload,
   generateToken,
@@ -30,12 +30,87 @@ export interface DeviceToolInfo {
 interface DeviceConnection {
   deviceId: string;
   userId: string;
+  ownerName: string;
   name: string;
   client: Client;
   transport: McpWebSocketTransport;
   tools: DeviceToolInfo[];
   abort: AbortController;
   close: () => void;
+}
+
+export interface ConnectedDeviceRef {
+  deviceId: string;
+  name: string;
+  ownerUserId: string;
+  ownerName: string;
+}
+
+export type DeviceResolveResult =
+  | { status: "ok"; device: ConnectedDeviceRef }
+  | { status: "not_found" }
+  | { status: "ambiguous"; candidates: ConnectedDeviceRef[] };
+
+function formatOwnerLabel(name?: string | null, email?: string | null): string {
+  const trimmedName = name?.trim();
+  if (trimmedName) return trimmedName;
+  const local = email?.split("@")[0]?.trim();
+  return local || "member";
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const rec = error as { code?: unknown; cause?: { code?: unknown } };
+  return rec.code === "23505" || rec.cause?.code === "23505";
+}
+
+async function loadOwnerName(userId: string): Promise<string> {
+  const [owner] = await db
+    .select({ name: users.name, email: users.email })
+    .from(users)
+    .where(eq(users.id, userId))
+    .limit(1);
+  return formatOwnerLabel(owner?.name, owner?.email);
+}
+
+async function allocateUniqueDeviceName(
+  ownerUserId: string,
+  desiredName: string,
+): Promise<string> {
+  const base = desiredName.trim() || "device";
+  const rows = await db
+    .select({ name: devices.name })
+    .from(devices)
+    .where(and(eq(devices.ownerUserId, ownerUserId), isNull(devices.revokedAt)));
+  const taken = new Set(rows.map((row) => row.name.toLowerCase()));
+  if (!taken.has(base.toLowerCase())) return base;
+  for (let suffix = 2; suffix <= 999; suffix += 1) {
+    const candidate = `${base}-${suffix}`;
+    if (!taken.has(candidate.toLowerCase())) return candidate;
+  }
+  return `${base}-${crypto.randomUUID().slice(0, 6)}`;
+}
+
+export function createAmbiguousDeviceError(
+  target: string,
+  candidates: ConnectedDeviceRef[],
+): Error {
+  const options = candidates
+    .map((c) => `${c.ownerName}/${c.name} (id: ${c.deviceId})`)
+    .join(", ");
+  return Object.assign(
+    new Error(
+      `Multiple online devices match "${target}": ${options}. Retry with the exact deviceId or owner/name.`,
+    ),
+    { code: "device_ambiguous", candidates },
+  );
+}
+
+export function updateLiveDeviceName(deviceId: string, name: string): void {
+  const conn = connections.get(deviceId);
+  if (conn) {
+    conn.name = name;
+  }
 }
 
 const connections = new Map<string, DeviceConnection>();
@@ -73,26 +148,144 @@ export function closeDeviceConnection(deviceId: string): boolean {
   return true;
 }
 
+function toConnectedRef(conn: DeviceConnection): ConnectedDeviceRef {
+  return {
+    deviceId: conn.deviceId,
+    name: conn.name,
+    ownerUserId: conn.userId,
+    ownerName: conn.ownerName,
+  };
+}
+
+export function resolveConnectedDevice(
+  deviceIdOrName: string,
+  allowedDeviceIds?: Set<string>,
+  preferredOwnerUserId?: string,
+): DeviceResolveResult {
+  const needle = deviceIdOrName.trim();
+  if (!needle) return { status: "not_found" };
+  const needleLower = needle.toLowerCase();
+
+  const accessible = [...connections.values()].filter(
+    (conn) => !allowedDeviceIds || allowedDeviceIds.has(conn.deviceId),
+  );
+
+  // 1. Exact deviceId match is always unambiguous.
+  const byId = accessible.find((conn) => conn.deviceId === needle);
+  if (byId) {
+    return { status: "ok", device: toConnectedRef(byId) };
+  }
+
+  // 2. Explicit owner/name (or ownerUserId/name) match.
+  const slashIdx = needle.indexOf("/");
+  if (slashIdx > 0 && slashIdx < needle.length - 1) {
+    const ownerPart = needle.slice(0, slashIdx).trim().toLowerCase();
+    const namePart = needle.slice(slashIdx + 1).trim().toLowerCase();
+    const byOwnerAndName = accessible.filter(
+      (conn) =>
+        conn.name.toLowerCase() === namePart &&
+        (conn.ownerName.toLowerCase() === ownerPart ||
+          conn.userId.toLowerCase() === ownerPart),
+    );
+    if (byOwnerAndName.length === 1) {
+      return { status: "ok", device: toConnectedRef(byOwnerAndName[0]!) };
+    }
+    if (byOwnerAndName.length > 1) {
+      return {
+        status: "ambiguous",
+        candidates: byOwnerAndName
+          .map(toConnectedRef)
+          .sort((a, b) => a.deviceId.localeCompare(b.deviceId)),
+      };
+    }
+  }
+
+  // 3. Case-insensitive name match; prefer caller's own unique device if present.
+  const byName = accessible.filter((conn) => conn.name.toLowerCase() === needleLower);
+  if (byName.length === 0) return { status: "not_found" };
+  if (byName.length === 1) {
+    return { status: "ok", device: toConnectedRef(byName[0]!) };
+  }
+  if (preferredOwnerUserId) {
+    const owned = byName.filter((conn) => conn.userId === preferredOwnerUserId);
+    if (owned.length === 1) {
+      return { status: "ok", device: toConnectedRef(owned[0]!) };
+    }
+  }
+  return {
+    status: "ambiguous",
+    candidates: byName
+      .map(toConnectedRef)
+      .sort(
+        (a, b) =>
+          a.ownerName.localeCompare(b.ownerName) ||
+          a.name.localeCompare(b.name) ||
+          a.deviceId.localeCompare(b.deviceId),
+      ),
+  };
+}
+
 export async function listDeviceTools(
   query?: string,
   targetDevice?: string,
   allowedDeviceIds?: Set<string>,
-): Promise<Array<DeviceToolInfo & { deviceId: string; deviceName: string; qualifiedName: string }>> {
-  const needle = query?.trim().toLowerCase();
-  const out: Array<DeviceToolInfo & { deviceId: string; deviceName: string; qualifiedName: string }> = [];
-  for (const conn of connections.values()) {
-    if (allowedDeviceIds && !allowedDeviceIds.has(conn.deviceId)) continue;
-    if (targetDevice && conn.deviceId !== targetDevice && conn.name !== targetDevice) {
-      continue;
+  preferredOwnerUserId?: string,
+): Promise<
+  Array<
+    DeviceToolInfo & {
+      deviceId: string;
+      deviceName: string;
+      ownerName: string;
+      qualifiedName: string;
     }
+  >
+> {
+  const needle = query?.trim().toLowerCase();
+  let scopedConnections: DeviceConnection[];
+  if (targetDevice) {
+    const resolved = resolveConnectedDevice(
+      targetDevice,
+      allowedDeviceIds,
+      preferredOwnerUserId,
+    );
+    if (resolved.status === "ambiguous") {
+      throw createAmbiguousDeviceError(targetDevice, resolved.candidates);
+    }
+    if (resolved.status === "not_found") return [];
+    const conn = connections.get(resolved.device.deviceId);
+    scopedConnections = conn ? [conn] : [];
+  } else {
+    scopedConnections = [...connections.values()].filter(
+      (conn) => !allowedDeviceIds || allowedDeviceIds.has(conn.deviceId),
+    );
+  }
+
+  const nameCounts = new Map<string, number>();
+  for (const conn of scopedConnections) {
+    const key = conn.name.toLowerCase();
+    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+  }
+
+  const out: Array<
+    DeviceToolInfo & {
+      deviceId: string;
+      deviceName: string;
+      ownerName: string;
+      qualifiedName: string;
+    }
+  > = [];
+  for (const conn of scopedConnections) {
+    const hasCollision = (nameCounts.get(conn.name.toLowerCase()) ?? 0) > 1;
+    const prefix = hasCollision ? `${conn.ownerName}/${conn.name}` : conn.name;
     for (const tool of conn.tools) {
-      const haystack = `${tool.name} ${tool.description ?? ""}`.toLowerCase();
+      const haystack = `${tool.name} ${tool.description ?? ""} ${conn.name} ${conn.ownerName}`.toLowerCase();
       if (needle && !haystack.includes(needle)) continue;
       out.push({
         ...tool,
         deviceId: conn.deviceId,
         deviceName: conn.name,
-        qualifiedName: `${conn.name}__${tool.name}`,
+        ownerName: conn.ownerName,
+        qualifiedName: `${prefix}__${tool.name}`,
       });
     }
   }
@@ -102,15 +295,15 @@ export async function listDeviceTools(
 export function findConnectedDevice(
   deviceIdOrName: string,
   allowedDeviceIds?: Set<string>,
+  preferredOwnerUserId?: string,
 ): { deviceId: string; name: string } | null {
-  const needle = deviceIdOrName.trim();
-  for (const conn of connections.values()) {
-    if (allowedDeviceIds && !allowedDeviceIds.has(conn.deviceId)) continue;
-    if (conn.deviceId === needle || conn.name.toLowerCase() === needle.toLowerCase()) {
-      return { deviceId: conn.deviceId, name: conn.name };
-    }
-  }
-  return null;
+  const resolved = resolveConnectedDevice(
+    deviceIdOrName,
+    allowedDeviceIds,
+    preferredOwnerUserId,
+  );
+  if (resolved.status !== "ok") return null;
+  return { deviceId: resolved.device.deviceId, name: resolved.device.name };
 }
 
 export async function refreshDeviceTools(deviceId: string): Promise<DeviceToolInfo[]> {
@@ -309,7 +502,9 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
           return;
         }
         let ownerUserId: string;
+        let ownerName: string;
         let resolvedDeviceId: string;
+        let resolvedDeviceName: string;
         let issuedToken: string | undefined;
 
         if (hello.pairingCode) {
@@ -328,24 +523,45 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
             .returning({
               id: devicePairingCodes.id,
               userId: devicePairingCodes.userId,
+              deviceName: devicePairingCodes.deviceName,
             });
           if (!codeRow) {
             ws.close(4001, "invalid_pairing_code");
             return;
           }
           ownerUserId = codeRow.userId;
+          ownerName = await loadOwnerName(ownerUserId);
           resolvedDeviceId = crypto.randomUUID();
           issuedToken = `ovo_dev_${generateToken(24)}`;
-          await db.insert(devices).values({
-            id: resolvedDeviceId,
-            ownerUserId,
-            name: hello.deviceName,
-            platform: hello.platform,
-            capabilitiesJson: hello.capabilities,
-            appVersion: hello.appVersion,
-            deviceTokenHash: sha256Hex(issuedToken),
-            lastSeenAt: now,
-          });
+          const preferredName = codeRow.deviceName?.trim() || hello.deviceName;
+          resolvedDeviceName = preferredName;
+          let inserted = false;
+          for (let attempt = 0; attempt < 5; attempt += 1) {
+            const candidateName = await allocateUniqueDeviceName(
+              ownerUserId,
+              preferredName,
+            );
+            try {
+              await db.insert(devices).values({
+                id: resolvedDeviceId,
+                ownerUserId,
+                name: candidateName,
+                platform: hello.platform,
+                capabilitiesJson: hello.capabilities,
+                appVersion: hello.appVersion,
+                deviceTokenHash: sha256Hex(issuedToken),
+                lastSeenAt: now,
+              });
+              resolvedDeviceName = candidateName;
+              inserted = true;
+              break;
+            } catch (error) {
+              if (!isUniqueViolation(error) || attempt === 4) throw error;
+            }
+          }
+          if (!inserted) {
+            throw new Error("Could not allocate unique device name");
+          }
         } else if (hello.deviceToken) {
           const tokenHash = sha256Hex(hello.deviceToken);
           const [deviceRow] = await db
@@ -363,11 +579,13 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
             return;
           }
           ownerUserId = deviceRow.ownerUserId;
+          ownerName = await loadOwnerName(ownerUserId);
           resolvedDeviceId = deviceRow.id;
+          resolvedDeviceName = deviceRow.name;
+          // Preserve user-assigned device names across reconnects.
           await db
             .update(devices)
             .set({
-              name: hello.deviceName,
               platform: hello.platform,
               capabilitiesJson: hello.capabilities,
               appVersion: hello.appVersion,
@@ -430,7 +648,8 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
         connections.set(resolvedDeviceId, {
           deviceId: resolvedDeviceId,
           userId: ownerUserId,
-          name: hello.deviceName,
+          ownerName,
+          name: resolvedDeviceName,
           client,
           transport,
           tools,
@@ -439,7 +658,7 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
             ws.close(1000, "server_closed");
           },
         });
-        await recordDeviceStatusEvent(resolvedDeviceId, hello.deviceName, "online");
+        await recordDeviceStatusEvent(resolvedDeviceId, resolvedDeviceName, "online");
         lastFrameAt = Date.now();
         clearHeartbeatTimer();
         heartbeatTimer = setInterval(() => {

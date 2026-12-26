@@ -11,8 +11,11 @@ export interface McpNamespaceSummary {
 }
 
 export interface AccessibleDeviceSummary {
+  id?: string;
   name: string;
   online: boolean;
+  ownerName?: string | null;
+  shared?: boolean;
 }
 
 /**
@@ -102,8 +105,21 @@ export function buildTrailingDynamicContext(input: {
   }
   const devices = input.devices ?? [];
   if (devices.length > 0) {
+    const nameCounts = new Map<string, number>();
+    for (const device of devices) {
+      const key = device.name.toLowerCase();
+      nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+    }
     const rendered = devices
-      .map((device) => `${device.name} (${device.online ? "online" : "offline"})`)
+      .map((device) => {
+        const collides = (nameCounts.get(device.name.toLowerCase()) ?? 0) > 1;
+        const label =
+          device.shared && device.ownerName
+            ? `${device.ownerName}/${device.name}`
+            : device.name;
+        const idHint = collides && device.id ? ` [id=${device.id}]` : "";
+        return `${label}${idHint} (${device.online ? "online" : "offline"})`;
+      })
       .join(", ");
     lines.push(`Accessible devices: ${rendered}`);
   }

@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { and, eq, inArray, isNull, or } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   ErrorCodes,
@@ -15,10 +15,16 @@ import {
   members,
   providerCredentials,
   resourceShares,
+  users,
 } from "../db/schema.js";
 import { generateOpaqueCode, sha256Hex } from "../lib/crypto.js";
+import { listAccessibleDeviceIds } from "../security/access.js";
 import { getServerFingerprint } from "../security/server-identity.js";
-import { closeDeviceConnection, getDeviceConnections } from "../mcp/device-gateway.js";
+import {
+  closeDeviceConnection,
+  getDeviceConnections,
+  updateLiveDeviceName,
+} from "../mcp/device-gateway.js";
 import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
 
 export const deviceRoutes = new Hono();
@@ -36,7 +42,23 @@ const patchDeviceSchema = z.object({
   sharedShares: z.array(sharedShareSchema).optional(),
 });
 
-function sanitizeDevice(row: typeof devices.$inferSelect) {
+function formatOwnerLabel(name?: string | null, email?: string | null): string {
+  const trimmedName = name?.trim();
+  if (trimmedName) return trimmedName;
+  const local = email?.split("@")[0]?.trim();
+  return local || "member";
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const rec = error as { code?: unknown; cause?: { code?: unknown } };
+  return rec.code === "23505" || rec.cause?.code === "23505";
+}
+
+function sanitizeDevice(
+  row: typeof devices.$inferSelect,
+  opts?: { ownerName?: string | null; isShared?: boolean },
+) {
   const online = getDeviceConnections().has(row.id);
   return {
     id: row.id,
@@ -49,6 +71,9 @@ function sanitizeDevice(row: typeof devices.$inferSelect) {
     updatedAt: row.updatedAt,
     online,
     status: online ? "online" : "offline",
+    ownerUserId: row.ownerUserId,
+    ownerName: opts?.ownerName ?? null,
+    isShared: Boolean(opts?.isShared),
   };
 }
 
@@ -73,12 +98,34 @@ async function hasCapabilityCredential(userId: string, capability: "voice_realti
 deviceRoutes.get("/api/devices", async (c) => {
   try {
     const user = await requireUser(c);
-    const rows = await db
-      .select()
-      .from(devices)
-      .where(and(eq(devices.ownerUserId, user.id), isNull(devices.revokedAt)));
+    const accessibleIds = await listAccessibleDeviceIds(user.id);
+    const rows =
+      accessibleIds.size > 0
+        ? await db
+            .select({
+              device: devices,
+              ownerName: users.name,
+              ownerEmail: users.email,
+            })
+            .from(devices)
+            .leftJoin(users, eq(devices.ownerUserId, users.id))
+            .where(and(inArray(devices.id, [...accessibleIds]), isNull(devices.revokedAt)))
+        : [];
+    const formatted = rows
+      .map(({ device, ownerName, ownerEmail }) =>
+        sanitizeDevice(device, {
+          ownerName: formatOwnerLabel(ownerName, ownerEmail),
+          isShared: device.ownerUserId !== user.id,
+        }),
+      )
+      .sort(
+        (a, b) =>
+          Number(a.isShared) - Number(b.isShared) ||
+          a.name.localeCompare(b.name) ||
+          a.id.localeCompare(b.id),
+      );
     return c.json({
-      devices: rows.map(sanitizeDevice),
+      devices: formatted,
       serverUrl: config.desktopServerUrl,
       serverFingerprint: await getServerFingerprint(),
       capabilitiesAvailable: {
@@ -132,24 +179,80 @@ deviceRoutes.patch("/api/devices/:id", async (c) => {
     if (!device) {
       return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Device not found" } }, 404);
     }
-    if (body.name !== undefined && isReservedCloudTarget(body.name)) {
-      return c.json(
-        {
-          error: {
-            code: ErrorCodes.RESERVED_DEVICE_NAME,
-            message: "Device name is reserved (server, cloud, sandbox)",
-          },
-        },
-        422,
-      );
-    }
     const updates: Record<string, unknown> = { updatedAt: new Date() };
-    if (body.name !== undefined) updates.name = body.name;
-    const [updated] = await db
-      .update(devices)
-      .set(updates)
-      .where(eq(devices.id, id))
-      .returning();
+    if (body.name !== undefined) {
+      const trimmedName = body.name.trim();
+      if (!trimmedName) {
+        return c.json(
+          {
+            error: {
+              code: ErrorCodes.VALIDATION_ERROR,
+              message: "Device name cannot be empty",
+            },
+          },
+          422,
+        );
+      }
+      if (isReservedCloudTarget(trimmedName)) {
+        return c.json(
+          {
+            error: {
+              code: ErrorCodes.RESERVED_DEVICE_NAME,
+              message: "Device name is reserved (server, cloud, sandbox)",
+            },
+          },
+          422,
+        );
+      }
+      const [conflict] = await db
+        .select({ id: devices.id })
+        .from(devices)
+        .where(
+          and(
+            eq(devices.ownerUserId, user.id),
+            ne(devices.id, id),
+            isNull(devices.revokedAt),
+            sql`lower(${devices.name}) = ${trimmedName.toLowerCase()}`,
+          ),
+        )
+        .limit(1);
+      if (conflict) {
+        return c.json(
+          {
+            error: {
+              code: ErrorCodes.CONFLICT,
+              message: `You already have a device named "${trimmedName}"`,
+            },
+          },
+          409,
+        );
+      }
+      updates.name = trimmedName;
+    }
+    let updated: typeof devices.$inferSelect | undefined;
+    try {
+      [updated] = await db
+        .update(devices)
+        .set(updates)
+        .where(eq(devices.id, id))
+        .returning();
+    } catch (error) {
+      if (isUniqueViolation(error)) {
+        return c.json(
+          {
+            error: {
+              code: ErrorCodes.CONFLICT,
+              message: "A device with this name already exists",
+            },
+          },
+          409,
+        );
+      }
+      throw error;
+    }
+    if (updated && body.name !== undefined) {
+      updateLiveDeviceName(id, updated.name);
+    }
     if (body.sharedShares) {
       await db
         .delete(resourceShares)
@@ -171,7 +274,12 @@ deviceRoutes.patch("/api/devices/:id", async (c) => {
         });
       }
     }
-    return c.json(sanitizeDevice(updated!));
+    return c.json(
+      sanitizeDevice(updated!, {
+        ownerName: formatOwnerLabel(user.name, user.email),
+        isShared: false,
+      }),
+    );
   } catch (error) {
     return handleRouteError(c, error);
   }

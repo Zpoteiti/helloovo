@@ -193,7 +193,14 @@ export function DeviceList({
                     </div>
                   ) : (
                     <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="truncate text-sm font-semibold text-text">{device.name}</h3>
+                      <h3 className="truncate text-sm font-semibold text-text">
+                        {device.isShared && device.ownerName
+                          ? `${device.ownerName}/${device.name}`
+                          : device.name}
+                      </h3>
+                      {device.isShared ? (
+                        <Badge tone="info">{device.ownerName ?? "Shared"}</Badge>
+                      ) : null}
                       <Badge tone={isOnline ? "success" : "default"}>
                         {isOnline ? (
                           <Wifi className="h-3 w-3" />
@@ -248,65 +255,69 @@ export function DeviceList({
                 </div>
               </div>
 
-              <div className="flex shrink-0 items-center gap-1.5">
-                {!isEditing ? (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => startRename(device)}
-                    title={t("devices.rename")}
-                  >
-                    <Pencil className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">{t("devices.rename")}</span>
-                  </Button>
-                ) : null}
-                {confirmId === device.id ? (
-                  <>
+              {!device.isShared ? (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {!isEditing ? (
                     <Button
                       size="sm"
-                      variant="danger"
-                      onClick={() => void removeDevice(device)}
-                      disabled={isBusy}
+                      variant="ghost"
+                      onClick={() => startRename(device)}
+                      title={t("devices.rename")}
                     >
-                      {isBusy ? <Spinner className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
-                      {t("common.confirm")}
+                      <Pencil className="h-3.5 w-3.5" />
+                      <span className="hidden sm:inline">{t("devices.rename")}</span>
                     </Button>
-                    <Button size="sm" variant="ghost" onClick={() => setConfirmId(null)}>
-                      {t("common.cancel")}
+                  ) : null}
+                  {confirmId === device.id ? (
+                    <>
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        onClick={() => void removeDevice(device)}
+                        disabled={isBusy}
+                      >
+                        {isBusy ? <Spinner className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
+                        {t("common.confirm")}
+                      </Button>
+                      <Button size="sm" variant="ghost" onClick={() => setConfirmId(null)}>
+                        {t("common.cancel")}
+                      </Button>
+                    </>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setConfirmId(device.id)}
+                      title={t("devices.removeDevice")}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
                     </Button>
-                  </>
-                ) : (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setConfirmId(device.id)}
-                    title={t("devices.removeDevice")}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
-                )}
-              </div>
+                  )}
+                </div>
+              ) : null}
             </div>
 
-            {confirmId === device.id ? (
+            {!device.isShared && confirmId === device.id ? (
               <p className="mt-2 text-xs text-danger">{t("devices.removeConfirm")}</p>
             ) : null}
 
-            <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/70 pt-3">
-              <span className="text-[11px] font-medium text-muted">{t("devices.shareTitle")}</span>
-              <Select
-                value={mode}
-                onChange={(event) =>
-                  void updateShare(device, event.target.value as "personal" | "orgs")
-                }
-                disabled={isBusy}
-                className="h-8 w-auto min-w-[160px] text-xs"
-              >
-                <option value="personal">{t("devices.sharePersonal")}</option>
-                <option value="orgs">{t("devices.shareOrgs")}</option>
-              </Select>
-              <span className="text-[11px] text-faint">{t("devices.shareHint")}</span>
-            </div>
+            {!device.isShared ? (
+              <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/70 pt-3">
+                <span className="text-[11px] font-medium text-muted">{t("devices.shareTitle")}</span>
+                <Select
+                  value={mode}
+                  onChange={(event) =>
+                    void updateShare(device, event.target.value as "personal" | "orgs")
+                  }
+                  disabled={isBusy}
+                  className="h-8 w-auto min-w-[160px] text-xs"
+                >
+                  <option value="personal">{t("devices.sharePersonal")}</option>
+                  <option value="orgs">{t("devices.shareOrgs")}</option>
+                </Select>
+                <span className="text-[11px] text-faint">{t("devices.shareHint")}</span>
+              </div>
+            ) : null}
           </div>
         );
       })}

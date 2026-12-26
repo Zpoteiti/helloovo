@@ -24,8 +24,10 @@ import { decryptAtRest, verifyApprovalSignature } from "../lib/crypto.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
 import {
   callDeviceTool,
-  findConnectedDevice,
+  createAmbiguousDeviceError,
+  getDeviceConnections,
   listDeviceTools,
+  resolveConnectedDevice,
 } from "../mcp/device-gateway.js";
 import { listAccessibleDeviceIds } from "../security/access.js";
 import { workspaceStorage } from "../storage/index.js";
@@ -234,71 +236,132 @@ async function executeApprovedTool(
     })),
     callDeviceBuiltin: async (targetDevice, toolName, args) => {
       const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
-      const device = findConnectedDevice(targetDevice, allowedDeviceIds);
-      if (!device) {
+      const resolved = resolveConnectedDevice(targetDevice, allowedDeviceIds, run.userId);
+      if (resolved.status === "ambiguous") {
+        throw createAmbiguousDeviceError(targetDevice, resolved.candidates);
+      }
+      if (resolved.status !== "ok") {
         throw Object.assign(
           new Error(`Device "${targetDevice}" is offline or not accessible`),
           { code: "device_offline" },
         );
       }
-      return callDeviceTool(device.deviceId, toolName, args);
+      return callDeviceTool(resolved.device.deviceId, toolName, args);
     },
     mcpSearchTools: async (query, targetDevice) => {
       const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
-      const deviceTools = await listDeviceTools(query, targetDevice, allowedDeviceIds);
+      const deviceTools = await listDeviceTools(
+        query,
+        targetDevice,
+        allowedDeviceIds,
+        run.userId,
+      );
       return deviceTools.map((tool) => ({
         name: tool.qualifiedName,
         description: tool.description,
         inputSchema: tool.inputSchema,
         deviceId: tool.deviceId,
+        deviceName: tool.deviceName,
+        ownerName: tool.ownerName,
       }));
     },
     resolveMcpTool: async (toolName, targetDevice) => {
       const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
       if (targetDevice) {
-        const device = findConnectedDevice(targetDevice, allowedDeviceIds);
-        if (device) {
+        const resolved = resolveConnectedDevice(targetDevice, allowedDeviceIds, run.userId);
+        if (resolved.status === "ambiguous") {
+          throw createAmbiguousDeviceError(targetDevice, resolved.candidates);
+        }
+        if (resolved.status === "ok") {
           const deviceTools = await listDeviceTools(
             undefined,
-            device.deviceId,
+            resolved.device.deviceId,
             allowedDeviceIds,
+            run.userId,
           );
           const match = deviceTools.find(
             (tool) => tool.qualifiedName === toolName || tool.name === toolName,
           );
           if (match) {
-            return { toolName: match.name, targetDevice: device.deviceId };
+            return { toolName: match.name, targetDevice: resolved.device.deviceId };
           }
         }
         return { toolName, targetDevice };
       }
-      const deviceTools = await listDeviceTools(undefined, undefined, allowedDeviceIds);
-      const deviceMatch = deviceTools.find(
+      const deviceTools = await listDeviceTools(
+        undefined,
+        undefined,
+        allowedDeviceIds,
+        run.userId,
+      );
+      const deviceMatches = deviceTools.filter(
         (tool) => tool.qualifiedName === toolName || tool.name === toolName,
       );
-      if (deviceMatch) {
-        return { toolName: deviceMatch.name, targetDevice: deviceMatch.deviceId };
+      if (deviceMatches.length === 1) {
+        return { toolName: deviceMatches[0]!.name, targetDevice: deviceMatches[0]!.deviceId };
+      }
+      if (deviceMatches.length > 1) {
+        const owned = deviceMatches.filter(
+          (m) => getDeviceConnections().get(m.deviceId)?.userId === run.userId,
+        );
+        if (owned.length === 1) {
+          return { toolName: owned[0]!.name, targetDevice: owned[0]!.deviceId };
+        }
+        throw createAmbiguousDeviceError(
+          toolName,
+          deviceMatches.map((m) => ({
+            deviceId: m.deviceId,
+            name: m.deviceName,
+            ownerUserId: getDeviceConnections().get(m.deviceId)?.userId ?? "",
+            ownerName: m.ownerName,
+          })),
+        );
       }
       return null;
     },
     mcpCallTool: async (toolName, args, targetDevice) => {
       const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
       if (targetDevice) {
-        const device = findConnectedDevice(targetDevice, allowedDeviceIds);
-        if (!device) {
+        const resolved = resolveConnectedDevice(targetDevice, allowedDeviceIds, run.userId);
+        if (resolved.status === "ambiguous") {
+          throw createAmbiguousDeviceError(targetDevice, resolved.candidates);
+        }
+        if (resolved.status !== "ok") {
           throw Object.assign(
             new Error(`Device "${targetDevice}" is offline or not accessible`),
             { code: "device_offline" },
           );
         }
-        return callDeviceTool(device.deviceId, toolName, args);
+        return callDeviceTool(resolved.device.deviceId, toolName, args);
       }
-      const deviceTools = await listDeviceTools(undefined, undefined, allowedDeviceIds);
-      const deviceMatch = deviceTools.find(
+      const deviceTools = await listDeviceTools(
+        undefined,
+        undefined,
+        allowedDeviceIds,
+        run.userId,
+      );
+      const deviceMatches = deviceTools.filter(
         (tool) => tool.qualifiedName === toolName || tool.name === toolName,
       );
-      if (deviceMatch) {
-        return callDeviceTool(deviceMatch.deviceId, deviceMatch.name, args);
+      if (deviceMatches.length === 1) {
+        return callDeviceTool(deviceMatches[0]!.deviceId, deviceMatches[0]!.name, args);
+      }
+      if (deviceMatches.length > 1) {
+        const owned = deviceMatches.filter(
+          (m) => getDeviceConnections().get(m.deviceId)?.userId === run.userId,
+        );
+        if (owned.length === 1) {
+          return callDeviceTool(owned[0]!.deviceId, owned[0]!.name, args);
+        }
+        throw createAmbiguousDeviceError(
+          toolName,
+          deviceMatches.map((m) => ({
+            deviceId: m.deviceId,
+            name: m.deviceName,
+            ownerUserId: getDeviceConnections().get(m.deviceId)?.userId ?? "",
+            ownerName: m.ownerName,
+          })),
+        );
       }
       const servers = await db
         .select()

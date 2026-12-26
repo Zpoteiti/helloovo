@@ -12,6 +12,7 @@ export const ErrorCodes = {
   SSRF_BLOCKED: "ssrf_blocked",
   RESERVED_DEVICE_NAME: "reserved_device_name",
   DEVICE_OFFLINE: "device_offline",
+  DEVICE_AMBIGUOUS: "device_ambiguous",
   SANDBOX_DISABLED: "sandbox_disabled",
   SANDBOX_OFFLINE: "sandbox_offline",
   CAPABILITY_MISMATCH: "capability_mismatch",
