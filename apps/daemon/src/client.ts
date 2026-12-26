@@ -104,8 +104,21 @@ export async function openAndHandshake(
       }
     };
     const onError = (err: Error) => fail(err);
-    const onClose = (code: number, reason: Buffer) =>
-      fail(new Error(`Connection closed during handshake (${code}${reason.length ? `: ${reason.toString()}` : ""})`));
+    const onClose = (code: number, reason: Buffer) => {
+      const reasonText = reason.toString();
+      const err = Object.assign(
+        new Error(`Connection closed during handshake (${code}${reasonText ? `: ${reasonText}` : ""})`),
+        {
+          closeCode: code,
+          closeReason: reasonText,
+          ...(code === 4001 &&
+          (reasonText.includes("device_revoked") || reasonText.includes("invalid_device_token"))
+            ? { code: "device_revoked" }
+            : {}),
+        },
+      );
+      fail(err);
+    };
     socket.on("open", onOpen);
     socket.on("message", onMessage);
     socket.on("error", onError);
@@ -326,6 +339,8 @@ export interface DaemonClientOptions {
   localMcp?: LocalMcpManager;
   log?: (message: string) => void;
   onStatus?: (status: "connecting" | "connected" | "disconnected", detail?: string) => void;
+  /** Fired when the server explicitly revokes this device token (WS 4001). */
+  onRevoked?: (info: { serverUrl: string; reason: string }) => void;
   /** Fired on a TOFU pin mismatch / bad server signature; connection is aborted, never retried. */
   onSecurityError?: (info: DaemonSecurityErrorInfo) => void;
 }
@@ -349,6 +364,7 @@ export class DaemonClient {
   private readonly configAdapter?: DaemonConfigAdapter;
   private readonly log: (message: string) => void;
   private readonly onStatus?: (status: "connecting" | "connected" | "disconnected", detail?: string) => void;
+  private readonly onRevoked?: (info: { serverUrl: string; reason: string }) => void;
   private readonly onSecurityError?: (info: DaemonSecurityErrorInfo) => void;
   private readonly extraTools: DaemonToolDefinition[];
   private jobs = new JobManager();
@@ -365,6 +381,7 @@ export class DaemonClient {
     this.configAdapter = options.configAdapter;
     this.log = options.log ?? ((msg) => console.error(`[ovo] ${msg}`));
     this.onStatus = options.onStatus;
+    this.onRevoked = options.onRevoked;
     this.onSecurityError = options.onSecurityError;
     this.extraTools = options.extraTools ?? [];
     this.localMcp =
@@ -400,6 +417,13 @@ export class DaemonClient {
       } catch (err) {
         const code = errorCode(err);
         const message = err instanceof Error ? err.message : String(err);
+        if (code === "device_revoked") {
+          this.stopped = true;
+          this.onRevoked?.({ serverUrl: this.lastServerUrl, reason: message });
+          this.onStatus?.("disconnected", `revoked: ${message}`);
+          this.log(`device revoked by server: ${message}`);
+          break;
+        }
         if (code && SECURITY_ERROR_CODES.has(code)) {
           this.stopped = true;
           const presentedFingerprint =
@@ -501,14 +525,18 @@ export class DaemonClient {
     const mcp = buildMcpServer(config, this.jobs, this.localMcp, this.extraTools);
     this.server = mcp;
     let closed = false;
+    let closeCode = 0;
+    let closeReason = "";
     const closedPromise = new Promise<void>((resolve) => {
-      const done = () => {
+      const done = (code?: number, reason?: Buffer) => {
         if (closed) return;
         closed = true;
+        if (typeof code === "number") closeCode = code;
+        if (reason) closeReason = reason.toString();
         resolve();
       };
-      socket.once("close", done);
-      socket.once("error", done);
+      socket.once("close", (code, reason) => done(code, reason));
+      socket.once("error", () => done());
     });
     try {
       await mcp.connect(transport);
@@ -524,5 +552,14 @@ export class DaemonClient {
     this.server = undefined;
     this.socket = undefined;
     await mcp.close().catch(() => {});
+    if (
+      closeCode === 4001 &&
+      (closeReason.includes("device_revoked") || closeReason.includes("invalid_device_token"))
+    ) {
+      throw Object.assign(
+        new Error(`Device was revoked (${closeReason || "4001"})`),
+        { code: "device_revoked" },
+      );
+    }
   }
 }

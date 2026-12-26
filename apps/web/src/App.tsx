@@ -17,6 +17,7 @@ import { OrganizationsPage } from "./pages/OrganizationsPage";
 import { UsagePage } from "./pages/UsagePage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { BindChannelPage } from "./pages/BindChannelPage";
+import { DesktopAuthorizePage } from "./pages/DesktopAuthorizePage";
 import { PrivacyPage, TermsPage } from "./pages/LegalPages";
 
 function FullScreenLoading() {
@@ -93,6 +94,7 @@ export default function App() {
       <AuthProvider>
         <Routes>
           <Route path="/auth" element={<AuthPage />} />
+          <Route path="/desktop-auth" element={<DesktopAuthorizePage />} />
           <Route path="/privacy" element={<PrivacyPage />} />
           <Route path="/terms" element={<TermsPage />} />
           <Route

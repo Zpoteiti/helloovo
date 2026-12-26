@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, KeyRound, Mail, ShieldCheck } from "lucide-react";
+import { ArrowLeft, ExternalLink, KeyRound, Mail, ShieldCheck } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useI18n } from "../lib/i18n";
@@ -17,6 +17,13 @@ function errorText(error: unknown, fallback: string): string {
   if (error instanceof ApiError) return error.message || fallback;
   if (error instanceof Error) return error.message || fallback;
   return fallback;
+}
+
+function safeNextPath(raw: string | null): string | null {
+  if (!raw) return null;
+  if (!raw.startsWith("/desktop-auth")) return null;
+  if (raw.startsWith("//") || raw.includes("\\")) return null;
+  return raw;
 }
 
 export function AuthPage() {
@@ -52,11 +59,13 @@ export function AuthPage() {
   const turnstileSiteKey = config?.turnstileSiteKey || null;
   const oauthProviders = config?.oauthProviders ?? [];
 
+  const nextPath = safeNextPath(searchParams.get("next"));
+
   useEffect(() => {
     if (!isLoading && me) {
-      navigate(me.needsSetup ? "/setup" : "/", { replace: true });
+      navigate(nextPath ?? (me.needsSetup ? "/setup" : "/"), { replace: true });
     }
-  }, [me, isLoading, navigate]);
+  }, [me, isLoading, navigate, nextPath]);
 
   const switchTab = (next: AuthTab) => {
     setTab(next);
@@ -69,10 +78,10 @@ export function AuthPage() {
     try {
       const nextMe = await api.getMe();
       queryClient.setQueryData(["me"], nextMe);
-      navigate(nextMe.needsSetup ? "/setup" : "/", { replace: true });
+      navigate(nextPath ?? (nextMe.needsSetup ? "/setup" : "/"), { replace: true });
     } catch {
       await queryClient.invalidateQueries({ queryKey: ["me"] });
-      navigate("/", { replace: true });
+      navigate(nextPath ?? "/", { replace: true });
     }
   };
 
@@ -426,6 +435,37 @@ export function AuthPage() {
                 busy={busy}
                 onOAuth={(provider) => void handleOAuth(provider)}
               />
+            ) : null}
+
+            {tab === "login" &&
+            typeof window !== "undefined" &&
+            typeof (
+              window as unknown as {
+                ovoDesktop?: { startBrowserSignIn?: () => Promise<unknown> };
+              }
+            ).ovoDesktop?.startBrowserSignIn === "function" ? (
+              <Button
+                variant="secondary"
+                size="md"
+                className="w-full"
+                disabled={busy !== null}
+                onClick={() => {
+                  setError(null);
+                  setNotice(
+                    lang === "zh"
+                      ? "已在默认浏览器中打开授权页面，请完成登录后返回桌面端。"
+                      : "Opened your default browser. Approve sign-in there to return to helloovo Desktop.",
+                  );
+                  void (
+                    window as unknown as {
+                      ovoDesktop: { startBrowserSignIn: () => Promise<unknown> };
+                    }
+                  ).ovoDesktop.startBrowserSignIn();
+                }}
+              >
+                <ExternalLink className="h-4 w-4" />
+                {lang === "zh" ? "在浏览器中一键登录" : "Sign in with browser"}
+              </Button>
             ) : null}
 
             {turnstileSiteKey && (tab === "login") ? (

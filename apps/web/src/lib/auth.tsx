@@ -37,10 +37,40 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const logout = useCallback(async () => {
+    const desktop =
+      typeof window !== "undefined"
+        ? (window as unknown as {
+            ovoDesktop?: {
+              getDeviceState?: () => Promise<{ paired?: boolean; deviceId?: string | null } | null>;
+              unpairDevice?: () => Promise<unknown>;
+            };
+          }).ovoDesktop
+        : undefined;
+    if (desktop) {
+      let pairedDeviceId: string | null = null;
+      try {
+        const state = await desktop.getDeviceState?.();
+        if (state?.paired && state.deviceId) {
+          pairedDeviceId = state.deviceId;
+        }
+      } catch {
+        // ignore
+      }
+      // Stop local daemon first so revoking server-side does not race onRevoked.
+      await desktop.unpairDevice?.().catch(() => undefined);
+      if (pairedDeviceId) {
+        await api.deleteDevice(pairedDeviceId).catch(() => undefined);
+      }
+    }
     try {
       await api.signOut();
     } catch {
       // Clear local state regardless.
+    }
+    try {
+      window.sessionStorage.removeItem(`ovo:desktop-autopair:${window.location.origin}`);
+    } catch {
+      // ignore
     }
     queryClient.setQueryData(["me"], undefined);
     queryClient.clear();

@@ -70,9 +70,16 @@ import {
 import {
   PAIRING_CODE_RE,
   extractDeepLinksFromArgv,
+  looksLikeLookalikeHost,
+  parseAuthDeepLink,
   parseDeepLink,
   validateServerUrl,
 } from "./server-url";
+import {
+  createPkceRequest,
+  validatePendingPkceCallback,
+  type PendingDesktopAuth,
+} from "./desktop-auth";
 import { statusToTrayDot, trayIconPath, trayTooltip } from "./tray-status";
 import {
   CoBrowserBoundsSchema,
@@ -694,6 +701,54 @@ function stopDaemon(): void {
   }
 }
 
+let pendingDesktopAuth: PendingDesktopAuth | null = null;
+
+async function clearMainSessionForOrigin(rawServerUrl: string): Promise<void> {
+  const sess =
+    mainWindow && !mainWindow.isDestroyed()
+      ? mainWindow.webContents.session
+      : session.defaultSession;
+  let origin: string;
+  try {
+    origin = new URL(rawServerUrl).origin;
+  } catch {
+    return;
+  }
+  await sess
+    .clearStorageData({
+      origin,
+      storages: ["cookies", "localstorage"],
+    })
+    .catch(() => undefined);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    await mainWindow.webContents
+      .executeJavaScript(
+        `try { sessionStorage.removeItem(${JSON.stringify(`ovo:desktop-autopair:${origin}`)}); } catch {}`,
+        true,
+      )
+      .catch(() => undefined);
+  }
+}
+
+async function handleDeviceRevoked(serverUrl: string): Promise<void> {
+  stopDaemon();
+  store = removeServerProfile(store, serverUrl);
+  await persistStore();
+  securityAlert = null;
+  deviceLastError = "device_revoked";
+  applyDeviceStatus("needs_pairing", "device_revoked");
+  updateTrayTooltip();
+  await clearMainSessionForOrigin(serverUrl);
+  const validation = validateServerUrl(serverUrl);
+  const targetOrigin = validation.ok ? new URL(validation.normalizedUrl).origin : new URL(shellUrl()).origin;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    showingOfflineScreen = false;
+    await mainWindow.loadURL(`${targetOrigin}/auth?tab=login`).catch(() => undefined);
+    mainWindow.show();
+    mainWindow.focus();
+  }
+}
+
 function startDaemonFor(serverUrl: string): void {
   stopDaemon();
   const profile = getProfile(store, serverUrl);
@@ -713,7 +768,7 @@ function startDaemonFor(serverUrl: string): void {
     ...(localMcpManager ? { localMcp: localMcpManager } : {}),
     log: (message) => console.log(`[helloovo-desktop] ${message}`),
     onStatus: (status, detail) => {
-      if (detail?.startsWith("security_error:")) return;
+      if (detail?.startsWith("security_error:") || detail?.startsWith("revoked:")) return;
       if (status === "connecting") {
         applyDeviceStatus("connecting");
       } else if (status === "connected") {
@@ -723,6 +778,9 @@ function startDaemonFor(serverUrl: string): void {
         const current = getProfile(store, serverUrl);
         applyDeviceStatus(current?.deviceToken ? "reconnecting" : "needs_pairing");
       }
+    },
+    onRevoked: () => {
+      void handleDeviceRevoked(serverUrl);
     },
     onSecurityError: (info) => {
       const input = buildSecurityAlertInput(info);
@@ -772,6 +830,7 @@ async function performPairFlow(
   rawServerUrl: string,
   rawCode: string,
   mode: "deeplink" | "manual",
+  options?: { skipConfirmIfSameOrigin?: boolean },
 ): Promise<{ ok: boolean; error?: string }> {
   const validation = validateServerUrl(rawServerUrl);
   if (!validation.ok) {
@@ -781,10 +840,17 @@ async function performPairFlow(
   if (!PAIRING_CODE_RE.test(code)) {
     return { ok: false, error: "invalid_pairing_code: pairing code has an invalid format" };
   }
-  const confirmed = await confirmPairing(validation.normalizedUrl, code, mode);
-  if (!confirmed) return { ok: false, error: "cancelled" };
   const normalizedUrl = validation.normalizedUrl;
   const previousShellOrigin = new URL(shellUrl()).origin;
+  const skipConfirm =
+    Boolean(options?.skipConfirmIfSameOrigin) &&
+    !showingOfflineScreen &&
+    new URL(normalizedUrl).origin === previousShellOrigin &&
+    !looksLikeLookalikeHost(validation.host);
+  if (!skipConfirm) {
+    const confirmed = await confirmPairing(normalizedUrl, code, mode);
+    if (!confirmed) return { ok: false, error: "cancelled" };
+  }
   try {
     stopDaemon();
     const pairedConfig = await pairDevice({
@@ -893,7 +959,106 @@ function openManualPairingFlow(): Promise<{ ok: boolean; error?: string }> {
   return manualPairingInFlight;
 }
 
+async function handleAuthDeepLink(rawUrl: string): Promise<void> {
+  const parsed = parseAuthDeepLink(rawUrl);
+  if (!parsed.ok) {
+    showMessageError("Invalid helloovo sign-in link", parsed.error);
+    return;
+  }
+  const check = validatePendingPkceCallback(pendingDesktopAuth, {
+    serverUrl: parsed.serverUrl,
+    state: parsed.state,
+  });
+  if (!check.ok) {
+    showMessageError("Sign-in verification failed", check.error);
+    return;
+  }
+  const pending = check.pending;
+  // Consume immediately so the PKCE verifier can never be replayed.
+  pendingDesktopAuth = null;
+  try {
+    const fetcher = typeof net?.fetch === "function" ? net.fetch.bind(net) : fetch;
+    const response = await fetcher(`${pending.serverUrl}/api/desktop-auth/exchange`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        code: parsed.code,
+        codeVerifier: pending.codeVerifier,
+      }),
+    });
+    if (!response.ok) {
+      throw new Error(`Authorization exchange failed (HTTP ${response.status})`);
+    }
+    const data = (await response.json()) as {
+      cookie?: {
+        name?: string;
+        value?: string;
+        path?: string;
+        httpOnly?: boolean;
+        secure?: boolean;
+        sameSite?: "lax" | "strict" | "no_restriction" | "unspecified";
+        maxAge?: number;
+      };
+    };
+    const cookie = data.cookie;
+    if (!cookie?.name || !cookie?.value) {
+      throw new Error("Server did not return a desktop session cookie");
+    }
+    const targetUrl = pending.serverUrl;
+    const sess =
+      mainWindow && !mainWindow.isDestroyed()
+        ? mainWindow.webContents.session
+        : session.defaultSession;
+    await sess.cookies.set({
+      url: targetUrl,
+      name: cookie.name,
+      value: cookie.value,
+      path: cookie.path ?? "/",
+      httpOnly: cookie.httpOnly !== false,
+      secure: cookie.secure ?? targetUrl.startsWith("https://"),
+      sameSite: cookie.sameSite ?? "lax",
+      ...(typeof cookie.maxAge === "number" && cookie.maxAge > 0
+        ? { expirationDate: Math.floor(Date.now() / 1000) + cookie.maxAge }
+        : {}),
+    });
+    activeServerUrl = targetUrl;
+    store = setActiveServer(store, targetUrl);
+    await persistStore();
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      createWindow();
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      showingOfflineScreen = false;
+      await mainWindow.webContents
+        .executeJavaScript(
+          `try { sessionStorage.removeItem(${JSON.stringify(`ovo:desktop-autopair:${pending.origin}`)}); } catch {}`,
+          true,
+        )
+        .catch(() => undefined);
+      await mainWindow.loadURL(`${pending.origin}/`);
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    showMessageError("Browser sign-in failed", message);
+  }
+}
+
 async function handleDeepLink(rawUrl: string): Promise<void> {
+  try {
+    const url = new URL(rawUrl.trim());
+    const action = (url.hostname || url.pathname.replace(/^\/+|\/+$/g, "")).toLowerCase();
+    if (url.protocol.toLowerCase() === "helloovo:" && action === "auth") {
+      await handleAuthDeepLink(rawUrl);
+      return;
+    }
+  } catch {
+    // Fall through to parseDeepLink for consistent error handling.
+  }
   const parsed = parseDeepLink(rawUrl);
   if (!parsed.ok) {
     showMessageError("Invalid helloovo pairing link", parsed.error);
@@ -1081,6 +1246,18 @@ function registerIpc(): void {
     return { enabled };
   });
 
+  ipcMain.handle(IPC_CHANNELS.appStartBrowserSignIn, async (event) => {
+    assertTrustedMainSender(event);
+    const target = shellUrl();
+    const validation = validateServerUrl(target);
+    if (!validation.ok) {
+      return { ok: false, error: validation.error };
+    }
+    pendingDesktopAuth = createPkceRequest(validation.normalizedUrl);
+    await shell.openExternal(pendingDesktopAuth.authorizeUrl);
+    return { ok: true };
+  });
+
   ipcMain.handle(IPC_CHANNELS.pairingShowManual, async (event) => {
     assertTrustedMainSender(event);
     const result = await openManualPairingFlow();
@@ -1128,7 +1305,9 @@ function registerIpc(): void {
     } catch {
       return null;
     }
-    const result = await performPairFlow(parsed.serverUrl, parsed.pairingCode, "manual");
+    const result = await performPairFlow(parsed.serverUrl, parsed.pairingCode, "manual", {
+      skipConfirmIfSameOrigin: true,
+    });
     if (!result.ok) return null;
     return deviceStateOut();
   });

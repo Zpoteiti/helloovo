@@ -29,6 +29,13 @@
       "when": 1798256200000,
       "tag": "0003_device_name_unique",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798257000000,
+      "tag": "0004_desktop_auth_codes",
+      "breakpoints": true
     }
   ]
 }

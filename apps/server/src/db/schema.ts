@@ -789,6 +789,25 @@ export const devicePairingCodes = pgTable(
   (table) => [index("device_pairing_codes_user_idx").on(table.userId)],
 );
 
+export const desktopAuthCodes = pgTable(
+  "desktop_auth_codes",
+  {
+    id: id(),
+    codeHash: text("code_hash").notNull().unique(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    codeChallenge: text("code_challenge").notNull(),
+    deviceName: text("device_name"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    usedAt: timestamp("used_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [index("desktop_auth_codes_user_idx").on(table.userId)],
+);
+
 export const workspaces = pgTable(
   "workspaces",
   {

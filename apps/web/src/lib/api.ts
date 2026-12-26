@@ -81,6 +81,15 @@ export const api = {
       body: { provider, callbackURL },
     }),
   signOut: () => request<unknown>("/api/auth/sign-out", { method: "POST", body: {} }),
+  authorizeDesktop: (payload: {
+    codeChallenge: string;
+    state: string;
+    deviceName?: string;
+  }) =>
+    request<{ code: string; expiresAt: string; redirectUrl: string }>(
+      "/api/desktop-auth/authorize",
+      { method: "POST", body: payload },
+    ),
 
   // Profile & setup
   getMe: () => request<MeResponse>("/api/me"),

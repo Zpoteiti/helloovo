@@ -305,7 +305,7 @@ deviceRoutes.delete("/api/devices/:id", async (c) => {
         updatedAt: new Date(),
       })
       .where(eq(devices.id, id));
-    closeDeviceConnection(id);
+    closeDeviceConnection(id, 4001, "device_revoked");
     return c.json({ ok: true });
   } catch (error) {
     return handleRouteError(c, error);

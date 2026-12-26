@@ -36,7 +36,7 @@ interface DeviceConnection {
   transport: McpWebSocketTransport;
   tools: DeviceToolInfo[];
   abort: AbortController;
-  close: () => void;
+  close: (code?: number, reason?: string) => void;
 }
 
 export interface ConnectedDeviceRef {
@@ -133,14 +133,18 @@ export function getDeviceConnections(): Map<string, DeviceConnection> {
   return connections;
 }
 
-export function closeDeviceConnection(deviceId: string): boolean {
+export function closeDeviceConnection(
+  deviceId: string,
+  code = 1000,
+  reason = "server_closed",
+): boolean {
   const conn = connections.get(deviceId);
   if (!conn) return false;
   connections.delete(deviceId);
   conn.abort.abort();
   void recordDeviceStatusEvent(deviceId, conn.name, "offline");
   try {
-    conn.close();
+    conn.close(code, reason);
   } catch {
     // best effort
   }
@@ -654,8 +658,8 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
           transport,
           tools,
           abort: new AbortController(),
-          close: () => {
-            ws.close(1000, "server_closed");
+          close: (code, reason) => {
+            ws.close(code ?? 1000, reason ?? "server_closed");
           },
         });
         await recordDeviceStatusEvent(resolvedDeviceId, resolvedDeviceName, "online");

@@ -100,6 +100,68 @@ export interface InvalidDeepLink {
 }
 
 export const PAIRING_CODE_RE = /^[A-Za-z0-9_-]{4,64}$/;
+export const AUTH_CODE_RE = /^[A-Za-z0-9_-]{20,200}$/;
+export const AUTH_STATE_RE = /^[A-Za-z0-9_-]{16,128}$/;
+
+export interface ParsedAuthDeepLink {
+  ok: true;
+  serverUrl: string;
+  host: string;
+  code: string;
+  state: string;
+  rawUrl: string;
+}
+
+/**
+ * Parse `helloovo://auth?server=...&code=...&state=...` for PKCE browser sign-in.
+ */
+export function parseAuthDeepLink(raw: string): ParsedAuthDeepLink | InvalidDeepLink {
+  const value = typeof raw === "string" ? raw.trim() : "";
+  if (!value) return { ok: false, error: "invalid_deep_link: empty link" };
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return { ok: false, error: "invalid_deep_link: could not parse link" };
+  }
+  if (url.protocol.toLowerCase() !== "helloovo:") {
+    return { ok: false, error: "invalid_deep_link: unsupported protocol" };
+  }
+  if (url.username || url.password || url.port) {
+    return { ok: false, error: "invalid_deep_link: unexpected credentials or port" };
+  }
+  const action = (url.hostname || url.pathname.replace(/^\/+|\/+$/g, "")).toLowerCase();
+  if (action !== "auth") {
+    return { ok: false, error: "invalid_deep_link: unsupported action" };
+  }
+  const servers = url.searchParams.getAll("server");
+  const codes = url.searchParams.getAll("code");
+  const states = url.searchParams.getAll("state");
+  if (servers.length !== 1 || codes.length !== 1 || states.length !== 1) {
+    return {
+      ok: false,
+      error: "invalid_deep_link: exactly one server, code, and state are required",
+    };
+  }
+  const validation = validateServerUrl(servers[0] ?? "");
+  if (!validation.ok) return { ok: false, error: validation.error };
+  const code = (codes[0] ?? "").trim();
+  const state = (states[0] ?? "").trim();
+  if (!AUTH_CODE_RE.test(code)) {
+    return { ok: false, error: "invalid_deep_link: authorization code has an invalid format" };
+  }
+  if (!AUTH_STATE_RE.test(state)) {
+    return { ok: false, error: "invalid_deep_link: state has an invalid format" };
+  }
+  return {
+    ok: true,
+    serverUrl: validation.normalizedUrl,
+    host: validation.host,
+    code,
+    state,
+    rawUrl: value,
+  };
+}
 
 /**
  * Parse `helloovo://pair?server=https%3A%2F%2Fhelloovo.com&code=ABCD1234`.
