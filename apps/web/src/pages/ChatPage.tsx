@@ -57,7 +57,7 @@ export function ChatPage() {
     queryFn: () => api.getMessages(conversationId as string),
     enabled: Boolean(conversationId),
     staleTime: 5_000,
-    retry: false,
+    retry: 1,
   });
 
   useEffect(() => {
@@ -216,9 +216,13 @@ export function ChatPage() {
   const isGroupMirror =
     isChannelMirror &&
     Boolean(
-      mirrorConversation?.isGroup ||
-        mirrorConversation?.groupPolicy ||
-        /group/i.test(mirrorConversation?.channelType ?? ""),
+      typeof mirrorConversation?.isGroup === "boolean"
+        ? mirrorConversation.isGroup
+        : /^Group:\s/i.test(
+            mirrorConversation?.title ??
+              messagesQuery.data?.conversation?.title ??
+              "",
+          ),
     );
   const timezone = me?.timezone || null;
 
