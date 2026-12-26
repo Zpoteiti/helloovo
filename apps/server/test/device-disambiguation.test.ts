@@ -145,4 +145,30 @@ describe("device name disambiguation", () => {
     expect(context).toContain("Alice/xiaoshu [id=dev-2] (offline)");
     expect(context).toContain("homelab (online)");
   });
+
+  it("advertises deferred device tool groups in trailing dynamic context", () => {
+    const context = buildTrailingDynamicContext({
+      devices: [
+        {
+          id: "dev-1",
+          name: "xiaoshu",
+          online: true,
+          deferredToolGroups: [
+            { name: "cobrowser", count: 12 },
+            { name: "local_mcp", count: 2 },
+          ],
+        },
+        {
+          id: "dev-2",
+          name: "laptop",
+          online: false,
+          deferredToolGroups: [{ name: "cobrowser", count: 12 }],
+        },
+      ],
+    });
+    expect(context).toContain(
+      "Deferred device tools via tool_search: xiaoshu: cobrowser (12), local_mcp (2)",
+    );
+    expect(context).not.toContain("laptop: cobrowser");
+  });
 });

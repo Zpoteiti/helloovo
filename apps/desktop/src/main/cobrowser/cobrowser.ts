@@ -441,26 +441,89 @@ export class CobrowserManager {
     this.layoutSync = this.layoutSync
       .then(async () => {
         if (!this.hostWindow || this.hostWindow.isDestroyed()) return;
-        if (this.insertedCssKey) {
-          const key = this.insertedCssKey;
-          this.insertedCssKey = null;
-          await this.hostWindow.webContents.removeInsertedCSS(key).catch(() => undefined);
-        }
-        if (reserved > 0) {
-          const css = `#root { padding-right: ${reserved}px !important; box-sizing: border-box; }\nbody { overflow-x: hidden; }`;
-          try {
-            this.insertedCssKey = await this.hostWindow.webContents.insertCSS(css);
-          } catch {
-            this.insertedCssKey = null;
-          }
-        }
-        const launcherScript = layout.visible
-          ? this._removeLauncherScript()
-          : this._ensureLauncherScript();
-        await this.hostWindow.webContents.executeJavaScript(launcherScript, true).catch(() => undefined);
+        const script = this._syncHostChromeScript(reserved, layout.visible);
+        await this.hostWindow.webContents.executeJavaScript(script, true).catch(() => undefined);
       })
       .catch(() => undefined);
     await this.layoutSync;
+  }
+
+  private _syncHostChromeScript(reserved: number, visible: boolean): string {
+    const launcherScript = visible
+      ? this._removeLauncherScript()
+      : this._ensureLauncherScript();
+    return `(() => {
+      if (location.protocol === "data:") return false;
+      const styleId = "ovo-cobrowser-layout-style";
+      let style = document.getElementById(styleId);
+      if (${reserved} > 0) {
+        if (!style) {
+          style = document.createElement("style");
+          style.id = styleId;
+          document.head.appendChild(style);
+        }
+        style.textContent = "#root { padding-right: ${reserved}px !important; box-sizing: border-box; } body { overflow-x: hidden; }";
+      } else if (style) {
+        style.remove();
+      }
+      const resizerId = "ovo-cobrowser-resizer";
+      const existingResizer = document.getElementById(resizerId);
+      if (${visible ? "true" : "false"} && ${reserved} > 0 && window.ovoDesktop && typeof window.ovoDesktop.cobrowserSetWidth === "function") {
+        let handle = existingResizer;
+        if (!handle) {
+          handle = document.createElement("div");
+          handle.id = resizerId;
+          handle.title = "Drag to resize Co-Browser";
+          handle.style.cssText = "position:fixed;top:0;bottom:0;width:6px;z-index:9999;cursor:col-resize;background:#1e293b;transition:background .12s ease;touch-action:none;";
+          handle.addEventListener("pointerenter", () => { if (!handle.dataset.dragging) handle.style.background = "#14b8a6"; });
+          handle.addEventListener("pointerleave", () => { if (!handle.dataset.dragging) handle.style.background = "#1e293b"; });
+          let rafPending = false;
+          let latestPct = 42;
+          let overlay = null;
+          const cleanupDrag = (ev) => {
+            if (!handle.dataset.dragging) return;
+            delete handle.dataset.dragging;
+            handle.style.background = "#1e293b";
+            if (overlay) { overlay.remove(); overlay = null; }
+            try { if (ev && ev.pointerId !== undefined) handle.releasePointerCapture(ev.pointerId); } catch {}
+          };
+          const updateWidth = (clientX) => {
+            const w = window.innerWidth || 1;
+            const pct = Math.min(80, Math.max(15, ((w - clientX) / w) * 100));
+            latestPct = pct;
+            if (rafPending) return;
+            rafPending = true;
+            requestAnimationFrame(() => {
+              rafPending = false;
+              void window.ovoDesktop.cobrowserSetWidth(latestPct);
+            });
+          };
+          handle.addEventListener("pointerdown", (ev) => {
+            if (ev.button !== 0) return;
+            ev.preventDefault();
+            handle.dataset.dragging = "1";
+            handle.style.background = "#2dd4bf";
+            overlay = document.createElement("div");
+            overlay.style.cssText = "position:fixed;inset:0;z-index:10000;cursor:col-resize;background:transparent;";
+            document.body.appendChild(overlay);
+            try { handle.setPointerCapture(ev.pointerId); } catch {}
+          });
+          handle.addEventListener("pointermove", (ev) => {
+            if (!handle.dataset.dragging) return;
+            updateWidth(ev.clientX);
+          });
+          handle.addEventListener("pointerup", cleanupDrag);
+          handle.addEventListener("pointercancel", cleanupDrag);
+          window.addEventListener("blur", () => cleanupDrag(null));
+          document.body.appendChild(handle);
+        }
+        handle.style.right = Math.max(0, ${reserved} - 6) + "px";
+      } else if (existingResizer) {
+        existingResizer.remove();
+      }
+      ${launcherScript}
+      return true;
+    })()`;
   }
 
   private _ensureLauncherScript(): string {

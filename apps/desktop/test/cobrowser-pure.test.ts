@@ -194,8 +194,8 @@ describe("Co-Browser layout never covers chat", () => {
     expect(layout.reservedRightPx).toBe(480);
     expect(layout.panel).toEqual({ x: 720, y: 0, width: 480, height: 800 });
     expect(layout.panel.x + layout.panel.width).toBeLessThanOrEqual(1200);
-    expect(layout.toolbar).toEqual({ x: 720, y: 0, width: 480, height: 96 });
-    expect(layout.page).toEqual({ x: 720, y: 96, width: 480, height: 704 });
+    expect(layout.toolbar).toEqual({ x: 726, y: 0, width: 474, height: 96 });
+    expect(layout.page).toEqual({ x: 726, y: 96, width: 474, height: 704 });
     expect(layout.page.y).toBeGreaterThanOrEqual(layout.toolbar.height);
 
     const hidden = computeCobrowserLayout({

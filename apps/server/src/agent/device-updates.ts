@@ -16,6 +16,7 @@ export interface AccessibleDeviceSummary {
   online: boolean;
   ownerName?: string | null;
   shared?: boolean;
+  deferredToolGroups?: Array<{ name: string; count: number }>;
 }
 
 /**
@@ -122,6 +123,25 @@ export function buildTrailingDynamicContext(input: {
       })
       .join(", ");
     lines.push(`Accessible devices: ${rendered}`);
+
+    const deviceDeferred = devices
+      .filter((device) => device.online && (device.deferredToolGroups?.length ?? 0) > 0)
+      .map((device) => {
+        const collides = (nameCounts.get(device.name.toLowerCase()) ?? 0) > 1;
+        const label =
+          device.shared && device.ownerName
+            ? `${device.ownerName}/${device.name}`
+            : collides && device.id
+              ? `${device.name} [id=${device.id}]`
+              : device.name;
+        const groups = (device.deferredToolGroups ?? [])
+          .map((group) => `${group.name} (${group.count})`)
+          .join(", ");
+        return `${label}: ${groups}`;
+      });
+    if (deviceDeferred.length > 0) {
+      lines.push(`Deferred device tools via tool_search: ${deviceDeferred.join("; ")}`);
+    }
   }
   if (lines.length > 0) {
     blocks.push(`<dynamic_context>\n${lines.join("\n")}\n</dynamic_context>`);

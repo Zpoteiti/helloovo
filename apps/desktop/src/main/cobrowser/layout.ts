@@ -7,6 +7,7 @@
 import type { CoBrowserBounds } from "../../shared/ipc-contract";
 
 export const COBROWSER_TOOLBAR_HEIGHT = 96;
+export const COBROWSER_SPLITTER_WIDTH = 6;
 export const COBROWSER_MIN_WIDTH_PERCENT = 15;
 export const COBROWSER_MAX_WIDTH_PERCENT = 80;
 
@@ -47,6 +48,9 @@ export function computeCobrowserLayout(input: {
   }
   const panelWidth = Math.min(windowWidth, Math.max(0, Math.round((windowWidth * widthPercent) / 100)));
   const panelX = Math.max(0, windowWidth - panelWidth);
+  const splitterWidth = Math.min(panelWidth, COBROWSER_SPLITTER_WIDTH);
+  const contentX = panelX + splitterWidth;
+  const contentWidth = Math.max(0, panelWidth - splitterWidth);
   const toolbarHeight = Math.min(windowHeight, COBROWSER_TOOLBAR_HEIGHT);
   const pageHeight = Math.max(0, windowHeight - toolbarHeight);
   return {
@@ -54,7 +58,7 @@ export function computeCobrowserLayout(input: {
     panelWidthPx: panelWidth,
     reservedRightPx: panelWidth,
     panel: { x: panelX, y: 0, width: panelWidth, height: windowHeight },
-    toolbar: { x: panelX, y: 0, width: panelWidth, height: toolbarHeight },
-    page: { x: panelX, y: toolbarHeight, width: panelWidth, height: pageHeight },
+    toolbar: { x: contentX, y: 0, width: contentWidth, height: toolbarHeight },
+    page: { x: contentX, y: toolbarHeight, width: contentWidth, height: pageHeight },
   };
 }
