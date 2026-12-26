@@ -1,4 +1,4 @@
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, desc, eq, ilike, or, type SQL } from "drizzle-orm";
 import { db, type Database } from "../db/index.js";
 import {
   memoryChunks,
@@ -8,6 +8,9 @@ import {
 
 export type MemoryDocKey = "SOUL.md" | "MEMORY.md";
 
+export const MEMORY_SOFT_MAX_LINES = 200;
+export const MEMORY_SOFT_MAX_BYTES = 25 * 1024;
+
 export const DEFAULT_MEMORY_SEED = [
   "# OvO Onboarding Notes",
   "- I have my own cloud workspace and optional sandbox, so I can keep helping even when the user's computer is offline.",
@@ -15,6 +18,136 @@ export const DEFAULT_MEMORY_SEED = [
   "- I can integrate Gmail, Google Calendar, Notion, GitHub, and other apps through Composio or MCP servers.",
   "- Once a useful integration is connected, I can offer to set up a Heartbeat or Cron task to check in proactively.",
 ].join("\n");
+
+export interface MemoryChunkSlice {
+  chunkIndex: number;
+  heading: string | null;
+  content: string;
+}
+
+/**
+ * Split a structured memory document into compact, heading-aware chunks so
+ * keyword search can retrieve targeted sections without needing embeddings.
+ */
+export function splitMemoryIntoChunks(content: string, maxChars = 1200): MemoryChunkSlice[] {
+  const trimmed = content.trim();
+  if (!trimmed) return [];
+  const lines = trimmed.split(/\r?\n/);
+  const sections: Array<{ heading: string | null; lines: string[] }> = [];
+  let currentHeading: string | null = null;
+  let bucket: string[] = [];
+
+  const flushSection = () => {
+    const text = bucket.join("\n").trim();
+    if (text) sections.push({ heading: currentHeading, lines: bucket });
+    bucket = [];
+  };
+
+  for (const line of lines) {
+    const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    if (headingMatch) {
+      flushSection();
+      currentHeading = headingMatch[2]!.trim();
+      bucket.push(line);
+      continue;
+    }
+    bucket.push(line);
+  }
+  flushSection();
+
+  const chunks: MemoryChunkSlice[] = [];
+  for (const section of sections) {
+    const full = section.lines.join("\n").trim();
+    if (full.length <= maxChars) {
+      chunks.push({
+        chunkIndex: chunks.length,
+        heading: section.heading,
+        content: full,
+      });
+      continue;
+    }
+    const paragraphs = full.split(/\n{2,}/);
+    let current = "";
+    for (const para of paragraphs) {
+      const candidate = current ? `${current}\n\n${para}` : para;
+      if (candidate.length <= maxChars) {
+        current = candidate;
+      } else {
+        if (current) {
+          chunks.push({
+            chunkIndex: chunks.length,
+            heading: section.heading,
+            content: current.trim(),
+          });
+        }
+        if (para.length <= maxChars) {
+          current = para;
+        } else {
+          for (let i = 0; i < para.length; i += maxChars) {
+            chunks.push({
+              chunkIndex: chunks.length,
+              heading: section.heading,
+              content: para.slice(i, i + maxChars).trim(),
+            });
+          }
+          current = "";
+        }
+      }
+    }
+    if (current.trim()) {
+      chunks.push({
+        chunkIndex: chunks.length,
+        heading: section.heading,
+        content: current.trim(),
+      });
+    }
+  }
+  return chunks;
+}
+
+export function extractSearchTerms(query: string): string[] {
+  const cleaned = query.trim().toLowerCase();
+  if (!cleaned) return [];
+  const terms = new Set<string>();
+  for (const token of cleaned.split(/[\s,.;:!?，。；：！？/\\|()[\]{}'"`]+/)) {
+    const t = token.trim();
+    if (!t) continue;
+    terms.add(t);
+    // Add 2-char CJK bigrams for Chinese phrases longer than 2 chars.
+    if (/[\u4e00-\u9fff]{3,}/.test(t)) {
+      const cjk = t.match(/[\u4e00-\u9fff]+/g) ?? [];
+      for (const run of cjk) {
+        for (let i = 0; i < run.length - 1; i += 1) {
+          terms.add(run.slice(i, i + 2));
+        }
+      }
+    }
+  }
+  return [...terms].slice(0, 12);
+}
+
+export function scoreMemoryChunk(
+  chunk: { content: string; heading?: string | null },
+  terms: string[],
+): number {
+  const body = chunk.content.toLowerCase();
+  const heading = (chunk.heading ?? "").toLowerCase();
+  let score = 0;
+  for (const term of terms) {
+    if (heading && heading.includes(term)) score += 3;
+    if (body.includes(term)) score += 1;
+  }
+  return score;
+}
+
+export function getMemorySoftLimitWarning(content: string): string | null {
+  const lineCount = content ? content.split(/\r?\n/).length : 0;
+  const byteSize = Buffer.byteLength(content, "utf8");
+  if (lineCount > MEMORY_SOFT_MAX_LINES || byteSize > MEMORY_SOFT_MAX_BYTES) {
+    return `Long-term memory is ${lineCount} lines / ${Math.round(byteSize / 1024)} KB (recommended soft limit: ${MEMORY_SOFT_MAX_LINES} lines / ${Math.round(MEMORY_SOFT_MAX_BYTES / 1024)} KB). Keep the main memory concise and structured so it stays fast and cache-friendly.`;
+  }
+  return null;
+}
 
 export function normalizeDocKey(docKey: string): MemoryDocKey | null {
   const lower = docKey.trim().toLowerCase();
@@ -79,33 +212,54 @@ export async function updateMemoryDocument(input: {
   createdBy: "user" | "agent";
 }, database: Database = db) {
   await ensureMemoryDocuments(input.userId, database);
-  const [current] = await database
-    .select()
-    .from(memoryDocuments)
-    .where(
-      and(
-        eq(memoryDocuments.userId, input.userId),
-        eq(memoryDocuments.docKey, input.docKey),
-      ),
-    )
-    .limit(1);
-  if (!current) throw new Error("Memory document missing after ensure");
-  const nextVersion = current.version + 1;
-  const now = new Date();
-  const [updated] = await database
-    .update(memoryDocuments)
-    .set({ content: input.content, version: nextVersion, updatedAt: now })
-    .where(eq(memoryDocuments.id, current.id))
-    .returning();
-  await database.insert(memoryDocumentVersions).values({
-    documentId: current.id,
-    userId: input.userId,
-    docKey: input.docKey,
-    version: nextVersion,
-    content: input.content,
-    createdBy: input.createdBy,
+  return database.transaction(async (tx) => {
+    const [current] = await tx
+      .select()
+      .from(memoryDocuments)
+      .where(
+        and(
+          eq(memoryDocuments.userId, input.userId),
+          eq(memoryDocuments.docKey, input.docKey),
+        ),
+      )
+      .limit(1);
+    if (!current) throw new Error("Memory document missing after ensure");
+    const nextVersion = current.version + 1;
+    const now = new Date();
+    const [updated] = await tx
+      .update(memoryDocuments)
+      .set({ content: input.content, version: nextVersion, updatedAt: now })
+      .where(eq(memoryDocuments.id, current.id))
+      .returning();
+    await tx.insert(memoryDocumentVersions).values({
+      documentId: current.id,
+      userId: input.userId,
+      docKey: input.docKey,
+      version: nextVersion,
+      content: input.content,
+      createdBy: input.createdBy,
+    });
+    // Sync heading/paragraph chunks inside the same transaction so search stays accurate.
+    await tx.delete(memoryChunks).where(eq(memoryChunks.documentId, current.id));
+    if (input.docKey === "MEMORY.md") {
+      const slices = splitMemoryIntoChunks(input.content);
+      if (slices.length > 0) {
+        await tx.insert(memoryChunks).values(
+          slices.map((slice) => ({
+            documentId: current.id,
+            userId: input.userId,
+            chunkIndex: slice.chunkIndex,
+            content: slice.content,
+            metadataJson: {
+              docKey: input.docKey,
+              ...(slice.heading ? { heading: slice.heading } : {}),
+            },
+          })),
+        );
+      }
+    }
+    return updated!;
   });
-  return updated!;
 }
 
 export async function rollbackMemoryDocument(input: {
@@ -169,19 +323,34 @@ export async function searchMemoryChunks(
   limit = 5,
   database: Database = db,
 ) {
+  const terms = extractSearchTerms(query);
+  if (terms.length === 0) return [];
+  const patterns: SQL[] = terms.map((term) => {
+    const escaped = term.replace(/[\\%_]/g, "\\$&");
+    return ilike(memoryChunks.content, `%${escaped}%`);
+  });
   const rows = await database
     .select()
     .from(memoryChunks)
-    .where(eq(memoryChunks.userId, userId))
-    .orderBy(asc(memoryChunks.chunkIndex));
-  const needle = query.toLowerCase();
+    .where(and(eq(memoryChunks.userId, userId), or(...patterns)))
+    .limit(60);
+
   return rows
-    .filter((row) => row.content.toLowerCase().includes(needle))
+    .map((row) => {
+      const meta = (row.metadataJson ?? {}) as { heading?: string | null };
+      return {
+        row,
+        score: scoreMemoryChunk({ content: row.content, heading: meta.heading }, terms),
+      };
+    })
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score || a.row.chunkIndex - b.row.chunkIndex)
     .slice(0, limit)
-    .map((row) => ({
+    .map(({ row, score }) => ({
       chunkId: row.id,
       documentId: row.documentId,
       content: row.content,
       metadata: row.metadataJson,
+      score,
     }));
 }

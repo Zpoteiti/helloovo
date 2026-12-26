@@ -7,6 +7,7 @@ export const MAX_BACKGROUND_TASKS_PER_CONVERSATION = 4;
 export const MAX_BACKGROUND_TASKS_PER_USER = 8;
 export const MAX_BACKGROUND_WAKEUP_DEPTH = 4;
 export const BACKGROUND_SUBAGENT_TIMEOUT_MS = 10 * 60 * 1000;
+export const BACKGROUND_EXEC_TIMEOUT_MS = 30 * 60 * 1000;
 
 export type BackgroundTaskStatus =
   | "running"
@@ -63,8 +64,11 @@ export async function reserveBackgroundTaskSlot(input: {
   kind: string;
   role: string;
   label: string;
-  modelId: string;
-  provider: string;
+  modelId?: string | null;
+  provider?: string | null;
+  targetDevice?: string | null;
+  commandSummary?: string | null;
+  remoteJobId?: string | null;
   permissionMode: PermissionMode;
   triggerSource: TriggerSource;
 }): Promise<{ ok: true } | { ok: false; code: "task_limit_reached"; message: string }> {
@@ -120,8 +124,11 @@ export async function reserveBackgroundTaskSlot(input: {
       kind: input.kind,
       role: input.role,
       label: input.label,
-      modelId: input.modelId,
-      provider: input.provider,
+      modelId: input.modelId ?? null,
+      provider: input.provider ?? null,
+      targetDevice: input.targetDevice ?? null,
+      commandSummary: input.commandSummary ?? null,
+      remoteJobId: input.remoteJobId ?? null,
       permissionMode: input.permissionMode,
       triggerSource: input.triggerSource,
       status: "running",

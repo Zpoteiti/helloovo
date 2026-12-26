@@ -486,7 +486,49 @@ function isDestructiveUnwrapped(baseName: string, args: string[]): boolean {
   if (lower === "systemctl" && ["stop", "disable", "mask", "restart"].includes(args[0] ?? "")) {
     return true;
   }
+  if (lower === "opencode" && args.includes("run") && args.includes("--auto")) {
+    return true;
+  }
+  if (lower === "claude" && args.includes("--dangerously-skip-permissions")) {
+    return true;
+  }
+  if (lower === "codex" && args.includes("--full-auto")) {
+    return true;
+  }
   return false;
+}
+
+const SAFE_DOTENV_EXAMPLES = new Set([".env.example", ".env.sample", ".env.template"]);
+
+export function isSensitiveDotEnvPath(rawPath: string | undefined): boolean {
+  if (!rawPath) return false;
+  const cleaned = rawPath.trim().replace(/\\/g, "/");
+  const base = cleaned.split("/").pop()?.toLowerCase() ?? "";
+  if (!base || SAFE_DOTENV_EXAMPLES.has(base)) return false;
+  return base === ".env" || base.startsWith(".env.");
+}
+
+function extractFilePath(args: unknown): string | undefined {
+  if (!args || typeof args !== "object") return undefined;
+  const rec = args as Record<string, unknown>;
+  if (typeof rec.path === "string") return rec.path;
+  if (typeof rec.file_path === "string") return rec.file_path;
+  return undefined;
+}
+
+const MODE_RANK: Record<PermissionMode, number> = {
+  read_only: 0,
+  ask: 1,
+  turbo: 2,
+};
+
+/** Clamp a subagent permission mode so it can never escalate above its parent. */
+export function clampSubagentMode(
+  parentMode: PermissionMode,
+  requested?: PermissionMode | "inherit",
+): PermissionMode {
+  if (!requested || requested === "inherit") return parentMode;
+  return MODE_RANK[requested] <= MODE_RANK[parentMode] ? requested : parentMode;
 }
 
 /**
@@ -600,6 +642,7 @@ export interface PermissionRequest {
   command?: string;
   targetDevice?: string | null;
   unattended?: boolean;
+  isDreamRun?: boolean;
   managedRules?: PolicyRule[];
   savedApprovals?: Array<SavedApproval | string>;
 }
@@ -661,7 +704,35 @@ function evaluateBase(
     };
   }
   const risk = classifyTool(request.toolName);
+  const filePath = extractFilePath(request.args);
+  const readsSensitiveEnv =
+    request.toolName === "read_file" && isSensitiveDotEnvPath(filePath);
   if (request.mode === "read_only") {
+    if (request.isDreamRun && request.toolName === "memory_update_doc") {
+      const docArg =
+        request.args && typeof request.args === "object" && "doc" in request.args
+          ? String((request.args as { doc?: unknown }).doc ?? "")
+          : "";
+      if (!docArg.trim().toLowerCase().startsWith("soul")) {
+        return {
+          verdict: "allow",
+          layer: "base",
+          reason: "dream run may consolidate long-term memory",
+        };
+      }
+      return {
+        verdict: "deny",
+        layer: "base",
+        reason: "dream run may never modify Soul",
+      };
+    }
+    if (readsSensitiveEnv) {
+      return {
+        verdict: "ask",
+        layer: "base",
+        reason: "reading .env files requires explicit confirmation",
+      };
+    }
     if (risk === "read" || risk === "network") {
       return { verdict: "allow", layer: "base", reason: "read_only allows read operations" };
     }
@@ -683,6 +754,13 @@ function evaluateBase(
   }
   if (request.mode === "turbo") {
     return { verdict: "allow", layer: "base", reason: "turbo mode allows tool" };
+  }
+  if (readsSensitiveEnv) {
+    return {
+      verdict: "ask",
+      layer: "base",
+      reason: "build mode requires approval to read .env files",
+    };
   }
   if (risk === "read" || risk === "network" || risk === "message") {
     return { verdict: "allow", layer: "base", reason: "ask mode allows read operations" };
@@ -726,6 +804,17 @@ function evaluateBase(
       verdict: "allow",
       layer: "base",
       reason: "build mode allows isolated Co-Browser actions during interactive runs",
+    };
+  }
+  if (
+    risk === "external" &&
+    !request.unattended &&
+    !request.toolName.toLowerCase().startsWith("ovo_")
+  ) {
+    return {
+      verdict: "allow",
+      layer: "base",
+      reason: "build mode trusts user-configured external MCP tools",
     };
   }
   return {

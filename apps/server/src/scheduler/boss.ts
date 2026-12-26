@@ -166,7 +166,7 @@ export async function syncHeartbeatSchedule(
 
 export async function syncDreamSchedule(
   userId: string,
-  input: { enabled: boolean; timeOfDay: string },
+  input: { enabled: boolean; timeOfDay: string; timezone?: string },
 ): Promise<void> {
   const instance = boss;
   if (!instance) return;
@@ -182,7 +182,7 @@ export async function syncDreamSchedule(
     QUEUE_DREAM,
     `${minute} ${hour} * * *`,
     { userId },
-    { key },
+    { key, tz: input.timezone || "UTC" },
   );
 }
 

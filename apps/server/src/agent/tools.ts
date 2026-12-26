@@ -29,6 +29,7 @@ import type { SandboxInstance, SandboxProvider } from "./sandbox.js";
 import type { RunEventInput } from "./event-bus.js";
 import {
   appendToMemory,
+  getMemorySoftLimitWarning,
   searchMemoryChunks,
   updateMemoryDocument,
 } from "../memory/service.js";
@@ -159,6 +160,19 @@ export interface ToolContext {
     action: "list" | "status" | "kill";
     taskId?: string;
   }) => Promise<unknown>;
+  runBackgroundExec?: (input: {
+    command: string;
+    cwd?: string;
+    timeoutSeconds: number;
+    targetDevice: string | null;
+    toolCallId: string;
+  }) => Promise<{
+    ok: boolean;
+    taskId?: string;
+    status?: "running";
+    note?: string;
+    error?: { code: string; message: string };
+  }>;
   callDeviceBuiltin?: (
     targetDevice: string,
     toolName: string,
@@ -173,6 +187,8 @@ export interface ToolContext {
   isVisionModel?: boolean;
   /** True for group-chat channel mirrors: personal memory is hard-forbidden. */
   isGroupChannel?: boolean;
+  /** True for scheduled Dream runs: permits memory_update_doc (never Soul). */
+  isDreamRun?: boolean;
   /** Tool call IDs already approved (used by durable approval resume). */
   preApprovedToolCallIds?: Set<string>;
 }
@@ -484,6 +500,7 @@ async function executeWithPolicy(
     args: policyArgs,
     targetDevice,
     unattended: ctx.unattended,
+    isDreamRun: ctx.isDreamRun,
     managedRules: ctx.managedRules,
     savedApprovals: ctx.savedApprovals,
   });
@@ -926,23 +943,42 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const execTool = frozenTool(
     ctx,
     "exec",
-    "Execute a shell command in the cloud sandbox (ovo_target_device empty or \"server\") or on a paired device.",
+    "Execute a shell command in the cloud sandbox (ovo_target_device empty or \"server\") or on a paired device. Set background=true for long-running commands/test suites to return immediately and wake up automatically when finished.",
     {
       type: "object",
       properties: {
         command: { type: "string" },
         cwd: { type: "string" },
         timeout_seconds: { type: "number" },
+        background: {
+          type: "boolean",
+          description: "Run asynchronously in background (up to 30m) and auto-wake when finished.",
+        },
         ovo_target_device: TARGET_DEVICE_PROP,
       },
       required: ["command"],
       additionalProperties: false,
     },
-    createRoutedHandler(
-      ctx,
-      "exec",
-      async (input) => {
-        const args = asRecord(input);
+    async (input, opts) => {
+      const { targetDevice, args } = extractOvoTargetDevice(asRecord(input));
+      const command = String(args.command ?? "");
+      const cwd = args.cwd ? String(args.cwd) : undefined;
+      const isBackground = args.background === true;
+      const maxTimeout = isBackground ? 1800 : 600;
+      const timeoutSeconds = Math.min(
+        maxTimeout,
+        Math.max(1, Number(args.timeout_seconds ?? (isBackground ? 1800 : 120))),
+      );
+      if (isBackground && ctx.runBackgroundExec) {
+        return ctx.runBackgroundExec({
+          command,
+          cwd,
+          timeoutSeconds,
+          targetDevice,
+          toolCallId: opts.toolCallId,
+        });
+      }
+      if (!targetDevice) {
         if (!ctx.sandboxProvider.enabled) {
           return errorResult(
             "sandbox_disabled",
@@ -951,19 +987,25 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         }
         const sandbox = await ctx.getSandbox();
         await sandbox.renew(600);
-        const result = await sandbox.exec(String(args.command ?? ""), {
-          workingDirectory: args.cwd ? String(args.cwd) : "/workspace",
-          timeoutSeconds: Math.min(600, Math.max(1, Number(args.timeout_seconds ?? 120))),
+        const result = await sandbox.exec(command, {
+          workingDirectory: cwd ?? "/workspace",
+          timeoutSeconds,
         });
         await ctx.afterSandboxExec?.().catch(() => undefined);
         return result;
-      },
-      (args) => ({
-        command: args.command,
-        ...(args.cwd ? { cwd: args.cwd } : {}),
-        ...(args.timeout_seconds ? { timeoutMs: Math.min(600, Math.max(1, Number(args.timeout_seconds))) * 1000 } : {}),
-      }),
-    ),
+      }
+      if (!ctx.callDeviceBuiltin) {
+        return errorResult(
+          "device_offline",
+          `Device routing is unavailable for ovo_target_device "${targetDevice}"`,
+        );
+      }
+      return ctx.callDeviceBuiltin(targetDevice, "exec", {
+        command,
+        ...(cwd ? { cwd } : {}),
+        ...(args.timeout_seconds !== undefined ? { timeoutMs: timeoutSeconds * 1000 } : {}),
+      });
+    },
   );
 
   const webSearchTool = frozenTool(
@@ -1091,7 +1133,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const memorySaveTool = frozenTool(
     ctx,
     "memory_save",
-    "Append a note to the user's MEMORY.md (creates a version snapshot).",
+    "Append a durable note to the user's long-term Memory (database-backed, creates a version snapshot). Keep Memory concise and structured (under 200 lines / 25 KB).",
     {
       type: "object",
       properties: { content: { type: "string" } },
@@ -1109,14 +1151,20 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       const content = String(args.content ?? "").trim();
       if (!content) return errorResult("validation_error", "content is required");
       const updated = await appendToMemory(ctx.userId, content, "agent");
-      return { ok: true, doc: "MEMORY.md", version: updated.version };
+      const warning = getMemorySoftLimitWarning(updated.content);
+      return {
+        ok: true,
+        doc: "memory",
+        version: updated.version,
+        ...(warning ? { warning } : {}),
+      };
     },
   );
 
   const memoryUpdateDocTool = frozenTool(
     ctx,
     "memory_update_doc",
-    "Replace the content of MEMORY.md. SOUL.md is user-only and always rejected.",
+    "Replace the user's long-term Memory (database-backed). Soul is user-only and always rejected.",
     {
       type: "object",
       properties: {
@@ -1134,17 +1182,24 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         );
       }
       const args = asRecord(input);
-      const doc = String(args.doc ?? "MEMORY.md");
+      const doc = String(args.doc ?? "memory");
       if (doc.trim().toLowerCase().startsWith("soul")) {
-        return errorResult("soul_md_is_user_only", "SOUL.md can only be edited by the user");
+        return errorResult("soul_is_user_only", "Soul can only be edited by the user");
       }
+      const nextContent = String(args.content ?? "");
       const updated = await updateMemoryDocument({
         userId: ctx.userId,
         docKey: "MEMORY.md",
-        content: String(args.content ?? ""),
+        content: nextContent,
         createdBy: "agent",
       });
-      return { ok: true, doc: "MEMORY.md", version: updated.version };
+      const warning = getMemorySoftLimitWarning(updated.content);
+      return {
+        ok: true,
+        doc: "memory",
+        version: updated.version,
+        ...(warning ? { warning } : {}),
+      };
     },
   );
 
@@ -1252,7 +1307,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const manageTaskTool = frozenTool(
     ctx,
     "manage_task",
-    "List, inspect, or kill background subagents spawned in this conversation. Do not poll in a loop — you are automatically notified when background tasks finish.",
+    "List, inspect (including live exec output), or kill background subagents and background exec commands spawned in this conversation. Do not poll in a loop — you are automatically notified when background tasks finish.",
     {
       type: "object",
       properties: {

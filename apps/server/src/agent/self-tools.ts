@@ -1032,7 +1032,12 @@ export async function callSelfConfigTool(
             target: userPreferences.userId,
             set: { dreamJson: body, updatedAt: new Date() },
           });
-        await syncDreamSchedule(userId, body);
+        const [tzPrefs] = await db
+          .select({ timezone: userPreferences.timezone })
+          .from(userPreferences)
+          .where(eq(userPreferences.userId, userId))
+          .limit(1);
+        await syncDreamSchedule(userId, { ...body, timezone: tzPrefs?.timezone ?? "UTC" });
         return { ok: true, dream: body };
       }
 

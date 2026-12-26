@@ -3,6 +3,7 @@ import { ToolLoopAgent, stepCountIs, type ModelMessage } from "ai";
 import {
   OVO_TARGET_DEVICE_PARAM,
   findProviderPresetForCredential,
+  isReservedCloudTarget,
   type ModelRef,
   type PermissionMode,
   type RunStreamEvent,
@@ -50,6 +51,7 @@ import {
 import { createSharedToolCallbacks } from "./tool-context.js";
 import { extractReadImage } from "./read-format.js";
 import {
+  BACKGROUND_EXEC_TIMEOUT_MS,
   BACKGROUND_SUBAGENT_TIMEOUT_MS,
   MAX_BACKGROUND_WAKEUP_DEPTH,
   cancelBackgroundTasksForParentRun,
@@ -92,10 +94,8 @@ import {
   buildTrailingDynamicContext,
   type DeviceStatusEventLike,
 } from "./device-updates.js";
-import {
-  listAccessibleDeviceIds,
-  listAccessibleWorkspacesForUser,
-} from "../security/access.js";
+import { listAccessibleDeviceIds, listAccessibleWorkspacesForUser } from "../security/access.js";
+import { clampSubagentMode } from "../security/permission-engine.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
 import { getMemoryDocuments } from "../memory/service.js";
 import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
@@ -402,6 +402,8 @@ async function executeRun(runId: string): Promise<void> {
       .where(eq(users.id, run.userId))
       .limit(1);
     const isGroupChannel = isGroupChannelConversation(conversation);
+    const isDreamRun =
+      conversation.kind === "automation" && conversation.title === "Dream";
     const memoryDocs = isGroupChannel
       ? null
       : await getMemoryDocuments(run.userId).catch(() => null);
@@ -511,6 +513,7 @@ async function executeRun(runId: string): Promise<void> {
       sandboxProvider,
       isVisionModel: supportsVision,
       isGroupChannel,
+      isDreamRun,
       savedApprovals: savedApprovalRows.map((row) => ({
         toolPattern: row.toolPattern,
         commandPattern: row.commandPattern ?? undefined,
@@ -770,10 +773,10 @@ async function executeRun(runId: string): Promise<void> {
       mcpCallTool: sharedCallbacks.mcpCallTool,
       sendExternalMessage: sharedCallbacks.sendExternalMessage,
       runSubagent: async (subInput) => {
-        const subagentMode: PermissionMode =
-          subInput.mode === "read_only" || run.permissionMode === "read_only"
-            ? "read_only"
-            : run.permissionMode;
+        const subagentMode: PermissionMode = clampSubagentMode(
+          run.permissionMode,
+          subInput.mode,
+        );
         const roleLabel = subInput.role ?? "Subagent";
         const maxSteps = Math.min(25, Math.max(1, subInput.maxSteps ?? 15));
         let subResolved: Awaited<ReturnType<typeof resolveSubagentModel>>;
@@ -1241,6 +1244,264 @@ async function executeRun(runId: string): Promise<void> {
           };
         }
       },
+      runBackgroundExec: async (execInput) => {
+        const target = execInput.targetDevice ?? "server";
+        const isCloud = isReservedCloudTarget(execInput.targetDevice);
+        if (isCloud && !sandboxProvider.enabled) {
+          return {
+            ok: false,
+            error: {
+              code: "sandbox_disabled",
+              message: "Cloud sandbox is not configured; pass ovo_target_device for a paired device.",
+            },
+          };
+        }
+        const taskId = crypto.randomUUID();
+        const commandSummary = execInput.command.trim().replace(/\s+/g, " ").slice(0, 200);
+        const reserved = await reserveBackgroundTaskSlot({
+          taskId,
+          conversationId: run.conversationId,
+          parentRunId: runId,
+          userId: run.userId,
+          kind: "exec",
+          role: "Shell Exec",
+          label: commandSummary || "exec",
+          targetDevice: target,
+          commandSummary,
+          permissionMode: run.permissionMode,
+          triggerSource: run.triggerSource,
+        });
+        if (!reserved.ok) {
+          return {
+            ok: false,
+            error: { code: reserved.code, message: reserved.message },
+          };
+        }
+        const taskAbort = new AbortController();
+        const timeoutMs = Math.min(BACKGROUND_EXEC_TIMEOUT_MS, execInput.timeoutSeconds * 1000);
+        registerBackgroundTask({
+          taskId,
+          conversationId: run.conversationId,
+          parentRunId: runId,
+          userId: run.userId,
+          abort: taskAbort,
+        });
+        const convId = run.conversationId;
+        const finishExec = async (
+          finalStatus: BackgroundTaskStatus,
+          summaryText: string,
+          errorCode: string | null,
+          errorMessage: string | null,
+        ) => {
+          unregisterBackgroundTask(taskId);
+          if (finalStatus === "cancelled") {
+            await db
+              .update(backgroundTasks)
+              .set({
+                status: "cancelled",
+                errorCode,
+                errorMessage,
+                wakePending: false,
+                finishedAt: new Date(),
+                updatedAt: new Date(),
+              })
+              .where(and(eq(backgroundTasks.id, taskId), eq(backgroundTasks.status, "running")))
+              .catch(() => undefined);
+            return;
+          }
+          let finalSummary = summaryText;
+          if (summaryText.length > 8000) {
+            const spillRel = `.offload/exec-${taskId}.log`;
+            const spillKey = `${workspacePrefix}/${spillRel}`;
+            await workspaceStorage.write(spillKey, summaryText, "text/plain").catch(() => undefined);
+            finalSummary = `${summaryText.slice(-6000)}\n\n[Full output saved to /workspace/${spillRel}]`;
+          }
+          const [settled] = await db
+            .update(backgroundTasks)
+            .set({
+              status: finalStatus,
+              resultSummary: finalSummary || null,
+              errorCode,
+              errorMessage,
+              wakePending: true,
+              finishedAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(and(eq(backgroundTasks.id, taskId), eq(backgroundTasks.status, "running")))
+            .returning({ id: backgroundTasks.id });
+          if (!settled) return;
+          const notice: BackgroundTaskNotice = {
+            taskId,
+            kind: "exec",
+            role: `exec (${target})`,
+            status: finalStatus,
+            steps: 1,
+            toolCallCount: 1,
+            summary: finalSummary,
+            errorCode,
+            errorMessage,
+          };
+          if (hasActiveRunHandle(runId)) {
+            enqueueRunWakeup(runId, notice);
+          } else {
+            await triggerBackgroundWakeupRun(convId).catch((err) => {
+              console.warn("[tasks] exec wakeup run failed", err);
+            });
+          }
+        };
+
+        void (async () => {
+          try {
+            if (isCloud) {
+              const sbx = await ctx.getSandbox();
+              await sbx.renew(Math.ceil(timeoutMs / 1000) + 120).catch(() => undefined);
+              const abortPromise = new Promise<never>((_, reject) => {
+                taskAbort.signal.addEventListener(
+                  "abort",
+                  () => reject(Object.assign(new Error("cancelled"), { code: "cancelled" })),
+                  { once: true },
+                );
+              });
+              const res = await Promise.race([
+                sbx.exec(execInput.command, {
+                  workingDirectory: execInput.cwd ?? "/workspace",
+                  timeoutSeconds: Math.ceil(timeoutMs / 1000),
+                }),
+                abortPromise,
+              ]);
+              await ctx.afterSandboxExec?.().catch(() => undefined);
+              const combined = [
+                `exit_code: ${res.exitCode}`,
+                res.stdout ? `stdout:\n${res.stdout}` : "",
+                res.stderr ? `stderr:\n${res.stderr}` : "",
+              ]
+                .filter(Boolean)
+                .join("\n\n");
+              await finishExec(
+                res.exitCode === 0 ? "completed" : "failed",
+                combined,
+                res.exitCode === 0 ? null : `exit_${res.exitCode}`,
+                res.exitCode === 0 ? null : `Command exited with code ${res.exitCode}`,
+              );
+              return;
+            }
+            const unwrapMcpPayload = (res: unknown): Record<string, unknown> => {
+              if (!res || typeof res !== "object") return {};
+              const obj = res as Record<string, unknown>;
+              if (Array.isArray(obj.content)) {
+                for (const item of obj.content) {
+                  if (item && typeof item === "object" && (item as { type?: unknown }).type === "text") {
+                    const txt = (item as { text?: unknown }).text;
+                    if (typeof txt === "string") {
+                      try {
+                        const parsed = JSON.parse(txt);
+                        if (parsed && typeof parsed === "object") return parsed as Record<string, unknown>;
+                      } catch {
+                        // ignore
+                      }
+                    }
+                  }
+                }
+              }
+              return obj;
+            };
+            const startedRaw = await sharedCallbacks.callDeviceBuiltin!(
+              target,
+              "exec",
+              {
+                command: execInput.command,
+                ...(execInput.cwd ? { cwd: execInput.cwd } : {}),
+                background: true,
+                timeoutMs,
+              },
+            );
+            const started = unwrapMcpPayload(startedRaw);
+            const jobId = typeof started.jobId === "string" ? started.jobId : null;
+            if (!jobId) {
+              await finishExec("failed", "", "missing_job_id", "Device did not return a background jobId");
+              return;
+            }
+            await db
+              .update(backgroundTasks)
+              .set({ remoteJobId: jobId, updatedAt: new Date() })
+              .where(eq(backgroundTasks.id, taskId))
+              .catch(() => undefined);
+            let outOffset = 0;
+            let errOffset = 0;
+            let stdoutAcc = "";
+            let stderrAcc = "";
+            const deadline = Date.now() + timeoutMs + 30_000;
+            let delayMs = 1500;
+            for (;;) {
+              if (taskAbort.signal.aborted) {
+                await sharedCallbacks
+                  .callDeviceBuiltin!(target, "exec_kill", { jobId })
+                  .catch(() => undefined);
+                await finishExec("cancelled", "", "cancelled", "Background exec was cancelled");
+                return;
+              }
+              if (Date.now() > deadline) {
+                await sharedCallbacks
+                  .callDeviceBuiltin!(target, "exec_kill", { jobId })
+                  .catch(() => undefined);
+                await finishExec("failed", `${stdoutAcc}\n${stderrAcc}`, "timeout", "Background exec timed out");
+                return;
+              }
+              await new Promise((r) => setTimeout(r, delayMs));
+              delayMs = Math.min(5000, Math.round(delayMs * 1.4));
+              const pollRaw = await sharedCallbacks.callDeviceBuiltin!(
+                target,
+                "exec_poll",
+                { jobId, offset: { stdout: outOffset, stderr: errOffset } },
+              );
+              const poll = unwrapMcpPayload(pollRaw) as {
+                status?: string;
+                exitCode?: number | null;
+                stdout?: string;
+                stderr?: string;
+                offsets?: { stdout?: number; stderr?: number };
+              };
+              if (poll.stdout) stdoutAcc += poll.stdout;
+              if (poll.stderr) stderrAcc += poll.stderr;
+              if (typeof poll.offsets?.stdout === "number") outOffset = poll.offsets.stdout;
+              if (typeof poll.offsets?.stderr === "number") errOffset = poll.offsets.stderr;
+              if (stdoutAcc.length > 100_000) stdoutAcc = stdoutAcc.slice(-100_000);
+              if (stderrAcc.length > 100_000) stderrAcc = stderrAcc.slice(-100_000);
+              if (poll.status === "exited") {
+                const code = typeof poll.exitCode === "number" ? poll.exitCode : 0;
+                const combined = [
+                  `exit_code: ${code}`,
+                  stdoutAcc ? `stdout:\n${stdoutAcc}` : "",
+                  stderrAcc ? `stderr:\n${stderrAcc}` : "",
+                ]
+                  .filter(Boolean)
+                  .join("\n\n");
+                await finishExec(
+                  code === 0 ? "completed" : "failed",
+                  combined,
+                  code === 0 ? null : `exit_${code}`,
+                  code === 0 ? null : `Command exited with code ${code}`,
+                );
+                return;
+              }
+            }
+          } catch (error) {
+            if (taskAbort.signal.aborted) {
+              await finishExec("cancelled", "", "cancelled", "Background exec was cancelled");
+              return;
+            }
+            const msg = error instanceof Error ? error.message : String(error);
+            await finishExec("failed", "", "exec_error", msg);
+          }
+        })();
+
+        return {
+          ok: true,
+          taskId,
+          status: "running" as const,
+          note: `Background exec launched on ${target}. Continue with other work; you will be automatically notified when it finishes. Use manage_task only to inspect output or kill it.`,
+        };
+      },
       manageTasks: async ({ action, taskId }) => {
         if (action === "list") {
           const rows = await listBackgroundTasksForConversation(
@@ -1266,13 +1527,32 @@ async function executeRun(runId: string): Promise<void> {
             })),
           };
         }
-        if (action === "status" && taskId) {
+          if (action === "status" && taskId) {
           const row = await getBackgroundTaskForUser(taskId, run.userId);
           if (!row || row.conversationId !== run.conversationId) {
             return {
               ok: false,
               error: { code: "not_found", message: `Task not found: ${taskId}` },
             };
+          }
+          let liveOutput: string | undefined;
+          if (
+            row.kind === "exec" &&
+            row.status === "running" &&
+            row.targetDevice &&
+            !isReservedCloudTarget(row.targetDevice) &&
+            row.remoteJobId
+          ) {
+            try {
+              const poll = (await sharedCallbacks.callDeviceBuiltin!(
+                row.targetDevice,
+                "exec_poll",
+                { jobId: row.remoteJobId },
+              )) as { stdout?: string; stderr?: string };
+              liveOutput = [poll.stdout, poll.stderr].filter(Boolean).join("\n").slice(-2000) || undefined;
+            } catch {
+              // ignore transient poll error
+            }
           }
           return {
             ok: true,
@@ -1283,10 +1563,11 @@ async function executeRun(runId: string): Promise<void> {
               label: row.label,
               model: row.modelId,
               provider: row.provider,
+              targetDevice: row.targetDevice,
               status: row.status,
               steps: row.steps,
               toolCallCount: row.toolCallCount,
-              summary: row.resultSummary,
+              summary: row.resultSummary ?? liveOutput ?? null,
               errorCode: row.errorCode,
               errorMessage: row.errorMessage,
               startedAt: row.startedAt,
@@ -1295,6 +1576,18 @@ async function executeRun(runId: string): Promise<void> {
           };
         }
         if (action === "kill" && taskId) {
+          const row = await getBackgroundTaskForUser(taskId, run.userId);
+          if (
+            row?.kind === "exec" &&
+            row.status === "running" &&
+            row.targetDevice &&
+            !isReservedCloudTarget(row.targetDevice) &&
+            row.remoteJobId
+          ) {
+            await sharedCallbacks
+              .callDeviceBuiltin!(row.targetDevice, "exec_kill", { jobId: row.remoteJobId })
+              .catch(() => undefined);
+          }
           return killBackgroundTask(taskId, run.userId, run.conversationId);
         }
         return {
@@ -1320,6 +1613,7 @@ async function executeRun(runId: string): Promise<void> {
         soul: isGroupChannel ? null : (memoryDocs?.soul?.content ?? null),
         memory: isGroupChannel ? null : (memoryDocs?.memory?.content ?? null),
         isGroup: isGroupChannel,
+        permissionMode: run.permissionMode,
       }),
       tools,
       stopWhen: stepCountIs(50),

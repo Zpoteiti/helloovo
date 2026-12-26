@@ -144,7 +144,12 @@ automationRoutes.put("/api/automations/dream", async (c) => {
         target: userPreferences.userId,
         set: { dreamJson: body, updatedAt: new Date() },
       });
-    await syncDreamSchedule(user.id, body);
+    const [prefs] = await db
+      .select({ timezone: userPreferences.timezone })
+      .from(userPreferences)
+      .where(eq(userPreferences.userId, user.id))
+      .limit(1);
+    await syncDreamSchedule(user.id, { ...body, timezone: prefs?.timezone ?? "UTC" });
     return c.json({ ok: true, dream: body });
   } catch (error) {
     return handleRouteError(c, error);

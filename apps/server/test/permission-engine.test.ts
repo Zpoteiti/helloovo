@@ -110,22 +110,52 @@ describe("permission engine", () => {
 
   it("scopes saved approvals by targetDevice when present", () => {
     const savedOnLaptopA = [{ toolPattern: "github__create_issue", targetDevice: "laptop-a" }];
-    expect(
-      engine.evaluate({
-        mode: "ask",
-        toolName: "github__create_issue",
-        targetDevice: "laptop-a",
-        savedApprovals: savedOnLaptopA,
-      }).verdict,
-    ).toBe("allow");
+    const managedAsk = [{ toolPattern: "github__create_issue", verdict: "ask" as const }];
+    // In Build mode, external MCP tools auto-allow unless escalated by managed policy.
     expect(
       engine.evaluate({
         mode: "ask",
         toolName: "github__create_issue",
         targetDevice: "laptop-b",
+      }).verdict,
+    ).toBe("allow");
+    // When saved approvals apply against an ask policy, they stay scoped by targetDevice.
+    expect(
+      engine.evaluate({
+        mode: "ask",
+        toolName: "github__create_issue",
+        targetDevice: "laptop-a",
+        managedRules: managedAsk,
         savedApprovals: savedOnLaptopA,
+      }),
+    ).toMatchObject({ verdict: "allow", layer: "saved" });
+    expect(
+      engine.evaluate({
+        mode: "ask",
+        toolName: "github__create_issue",
+        targetDevice: "laptop-b",
+        managedRules: managedAsk,
+        savedApprovals: savedOnLaptopA,
+      }),
+    ).toMatchObject({ verdict: "ask", layer: "managed" });
+    const savedWriteA = [{ toolPattern: "ovo_mcp_add", targetDevice: "laptop-a" }];
+    expect(
+      engine.evaluate({
+        mode: "ask",
+        toolName: "ovo_mcp_add",
+        targetDevice: "laptop-a",
+        savedApprovals: savedWriteA,
+      }).verdict,
+    ).toBe("allow");
+    expect(
+      engine.evaluate({
+        mode: "ask",
+        toolName: "ovo_mcp_add",
+        targetDevice: "laptop-b",
+        savedApprovals: savedWriteA,
       }).verdict,
     ).toBe("ask");
+    expect(savedOnLaptopA.length).toBe(1);
   });
 
   it("enforces 4-layer precedence: deny > ask > allow", () => {

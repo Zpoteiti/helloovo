@@ -156,6 +156,11 @@ export function HeartbeatCard({ config }: { config?: HeartbeatConfig | null }) {
               </Select>
             </div>
           </div>
+          {permissionMode === "ask" ? (
+            <p className="w-full text-[11px] text-faint">
+              In unattended runs, Build only auto-allows cloud workspace file edits, web access, and messaging; any action requiring confirmation is automatically denied.
+            </p>
+          ) : null}
         </div>
 
         {error ? <InlineAlert tone="error">{error}</InlineAlert> : null}

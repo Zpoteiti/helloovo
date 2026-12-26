@@ -26,6 +26,7 @@ import { startChannelRun } from "../agent/runtime.js";
 import { pickDefaultModelIdForCredential } from "../agent/run-resources.js";
 import { createLanguageModel } from "../models/registry.js";
 import { decideGroupEngagement } from "../security/fast-decision.js";
+import { requireOrgMember } from "../security/access.js";
 import { workspaceStorage, type WorkspaceStorage } from "../storage/index.js";
 import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
 import { buildBindUrl, createBindToken } from "./bind-token.js";
@@ -1053,6 +1054,50 @@ export class ChannelIngressService {
           conversationId: conversation.id,
           linkedUserId: null,
         };
+      }
+
+      // 4b) Org-bound group chats require active membership in that organization.
+      if (event.isGroup && binding.orgId) {
+        const isOrgMember = await requireOrgMember(linkedUserId, binding.orgId, db);
+        if (!isOrgMember) {
+          const wrapped = wrapUntrustedExternalSpeaker(event.displayName, text);
+          const stored = await this.appendContextMessage(
+            conversation.id,
+            null,
+            wrapped,
+            event,
+            true,
+          );
+          if (event.mentionedBot) {
+            const hintKey = `${connection.id}:${event.externalChatId}:${event.externalUserId}`;
+            const cooldownMs =
+              getNumber(connection.configJson, "bindHintCooldownSeconds", 300) *
+              1000;
+            if (this.unlinkedHintCooldown.tryAcquire(hintKey, now, cooldownMs)) {
+              await this.sendText(
+                connection,
+                credentials,
+                event,
+                STATIC_UNLINKED_GROUP_HINT,
+                { replyToMessageId: event.platformMessageId },
+              );
+            }
+            return {
+              handled: true,
+              reason: "non_org_member_hint",
+              conversationId: conversation.id,
+              linkedUserId: null,
+              messageId: stored.id,
+            };
+          }
+          return {
+            handled: false,
+            reason: "non_org_member_context_only",
+            conversationId: conversation.id,
+            linkedUserId: null,
+            messageId: stored.id,
+          };
+        }
       }
 
       // 5) Group gating for linked speakers.

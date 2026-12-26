@@ -1,12 +1,66 @@
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, ne } from "drizzle-orm";
 import { db } from "../db/index.js";
 import {
   automationJobs,
   conversations,
   inboundWebhooks,
+  messages,
   userPreferences,
 } from "../db/schema.js";
 import { startAutomationRun, reapStaleRuns } from "../agent/runtime.js";
+
+async function collectRecentNonGroupDigest(userId: string): Promise<string> {
+  const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const convRows = await db
+    .select({ id: conversations.id, title: conversations.title, kind: conversations.kind })
+    .from(conversations)
+    .where(
+      and(
+        eq(conversations.ownerUserId, userId),
+        ne(conversations.kind, "automation"),
+        ne(conversations.kind, "channel_mirror"),
+        gte(conversations.updatedAt, since),
+      ),
+    )
+    .orderBy(desc(conversations.updatedAt))
+    .limit(10);
+  if (convRows.length === 0) return "";
+  const msgRows = await db
+    .select({
+      conversationId: messages.conversationId,
+      role: messages.role,
+      partsJson: messages.partsJson,
+      createdAt: messages.createdAt,
+    })
+    .from(messages)
+    .where(
+      and(
+        inArray(messages.conversationId, convRows.map((c) => c.id)),
+        gte(messages.createdAt, since),
+        inArray(messages.role, ["user", "assistant"]),
+      ),
+    )
+    .orderBy(desc(messages.createdAt))
+    .limit(80);
+  const titleMap = new Map(convRows.map((c) => [c.id, c.title || c.kind]));
+  const lines: string[] = [];
+  for (const row of msgRows.reverse()) {
+    const parts = Array.isArray(row.partsJson) ? row.partsJson : [];
+    const text = parts
+      .filter(
+        (p): p is { type: string; text?: string } =>
+          !!p && typeof p === "object" && (p as { type?: string }).type === "text",
+      )
+      .map((p) => p.text ?? "")
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 280);
+    if (!text) continue;
+    lines.push(`[${titleMap.get(row.conversationId) ?? "chat"}] ${row.role}: ${text}`);
+  }
+  return lines.join("\n").slice(0, 10_000);
+}
 
 async function getOrCreateAutomationConversation(
   userId: string,
@@ -81,17 +135,21 @@ export async function runDreamTask(userId: string): Promise<void> {
     | undefined;
   if (!dream?.enabled) return;
   const conversationId = await getOrCreateAutomationConversation(userId, "Dream");
+  const digest = await collectRecentNonGroupDigest(userId).catch(() => "");
   await startAutomationRun({
     conversationId,
     userId,
     triggerSource: "cron",
     sourceRef: "dream",
     prompt: [
-      "Daily dream: review recent conversations and consolidate durable facts into MEMORY.md using memory_update_doc.",
-      "Organize MEMORY.md cleanly under these headings:",
+      "Daily dream: review the past 24 hours of non-group conversations below and consolidate durable facts into long-term Memory using memory_update_doc.",
+      "Organize long-term Memory concisely under these headings (aim to stay under 200 lines / 25 KB):",
       "## Profile\n## Preferences\n## Areas & Projects\n## People\n## Topics & Decisions",
-      "Preserve accurate prior notes, prune stale ephemera, and never modify SOUL.md.",
+      "Preserve accurate prior notes, prune stale ephemera, and never modify Soul (user-only).",
       "Call message with channel NO_ACTION if nothing needs updating.",
+      digest
+        ? `\n<recent_conversations>\n${digest}\n</recent_conversations>`
+        : "\n(No non-group messages in the last 24 hours.)",
     ].join("\n"),
     model: (dream.model as never) ?? null,
     permissionMode: "read_only",

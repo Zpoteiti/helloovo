@@ -171,19 +171,20 @@ Use \`glob\` to locate documents in the workspace and \`read_file\` with \`offse
     id: "coding-cli",
     name: "Coding CLI",
     description:
-      "Delegate heavy multi-file refactors to opencode run, claude -p, or codex via exec on a paired device.",
+      "Only when the user explicitly requests it, run an external coding CLI (opencode run, claude -p, codex) via exec. By default, edit code directly with OvO's own tools.",
     category: "Developer",
     source: "builtin",
     promptHint:
-      "Use exec with ovo_target_device and background polling; omit --archived so sessions remain visible.",
-    content: `# Coding CLI
+      "Edit code directly by default; only invoke opencode/claude/codex when the user explicitly asks, and use exec(background=true) for long test suites.",
+    content: `# Coding CLI & Long-Running Exec
 
-For heavy multi-file refactors on a paired device, run an installed coding CLI through \`exec\` with \`ovo_target_device\`:
+**By default, edit code directly yourself** using \`read_file\`, \`edit_file\`, \`write_file\`, \`glob\`, \`grep\`, and \`delegate_subagent\` so permissions, diffs, and approvals stay under OvO's control.
 
-- Prefer \`opencode run\`, \`claude -p\`, or \`codex\` in the target repository \`cwd\`.
-- Omit \`--archived\` so sessions stay visible to the user.
-- For long jobs, run asynchronously and poll progress instead of blocking a single command timeout.
-- Summarize modified files, verification commands run, and any remaining errors.`,
+Only invoke an external coding CLI (\`opencode run\`, \`claude -p\`, or \`codex\`) via \`exec\` when **the user explicitly asks you to delegate to it**:
+
+- Run inside the target repository \`cwd\` (omit \`--archived\` so sessions stay visible to the user).
+- For long-running test suites (e.g. full \`pytest\` / build runs) or user-requested external CLI jobs, pass \`background: true\` to \`exec\` so you do not block the turn — you will be automatically woken up when the process finishes (use \`manage_task\` only to inspect output or kill a stuck job, never poll in a loop).
+- Summarize modified files, exit code, verification commands run, and any remaining errors.`,
   },
   {
     id: "workspace",
@@ -203,18 +204,18 @@ Use \`glob\`, \`grep\`, \`read_file\`, \`write_file\`, and \`edit_file\` to mana
   {
     id: "memory",
     name: "Memory",
-    description: "Remember preferences and durable notes across conversations in MEMORY.md.",
+    description: "Remember preferences and durable notes across conversations in long-term Memory.",
     category: "Personal",
     source: "builtin",
-    promptHint: "Update MEMORY.md with durable preferences; never attempt to edit SOUL.md.",
+    promptHint: "Update long-term Memory with durable preferences; never attempt to edit Soul.",
     content: `# Memory
 
-Personal long-term memory lives in \`MEMORY.md\` (agent-editable) and \`SOUL.md\` (user-only).
+Personal long-term Memory (agent-editable) and Soul (user-only) are stored in the database (not disk files).
 
 - Use \`memory_search\` to recall older preferences or decisions before asking repeated questions.
-- Use \`memory_save\` to append durable, concise facts or user preferences (never store API keys, passwords, or ephemeral chatter).
-- Never attempt to edit \`SOUL.md\` — direct the user to Settings → Memory instead.
-- In group chats, personal memory is hard-disabled; do not attempt to read, reveal, or write it.`,
+- Use \`memory_save\` to append durable, concise facts or user preferences (aim to stay under 200 lines / 25 KB; never store API keys, passwords, or ephemeral chatter).
+- Never attempt to edit Soul — direct the user to Settings → Memory instead.
+- In group chats, personal Memory is hard-disabled; do not attempt to read, reveal, or write it.`,
   },
   {
     id: "composio",
