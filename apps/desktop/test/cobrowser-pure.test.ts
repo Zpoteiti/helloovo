@@ -214,17 +214,13 @@ describe("Co-Browser layout never covers chat", () => {
     expect(clampCobrowserWidthPercent(999)).toBe(80);
   });
 
-  it("toolbar exposes tab list, URL bar and Pause/Takeover/Stop/Collapse", () => {
+  it("toolbar exposes tab list, URL bar and simplified Pause/Resume/Collapse", () => {
     const html = buildCobrowserToolbarHtml();
     for (const needle of [
       "Pause",
-      "Takeover",
       "Resume",
-      "Stop",
       "Collapse",
       "cobrowserPause",
-      "cobrowserTakeover",
-      "cobrowserStop",
       "cobrowserHandBack",
       "cobrowserSetVisible",
       "cobrowserNavigate",
@@ -235,6 +231,8 @@ describe("Co-Browser layout never covers chat", () => {
     ]) {
       expect(html).toContain(needle);
     }
+    expect(html).not.toContain('id="takeover"');
+    expect(html).not.toContain('id="stop"');
     expect(html).not.toContain("innerHTML");
     expect(html).not.toContain("<!--");
   });

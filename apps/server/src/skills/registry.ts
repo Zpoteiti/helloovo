@@ -73,7 +73,7 @@ Co-Browser tools are deferred device tools. Discover or call them through \`call
 - \`cobrowser_press({ key, tabId? })\`: Press a key (\`Enter\`, \`Tab\`, \`Escape\`, \`ArrowDown\`, etc.).
 - \`cobrowser_scroll({ deltaX?, deltaY?, x?, y?, tabId? })\`: Scroll by pixel deltas.
 - \`cobrowser_evaluate({ script, tabId? })\`: Run JavaScript in the active tab (supports expressions or statements with \`return\` and \`await\`) and return bounded JSON. Useful for extracting real \`href\` links, video metadata, or checking DOM state.
-- \`cobrowser_screenshot({ quality?, tabId? })\`: Capture the active tab as a JPEG/PNG image so you can visually verify what the user sees.
+- \`cobrowser_screenshot({ quality?, tabId? })\`: Capture the active tab as a JPEG/PNG image so you can visually verify what the user sees. Screenshots captured by \`cobrowser_screenshot\` are **automatically saved and displayed inline to the user in chat** — do NOT claim chat cannot display screenshots.
 
 ## Recommended workflow (search & open a video or page)
 

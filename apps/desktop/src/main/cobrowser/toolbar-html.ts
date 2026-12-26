@@ -25,8 +25,7 @@ export function buildCobrowserToolbarHtml(): string {
   button:hover { border-color: #64748b; }
   button:disabled { opacity: 0.45; cursor: default; }
   #pause { border-color: #b45309; color: #fde68a; background: #3b2408; }
-  #takeover { border-color: #0f766e; color: #99f6e4; background: #0b2b29; }
-  #stop { border-color: #b91c1c; color: #fecaca; background: #3b0a0a; }
+  #resume { border-color: #0f766e; color: #99f6e4; background: #0b2b29; }
   #collapse { border-color: #475569; }
   #tabs { flex: 1 1 auto; display: flex; align-items: center; gap: 4px; overflow-x: auto; overflow-y: hidden; min-width: 0; }
   .tab { display: inline-flex; align-items: center; gap: 4px; max-width: 170px; min-width: 60px; height: 24px; padding: 0 5px 0 8px; border: 1px solid #334155; border-radius: 7px; background: #141c21; color: #94a3b8; font-size: 11px; cursor: pointer; flex: 0 0 auto; }
@@ -45,10 +44,8 @@ export function buildCobrowserToolbarHtml(): string {
     <div class="row">
       <span class="brand">helloovo · Co-Browser</span>
       <span id="status">Ready</span>
-      <button id="pause" type="button" title="Pause agent control">Pause</button>
-      <button id="takeover" type="button" title="Human takeover">Takeover</button>
+      <button id="pause" type="button" title="Pause agent control and take over">Pause</button>
       <button id="resume" type="button" title="Hand control back to the agent" hidden>Resume</button>
-      <button id="stop" type="button" title="Stop the agent now">Stop</button>
       <button id="collapse" type="button" title="Collapse Co-Browser">Collapse</button>
     </div>
     <div class="row">
@@ -72,9 +69,7 @@ export function buildCobrowserToolbarHtml(): string {
     var backBtn = document.getElementById("back");
     var forwardBtn = document.getElementById("forward");
     var resumeBtn = document.getElementById("resume");
-    var takeoverBtn = document.getElementById("takeover");
     var pauseBtn = document.getElementById("pause");
-    var stopBtn = document.getElementById("stop");
     var collapseBtn = document.getElementById("collapse");
     var reloadBtn = document.getElementById("reload");
     var goBtn = document.getElementById("go");
@@ -102,7 +97,7 @@ export function buildCobrowserToolbarHtml(): string {
       forwardBtn.disabled = !(active && active.canGoForward);
       var human = state.takeover === "human_takeover";
       resumeBtn.hidden = !human;
-      takeoverBtn.hidden = human;
+      pauseBtn.hidden = human;
       statusEl.className = human ? "human" : "";
       if (state.agentLabel) {
         statusEl.textContent = "Agent: " + state.agentLabel;
@@ -146,9 +141,7 @@ export function buildCobrowserToolbarHtml(): string {
     }
 
     pauseBtn.addEventListener("click", function () { call("cobrowserPause"); });
-    takeoverBtn.addEventListener("click", function () { call("cobrowserTakeover"); });
     resumeBtn.addEventListener("click", function () { call("cobrowserHandBack"); });
-    stopBtn.addEventListener("click", function () { call("cobrowserStop"); });
     collapseBtn.addEventListener("click", function () { call("cobrowserSetVisible", false); });
     backBtn.addEventListener("click", function () { call("cobrowserGoBack"); });
     forwardBtn.addEventListener("click", function () { call("cobrowserGoForward"); });
