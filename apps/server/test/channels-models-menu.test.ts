@@ -135,14 +135,15 @@ describe("3-tier /models menu", () => {
       userId: "u-1",
       text: "4",
     });
+    expect(providers?.reply).toContain("Favorites");
     expect(providers?.reply).toContain("Org B");
     expect(providers?.reply).toContain("choose a provider");
     expect(providers?.reply).toContain("DeepSeek OrgB");
-
+    // Favorite gpt-4.1 is #1; provider DeepSeek OrgB is #2.
     const modelsPage1 = await menu.handlePendingInput({
       key,
       userId: "u-1",
-      text: "1",
+      text: "2",
     });
     expect(modelsPage1?.reply).toContain("page 1/2");
     expect(modelsPage1?.reply).toContain("deepseek-chat");
@@ -229,6 +230,90 @@ describe("3-tier /models menu", () => {
         preference: newPreference,
       }),
     ).toEqual(newPreference);
+  });
+
+  it("jumps directly to models when only 1 source and 1 provider exist, keeping favorite at #1", async () => {
+    const setDefaultModel = vi.fn(async () => undefined);
+    const onlyOneProvider: ModelCandidate[] = [
+      candidate({ credentialId: "c1", modelId: "gemini-2.5-pro", providerLabel: "Google", providerId: "google" }),
+      candidate({
+        credentialId: "c1",
+        modelId: "gemini-helium",
+        providerLabel: "Google",
+        providerId: "google",
+        favorite: true,
+        isLast: true,
+      }),
+    ];
+    const menu = new ModelsMenuService({
+      channelKind: "wechat_ilink",
+      listCandidates: async () => onlyOneProvider,
+      getLastUsedModel: async () => ({
+        credentialId: "c1",
+        modelId: "gemini-helium",
+        reasoning: "provider-default",
+      }),
+      setDefaultModel,
+    });
+    const res = await menu.handleSlashCommand({
+      key: "wx:chat:u1",
+      userId: "u1",
+      text: "/models",
+    });
+    expect(res?.reply).toContain("1. ⭐ gemini-helium");
+    expect(res?.reply).toContain("2. gemini-2.5-pro");
+    expect(res?.reply).not.toContain("choose a provider");
+    expect(res?.reply).not.toContain("Sources");
+    expect(res?.reply).not.toContain("0 back");
+  });
+
+  it("jumps directly to providers when 1 source has 2+ providers, keeping favorites at #1", async () => {
+    const setDefaultModel = vi.fn(async () => undefined);
+    const twoProviders: ModelCandidate[] = [
+      candidate({
+        credentialId: "c1",
+        credentialLabel: "Google",
+        providerLabel: "Google",
+        providerId: "google",
+        modelId: "gemini-helium",
+        favorite: true,
+        isLast: true,
+      }),
+      candidate({
+        credentialId: "c2",
+        credentialLabel: "OpenAI",
+        provider: "openai",
+        providerLabel: "OpenAI",
+        providerId: "openai",
+        modelId: "gpt-4.1",
+      }),
+    ];
+    const menu = new ModelsMenuService({
+      channelKind: "wechat_ilink",
+      listCandidates: async () => twoProviders,
+      getLastUsedModel: async () => ({
+        credentialId: "c1",
+        modelId: "gemini-helium",
+        reasoning: "provider-default",
+      }),
+      setDefaultModel,
+    });
+    const res = await menu.handleSlashCommand({
+      key: "wx:chat:u1",
+      userId: "u1",
+      text: "/models",
+    });
+    expect(res?.reply).toContain("Favorites");
+    expect(res?.reply).toContain("1. gemini-helium");
+    expect(res?.reply).toContain("choose a provider");
+    expect(res?.reply).not.toContain("Sources");
+
+    const pickedFav = await menu.handlePendingInput({
+      key: "wx:chat:u1",
+      userId: "u1",
+      text: "1",
+    });
+    expect(pickedFav?.selectedModel?.modelId).toBe("gemini-helium");
   });
 
   it("never swallows the no-model state silently", async () => {

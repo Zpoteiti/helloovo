@@ -798,8 +798,16 @@ export class ChannelIngressService {
       }
     }
     if (!finalText && terminal.status === "failed") {
-      finalText =
-        "Sorry, I couldn't complete that request. Please check the model configuration and try again.";
+      const errorEvent = [...eventBus.getSince(runId, 0).events]
+        .reverse()
+        .find((ev) => ev.type === "error");
+      if (errorEvent && errorEvent.type === "error" && errorEvent.message) {
+        const detail = errorEvent.message.trim().slice(0, 300);
+        finalText = `Sorry, I hit an error (${errorEvent.code}): ${detail}`;
+      } else {
+        finalText =
+          "Sorry, I couldn't complete that request. Please check the model configuration and try again.";
+      }
     }
     if (finalText) {
       await this.sendText(connection, credentials, event, finalText);

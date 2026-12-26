@@ -988,6 +988,7 @@ async function executeRun(runId: string): Promise<void> {
         const assistantParts: unknown[] = [];
         const toolResultParts: unknown[] = [];
         let assistantText = "";
+        let streamError: { code: string; message: string } | null = null;
 
         for await (const part of stream.fullStream) {
           switch (part.type) {
@@ -1088,6 +1089,7 @@ async function executeRun(runId: string): Promise<void> {
             case "error": {
               const message =
                 part.error instanceof Error ? part.error.message : String(part.error);
+              streamError = { code: "model_error", message };
               emit(runId, { type: "error", code: "model_error", message });
               break;
             }
@@ -1096,7 +1098,7 @@ async function executeRun(runId: string): Promise<void> {
           }
         }
         await Promise.resolve(stream.text).catch(() => assistantText);
-        return { assistantText, assistantParts, toolResultParts };
+        return { assistantText, assistantParts, toolResultParts, streamError };
       },
     );
 
@@ -1124,6 +1126,8 @@ async function executeRun(runId: string): Promise<void> {
 
     if (run.cancelRequested || abort.signal.aborted) {
       await finish("cancelled");
+    } else if (result.streamError && !result.assistantText.trim()) {
+      await finish("failed", result.streamError);
     } else {
       await finish("completed");
     }

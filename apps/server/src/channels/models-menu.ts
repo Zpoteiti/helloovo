@@ -1,6 +1,7 @@
 import { and, desc, eq, inArray, or } from "drizzle-orm";
 import {
   findProviderPresetForCredential,
+  stripLitellmProviderPrefix,
   type ModelRef,
   type ProviderKind,
 } from "@helloovo/shared";
@@ -13,6 +14,7 @@ import {
   providerCredentials,
   userPreferences,
 } from "../db/schema.js";
+import { getModelCatalog } from "../models/catalog.js";
 import { pickDefaultModelIdForCredential } from "../agent/run-resources.js";
 import type { ChannelKind } from "./types.js";
 
@@ -208,6 +210,25 @@ export function filterCandidates(
   });
 }
 
+function resolveInitialFrame(tree: ModelTree): MenuFrame {
+  if (tree.sources.length > 1) {
+    return { level: "root" };
+  }
+  const onlySource = tree.sources[0];
+  if (!onlySource) return { level: "root" };
+  if (onlySource.providers.length > 1) {
+    return { level: "providers", sourceId: onlySource.sourceId };
+  }
+  const onlyProvider = onlySource.providers[0];
+  if (!onlyProvider) return { level: "root" };
+  return {
+    level: "models",
+    sourceId: onlySource.sourceId,
+    providerId: onlyProvider.providerId,
+    page: 0,
+  };
+}
+
 function findSource(tree: ModelTree, sourceId: string | undefined): SourceBucket | null {
   if (!sourceId) return null;
   return tree.sources.find((source) => source.sourceId === sourceId) ?? null;
@@ -397,20 +418,48 @@ export class ModelsMenuService {
           backStack: [],
         });
       }
+      const favorites = tree.favorites;
+      let index = 1;
+      const optionRefs: Array<
+        { kind: "favorite"; candidate: ModelCandidate } | { kind: "provider"; provider: ProviderBucket }
+      > = [];
+      if (favorites.length > 0) {
+        lines.push("", "⭐ Favorites (reply a number to switch):");
+        for (const candidate of favorites) {
+          lines.push(
+            `${index}. ${candidate.modelId} (${candidate.credentialLabel} · ${candidate.sourceLabel})`,
+          );
+          optionRefs.push({ kind: "favorite", candidate });
+          index += 1;
+        }
+      }
       lines.push("", `📂 ${source.sourceLabel} — choose a provider:`);
-      source.providers.forEach((provider, i) => {
-        lines.push(`${i + 1}. ${provider.providerLabel} (${provider.models.length} models)`);
-      });
-      lines.push("", "Reply a number to enter, or 0 to go back.");
+      for (const provider of source.providers) {
+        lines.push(`${index}. ${provider.providerLabel} (${provider.models.length} models)`);
+        optionRefs.push({ kind: "provider", provider });
+        index += 1;
+      }
+      lines.push(
+        "",
+        input.backStack.length > 0
+          ? "Reply a number to continue, or 0 to go back."
+          : "Reply a number to continue, or search directly with /models <query>.",
+      );
       if (this.deps.channelKind === "telegram") {
-        const rows = source.providers.map((provider, i) => [
+        const rows: Array<Array<Record<string, string>>> = optionRefs.map((ref, i) => [
           {
-            text: `🔌 ${provider.providerLabel} (${provider.models.length})`.slice(0, 40),
+            text: (
+              ref.kind === "favorite"
+                ? `⭐ ${ref.candidate.modelId}`
+                : `🔌 ${ref.provider.providerLabel} (${ref.provider.models.length})`
+            ).slice(0, 40),
             callback_data: `ovo:menu:${i + 1}`,
           },
         ]);
-        rows.push([{ text: "← Back", callback_data: "ovo:menu:0" }]);
-        replyMarkup = { inline_keyboard: rows };
+        if (input.backStack.length > 0) {
+          rows.push([{ text: "← Back", callback_data: "ovo:menu:0" }]);
+        }
+        if (rows.length > 0) replyMarkup = { inline_keyboard: rows };
       }
       if (input.store) {
         this.touch({
@@ -554,10 +603,12 @@ export class ModelsMenuService {
       return { handled: true, reply: NO_MODEL_VISIBLE_MESSAGE };
     }
     const lastUsed = (await this.deps.getLastUsedModel?.(input.userId)) ?? null;
+    const initialTree = buildModelTree(candidates, input.activeOrgId);
+    const initialFrame = resolveInitialFrame(initialTree);
     const frame: MenuFrame = query
       ? { level: "search", query, page: 0 }
-      : { level: "root" };
-    const backStack: MenuFrame[] = query ? [{ level: "root" }] : [];
+      : initialFrame;
+    const backStack: MenuFrame[] = query ? [initialFrame] : [];
     return this.renderFrame({
       key: input.key,
       userId: input.userId,
@@ -686,14 +737,32 @@ export class ModelsMenuService {
 
     if (frame.level === "providers") {
       const source = findSource(tree, frame.sourceId);
-      const provider = source?.providers[index];
-      if (!source || !provider) {
+      if (!source) {
         this.touch(state);
         return {
           handled: true,
-          reply: "Number out of range. Reply a listed number, or 0 to go back.",
+          reply: "Number out of range. Reply a listed number, or send /models to start over.",
         };
       }
+      const optionCount = tree.favorites.length + source.providers.length;
+      if (index < 0 || index >= optionCount) {
+        this.touch(state);
+        return {
+          handled: true,
+          reply:
+            backStack.length > 0
+              ? "Number out of range. Reply a listed number, or 0 to go back."
+              : "Number out of range. Reply a listed number, or send /models to start over.",
+        };
+      }
+      if (index < tree.favorites.length) {
+        return this.selectCandidate(
+          input.key,
+          input.userId,
+          tree.favorites[index]!,
+        );
+      }
+      const provider = source.providers[index - tree.favorites.length]!;
       return this.renderFrame({
         key: input.key,
         userId: input.userId,
@@ -815,7 +884,12 @@ export async function listCallableModelsForUser(
 
   const candidates: ModelCandidate[] = [];
   const seen = new Set<string>();
+  const catalog = getModelCatalog("chat");
   for (const credential of orderedCredentials) {
+    const preset = findProviderPresetForCredential(
+      credential.provider,
+      credential.baseUrl,
+    );
     const modelIds: string[] = [];
     const configured = Array.isArray(credential.modelIdsJson)
       ? credential.modelIdsJson.filter((id) => typeof id === "string" && id.trim())
@@ -827,19 +901,34 @@ export async function listCallableModelsForUser(
       if (endpointModels.length > 0) {
         modelIds.push(...endpointModels);
       } else {
-        try {
-          const fallback = pickDefaultModelIdForCredential(credential);
-          if (fallback) modelIds.push(fallback);
-        } catch {
-          // Custom provider without any model id is not callable yet.
+        if (lastUsed && lastUsed.credentialId === credential.id && lastUsed.modelId?.trim()) {
+          modelIds.push(lastUsed.modelId.trim());
+        }
+        if (!preset?.isCustom) {
+          for (const entry of catalog) {
+            const matchesPreset =
+              preset && preset.litellmProviders.length > 0
+                ? entry.litellmProvider
+                  ? preset.litellmProviders.includes(entry.litellmProvider.toLowerCase())
+                  : entry.provider === preset.provider
+                : entry.provider === credential.provider;
+            if (!matchesPreset) continue;
+            const stripped = stripLitellmProviderPrefix(entry.modelId, entry.litellmProvider);
+            if (/(robotics|deep-research|tts|embedding|whisper|imagen|veo)/i.test(stripped)) continue;
+            modelIds.push(stripped);
+          }
+        }
+        if (modelIds.length === 0) {
+          try {
+            const fallback = pickDefaultModelIdForCredential(credential);
+            if (fallback) modelIds.push(fallback);
+          } catch {
+            // Custom provider without any model id is not callable yet.
+          }
         }
       }
     }
     if (modelIds.length === 0) continue;
-    const preset = findProviderPresetForCredential(
-      credential.provider,
-      credential.baseUrl,
-    );
     const credentialLabel = credential.label.trim() || preset?.label || credential.provider;
     const providerLabel = credential.label.trim() || preset?.label || credential.provider;
     const providerId = providerLabel.toLowerCase();
