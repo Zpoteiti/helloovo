@@ -6,12 +6,49 @@ import {
   inboundWebhooks,
   messages,
   userPreferences,
+  type Conversation,
 } from "../db/schema.js";
 import { startAutomationRun, reapStaleRuns } from "../agent/runtime.js";
+import { isGroupChannelConversation } from "../channels/formatting.js";
 
-export function truncateDigestTail(lines: string[], maxChars = 10_000): string {
+export const DREAM_DIGEST_MAX_CHARS = 100_000;
+export const DREAM_CODE_BLOCK_MAX_CHARS = 600;
+export const DREAM_MESSAGE_MAX_CHARS = 4_000;
+const DREAM_MAX_CONVERSATIONS = 100;
+const DREAM_MAX_MESSAGES = 1_000;
+
+export function truncateDigestTail(
+  lines: string[],
+  maxChars = DREAM_DIGEST_MAX_CHARS,
+): string {
   const joined = lines.join("\n");
   return joined.length > maxChars ? joined.slice(-maxChars) : joined;
+}
+
+/**
+ * Keep full user-visible prose for Dream while collapsing oversized fenced code
+ * blocks or giant log pastes so they don't crowd out real decisions/context.
+ */
+export function formatDigestMessageText(rawText: string): string {
+  const folded = rawText.replace(
+    /```([a-zA-Z0-9_+-]*)[ \t]*\r?\n([\s\S]*?)```/g,
+    (full, lang: string, body: string) => {
+      if (body.length <= DREAM_CODE_BLOCK_MAX_CHARS) return full;
+      const label = lang ? `${lang} code block` : "code block";
+      return `[${label} omitted: ${body.length} chars]`;
+    },
+  );
+  const normalized = folded.replace(/\r\n/g, "\n").trim();
+  if (normalized.length <= DREAM_MESSAGE_MAX_CHARS) return normalized;
+  return `${normalized.slice(0, DREAM_MESSAGE_MAX_CHARS)} ... [truncated ${normalized.length - DREAM_MESSAGE_MAX_CHARS} chars]`;
+}
+
+export function isDreamEligibleConversation(
+  conv: Pick<Conversation, "kind" | "title">,
+): boolean {
+  if (conv.kind === "automation") return false;
+  if (isGroupChannelConversation(conv)) return false;
+  return true;
 }
 
 async function collectRecentNonGroupDigest(userId: string): Promise<string> {
@@ -23,13 +60,13 @@ async function collectRecentNonGroupDigest(userId: string): Promise<string> {
       and(
         eq(conversations.ownerUserId, userId),
         ne(conversations.kind, "automation"),
-        ne(conversations.kind, "channel_mirror"),
         gte(conversations.updatedAt, since),
       ),
     )
     .orderBy(desc(conversations.updatedAt))
-    .limit(10);
-  if (convRows.length === 0) return "";
+    .limit(DREAM_MAX_CONVERSATIONS);
+  const eligible = convRows.filter(isDreamEligibleConversation);
+  if (eligible.length === 0) return "";
   const msgRows = await db
     .select({
       conversationId: messages.conversationId,
@@ -40,31 +77,29 @@ async function collectRecentNonGroupDigest(userId: string): Promise<string> {
     .from(messages)
     .where(
       and(
-        inArray(messages.conversationId, convRows.map((c) => c.id)),
+        inArray(messages.conversationId, eligible.map((c) => c.id)),
         gte(messages.createdAt, since),
         inArray(messages.role, ["user", "assistant"]),
       ),
     )
     .orderBy(desc(messages.createdAt))
-    .limit(80);
-  const titleMap = new Map(convRows.map((c) => [c.id, c.title || c.kind]));
+    .limit(DREAM_MAX_MESSAGES);
+  const titleMap = new Map(eligible.map((c) => [c.id, c.title || c.kind]));
   const lines: string[] = [];
   for (const row of msgRows.reverse()) {
     const parts = Array.isArray(row.partsJson) ? row.partsJson : [];
-    const text = parts
+    const joinedText = parts
       .filter(
         (p): p is { type: string; text?: string } =>
           !!p && typeof p === "object" && (p as { type?: string }).type === "text",
       )
       .map((p) => p.text ?? "")
-      .join(" ")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 280);
+      .join("\n");
+    const text = formatDigestMessageText(joinedText);
     if (!text) continue;
     lines.push(`[${titleMap.get(row.conversationId) ?? "chat"}] ${row.role}: ${text}`);
   }
-  return truncateDigestTail(lines);
+  return truncateDigestTail(lines, DREAM_DIGEST_MAX_CHARS);
 }
 
 async function getOrCreateAutomationConversation(
@@ -139,22 +174,24 @@ export async function runDreamTask(userId: string): Promise<void> {
     | null
     | undefined;
   if (!dream?.enabled) return;
+  const digest = await collectRecentNonGroupDigest(userId).catch((error) => {
+    console.warn("[dream] failed to collect recent conversation digest", error);
+    return "";
+  });
+  if (!digest) return;
   const conversationId = await getOrCreateAutomationConversation(userId, "Dream");
-  const digest = await collectRecentNonGroupDigest(userId).catch(() => "");
   await startAutomationRun({
     conversationId,
     userId,
     triggerSource: "cron",
     sourceRef: "dream",
     prompt: [
-      "Daily dream: review the past 24 hours of non-group conversations below and consolidate durable facts into long-term Memory using memory_update_doc.",
+      "Daily dream: review the past 24 hours of personal and 1:1 DM conversations below and consolidate durable facts into long-term Memory using memory_update_doc.",
       "Organize long-term Memory concisely under these headings (aim to stay under 200 lines / 25 KB):",
       "## Profile\n## Preferences\n## Areas & Projects\n## People\n## Topics & Decisions",
       "Preserve accurate prior notes, prune stale ephemera, and never modify Soul (user-only).",
       "Call message with channel NO_ACTION if nothing needs updating.",
-      digest
-        ? `\n<recent_conversations>\n${digest}\n</recent_conversations>`
-        : "\n(No non-group messages in the last 24 hours.)",
+      `\n<recent_conversations>\n${digest}\n</recent_conversations>`,
     ].join("\n"),
     model: (dream.model as never) ?? null,
     permissionMode: "read_only",
