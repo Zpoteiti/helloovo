@@ -10,6 +10,7 @@ import { startScheduler, stopScheduler } from "./scheduler/boss.js";
 import { cloudMcpHub } from "./mcp/cloud-hub.js";
 import { channelManager } from "./channels/manager.js";
 import { reapStaleBackgroundTasks } from "./agent/background-tasks.js";
+import { S3WorkspaceStorage, workspaceStorage } from "./storage/index.js";
 
 const nodeMajor = Number.parseInt(process.versions.node.split(".")[0] ?? "0", 10);
 if (nodeMajor < 24) {
@@ -29,6 +30,12 @@ if (config.databaseUrl) {
     console.error("[db] migration failed — refusing to start", error);
     process.exit(1);
   }
+}
+
+if (workspaceStorage instanceof S3WorkspaceStorage) {
+  await workspaceStorage.ensureBucketExists().catch((error) => {
+    console.warn("[s3] bucket check failed on startup", error instanceof Error ? error.message : String(error));
+  });
 }
 
 initLangfuse();

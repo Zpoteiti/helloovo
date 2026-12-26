@@ -33,6 +33,10 @@ import {
   searchMemoryChunks,
   updateMemoryDocument,
 } from "../memory/service.js";
+import {
+  invalidateSkillsIndex,
+  shouldInvalidateSkillsForPath,
+} from "../skills/registry.js";
 import { getSelfConfigSecretFields } from "./self-tools.js";
 
 export { READ_CHANNEL_ATTACHMENT_TOOL } from "../channels/attachments.js";
@@ -52,7 +56,6 @@ export const FROZEN_TOOL_NAMES = [
   "memory_search",
   "memory_save",
   "memory_update_doc",
-  "skill",
   "delegate_subagent",
   "manage_task",
   "tool_search",
@@ -125,12 +128,6 @@ export interface ToolContext {
     targetDevice?: string,
     secretValues?: Record<string, string>,
   ) => Promise<unknown>;
-  loadSkill?: (
-    id: string,
-  ) => Promise<
-    | { ok: true; id: string; name: string; source: string; content: string }
-    | { ok: false; error: { code: string; message: string } }
-  >;
   runSubagent?: (input: {
     task: string;
     role?: string;
@@ -328,9 +325,11 @@ function summaryOf(result: unknown): string {
 function globToRegExp(glob: string): RegExp {
   const escaped = glob.replace(/[.+^${}()|[\]\\]/g, "\\$&");
   const withGlob = escaped
+    .replace(/\*\*\//g, "§§SLASH§§")
     .replace(/\*\*/g, "§§")
     .replace(/\*/g, "[^/]*")
     .replace(/\?/g, "[^/]")
+    .replace(/§§SLASH§§/g, "(?:.*/)?")
     .replace(/§§/g, ".*");
   return new RegExp(`^${withGlob}$`);
 }
@@ -798,6 +797,9 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       const path = String(args.path ?? "");
       const content = String(args.content ?? "");
       await ctx.storage.write(workspaceKey(ctx, path), content, "text/plain");
+      if (shouldInvalidateSkillsForPath(path)) {
+        await invalidateSkillsIndex(ctx.userId, ctx.storage, ctx.workspacePrefix);
+      }
       await ctx.onCloudFileWrite?.(path, content).catch(() => undefined);
       return { ok: true, path, bytes: Buffer.byteLength(content) };
     }),
@@ -835,6 +837,9 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         }
         const updated = current.replace(oldText, newText);
         await ctx.storage.write(key, updated, "text/plain");
+        if (shouldInvalidateSkillsForPath(path)) {
+          await invalidateSkillsIndex(ctx.userId, ctx.storage, ctx.workspacePrefix);
+        }
         await ctx.onCloudFileWrite?.(path, updated).catch(() => undefined);
         return { ok: true, path, replaced: true };
       },
@@ -864,6 +869,10 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       const args = asRecord(input);
       const pattern = String(args.pattern ?? "**/*");
       const subPath = String(args.path ?? "").replace(/^\/+|\/+$/g, "");
+      const explicitSkills =
+        subPath === "skills" ||
+        subPath.startsWith("skills/") ||
+        pattern.replace(/^\.?\//, "").startsWith("skills/");
       const prefix = subPath ? `${ctx.workspacePrefix}/${subPath}` : ctx.workspacePrefix;
       const objects = await ctx.storage.list(prefix, { limit: 2000 });
       const matcher = globToRegExp(pattern.replace(/^\.?\//, ""));
@@ -875,6 +884,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
             : relative;
           return { path: relative, size: object.size, scoped };
         })
+        .filter((item) => explicitSkills || !item.path.startsWith("skills/"))
         .filter((item) => matcher.test(item.scoped) || matcher.test(item.path))
         .map(({ path, size }) => ({ path, size }));
       return { pattern, count: matches.length, files: matches };
@@ -903,6 +913,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         const args = asRecord(input);
         const pattern = String(args.pattern ?? "");
         const subPath = String(args.path ?? "").replace(/^\/+|\/+$/g, "");
+        const explicitSkills = subPath === "skills" || subPath.startsWith("skills/");
         const maxResults = Math.min(200, Math.max(1, Number(args.max_results ?? 50)));
         let regex: RegExp;
         try {
@@ -914,6 +925,8 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         const objects = await ctx.storage.list(prefix, { limit: 500 });
         const matches: Array<{ path: string; line: number; text: string }> = [];
         for (const object of objects) {
+          const rel = relativeToPrefix(ctx, object.key);
+          if (!explicitSkills && rel.startsWith("skills/")) continue;
           if (/\.(png|jpe?g|gif|webp|pdf|zip|bin|wasm|mp4|mp3)$/i.test(object.key)) continue;
           const data = await ctx.storage.read(object.key);
           if (!data) continue;
@@ -921,7 +934,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           for (let i = 0; i < lines.length; i += 1) {
             if (regex.test(lines[i]!)) {
               matches.push({
-                path: relativeToPrefix(ctx, object.key),
+                path: rel,
                 line: i + 1,
                 text: lines[i]!.slice(0, 500),
               });
@@ -1203,31 +1216,6 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     },
   );
 
-  const skillTool = frozenTool(
-    ctx,
-    "skill",
-    "Load a specialized skill's full instructions into the current conversation when the task matches an entry in <available_skills>.",
-    {
-      type: "object",
-      properties: {
-        id: {
-          type: "string",
-          description: "The id of an available skill from <available_skills>.",
-        },
-      },
-      required: ["id"],
-      additionalProperties: false,
-    },
-    async (input) => {
-      const id = String(asRecord(input).id ?? "").trim();
-      if (!id) return errorResult("validation_error", "id is required");
-      if (!ctx.loadSkill) {
-        return errorResult("skill_unavailable", "Skill loader is not available");
-      }
-      return ctx.loadSkill(id);
-    },
-  );
-
   const delegateSubagentTool = frozenTool(
     ctx,
     "delegate_subagent",
@@ -1472,7 +1460,6 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     memory_search: memorySearchTool,
     memory_save: memorySaveTool,
     memory_update_doc: memoryUpdateDocTool,
-    skill: skillTool,
     delegate_subagent: delegateSubagentTool,
     manage_task: manageTaskTool,
     tool_search: toolSearchTool,

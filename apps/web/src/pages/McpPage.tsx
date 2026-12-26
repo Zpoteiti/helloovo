@@ -10,12 +10,13 @@ import {
   Pencil,
   Plug,
   Plus,
+  RotateCcw,
   Search,
   Sparkles,
   Trash2,
   WandSparkles,
 } from "lucide-react";
-import { api } from "../lib/api";
+import { api, errorText } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import type { Skill } from "../lib/types";
 import {
@@ -53,7 +54,8 @@ function sourceBadge(
 }
 
 export function McpPage() {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const zh = lang === "zh";
   const queryClient = useQueryClient();
   const skillsQuery = useQuery({
     queryKey: ["skills"],
@@ -70,6 +72,7 @@ export function McpPage() {
   const [content, setContent] = useState("");
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [resettingId, setResettingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -93,7 +96,7 @@ export function McpPage() {
     setModalOpen(true);
   };
 
-  const openEdit = (skill: Skill) => {
+  const openEdit = async (skill: Skill) => {
     setEditing(skill);
     setName(skill.name);
     setCategory(skill.category || "Custom");
@@ -101,6 +104,44 @@ export function McpPage() {
     setContent(skill.content || "");
     setError(null);
     setModalOpen(true);
+    if (skill.id && !skill.content) {
+      try {
+        const detail = await api.getSkillDetail(skill.id);
+        setContent(detail.body ?? detail.content ?? "");
+      } catch (err) {
+        setError(errorText(err, t("common.error")));
+      }
+    }
+  };
+
+  const handleResetBuiltin = async (id: string) => {
+    setResettingId(id);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.resetBuiltinSkill(id);
+      setNotice(zh ? "已重置为官方默认版本" : "Reset built-in skill to default");
+      await queryClient.invalidateQueries({ queryKey: ["skills"] });
+    } catch (err) {
+      setError(errorText(err, t("common.error")));
+    } finally {
+      setResettingId(null);
+    }
+  };
+
+  const handleResetAllBuiltins = async () => {
+    setResettingId("__all__");
+    setError(null);
+    setNotice(null);
+    try {
+      await api.resetAllBuiltinSkills();
+      setNotice(zh ? "已全部重置为官方默认版本" : "All built-in skills reset to default");
+      await queryClient.invalidateQueries({ queryKey: ["skills"] });
+    } catch (err) {
+      setError(errorText(err, t("common.error")));
+    } finally {
+      setResettingId(null);
+    }
   };
 
   const handleSave = async () => {
@@ -132,7 +173,7 @@ export function McpPage() {
       setModalOpen(false);
       await queryClient.invalidateQueries({ queryKey: ["skills"] });
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("common.error"));
+      setError(errorText(err, t("common.error")));
     } finally {
       setSaving(false);
     }
@@ -146,7 +187,7 @@ export function McpPage() {
       setNotice(t("mcp.skillDeleted"));
       await queryClient.invalidateQueries({ queryKey: ["skills"] });
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("common.error"));
+      setError(errorText(err, t("common.error")));
     } finally {
       setDeletingId(null);
     }
@@ -155,6 +196,12 @@ export function McpPage() {
   const renderCard = (skill: Skill, editable: boolean) => {
     const Icon = (skill.id && SKILL_ICONS[skill.id]) || WandSparkles;
     const badge = sourceBadge(skill.source, t);
+    const isBuiltin = skill.source === "builtin";
+    const canReset =
+      isBuiltin &&
+      Boolean(skill.id) &&
+      skill.builtinStatus &&
+      skill.builtinStatus !== "official";
     return (
       <div
         key={skill.id ?? skill.name}
@@ -164,32 +211,55 @@ export function McpPage() {
           <span className="flex h-9 w-9 items-center justify-center rounded-lg border border-accent/20 bg-accent/10 text-accent">
             <Icon className="h-4 w-4" />
           </span>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
             <Badge tone={badge.tone}>{badge.label}</Badge>
+            {skill.builtinStatus === "customized_outdated" ? (
+              <Badge tone="warning">{zh ? "有新版 · 已自定义" : "Update · Customized"}</Badge>
+            ) : skill.builtinStatus === "customized" ? (
+              <Badge tone="info">{zh ? "已自定义" : "Customized"}</Badge>
+            ) : skill.builtinStatus === "deleted" ? (
+              <Badge tone="danger">{zh ? "已删除" : "Deleted"}</Badge>
+            ) : null}
+            {canReset && skill.id ? (
+              <Button
+                size="iconSm"
+                variant="ghost"
+                onClick={() => void handleResetBuiltin(skill.id!)}
+                disabled={resettingId === skill.id}
+                title={zh ? "重置为官方默认版本" : "Reset to official default"}
+                aria-label={zh ? "重置为官方默认版本" : "Reset to official default"}
+              >
+                {resettingId === skill.id ? (
+                  <Spinner className="h-3.5 w-3.5" />
+                ) : (
+                  <RotateCcw className="h-3.5 w-3.5" />
+                )}
+              </Button>
+            ) : null}
+            {skill.id && skill.builtinStatus !== "deleted" ? (
+              <Button
+                size="iconSm"
+                variant="ghost"
+                onClick={() => void openEdit(skill)}
+                aria-label={t("common.edit")}
+              >
+                <Pencil className="h-3.5 w-3.5" />
+              </Button>
+            ) : null}
             {editable && skill.id ? (
-              <>
-                <Button
-                  size="iconSm"
-                  variant="ghost"
-                  onClick={() => openEdit(skill)}
-                  aria-label={t("common.edit")}
-                >
-                  <Pencil className="h-3.5 w-3.5" />
-                </Button>
-                <Button
-                  size="iconSm"
-                  variant="ghost"
-                  onClick={() => void handleDelete(skill.id!)}
-                  disabled={deletingId === skill.id}
-                  aria-label={t("common.delete")}
-                >
-                  {deletingId === skill.id ? (
-                    <Spinner className="h-3.5 w-3.5" />
-                  ) : (
-                    <Trash2 className="h-3.5 w-3.5" />
-                  )}
-                </Button>
-              </>
+              <Button
+                size="iconSm"
+                variant="ghost"
+                onClick={() => void handleDelete(skill.id!)}
+                disabled={deletingId === skill.id}
+                aria-label={t("common.delete")}
+              >
+                {deletingId === skill.id ? (
+                  <Spinner className="h-3.5 w-3.5" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+              </Button>
             ) : null}
           </div>
         </div>
@@ -197,11 +267,16 @@ export function McpPage() {
         <p className="mt-1 flex-1 text-xs leading-relaxed text-muted">
           {skill.description || t("mcp.skill")}
         </p>
-        {skill.category ? (
-          <span className="mt-3 text-[10px] font-medium tracking-wider text-faint uppercase">
-            {skill.category}
-          </span>
-        ) : null}
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[10px] text-faint">
+          {skill.category ? (
+            <span className="font-medium tracking-wider uppercase">{skill.category}</span>
+          ) : (
+            <span />
+          )}
+          {skill.supportingFiles && skill.supportingFiles.length > 0 ? (
+            <span className="font-mono">+{skill.supportingFiles.length} files</span>
+          ) : null}
+        </div>
       </div>
     );
   };
@@ -263,9 +338,24 @@ export function McpPage() {
         </section>
 
         <section className="space-y-3">
-          <div>
-            <h2 className="text-base font-semibold text-text">{t("mcp.skillsTitle")}</h2>
-            <p className="mt-1 text-xs text-muted">{t("mcp.skillsDesc")}</p>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold text-text">{t("mcp.skillsTitle")}</h2>
+              <p className="mt-1 text-xs text-muted">{t("mcp.skillsDesc")}</p>
+            </div>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => void handleResetAllBuiltins()}
+              disabled={resettingId === "__all__"}
+            >
+              {resettingId === "__all__" ? (
+                <Spinner className="h-3.5 w-3.5" />
+              ) : (
+                <RotateCcw className="h-3.5 w-3.5" />
+              )}
+              {zh ? "全部重置为默认" : "Reset all built-ins"}
+            </Button>
           </div>
           {skillsQuery.isLoading ? (
             <div className="rounded-xl border border-dashed border-border px-4 py-8 text-center text-sm text-muted">

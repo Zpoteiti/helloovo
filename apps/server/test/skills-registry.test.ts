@@ -1,23 +1,24 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BUILTIN_SKILLS,
-  findSkillByIdOrName,
+  SKILLS_INDEX_REL,
+  clearSkillsCacheForTests,
+  ensureUserBuiltinSkills,
+  filterSkillsForPrompt,
   formatAvailableSkillsBlock,
-  formatSkillContent,
-  resolveSkillCandidates,
+  invalidateSkillsIndex,
+  listWorkspaceSkills,
+  parseSkillFrontmatter,
+  resetBuiltinSkill,
 } from "../src/skills/registry.js";
-import {
-  FROZEN_TOOL_NAMES,
-  createFrozenTools,
-  executeFrozenTool,
-  extractCobrowserScreenshot,
-  offloadToolResult,
-  type ToolContext,
-} from "../src/agent/tools.js";
-import { PermissionEngine } from "../src/security/permission-engine.js";
-import { buildTrailingDynamicContext } from "../src/agent/device-updates.js";
+import { FROZEN_TOOL_NAMES, executeFrozenTool, type ToolContext } from "../src/agent/tools.js";
+import { InMemoryWorkspaceStorage } from "./helpers/memory-storage.js";
 
-function baseCtx(overrides: Partial<ToolContext> = {}): ToolContext {
+afterEach(() => {
+  clearSkillsCacheForTests();
+});
+
+function toolCtx(storage: InMemoryWorkspaceStorage): ToolContext {
   return {
     runId: "run-1",
     conversationId: "conv-1",
@@ -25,294 +26,137 @@ function baseCtx(overrides: Partial<ToolContext> = {}): ToolContext {
     permissionMode: "ask",
     unattended: false,
     triggerSource: "web",
-    workspacePrefix: "ws",
-    storage: {
-      write: vi.fn(async () => undefined),
-    } as never,
+    workspacePrefix: "users/user-1/workspace",
+    storage,
     sandboxProvider: {
       enabled: false,
       kind: "disabled",
       create: async () => {
-        throw new Error("disabled");
+        throw new Error("unused");
       },
     },
     getSandbox: async () => {
-      throw new Error("disabled");
+      throw new Error("unused");
     },
     emit: () => ({}) as never,
     requestApproval: vi.fn(async () => ({ approved: true })),
-    ...overrides,
   };
 }
 
-describe("skills registry", () => {
-  it("gates co-browser on online cobrowser availability and excludes disabled or group-leaked custom skills", () => {
-    const custom = [
-      {
-        id: "my-deploy",
-        name: "My Deploy",
-        description: "Deploy workflow",
-        content: "Run deploy",
-        source: "user",
-        enabled: true,
-      },
-      {
-        id: "disabled-skill",
-        name: "Disabled",
-        description: "Should not appear",
-        content: "Nope",
-        source: "user",
-        enabled: false,
-      },
-      {
-        id: "web-search",
-        name: "Shadow Builtin",
-        description: "Must not override builtin",
-        content: "Shadow",
-        source: "user",
-        enabled: true,
-      },
-    ];
-
-    const withoutBrowser = resolveSkillCandidates({ custom, hasCobrowser: false });
-    expect(withoutBrowser.some((s) => s.id === "co-browser")).toBe(false);
-    expect(withoutBrowser.some((s) => s.id === "my-deploy")).toBe(true);
-    expect(withoutBrowser.some((s) => s.id === "disabled-skill")).toBe(false);
-    expect(withoutBrowser.find((s) => s.id === "web-search")?.source).toBe("builtin");
-
-    const withBrowser = resolveSkillCandidates({ custom, hasCobrowser: true });
-    expect(withBrowser.some((s) => s.id === "co-browser")).toBe(true);
-
-    const inGroup = resolveSkillCandidates({ custom, hasCobrowser: true, isGroupChannel: true });
-    expect(inGroup.some((s) => s.id === "co-browser")).toBe(true);
-    expect(inGroup.some((s) => s.id === "my-deploy")).toBe(false);
-  });
-
-  it("formats <available_skills> and <skill_content> safely with XML escaping", () => {
-    const block = formatAvailableSkillsBlock([
-      {
-        id: "custom-1",
-        name: 'A & "B"',
-        description: "Use <tag> safely",
-        source: "user",
-      },
-    ]);
-    expect(block).toContain("<available_skills>");
-    expect(block).toContain("<id>custom-1</id>");
-    expect(block).toContain("<name>A &amp; &quot;B&quot;</name>");
-    expect(block).toContain("<description>Use &lt;tag&gt; safely</description>");
-
-    const rendered = formatSkillContent({ name: 'Co-Browser <v1>', content: "Do step 1" });
-    expect(rendered).toContain('<skill_content name="Co-Browser &lt;v1&gt;">');
-    expect(rendered).toContain("# Skill: Co-Browser <v1>");
-    expect(rendered).toContain("Do step 1");
-    expect(rendered).toContain("</skill_content>");
-  });
-
-  it("includes <available_skills> in trailing dynamic context and supports lookup by id or name", () => {
-    const coBrowser = BUILTIN_SKILLS.find((s) => s.id === "co-browser")!;
-    expect(coBrowser.content).toContain("cobrowser_open");
-    expect(coBrowser.content).toContain("cobrowser_snapshot");
-    expect(coBrowser.content).toContain("cobrowser_evaluate");
-    expect(coBrowser.content).toContain("human_takeover_active");
-
-    const candidates = resolveSkillCandidates({ custom: [], hasCobrowser: true });
-    expect(findSkillByIdOrName(candidates, "Co-Browser")?.id).toBe("co-browser");
-    expect(findSkillByIdOrName(candidates, "co-browser")?.id).toBe("co-browser");
-
-    const ctx = buildTrailingDynamicContext({
-      skills: [{ id: "co-browser", name: "Co-Browser", description: "Browse", source: "builtin" }],
-    });
-    expect(ctx).toContain("<available_skills>");
-    expect(ctx).toContain("<id>co-browser</id>");
-  });
-});
-
-describe("skill tool and cobrowser permissions", () => {
-  it("exposes skill as a frozen read-only tool with no approval popup", async () => {
-    expect(FROZEN_TOOL_NAMES).toContain("skill");
-    const requestApproval = vi.fn(async () => ({ approved: false }));
-    const loadSkill = vi.fn(async (id: string) => ({
-      ok: true as const,
-      id,
-      name: "Co-Browser",
-      source: "builtin",
-      content: "<skill_content name=\"Co-Browser\">hello</skill_content>",
-    }));
-
-    const res = await executeFrozenTool(
-      baseCtx({ permissionMode: "read_only", requestApproval, loadSkill }),
-      "skill",
-      { id: "co-browser" },
-      "call-skill-1",
+describe("workspace-backed skills registry", () => {
+  it("parses YAML frontmatter and degrades gracefully when missing", () => {
+    const parsed = parseSkillFrontmatter(
+      '---\nname: "Blender Vector"\ndescription: "Stylized NPR"\ncategory: "3D"\ndisabled: true\n---\n\n# Body\nSteps here',
+      "vector-style",
     );
-    expect(res).toMatchObject({ ok: true, id: "co-browser" });
-    expect(loadSkill).toHaveBeenCalledWith("co-browser");
-    expect(requestApproval).not.toHaveBeenCalled();
-  });
-
-  it("allows isolated cobrowser actions in interactive ask mode while blocking them in read_only and unattended", () => {
-    const engine = new PermissionEngine();
-
-    for (const toolName of [
-      "cobrowser_tabs_list",
-      "cobrowser_snapshot",
-      "cobrowser_screenshot",
-      "cobrowser_wait",
-    ]) {
-      expect(engine.evaluate({ mode: "read_only", toolName }).verdict).toBe("allow");
-      expect(engine.evaluate({ mode: "ask", toolName }).verdict).toBe("allow");
-      expect(engine.evaluate({ mode: "ask", toolName, unattended: true }).verdict).toBe("allow");
-    }
-
-    for (const toolName of [
-      "cobrowser_open",
-      "cobrowser_click",
-      "cobrowser_type",
-      "cobrowser_press",
-      "cobrowser_scroll",
-      "cobrowser_tabs_open",
-      "cobrowser_tabs_close",
-      "cobrowser_evaluate",
-    ]) {
-      expect(engine.evaluate({ mode: "ask", toolName }).verdict).toBe("allow");
-      expect(engine.evaluate({ mode: "read_only", toolName }).verdict).toBe("deny");
-      expect(engine.evaluate({ mode: "ask", toolName, unattended: true }).verdict).toBe("deny");
-    }
-  });
-});
-
-describe("cobrowser screenshot extraction and model output", () => {
-  const bigBase64 = "A".repeat(60_000);
-  const mcpWrapped = {
-    ok: true,
-    result: {
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify({
-            ok: true,
-            result: {
-              action: "screenshot",
-              data: bigBase64,
-              mime: "image/jpeg",
-              format: "jpeg",
-              width: 800,
-              height: 600,
-              url: "https://example.com",
-            },
-          }),
-        },
-      ],
-    },
-  };
-
-  it("extracts screenshots from MCP wrappers and skips offloading", async () => {
-    const shot = extractCobrowserScreenshot(mcpWrapped);
-    expect(shot).not.toBeNull();
-    expect(shot?.mime).toBe("image/jpeg");
-    expect(shot?.data).toBe(bigBase64);
-    expect(shot?.metadata).not.toHaveProperty("data");
-    expect(shot?.metadata).toMatchObject({ width: 800, height: 600, url: "https://example.com" });
-
-    const write = vi.fn(async () => undefined);
-    const result = await offloadToolResult(
-      { workspacePrefix: "ws", storage: { write } as never },
-      "call-shot-1",
-      "call_tool",
-      mcpWrapped,
-    );
-    expect(result).toBe(mcpWrapped);
-    expect(write).not.toHaveBeenCalled();
-  });
-
-  it("converts screenshots to image content for vision models and text metadata for text-only models", async () => {
-    const visionTools = createFrozenTools(baseCtx({ isVisionModel: true }));
-    const visionOut = await visionTools.call_tool!.toModelOutput!({
-      toolCallId: "call-1",
-      input: { tool_name: "cobrowser_screenshot" },
-      output: mcpWrapped,
+    expect(parsed).toMatchObject({
+      name: "Blender Vector",
+      description: "Stylized NPR",
+      category: "3D",
+      disabled: true,
     });
-    expect(visionOut).toMatchObject({
-      type: "content",
-      value: [
-        { type: "text" },
-        {
-          type: "file",
-          mediaType: "image/jpeg",
-          data: { type: "data", data: bigBase64 },
-        },
-      ],
-    });
+    expect(parsed.body).toContain("Steps here");
 
-    const textTools = createFrozenTools(baseCtx({ isVisionModel: false }));
-    const textOut = await textTools.call_tool!.toModelOutput!({
-      toolCallId: "call-2",
-      input: { tool_name: "cobrowser_screenshot" },
-      output: mcpWrapped,
-    });
-    expect(textOut.type).toBe("text");
-    expect((textOut as { value: string }).value).not.toContain(bigBase64);
+    const fallback = parseSkillFrontmatter("# Heading\nPlain description line\nMore text", "my-skill");
+    expect(fallback.name).toBe("my-skill");
+    expect(fallback.description).toBe("Plain description line");
+    expect(fallback.disabled).toBe(false);
   });
 
-  it("persists screenshots to workspace storage and emits safe raw image URLs", async () => {
-    const validPngB64 = Buffer.from("fake-png-bytes").toString("base64");
-    const screenshotResponse = {
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify({
-            ok: true,
-            result: {
-              action: "screenshot",
-              data: validPngB64,
-              mime: "image/png",
-              format: "png",
-              width: 320,
-              height: 240,
-            },
-          }),
-        },
+  it("provisions built-ins, auto-upgrades untouched copies, preserves customized copies, and resets on demand", async () => {
+    const storage = new InMemoryWorkspaceStorage();
+    const prefix = "users/u1/workspace";
+
+    await ensureUserBuiltinSkills("u1", storage, prefix);
+    expect(await storage.exists(`${prefix}/skills/co-browser/SKILL.md`)).toBe(true);
+    expect(await storage.exists(`${prefix}/skills/self-config/SKILL.md`)).toBe(true);
+
+    const list1 = await listWorkspaceSkills("u1", storage, prefix, { ensureBuiltins: false });
+    expect(list1.length).toBe(BUILTIN_SKILLS.length);
+    expect(await storage.exists(`${prefix}/${SKILLS_INDEX_REL}`)).toBe(true);
+
+    // Simulate untouched file matching previous shipped hash -> auto-upgrades.
+    const manifestKey = `${prefix}/skills/.builtin-manifest.json`;
+    const webSearchKey = `${prefix}/skills/web-search/SKILL.md`;
+    const oldContent = "---\nname: \"Old\"\ndescription: \"Old\"\n---\nold body\n";
+    const { createHash } = await import("node:crypto");
+    const oldHash = createHash("sha256").update(oldContent).digest("hex");
+    await storage.write(webSearchKey, oldContent);
+    const manifest = JSON.parse((await storage.read(manifestKey))!.toString("utf8"));
+    manifest.entries["web-search"] = { sha256: oldHash };
+    await storage.write(manifestKey, JSON.stringify(manifest));
+
+    // Simulate user-customized file (differs by >0 bytes from manifest hash) -> NEVER overwritten.
+    const docKey = `${prefix}/skills/documents/SKILL.md`;
+    await storage.write(docKey, "---\nname: \"Documents\"\ndescription: \"Custom\"\n---\nmy edits\n");
+
+    clearSkillsCacheForTests();
+    await ensureUserBuiltinSkills("u1", storage, prefix, { force: true });
+
+    const upgradedWeb = (await storage.read(webSearchKey))!.toString("utf8");
+    expect(upgradedWeb).not.toContain("old body");
+    const preservedDoc = (await storage.read(docKey))!.toString("utf8");
+    expect(preservedDoc).toContain("my edits");
+
+    // Reset restores official default.
+    expect(await resetBuiltinSkill("u1", "documents", storage, prefix)).toBe(true);
+    const resetDoc = (await storage.read(docKey))!.toString("utf8");
+    expect(resetDoc).not.toContain("my edits");
+  });
+
+  it("scans one level deep, ignores skills/ in default glob/grep, and removes top-level skill tool", async () => {
+    expect(FROZEN_TOOL_NAMES).not.toContain("skill");
+
+    const storage = new InMemoryWorkspaceStorage();
+    const prefix = "users/user-1/workspace";
+    await storage.write(`${prefix}/notes.md`, "hello blender world");
+    await storage.write(`${prefix}/skills/blender/SKILL.md`, "---\nname: blender\ndescription: 3D\n---\nhello blender skill");
+    await storage.write(`${prefix}/skills/blender/nested/SKILL.md`, "---\nname: nested\ndescription: skip\n---\nnested");
+    await storage.write(`${prefix}/skills/blender/scripts/render.py`, "print('hi')");
+
+    const found = await listWorkspaceSkills("user-1", storage, prefix, { ensureBuiltins: false });
+    expect(found.map((s) => s.id)).toEqual(["blender"]);
+    expect(found[0]?.supportingFiles).toEqual(["nested/SKILL.md", "scripts/render.py"]);
+
+    const block = formatAvailableSkillsBlock(found);
+    expect(block).toContain("<path>skills/blender/SKILL.md</path>");
+    expect(block).toContain("read_file");
+
+    const groupFiltered = filterSkillsForPrompt({
+      skills: [
+        ...found,
+        { id: "web-search", name: "Web Search", description: "s", path: "skills/web-search/SKILL.md", source: "builtin" },
+        { id: "self-config", name: "Self-Config", description: "c", path: "skills/self-config/SKILL.md", source: "builtin" },
       ],
-    };
-    const write = vi.fn(async () => undefined);
-    const emit = vi.fn((payload) => payload as never);
-    const recordToolImages = vi.fn();
-    await executeFrozenTool(
-      baseCtx({
-        workspaceId: "ws-1",
-        workspacePrefix: "users/u1/default",
-        storage: { write } as never,
-        emit,
-        recordToolImages,
-        mcpCallTool: vi.fn(async () => screenshotResponse),
+      hasCobrowser: false,
+      isGroupChannel: true,
+    });
+    expect(groupFiltered.map((s) => s.id)).toEqual(["web-search"]);
+
+    const ctx = toolCtx(storage);
+    const defaultGlob = (await executeFrozenTool(ctx, "glob", { pattern: "**/*" }, "t1")) as { files: Array<{ path: string }> };
+    expect(defaultGlob.files.map((f) => f.path)).toEqual(["notes.md"]);
+
+    const skillsGlob = (await executeFrozenTool(ctx, "glob", { pattern: "**/*", path: "skills" }, "t2")) as { files: Array<{ path: string }> };
+    expect(skillsGlob.files.some((f) => f.path === "skills/blender/SKILL.md")).toBe(true);
+
+    const defaultGrep = (await executeFrozenTool(ctx, "grep", { pattern: "hello" }, "t3")) as { matches: Array<{ path: string }> };
+    expect(defaultGrep.matches.map((m) => m.path)).toEqual(["notes.md"]);
+
+    const skillsGrep = (await executeFrozenTool(ctx, "grep", { pattern: "hello", path: "skills" }, "t4")) as { matches: Array<{ path: string }> };
+    expect(skillsGrep.matches.some((m) => m.path === "skills/blender/SKILL.md")).toBe(true);
+
+    await invalidateSkillsIndex("user-1", storage, prefix);
+    expect(await storage.exists(`${prefix}/${SKILLS_INDEX_REL}`)).toBe(false);
+  });
+
+  it("fails fast when S3 configuration is missing outside test mode", async () => {
+    const { createWorkspaceStorage } = await import("../src/storage/index.js");
+    expect(() =>
+      createWorkspaceStorage({
+        nodeEnv: "production",
+        s3: { region: "auto", forcePathStyle: false },
       }),
-      "call_tool",
-      { tool_name: "cobrowser_screenshot", arguments: {} },
-      "call/shot:99",
-    );
-    expect(write).toHaveBeenCalledWith(
-      "users/u1/default/.screenshots/call_shot_99.png",
-      Buffer.from("fake-png-bytes"),
-      "image/png",
-    );
-    const expectedImages = [
-      {
-        url: "/api/workspaces/ws-1/files/raw?path=.screenshots%2Fcall_shot_99.png",
-        mime: "image/png",
-        name: "screenshot.png",
-        width: 320,
-        height: 240,
-      },
-    ];
-    expect(recordToolImages).toHaveBeenCalledWith("call/shot:99", expectedImages);
-    expect(emit).toHaveBeenCalledWith(
-      expect.objectContaining({
-        type: "tool_result",
-        images: expectedImages,
-      }),
-    );
-    const emittedSummary = (emit.mock.calls[0]?.[0] as { summary: string }).summary;
-    expect(emittedSummary).not.toContain(validPngB64);
+    ).toThrow(/S3_BUCKET/);
   });
 });

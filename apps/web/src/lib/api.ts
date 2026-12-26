@@ -526,6 +526,18 @@ export const api = {
       method: "PATCH",
       body: patch,
     }),
+  getSkillDetail: (id: string) =>
+    request<Skill & { body?: string; path?: string }>(`/api/skills/${encodeURIComponent(id)}`),
+  resetBuiltinSkill: (id: string) =>
+    request<{ ok: boolean; id: string }>(
+      `/api/skills/builtin/${encodeURIComponent(id)}/reset`,
+      { method: "POST", body: {} },
+    ),
+  resetAllBuiltinSkills: () =>
+    request<{ ok: boolean; count: number }>("/api/skills/builtin/reset-all", {
+      method: "POST",
+      body: {},
+    }),
   deleteSkill: (id: string) =>
     request<{ ok: boolean }>(`/api/skills/${encodeURIComponent(id)}`, {
       method: "DELETE",

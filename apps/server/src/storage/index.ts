@@ -1,8 +1,8 @@
-import { promises as fs } from "node:fs";
-import path from "node:path";
 import {
+  CreateBucketCommand,
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadBucketCommand,
   HeadObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
@@ -20,7 +20,7 @@ export interface StoredObject {
 }
 
 export interface WorkspaceStorage {
-  readonly kind: "s3" | "local";
+  readonly kind: "s3";
   list(
     prefix: string,
     opts?: { query?: string; limit?: number },
@@ -73,115 +73,6 @@ export function sanitizeStorageKey(rawKey: string): string {
   return cleaned.join("/");
 }
 
-export class LocalDiskWorkspaceStorage implements WorkspaceStorage {
-  readonly kind = "local" as const;
-  private readonly rootDir: string;
-
-  constructor(rootDir: string) {
-    this.rootDir = path.resolve(rootDir);
-  }
-
-  private resolveSafe(key: string): string {
-    const safeKey = sanitizeStorageKey(key);
-    const target = path.resolve(this.rootDir, ...safeKey.split("/"));
-    const rootWithSep = this.rootDir.endsWith(path.sep)
-      ? this.rootDir
-      : `${this.rootDir}${path.sep}`;
-    if (target !== this.rootDir && !target.startsWith(rootWithSep)) {
-      throw new StoragePathError("Resolved path escapes storage root");
-    }
-    return target;
-  }
-
-  private async walk(dir: string, out: string[]): Promise<void> {
-    let entries;
-    try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw error;
-    }
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        await this.walk(full, out);
-      } else if (entry.isFile()) {
-        out.push(full);
-      }
-    }
-  }
-
-  async list(
-    prefix: string,
-    opts: { query?: string; limit?: number } = {},
-  ): Promise<StoredObject[]> {
-    const safePrefix = prefix
-      ? sanitizeStorageKey(prefix.replace(/\/$/, ""))
-      : "";
-    const startDir = safePrefix
-      ? this.resolveSafe(safePrefix)
-      : this.rootDir;
-    const files: string[] = [];
-    await this.walk(startDir, files);
-    const query = opts.query?.toLowerCase();
-    const results: StoredObject[] = [];
-    for (const file of files) {
-      const rel = path
-        .relative(this.rootDir, file)
-        .split(path.sep)
-        .join("/");
-      if (query && !rel.toLowerCase().includes(query)) continue;
-      const stat = await fs.stat(file);
-      results.push({
-        key: rel,
-        size: stat.size,
-        lastModified: stat.mtime,
-      });
-      if (opts.limit && results.length >= opts.limit) break;
-    }
-    results.sort((a, b) => a.key.localeCompare(b.key));
-    return results;
-  }
-
-  async read(key: string): Promise<Buffer | null> {
-    const target = this.resolveSafe(key);
-    try {
-      return await fs.readFile(target);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-      throw error;
-    }
-  }
-
-  async write(
-    key: string,
-    data: Uint8Array | Buffer | string,
-  ): Promise<void> {
-    const target = this.resolveSafe(key);
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    await fs.writeFile(target, data);
-  }
-
-  async delete(key: string): Promise<void> {
-    const target = this.resolveSafe(key);
-    try {
-      await fs.unlink(target);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw error;
-    }
-  }
-
-  async exists(key: string): Promise<boolean> {
-    try {
-      await fs.access(this.resolveSafe(key));
-      return true;
-    } catch {
-      return false;
-    }
-  }
-}
-
 export class S3WorkspaceStorage implements WorkspaceStorage {
   readonly kind = "s3" as const;
   private readonly client: S3Client;
@@ -205,6 +96,22 @@ export class S3WorkspaceStorage implements WorkspaceStorage {
         secretAccessKey: options.secretAccessKey,
       },
     });
+  }
+
+  async ensureBucketExists(): Promise<void> {
+    try {
+      await this.client.send(new HeadBucketCommand({ Bucket: this.bucket }));
+    } catch (error) {
+      const name = (error as { name?: string }).name;
+      const status = (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode;
+      if (name === "NotFound" || name === "NoSuchBucket" || status === 404) {
+        await this.client.send(new CreateBucketCommand({ Bucket: this.bucket }));
+        return;
+      }
+      // On providers like R2 with bucket-scoped tokens, HeadBucket may return 403 even when objects work.
+      if (status === 403) return;
+      throw error;
+    }
   }
 
   async list(
@@ -327,7 +234,7 @@ export class S3WorkspaceStorage implements WorkspaceStorage {
 }
 
 export function createWorkspaceStorage(
-  cfg: Pick<AppConfig, "s3" | "localStorageDir"> = defaultConfig,
+  cfg: Pick<AppConfig, "s3" | "nodeEnv"> = defaultConfig,
 ): WorkspaceStorage {
   const { s3 } = cfg;
   if (s3.bucket && s3.accessKeyId && s3.secretAccessKey) {
@@ -340,7 +247,19 @@ export function createWorkspaceStorage(
       forcePathStyle: s3.forcePathStyle,
     });
   }
-  return new LocalDiskWorkspaceStorage(cfg.localStorageDir);
+  if (cfg.nodeEnv === "test") {
+    return new S3WorkspaceStorage({
+      bucket: "test-bucket",
+      region: "us-east-1",
+      endpoint: "http://127.0.0.1:9",
+      accessKeyId: "test",
+      secretAccessKey: "test",
+      forcePathStyle: true,
+    });
+  }
+  throw new Error(
+    "Missing required S3 configuration: S3_BUCKET, S3_ACCESS_KEY_ID, and S3_SECRET_ACCESS_KEY are required.",
+  );
 }
 
 export const workspaceStorage = createWorkspaceStorage();

@@ -4,10 +4,10 @@ import type { AccessibleWorkspaceInfo } from "../security/access.js";
 import type { WorkspaceStorage } from "../storage/index.js";
 import type { SandboxInstance } from "./sandbox.js";
 
-export const SANDBOX_MAX_FILES_PER_WORKSPACE = 300;
+export const SANDBOX_MAX_FILES_PER_WORKSPACE = 1000;
 export const SANDBOX_MAX_FILE_BYTES = 10 * 1024 * 1024;
 export const SANDBOX_MAX_TOTAL_SYNC_BYTES = 50 * 1024 * 1024;
-const PULL_CONCURRENCY = 6;
+const PULL_CONCURRENCY = 16;
 const SKIP_TOP_DIRS = [".offload", ".screenshots"];
 const SKIP_PUSH_SEGMENTS = new Set([
   ".offload",
@@ -98,6 +98,7 @@ function sha256Hex(data: Buffer | Uint8Array): string {
 function isSkippedRelativePath(relPath: string): boolean {
   const normalized = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
   if (!normalized || normalized.includes("\0")) return true;
+  if (normalized === "skills/.index.json") return true;
   const parts = normalized.split("/");
   return parts.some((seg) => !seg || seg === "." || seg === ".." || SKIP_PUSH_SEGMENTS.has(seg));
 }
@@ -105,6 +106,7 @@ function isSkippedRelativePath(relPath: string): boolean {
 function isSkippedForPull(relPath: string): boolean {
   const normalized = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
   if (!normalized || normalized.includes("\0")) return true;
+  if (normalized === "skills/.index.json") return true;
   if (SKIP_TOP_DIRS.some((dir) => normalized === dir || normalized.startsWith(`${dir}/`))) {
     return true;
   }
@@ -122,6 +124,7 @@ export interface SyncSummary {
   pushedFiles: number;
   deletedFiles: number;
   skippedFiles: number;
+  skillsChanged?: boolean;
   warnings: string[];
 }
 
@@ -552,6 +555,9 @@ export class SandboxSyncSession {
             pushedBytes += bytes.byteLength;
             baseline.set(relPath, { hash: sha256Hex(bytes), size: bytes.byteLength });
             summary.pushedFiles += 1;
+            if (plan.isDefault && (relPath === "skills" || relPath.startsWith("skills/"))) {
+              summary.skillsChanged = true;
+            }
           } catch (error) {
             summary.warnings.push(
               `${plan.mountPath}/${relPath}: failed to push (${error instanceof Error ? error.message : String(error)})`,
@@ -585,6 +591,9 @@ export class SandboxSyncSession {
               await this.storage.delete(storageKey);
               baseline.delete(relPath);
               summary.deletedFiles += 1;
+              if (plan.isDefault && (relPath === "skills" || relPath.startsWith("skills/"))) {
+                summary.skillsChanged = true;
+              }
             } catch {
               // best effort
             }

@@ -7,7 +7,7 @@ import {
 } from "../src/agent/self-tools.js";
 import { executeFrozenTool, type ToolContext } from "../src/agent/tools.js";
 import { PermissionEngine, SELF_CONFIG_READ_TOOLS } from "../src/security/permission-engine.js";
-import { resolveSkillCandidates } from "../src/skills/registry.js";
+import { BUILTIN_SKILLS, filterSkillsForPrompt } from "../src/skills/registry.js";
 import { buildTrailingDynamicContext } from "../src/agent/device-updates.js";
 
 function baseCtx(overrides: Partial<ToolContext> = {}): ToolContext {
@@ -48,8 +48,16 @@ describe("self-config deferred toolset", () => {
     expect(searchSelfConfigTools("heartbeat").map((t) => t.name)).toContain("ovo_heartbeat_set");
     expect(searchSelfConfigTools("group").map((t) => t.name)).toContain("ovo_org_group_create");
 
-    const dmSkills = resolveSkillCandidates({ custom: [], hasCobrowser: false, isGroupChannel: false });
-    const groupSkills = resolveSkillCandidates({ custom: [], hasCobrowser: false, isGroupChannel: true });
+    const baseSkills = BUILTIN_SKILLS.map((b) => ({
+      id: b.id,
+      name: b.name,
+      description: b.description,
+      path: `skills/${b.id}/SKILL.md`,
+      source: "builtin" as const,
+      enabled: true,
+    }));
+    const dmSkills = filterSkillsForPrompt({ skills: baseSkills, hasCobrowser: false, isGroupChannel: false });
+    const groupSkills = filterSkillsForPrompt({ skills: baseSkills, hasCobrowser: false, isGroupChannel: true });
     expect(dmSkills.some((s) => s.id === "self-config")).toBe(true);
     expect(groupSkills.some((s) => s.id === "self-config")).toBe(false);
 

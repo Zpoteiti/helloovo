@@ -341,9 +341,12 @@ export interface Skill {
   name: string;
   description?: string | null;
   category?: string | null;
+  path?: string | null;
   source?: "builtin" | "user" | "agent" | string | null;
   content?: string | null;
   enabled?: boolean;
+  builtinStatus?: "official" | "customized" | "customized_outdated" | "deleted";
+  supportingFiles?: string[];
 }
 
 export interface OrgMember {

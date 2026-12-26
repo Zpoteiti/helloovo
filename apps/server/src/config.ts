@@ -60,7 +60,6 @@ const envSchema = z.object({
   S3_ACCESS_KEY_ID: optionalString,
   S3_SECRET_ACCESS_KEY: optionalString,
   S3_FORCE_PATH_STYLE: booleanFromEnv.default(false),
-  OVO_LOCAL_STORAGE_DIR: z.string().min(1).default("/data/storage"),
 
   LANGFUSE_PUBLIC_KEY: optionalString,
   LANGFUSE_SECRET_KEY: optionalString,
@@ -116,7 +115,6 @@ export interface AppConfig {
     secretAccessKey?: string;
     forcePathStyle: boolean;
   };
-  localStorageDir: string;
   langfuse?: {
     publicKey: string;
     secretKey: string;
@@ -213,6 +211,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         }
       : undefined;
 
+  if (
+    raw.NODE_ENV !== "test" &&
+    (!raw.S3_BUCKET || !raw.S3_ACCESS_KEY_ID || !raw.S3_SECRET_ACCESS_KEY)
+  ) {
+    throw new Error(
+      "Missing required S3 configuration: S3_BUCKET, S3_ACCESS_KEY_ID, and S3_SECRET_ACCESS_KEY are required.",
+    );
+  }
+
   return {
     nodeEnv: raw.NODE_ENV,
     isProduction,
@@ -239,7 +246,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       secretAccessKey: raw.S3_SECRET_ACCESS_KEY,
       forcePathStyle: raw.S3_FORCE_PATH_STYLE,
     },
-    localStorageDir: raw.OVO_LOCAL_STORAGE_DIR,
     langfuse,
     searxng: {
       enabled: raw.OVO_SEARXNG_ENABLED,

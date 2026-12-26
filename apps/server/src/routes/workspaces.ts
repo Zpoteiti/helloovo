@@ -14,6 +14,10 @@ import {
   getOrCreateDefaultWorkspace,
   isDefaultWorkspace,
 } from "../workspaces/default.js";
+import {
+  invalidateSkillsIndex,
+  shouldInvalidateSkillsForPath,
+} from "../skills/registry.js";
 import { ApiHttpError, handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
 
 export const workspaceRoutes = new Hono();
@@ -398,6 +402,9 @@ workspaceRoutes.put("/api/workspaces/:id/files/content", async (c) => {
     const buffer = await readBoundedBody(c.req.raw, MAX_UPLOAD_BYTES);
     const key = `${workspace.storagePrefix}/${relPath}`;
     await workspaceStorage.write(key, buffer, contentType);
+    if (isDefaultWorkspace(workspace) && shouldInvalidateSkillsForPath(relPath)) {
+      await invalidateSkillsIndex(user.id, workspaceStorage, workspace.storagePrefix);
+    }
     return c.json({ ok: true, path: relPath, storageKey: key, size: buffer.byteLength });
   } catch (error) {
     return handleRouteError(c, error);
@@ -462,6 +469,9 @@ workspaceRoutes.delete("/api/workspaces/:id/files", async (c) => {
       return c.json({ error: { code: ErrorCodes.VALIDATION_ERROR, message: "path is required" } }, 400);
     }
     await workspaceStorage.delete(`${workspace.storagePrefix}/${relPath}`);
+    if (isDefaultWorkspace(workspace) && shouldInvalidateSkillsForPath(relPath)) {
+      await invalidateSkillsIndex(user.id, workspaceStorage, workspace.storagePrefix);
+    }
     return c.json({ ok: true });
   } catch (error) {
     return handleRouteError(c, error);

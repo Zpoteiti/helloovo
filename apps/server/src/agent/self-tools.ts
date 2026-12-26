@@ -21,7 +21,6 @@ import {
   orgGroups,
   organizations,
   providerCredentials,
-  skills,
   userPreferences,
   users,
 } from "../db/schema.js";
@@ -45,7 +44,16 @@ import {
   unscheduleCron,
 } from "../scheduler/boss.js";
 import { getOrgRole, listAccessibleDeviceIds } from "../security/access.js";
-import { BUILTIN_SKILLS } from "../skills/registry.js";
+import {
+  SKILLS_DIR,
+  invalidateSkillsIndex,
+  listWorkspaceSkills,
+  markBuiltinSkillDeleted,
+  parseSkillFrontmatter,
+  slugifySkillId,
+} from "../skills/registry.js";
+import { workspaceStorage } from "../storage/index.js";
+import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
 
 export interface SelfConfigToolDef {
   name: string;
@@ -257,11 +265,11 @@ export const SELF_CONFIG_TOOLS: readonly SelfConfigToolDef[] = [
   {
     name: "ovo_skill_upsert",
     description:
-      "Create or update a custom reusable skill for the user (saved with source='agent' so it appears in MCP & Skills and becomes loadable via the skill tool).",
+      "Create or update a reusable skill inside the user's Default Workspace (skills/<id>/SKILL.md) so it becomes readable via read_file.",
     inputSchema: {
       type: "object",
       properties: {
-        id: { type: "string", description: "Optional existing custom skill ID to update." },
+        id: { type: "string", description: "Optional skill directory ID (slug)." },
         name: { type: "string" },
         description: { type: "string" },
         category: { type: "string" },
@@ -1061,126 +1069,96 @@ export async function callSelfConfigTool(
       }
 
       case "ovo_skill_list": {
-        const customRows = await db
-          .select({
-            id: skills.id,
-            name: skills.name,
-            description: skills.description,
-            category: skills.category,
-            source: skills.source,
-            enabled: skills.enabled,
-          })
-          .from(skills)
-          .where(eq(skills.ownerUserId, userId))
-          .orderBy(desc(skills.updatedAt));
+        const defaultWs = await getOrCreateDefaultWorkspace(userId);
+        const all = await listWorkspaceSkills(userId, workspaceStorage, defaultWs.storagePrefix, {
+          ensureBuiltins: true,
+        });
         return {
           ok: true,
-          builtin: BUILTIN_SKILLS.map(({ id, name, description, category }) => ({
-            id,
-            name,
-            description,
-            category,
-            source: "builtin",
-            enabled: true,
-          })),
-          custom: customRows,
+          builtin: all.filter((s) => s.source === "builtin"),
+          custom: all.filter((s) => s.source !== "builtin"),
         };
       }
 
       case "ovo_skill_upsert": {
         const body = z
           .object({
-            id: z.string().min(1).optional(),
+            id: z.string().min(1).max(64).optional(),
             name: z.string().trim().min(1).max(80),
             description: z.string().trim().max(500).default(""),
             category: z.string().trim().max(40).default("Custom"),
-            content: z.string().max(20_000),
+            content: z.string().max(100_000),
             enabled: z.boolean().optional(),
           })
           .parse(rawArgs);
-        if (body.id) {
-          const [existing] = await db
-            .select()
-            .from(skills)
-            .where(and(eq(skills.id, body.id), eq(skills.ownerUserId, userId)))
-            .limit(1);
-          if (!existing) return fail("not_found", "Custom skill not found");
-          const [updated] = await db
-            .update(skills)
-            .set({
-              name: body.name,
-              description: body.description,
-              category: body.category || "Custom",
-              content: body.content,
-              source: "agent",
-              ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
-              updatedAt: new Date(),
-            })
-            .where(eq(skills.id, existing.id))
-            .returning();
-          return { ok: true, skill: updated };
-        }
-        const [byName] = await db
-          .select()
-          .from(skills)
-          .where(and(eq(skills.ownerUserId, userId), eq(skills.name, body.name)))
-          .limit(1);
-        if (byName) {
-          const [updated] = await db
-            .update(skills)
-            .set({
-              description: body.description,
-              category: body.category || "Custom",
-              content: body.content,
-              source: "agent",
-              ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
-              updatedAt: new Date(),
-            })
-            .where(eq(skills.id, byName.id))
-            .returning();
-          return { ok: true, skill: updated };
-        }
-        const [created] = await db
-          .insert(skills)
-          .values({
-            ownerUserId: userId,
+        const id = slugifySkillId(body.id ?? body.name);
+        const defaultWs = await getOrCreateDefaultWorkspace(userId);
+        const key = `${defaultWs.storagePrefix}/${SKILLS_DIR}/${id}/SKILL.md`;
+        const markdown = [
+          "---",
+          `name: ${JSON.stringify(body.name)}`,
+          `description: ${JSON.stringify(body.description)}`,
+          `category: ${JSON.stringify(body.category || "Custom")}`,
+          ...(body.enabled === false ? ["disabled: true"] : []),
+          "---",
+          "",
+          body.content.trim(),
+          "",
+        ].join("\n");
+        await workspaceStorage.write(key, markdown, "text/markdown");
+        await invalidateSkillsIndex(userId, workspaceStorage, defaultWs.storagePrefix);
+        return {
+          ok: true,
+          skill: {
+            id,
             name: body.name,
             description: body.description,
             category: body.category || "Custom",
-            content: body.content,
-            source: "agent",
+            path: `${SKILLS_DIR}/${id}/SKILL.md`,
             enabled: body.enabled ?? true,
-          })
-          .returning();
-        return { ok: true, skill: created };
+          },
+        };
       }
 
       case "ovo_skill_toggle": {
         const body = z.object({ id: z.string().min(1), enabled: z.boolean() }).parse(rawArgs);
-        const [existing] = await db
-          .select({ id: skills.id })
-          .from(skills)
-          .where(and(eq(skills.id, body.id), eq(skills.ownerUserId, userId)))
-          .limit(1);
-        if (!existing) return fail("not_found", "Custom skill not found");
-        const [updated] = await db
-          .update(skills)
-          .set({ enabled: body.enabled, updatedAt: new Date() })
-          .where(eq(skills.id, existing.id))
-          .returning({ id: skills.id, name: skills.name, enabled: skills.enabled });
-        return { ok: true, skill: updated };
+        const id = slugifySkillId(body.id);
+        const defaultWs = await getOrCreateDefaultWorkspace(userId);
+        const key = `${defaultWs.storagePrefix}/${SKILLS_DIR}/${id}/SKILL.md`;
+        const buf = await workspaceStorage.read(key);
+        if (!buf) return fail("not_found", "Skill not found");
+        const parsed = parseSkillFrontmatter(buf.toString("utf8"), id);
+        const markdown = [
+          "---",
+          `name: ${JSON.stringify(parsed.name)}`,
+          `description: ${JSON.stringify(parsed.description)}`,
+          `category: ${JSON.stringify(parsed.category)}`,
+          ...(!body.enabled ? ["disabled: true"] : []),
+          "---",
+          "",
+          parsed.body.trim(),
+          "",
+        ].join("\n");
+        await workspaceStorage.write(key, markdown, "text/markdown");
+        await invalidateSkillsIndex(userId, workspaceStorage, defaultWs.storagePrefix);
+        return { ok: true, skill: { id, name: parsed.name, enabled: body.enabled } };
       }
 
       case "ovo_skill_delete": {
         const body = z.object({ id: z.string().min(1) }).parse(rawArgs);
-        const [existing] = await db
-          .select({ id: skills.id })
-          .from(skills)
-          .where(and(eq(skills.id, body.id), eq(skills.ownerUserId, userId)))
-          .limit(1);
-        if (!existing) return fail("not_found", "Custom skill not found");
-        await db.delete(skills).where(eq(skills.id, existing.id));
-        return { ok: true, deletedId: existing.id };
+        const id = slugifySkillId(body.id);
+        const defaultWs = await getOrCreateDefaultWorkspace(userId);
+        const objects = await workspaceStorage.list(
+          `${defaultWs.storagePrefix}/${SKILLS_DIR}/${id}`,
+          { limit: 1000 },
+        );
+        if (objects.length === 0) return fail("not_found", "Skill not found");
+        for (const obj of objects) {
+          await workspaceStorage.delete(obj.key);
+        }
+        await markBuiltinSkillDeleted(id, workspaceStorage, defaultWs.storagePrefix);
+        await invalidateSkillsIndex(userId, workspaceStorage, defaultWs.storagePrefix);
+        return { ok: true, deletedId: id };
       }
 
       case "ovo_automation_list": {

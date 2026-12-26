@@ -74,7 +74,12 @@ import {
   isSelfConfigTool,
   searchSelfConfigTools,
 } from "./self-tools.js";
-import { listAvailableSkillsForUser, loadSkillForUser } from "../skills/registry.js";
+import {
+  filterSkillsForPrompt,
+  invalidateSkillsIndex,
+  listWorkspaceSkills,
+  shouldInvalidateSkillsForPath,
+} from "../skills/registry.js";
 import { createSandboxProvider, type SandboxInstance } from "./sandbox.js";
 import {
   SandboxSyncSession,
@@ -271,8 +276,15 @@ async function attachDynamicTrailingContext(input: {
         device.online &&
         device.deferredToolGroups.some((group) => group.name === "cobrowser"),
     );
-    const availableSkills = await listAvailableSkillsForUser({
-      userId: input.userId,
+    const defaultWs = await getOrCreateDefaultWorkspace(input.userId);
+    const workspaceSkills = await listWorkspaceSkills(
+      input.userId,
+      workspaceStorage,
+      defaultWs.storagePrefix,
+      { ensureBuiltins: true },
+    ).catch(() => []);
+    const availableSkills = filterSkillsForPrompt({
+      skills: workspaceSkills,
       hasCobrowser,
       isGroupChannel: input.isGroupChannel,
     });
@@ -326,7 +338,13 @@ async function executeRun(runId: string): Promise<void> {
   const cleanupSandbox = async () => {
     if (syncSession) {
       try {
-        await syncSession.pushAll();
+        const finalPush = await syncSession.pushAll();
+        if (finalPush.skillsChanged) {
+          const defaultPlan = syncSession.plans.find((p) => p.isDefault);
+          if (defaultPlan) {
+            await invalidateSkillsIndex(run.userId, workspaceStorage, defaultPlan.storagePrefix);
+          }
+        }
       } catch (err) {
         console.warn("[sandbox-sync] final push failed", err);
       }
@@ -553,11 +571,17 @@ async function executeRun(runId: string): Promise<void> {
       onCloudFileWrite: async (relPath, data) => {
         if (syncSession) {
           await syncSession.mirrorWrite(workspacePrefix, relPath, data);
+          if (shouldInvalidateSkillsForPath(relPath)) {
+            await invalidateSkillsIndex(run.userId, workspaceStorage, workspacePrefix);
+          }
         }
       },
       afterSandboxExec: async () => {
         if (syncSession) {
           const pushed = await syncSession.pushAll();
+          if (pushed.skillsChanged) {
+            await invalidateSkillsIndex(run.userId, workspaceStorage, workspacePrefix);
+          }
           if (pushed.warnings.length > 0) {
             console.warn("[sandbox-sync] push warnings", pushed.warnings);
           }
@@ -694,30 +718,6 @@ async function executeRun(runId: string): Promise<void> {
           reason: decision.reason,
           secretValues: decision.secretValues,
         };
-      },
-      loadSkill: async (skillId) => {
-        const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
-        const connections = getDeviceConnections();
-        const hasCobrowser = [...allowedDeviceIds].some((deviceId) => {
-          const conn = connections.get(deviceId);
-          return Boolean(conn?.tools.some((tool) => tool.name.startsWith("cobrowser_")));
-        });
-        const loaded = await loadSkillForUser({
-          userId: run.userId,
-          skillId,
-          hasCobrowser,
-          isGroupChannel,
-        });
-        if (!loaded) {
-          return {
-            ok: false,
-            error: {
-              code: "skill_not_found",
-              message: `Skill "${skillId}" is not available. Check <available_skills> for valid skill IDs.`,
-            },
-          };
-        }
-        return { ok: true, ...loaded };
       },
       callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
       mcpSearchTools: async (query, targetDevice) => {
