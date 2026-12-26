@@ -543,6 +543,7 @@ export async function processApprovalResume(
       .set({
         status,
         decisionReason: approval.decisionReason ?? "approval_expired",
+        secretValuesEncrypted: null,
         resolvedAt: new Date(),
       })
       .where(

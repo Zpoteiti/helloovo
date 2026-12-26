@@ -12,6 +12,8 @@ import {
   OpenSandboxProvider,
   SandboxDisabledError,
   SandboxOfflineError,
+  buildSandboxHeaders,
+  buildSandboxNetworkPolicy,
   createSandboxProvider,
   normalizeSandboxBaseUrl,
   type SandboxInstance,
@@ -35,6 +37,8 @@ const cfg = {
   image: "ubuntu:24.04",
   maxActive: 2,
   timeoutSeconds: 600,
+  cpu: "1",
+  memory: "1Gi",
 };
 
 describe("sandbox provider", () => {
@@ -192,5 +196,54 @@ describe("sandbox provider", () => {
       error: { code: "sandbox_offline" },
     });
     expect(requestApproval).not.toHaveBeenCalled();
+  });
+
+  it("passes CF Access headers, server proxy mode, resource limits, and SMTP egress blocks", async () => {
+    const fetchMock = vi.fn(async () => new Response("ok", { status: 200 }));
+    sandboxCreateMock.mockResolvedValueOnce(fakeSandbox());
+    const provider = new OpenSandboxProvider(
+      {
+        ...cfg,
+        domain: "https://sandbox.helloovo.com/v1",
+        useServerProxy: true,
+        cpu: "2",
+        memory: "2Gi",
+        cfAccessClientId: "cf-id",
+        cfAccessClientSecret: "cf-secret",
+      },
+      { fetch: fetchMock as unknown as typeof fetch },
+    );
+    await provider.create({ workspaceId: "ws-2" });
+    const [, probeInit] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(probeInit.headers).toMatchObject({
+      "OPEN-SANDBOX-API-KEY": "test-key",
+      "CF-Access-Client-Id": "cf-id",
+      "CF-Access-Client-Secret": "cf-secret",
+    });
+    expect(sandboxCreateMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        connectionConfig: expect.objectContaining({
+          protocol: "https",
+          domain: "sandbox.helloovo.com",
+          useServerProxy: true,
+          headers: {
+            "CF-Access-Client-Id": "cf-id",
+            "CF-Access-Client-Secret": "cf-secret",
+          },
+        }),
+        resource: { cpu: "2", memory: "2Gi" },
+      }),
+    );
+    const policy = buildSandboxNetworkPolicy();
+    expect(policy.egress).toEqual(
+      expect.arrayContaining([
+        { action: "deny", target: "192.168.0.0/16" },
+        { action: "deny", target: "169.254.169.254/32" },
+        { action: "deny", ports: [25, 465, 587] },
+      ]),
+    );
+    expect(buildSandboxHeaders({ apiKey: "k" })).toEqual({
+      "OPEN-SANDBOX-API-KEY": "k",
+    });
   });
 });

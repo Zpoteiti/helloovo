@@ -75,6 +75,11 @@ const envSchema = z.object({
   OVO_OPENSANDBOX_IMAGE: optionalString,
   OVO_OPENSANDBOX_MAX_ACTIVE: numberFromEnv(1).pipe(z.number().int().min(0)),
   OVO_OPENSANDBOX_TIMEOUT_SECONDS: numberFromEnv(600).pipe(z.number().int().min(30)),
+  OVO_OPENSANDBOX_USE_SERVER_PROXY: optionalString,
+  OVO_OPENSANDBOX_CPU: optionalString,
+  OVO_OPENSANDBOX_MEMORY: optionalString,
+  OVO_OPENSANDBOX_CF_ACCESS_CLIENT_ID: optionalString,
+  OVO_OPENSANDBOX_CF_ACCESS_CLIENT_SECRET: optionalString,
 
   REDIS_URL: optionalString,
   OVO_DESKTOP_SERVER_URL: optionalString,
@@ -128,6 +133,11 @@ export interface AppConfig {
     image: string;
     maxActive: number;
     timeoutSeconds: number;
+    useServerProxy?: boolean;
+    cpu: string;
+    memory: string;
+    cfAccessClientId?: string;
+    cfAccessClientSecret?: string;
   };
   redisUrl?: string;
   desktopServerUrl: string;
@@ -175,6 +185,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         image: raw.OVO_OPENSANDBOX_IMAGE ?? "ubuntu:24.04",
         maxActive: raw.OVO_OPENSANDBOX_MAX_ACTIVE,
         timeoutSeconds: raw.OVO_OPENSANDBOX_TIMEOUT_SECONDS,
+        useServerProxy:
+          raw.OVO_OPENSANDBOX_USE_SERVER_PROXY !== undefined
+            ? ["1", "true", "yes", "on"].includes(
+                raw.OVO_OPENSANDBOX_USE_SERVER_PROXY.trim().toLowerCase(),
+              )
+            : raw.OVO_OPENSANDBOX_DOMAIN.trim().toLowerCase().startsWith("https://"),
+        cpu: raw.OVO_OPENSANDBOX_CPU ?? "1",
+        memory: raw.OVO_OPENSANDBOX_MEMORY ?? "1Gi",
+        cfAccessClientId: raw.OVO_OPENSANDBOX_CF_ACCESS_CLIENT_ID,
+        cfAccessClientSecret: raw.OVO_OPENSANDBOX_CF_ACCESS_CLIENT_SECRET,
       }
     : undefined;
 

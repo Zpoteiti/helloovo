@@ -69,6 +69,39 @@ export function ChatPage() {
     retry: false,
   });
 
+  const tasksQuery = useQuery({
+    queryKey: ["tasks", conversationId],
+    queryFn: () => api.getConversationTasks(conversationId as string),
+    enabled: Boolean(conversationId),
+    staleTime: 2_000,
+    retry: false,
+    refetchInterval: (query) => {
+      const list = query.state.data ?? [];
+      return list.some((task) => task.status === "running") ? 3_000 : false;
+    },
+  });
+  const backgroundTasks = tasksQuery.data ?? [];
+  const prevRunningTasksRef = useRef(0);
+  useEffect(() => {
+    const runningNow = backgroundTasks.filter((task) => task.status === "running").length;
+    if (prevRunningTasksRef.current > 0 && runningNow < prevRunningTasksRef.current) {
+      void refreshMessages();
+    }
+    prevRunningTasksRef.current = runningNow;
+  }, [backgroundTasks]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleKillTask = useCallback(
+    async (taskId: string) => {
+      try {
+        await api.killTask(taskId);
+        await queryClient.invalidateQueries({ queryKey: ["tasks", conversationId] });
+      } catch {
+        // ignore transient errors
+      }
+    },
+    [conversationId, queryClient],
+  );
+
   const [optimistic, setOptimistic] = useState<ChatMessage[]>([]);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [model, setModel] = useState<ModelRef | null>(null);
@@ -135,6 +168,7 @@ export function ChatPage() {
             message.createdAt != null &&
             new Date(message.createdAt).getTime() >= startedMs,
         );
+        void queryClient.invalidateQueries({ queryKey: ["tasks", doneConversationId] });
         if (hasRun || hasAssistant) clear();
       })();
     },
@@ -525,6 +559,8 @@ export function ChatPage() {
         devicesLoading={devicesQuery.isLoading}
         voiceRealtimeReady={devicesQuery.data?.capabilitiesAvailable?.voiceRealtime}
         fastDecisionReady={devicesQuery.data?.capabilitiesAvailable?.fastDecision}
+        backgroundTasks={backgroundTasks}
+        onKillTask={handleKillTask}
       />
       <ChatThread
         currentUserName={currentUserName}

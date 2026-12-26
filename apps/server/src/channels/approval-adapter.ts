@@ -58,7 +58,17 @@ export function parseApprovalCallbackData(
 
 export function buildApprovalCardText(input: ApprovalCardInput): string {
   const { approval } = input;
-  const args = JSON.stringify(approval.argumentsJson ?? {}, null, 2);
+  const rawArgs =
+    approval.argumentsJson && typeof approval.argumentsJson === "object"
+      ? (approval.argumentsJson as Record<string, unknown>)
+      : {};
+  const requiresSecret = rawArgs.requiresSecret === true;
+  const cleanArgs: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(rawArgs)) {
+    if (key === "requiresSecret" || key === "secretFields" || key === "requiresApiKey") continue;
+    cleanArgs[key] = value;
+  }
+  const args = JSON.stringify(cleanArgs, null, 2);
   const clipped = args.length > 1200 ? `${args.slice(0, 1200)}\n...` : args;
   const lines = [
     "🔐 Approval required",
@@ -71,6 +81,12 @@ export function buildApprovalCardText(input: ApprovalCardInput): string {
   lines.push(
     `Expires: ${approval.expiresAt.toISOString()}`,
   );
+  if (requiresSecret) {
+    lines.push(
+      "This action requires a secret/API key. For security, please open helloovo Web or Desktop to enter it securely (do NOT paste secrets in chat). You can still reply 'reject' here to cancel.",
+    );
+    return lines.join("\n");
+  }
   const supportsButtons =
     input.channelType === "telegram" ||
     input.channelType === "discord" ||

@@ -4,7 +4,9 @@ import type { Device } from "../../lib/types";
 import { OvOLogo } from "../Logo";
 import { Badge, Switch } from "../ui";
 import { DevicesPopover } from "./DevicesPopover";
+import { BackgroundTasksPopover } from "./BackgroundTasksPopover";
 import { VoiceCallPopover } from "./VoiceCallPopover";
+import type { BackgroundTask } from "../../lib/types";
 
 export function ChatHeader({
   streaming,
@@ -17,6 +19,8 @@ export function ChatHeader({
   devicesLoading,
   voiceRealtimeReady,
   fastDecisionReady,
+  backgroundTasks = [],
+  onKillTask,
 }: {
   streaming: boolean;
   isChannelMirror: boolean;
@@ -28,6 +32,8 @@ export function ChatHeader({
   devicesLoading: boolean;
   voiceRealtimeReady?: boolean;
   fastDecisionReady?: boolean;
+  backgroundTasks?: BackgroundTask[];
+  onKillTask?: (taskId: string) => Promise<void>;
 }) {
   const { t } = useI18n();
   const statusLabel = streaming ? t("chat.activeRun") : t("chat.statusReady");
@@ -59,6 +65,9 @@ export function ChatHeader({
           ) : null}
         </div>
         <div className="flex shrink-0 items-center gap-2">
+          {onKillTask && backgroundTasks.length > 0 ? (
+            <BackgroundTasksPopover tasks={backgroundTasks} onKill={onKillTask} />
+          ) : null}
           <VoiceCallPopover
             voiceRealtimeReady={voiceRealtimeReady}
             fastDecisionReady={fastDecisionReady}

@@ -1,4 +1,16 @@
+import path from "node:path";
 import { jsonSchema, tool, type ToolSet } from "ai";
+import { parseDocument } from "@helloovo/doc-parser";
+import {
+  DOC_EXTENSIONS,
+  MAX_READ_IMAGE_BYTES,
+  detectImageMime,
+  extractReadImage,
+  findSimilarNames,
+  formatDirectoryPage,
+  formatTextPage,
+  isBinaryBuffer,
+} from "./read-format.js";
 import {
   OVO_TARGET_DEVICE_PARAM,
   extractOvoTargetDevice,
@@ -41,6 +53,7 @@ export const FROZEN_TOOL_NAMES = [
   "memory_update_doc",
   "skill",
   "delegate_subagent",
+  "manage_task",
   "tool_search",
   "call_tool",
 ] as const;
@@ -122,20 +135,28 @@ export interface ToolContext {
     model?: string;
     reasoning?: string;
     maxSteps?: number;
+    background?: boolean;
     toolCallId: string;
     abortSignal?: AbortSignal;
   }) => Promise<{
     ok: boolean;
+    taskId?: string;
+    status?: "running" | "completed" | "failed" | "cancelled";
     role?: string;
     model?: string;
     provider?: string;
     reasoning?: string;
     summary?: string;
+    note?: string;
     steps?: number;
     toolCallCount?: number;
     aborted?: boolean;
     error?: { code: string; message: string };
   }>;
+  manageTasks?: (input: {
+    action: "list" | "status" | "kill";
+    taskId?: string;
+  }) => Promise<unknown>;
   callDeviceBuiltin?: (
     targetDevice: string,
     toolName: string,
@@ -246,7 +267,7 @@ export async function offloadToolResult(
   result: unknown,
 ): Promise<unknown> {
   if (toolName === "read_file" || toolName === "skill") return result;
-  if (extractCobrowserScreenshot(result)) return result;
+  if (extractCobrowserScreenshot(result) || extractReadImage(result)) return result;
   const serialized =
     typeof result === "string" ? result : JSON.stringify(result ?? null);
   const bytes = Buffer.byteLength(serialized, "utf8");
@@ -267,6 +288,17 @@ function summaryOf(result: unknown): string {
     const shot = extractCobrowserScreenshot(result);
     if (shot) {
       return JSON.stringify({ ok: true, result: { ...shot.metadata, dataOmitted: true } }).slice(0, 1600);
+    }
+    const readImg = extractReadImage(result);
+    if (readImg) {
+      return JSON.stringify({
+        ok: true,
+        type: "image",
+        path: readImg.path,
+        mime: readImg.mime,
+        sizeBytes: readImg.sizeBytes,
+        dataOmitted: true,
+      }).slice(0, 1600);
     }
     const text = typeof result === "string" ? result : JSON.stringify(result);
     return text.slice(0, 1600);
@@ -556,11 +588,110 @@ function createRoutedHandler(
 }
 
 export function createFrozenTools(ctx: ToolContext): ToolSet {
-  const readFile = frozenTool(
-    ctx,
-    "read_file",
-    "Read a text file from the workspace or a paired device. Supports pagination via offset/limit lines.",
-    {
+  const readFileHandler = createRoutedHandler(ctx, "read_file", async (input) => {
+    const args = asRecord(input);
+    const rawPath = String(args.path ?? "").trim();
+    const cleanedPath = rawPath.replace(/\\/g, "/").replace(/^\.?\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
+    const offset = typeof args.offset === "number" ? args.offset : undefined;
+    const limit = typeof args.limit === "number" ? args.limit : undefined;
+
+    if (cleanedPath.includes("..")) {
+      return errorResult("invalid_path", "Invalid workspace path");
+    }
+
+    const listDirEntries = async (dirRel: string) => {
+      const prefix = dirRel ? `${ctx.workspacePrefix}/${dirRel}` : ctx.workspacePrefix;
+      const objects = await ctx.storage.list(prefix, { limit: 2000 });
+      const rootPrefix = `${ctx.workspacePrefix}/`;
+      const folderPrefix = dirRel ? `${dirRel}/` : "";
+      const seen = new Map<string, boolean>();
+      for (const obj of objects) {
+        const rel = obj.key.startsWith(rootPrefix) ? obj.key.slice(rootPrefix.length) : obj.key;
+        if (!rel || (folderPrefix && !rel.startsWith(folderPrefix))) continue;
+        if (!dirRel && (rel.startsWith(".offload/") || rel.startsWith(".screenshots/"))) continue;
+        const remainder = folderPrefix ? rel.slice(folderPrefix.length) : rel;
+        if (!remainder) continue;
+        const slash = remainder.indexOf("/");
+        if (slash !== -1) {
+          seen.set(`${remainder.slice(0, slash)}/`, true);
+        } else {
+          seen.set(remainder, false);
+        }
+      }
+      return [...seen.entries()]
+        .sort((a, b) => Number(b[1]) - Number(a[1]) || a[0].localeCompare(b[0]))
+        .map(([name]) => name);
+    };
+
+    if (!cleanedPath || rawPath === "." || rawPath.endsWith("/")) {
+      const entries = await listDirEntries(cleanedPath);
+      if (cleanedPath && entries.length === 0) {
+        return errorResult("not_found", `File or directory not found: ${rawPath}`);
+      }
+      return formatDirectoryPage(cleanedPath || ".", entries, { offset, limit });
+    }
+
+    const data = await ctx.storage.read(workspaceKey(ctx, cleanedPath));
+    if (!data) {
+      const dirEntries = await listDirEntries(cleanedPath);
+      if (dirEntries.length > 0) {
+        return formatDirectoryPage(cleanedPath, dirEntries, { offset, limit });
+      }
+      const parentDir = path.posix.dirname(cleanedPath);
+      const siblings = await listDirEntries(parentDir === "." ? "" : parentDir).catch(() => []);
+      const base = path.posix.basename(cleanedPath);
+      const suggestions = findSimilarNames(
+        siblings.map((entry) => entry.replace(/\/$/, "")),
+        base,
+      ).map((name) => (parentDir === "." ? name : `${parentDir}/${name}`));
+      const message =
+        suggestions.length > 0
+          ? `File not found: ${rawPath}\n\nDid you mean one of these?\n${suggestions.join("\n")}`
+          : `File not found: ${rawPath}`;
+      return errorResult("not_found", message);
+    }
+
+    const ext = path.posix.extname(cleanedPath.toLowerCase());
+    if (DOC_EXTENSIONS.has(ext)) {
+      const parsed = await parseDocument(data, path.posix.basename(cleanedPath));
+      const page = formatTextPage(cleanedPath, parsed.text, { offset, limit });
+      return {
+        ...page,
+        format: parsed.format,
+        metadata: parsed.metadata,
+        truncated: page.truncated || parsed.truncated,
+      };
+    }
+
+    const imageMime = detectImageMime(cleanedPath, data);
+    if (imageMime) {
+      if (data.byteLength > MAX_READ_IMAGE_BYTES) {
+        return errorResult(
+          "media_too_large",
+          `Image exceeds ${Math.round(MAX_READ_IMAGE_BYTES / (1024 * 1024))} MB limit: ${rawPath}`,
+        );
+      }
+      return {
+        ok: true,
+        type: "image",
+        path: cleanedPath,
+        mime: imageMime,
+        sizeBytes: data.byteLength,
+        data: data.toString("base64"),
+      };
+    }
+
+    if (isBinaryBuffer(data)) {
+      return errorResult("binary_file", `Cannot read binary file: ${rawPath}`);
+    }
+
+    return formatTextPage(cleanedPath, data.toString("utf8"), { offset, limit });
+  });
+
+  const readFile = tool({
+    description:
+      "Read a file or directory from the workspace or a paired device. Supports text (1-based <line>: <content>, offset/limit capped at 2000 lines / 50 KB), PDF/DOCX/XLSX documents, directories, and images (for vision models).",
+    inputSchema: jsonSchema({
       type: "object",
       properties: {
         path: { type: "string" },
@@ -570,25 +701,52 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       },
       required: ["path"],
       additionalProperties: false,
+    } as never),
+    execute: async (input, execOpts) => {
+      return executeWithPolicy(
+        ctx,
+        execOpts.toolCallId,
+        "read_file",
+        asRecord(input),
+        readFileHandler,
+        { abortSignal: execOpts.abortSignal },
+      );
     },
-    createRoutedHandler(ctx, "read_file", async (input) => {
-      const args = asRecord(input);
-      const path = String(args.path ?? "");
-      const data = await ctx.storage.read(workspaceKey(ctx, path));
-      if (!data) return errorResult("not_found", `File not found: ${path}`);
-      const lines = data.toString("utf8").split("\n");
-      const offset = Math.max(0, Number(args.offset ?? 0));
-      const limit = Math.min(2000, Math.max(1, Number(args.limit ?? 500)));
-      const slice = lines.slice(offset, offset + limit);
+    toModelOutput: ({ output }) => {
+      const img = extractReadImage(output);
+      if (!img) {
+        return { type: "json", value: (output ?? null) as never };
+      }
+      if (ctx.isVisionModel === false) {
+        return {
+          type: "text",
+          value: JSON.stringify({
+            ok: true,
+            type: "image",
+            path: img.path,
+            mime: img.mime,
+            sizeBytes: img.sizeBytes,
+            note: "Image file read, but this model does not support inline vision.",
+          }),
+        };
+      }
       return {
-        path,
-        totalLines: lines.length,
-        offset,
-        content: slice.join("\n"),
-        truncated: offset + limit < lines.length,
+        type: "content",
+        value: [
+          {
+            type: "text",
+            text: `Image read successfully: ${img.path} [${img.mime}, ${img.sizeBytes} bytes]`,
+          },
+          {
+            type: "file",
+            mediaType: img.mime,
+            data: { type: "data", data: img.data },
+            filename: path.posix.basename(img.path),
+          },
+        ],
       };
-    }),
-  );
+    },
+  });
 
   const writeFile = frozenTool(
     ctx,
@@ -1001,7 +1159,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const delegateSubagentTool = frozenTool(
     ctx,
     "delegate_subagent",
-    "Spawn an isolated subagent to offload multi-step research, codebase exploration, or parallel file edits and non-destructive tests. Subagents inherit your permission mode (or clamp to read_only) and never prompt for human approval directly — destructive actions return to you. Leave model empty to use the user's configured default subagent model (or inherit yours); pass model/reasoning to choose a faster/cheaper accessible chat model.",
+    "Spawn an isolated subagent to offload multi-step research, codebase exploration, or parallel file edits and non-destructive tests. Set background=true to return immediately and continue other work — you will be automatically woken up when it finishes. Subagents inherit your permission mode (or clamp to read_only) and never prompt for human approval directly — destructive actions return to you. Leave model empty to use the user's configured default subagent model (or inherit yours); pass model/reasoning to choose a faster/cheaper accessible chat model.",
     {
       type: "object",
       properties: {
@@ -1030,6 +1188,10 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           type: "number",
           description: "Maximum agent loop steps (1-25, default 15).",
         },
+        background: {
+          type: "boolean",
+          description: "Run asynchronously without blocking the current turn; automatically notifies/wakes you when done.",
+        },
       },
       required: ["task"],
       additionalProperties: false,
@@ -1055,6 +1217,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         typeof args.max_steps === "number" && Number.isFinite(args.max_steps)
           ? Math.min(25, Math.max(1, Math.round(args.max_steps)))
           : undefined;
+      const background = args.background === true;
       return ctx.runSubagent({
         task,
         role,
@@ -1062,9 +1225,46 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         model,
         reasoning,
         maxSteps,
+        background,
         toolCallId: opts.toolCallId,
         abortSignal: opts.signal,
       });
+    },
+  );
+
+  const manageTaskTool = frozenTool(
+    ctx,
+    "manage_task",
+    "List, inspect, or kill background subagents spawned in this conversation. Do not poll in a loop — you are automatically notified when background tasks finish.",
+    {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["list", "status", "kill"],
+        },
+        task_id: {
+          type: "string",
+          description: "Required for 'status' and 'kill'.",
+        },
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+    async (input) => {
+      const args = asRecord(input);
+      const action = args.action;
+      if (action !== "list" && action !== "status" && action !== "kill") {
+        return errorResult("validation_error", "action must be list, status, or kill");
+      }
+      if (!ctx.manageTasks) {
+        return errorResult("tasks_unavailable", "Background task management is not available in this context");
+      }
+      const taskId = typeof args.task_id === "string" && args.task_id.trim() ? args.task_id.trim() : undefined;
+      if ((action === "status" || action === "kill") && !taskId) {
+        return errorResult("validation_error", `task_id is required for action '${action}'`);
+      }
+      return ctx.manageTasks({ action, taskId });
     },
   );
 
@@ -1202,6 +1402,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     memory_update_doc: memoryUpdateDocTool,
     skill: skillTool,
     delegate_subagent: delegateSubagentTool,
+    manage_task: manageTaskTool,
     tool_search: toolSearchTool,
     call_tool: callTool,
   } as const;

@@ -554,3 +554,20 @@ export interface PersonalAccessToken {
   expiresAt?: string | null;
   lastUsedAt?: string | null;
 }
+
+export interface BackgroundTask {
+  id: string;
+  conversationId: string;
+  kind: string;
+  role?: string | null;
+  label: string;
+  modelId?: string | null;
+  provider?: string | null;
+  status: "running" | "completed" | "failed" | "cancelled" | "interrupted" | string;
+  resultSummary?: string | null;
+  errorMessage?: string | null;
+  steps?: number;
+  toolCallCount?: number;
+  startedAt: string;
+  finishedAt?: string | null;
+}

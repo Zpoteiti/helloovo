@@ -1,0 +1,56 @@
+# Generic hardened OpenSandbox server config (home PC or dedicated VPS).
+# Mount read-only at /etc/opensandbox/config.toml inside opensandbox-server.
+# Inject the API key via environment variable OPENSANDBOX_SERVER_API_KEY
+# instead of hardcoding secrets in this file.
+
+[server]
+host = "127.0.0.1"
+port = 8090
+max_sandbox_timeout_seconds = 1800
+
+[proxy]
+# Target the loopback host-mapped execd ports (127.0.0.1:40000-40100) so the
+# server works reliably whether running on the host or with host networking.
+resolve_internal = false
+
+[log]
+level = "INFO"
+
+[runtime]
+type = "docker"
+execd_image = "opensandbox/execd:release-1.3.1"
+
+[storage]
+# Restrict host bind mounts strictly to a non-existent path so API callers
+# cannot mount arbitrary host directories into sandboxes.
+allowed_host_paths = ["/var/empty/opensandbox-disabled"]
+volume_default_size = "1Gi"
+
+[store]
+type = "sqlite"
+path = "/data/opensandbox.db"
+
+[docker]
+# Egress sidecar + networkPolicy require "bridge" networking.
+network_mode = "bridge"
+port_range_min = 40000
+port_range_max = 40100
+publish_host = "127.0.0.1"
+drop_capabilities = ["AUDIT_WRITE", "MKNOD", "NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_TIME", "SYS_TTY_CONFIG"]
+no_new_privileges = true
+apparmor_profile = ""
+pids_limit = 256
+seccomp_profile = ""
+
+[ingress]
+mode = "direct"
+
+[egress]
+image = "opensandbox/egress:release-1.3.1"
+# Enforce outbound CIDR and port blocks at both DNS and nftables layers.
+mode = "dns+nft"
+readiness_timeout_seconds = 30.0
+
+[renew_intent]
+enabled = false
+min_interval_seconds = 60

@@ -116,14 +116,37 @@ export const SANDBOX_BLOCKED_EGRESS_CIDRS = [
   "metadata.google.internal",
 ] as const;
 
+export const SANDBOX_BLOCKED_SMTP_PORTS = [25, 465, 587] as const;
+
 export function buildSandboxNetworkPolicy() {
   return {
     defaultAction: "allow" as const,
-    egress: SANDBOX_BLOCKED_EGRESS_CIDRS.map((target) => ({
-      action: "deny" as const,
-      target,
-    })),
+    egress: [
+      ...SANDBOX_BLOCKED_EGRESS_CIDRS.map((target) => ({
+        action: "deny" as const,
+        target,
+      })),
+      {
+        action: "deny" as const,
+        ports: [...SANDBOX_BLOCKED_SMTP_PORTS],
+      },
+    ],
   };
+}
+
+export function buildSandboxHeaders(
+  cfg: Pick<
+    NonNullable<AppConfig["openSandbox"]>,
+    "apiKey" | "cfAccessClientId" | "cfAccessClientSecret"
+  >,
+): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (cfg.apiKey) headers["OPEN-SANDBOX-API-KEY"] = cfg.apiKey;
+  if (cfg.cfAccessClientId && cfg.cfAccessClientSecret) {
+    headers["CF-Access-Client-Id"] = cfg.cfAccessClientId;
+    headers["CF-Access-Client-Secret"] = cfg.cfAccessClientSecret;
+  }
+  return headers;
 }
 
 class OpenSandboxInstanceHandle implements SandboxInstance {
@@ -234,8 +257,10 @@ export class OpenSandboxProvider implements SandboxProvider {
   }
 
   private async runProbe(): Promise<void> {
-    const headers: Record<string, string> = { accept: "application/json" };
-    if (this.cfg.apiKey) headers["OPEN-SANDBOX-API-KEY"] = this.cfg.apiKey;
+    const headers: Record<string, string> = {
+      accept: "application/json",
+      ...buildSandboxHeaders(this.cfg),
+    };
     let response: Response;
     try {
       response = await this.fetchFn(this.probeUrl(), {
@@ -286,16 +311,28 @@ export class OpenSandboxProvider implements SandboxProvider {
     }
     this.active += 1;
     try {
+      const normalizedBase = normalizeSandboxBaseUrl(this.cfg.domain);
+      const parsed = new URL(normalizedBase);
+      const protocol = parsed.protocol === "https:" ? "https" : "http";
+      const extraHeaders = buildSandboxHeaders(this.cfg);
+      delete extraHeaders["OPEN-SANDBOX-API-KEY"];
       const sandbox = await Sandbox.create({
         connectionConfig: {
-          domain: this.cfg.domain,
+          protocol,
+          domain: `${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname}`,
           apiKey: this.cfg.apiKey,
+          useServerProxy:
+            this.cfg.useServerProxy ?? protocol === "https",
+          ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
         },
         image: opts.image ?? this.cfg.image,
         timeoutSeconds: this.cfg.timeoutSeconds,
         metadata: { workspaceId: opts.workspaceId },
         env: opts.env,
-        resource: { cpu: "1", memory: "2Gi" },
+        resource: {
+          cpu: this.cfg.cpu ?? "1",
+          memory: this.cfg.memory ?? "1Gi",
+        },
         networkPolicy: buildSandboxNetworkPolicy(),
       });
       this.offlineUntil = 0;

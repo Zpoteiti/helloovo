@@ -24,6 +24,10 @@ import {
   listMessages,
 } from "../db/conversation-repo.js";
 import { cancelRun, dispatchUserMessage } from "../agent/runtime.js";
+import {
+  killBackgroundTask,
+  listBackgroundTasksForConversation,
+} from "../agent/background-tasks.js";
 import { compactConversation } from "../agent/compaction.js";
 import { eventBus } from "../agent/event-bus.js";
 import { ensureMemoryDocuments, updateMemoryDocument } from "../memory/service.js";
@@ -338,6 +342,38 @@ conversationRoutes.post("/api/conversations/:id/commands", async (c) => {
       default:
         return c.json({ ok: true, command: body.command });
     }
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+conversationRoutes.get("/api/conversations/:id/tasks", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    const conversation = await findConversationForUser(id, user.id);
+    if (!conversation) {
+      return c.json({ error: { code: "not_found", message: "Conversation not found" } }, 404);
+    }
+    const tasks = await listBackgroundTasksForConversation(id, user.id, 30);
+    return c.json({ tasks });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+conversationRoutes.post("/api/tasks/:taskId/kill", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const taskId = c.req.param("taskId");
+    const result = await killBackgroundTask(taskId, user.id);
+    if (!result.ok) {
+      return c.json(
+        { error: result.error ?? { code: "not_found", message: "Task not found" } },
+        404,
+      );
+    }
+    return c.json(result);
   } catch (error) {
     return handleRouteError(c, error);
   }

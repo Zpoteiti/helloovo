@@ -2,6 +2,7 @@ import type {
   Attachment,
   AuthConfig,
   AutomationsResponse,
+  BackgroundTask,
   CatalogEntry,
   ChatMessage,
   ConversationsResponse,
@@ -204,6 +205,17 @@ export const api = {
       method: "POST",
       body: {},
     }),
+  getConversationTasks: async (conversationId: string): Promise<BackgroundTask[]> => {
+    const raw = await request<{ tasks?: BackgroundTask[] }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/tasks`,
+    );
+    return asArray<BackgroundTask>(raw.tasks);
+  },
+  killTask: (taskId: string) =>
+    request<{ ok: boolean; status?: string }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/kill`,
+      { method: "POST", body: {} },
+    ),
 
   // Approvals
   decideApproval: (

@@ -125,22 +125,56 @@ approvalRoutes.post("/api/approvals/:id/decision", async (c) => {
         409,
       );
     }
+    const argsObj =
+      approval.argumentsJson && typeof approval.argumentsJson === "object"
+        ? (approval.argumentsJson as Record<string, unknown>)
+        : {};
+    const requiresSecret = argsObj.requiresSecret === true;
+    const requiredSecretFields = requiresSecret
+      ? Array.isArray(argsObj.secretFields) && argsObj.secretFields.length > 0
+        ? argsObj.secretFields.map(String).filter(Boolean)
+        : ["apiKey"]
+      : [];
     const now = new Date();
     const expired = approval.expiresAt.getTime() <= now.getTime();
+    if (!expired && body.decision === "approved" && requiredSecretFields.length > 0) {
+      const provided = body.secretValues ?? {};
+      const missing = requiredSecretFields.filter((field) => !provided[field]?.trim());
+      if (missing.length > 0) {
+        return c.json(
+          {
+            error: {
+              code: ErrorCodes.VALIDATION_ERROR,
+              message: `Missing required secret field(s): ${missing.join(", ")}`,
+            },
+          },
+          400,
+        );
+      }
+    }
     const status = expired
       ? ("expired" as const)
       : body.decision === "approved"
         ? ("approved" as const)
         : ("rejected" as const);
+    const cleanedSecrets =
+      status === "approved" && body.secretValues
+        ? Object.fromEntries(
+            Object.entries(body.secretValues)
+              .filter(([, value]) => typeof value === "string" && value.trim().length > 0)
+              .map(([key, value]) => [key, value.trim()]),
+          )
+        : undefined;
     const [claimed] = await db
       .update(pendingApprovals)
       .set({
         status,
         decidedByUserId: user.id,
         decisionReason: body.reason ?? null,
-        secretValuesEncrypted: body.secretValues
-          ? encryptAtRest(JSON.stringify(body.secretValues))
-          : null,
+        secretValuesEncrypted:
+          cleanedSecrets && Object.keys(cleanedSecrets).length > 0
+            ? encryptAtRest(JSON.stringify(cleanedSecrets))
+            : null,
         resolvedAt: now,
       })
       .where(
@@ -156,7 +190,7 @@ approvalRoutes.post("/api/approvals/:id/decision", async (c) => {
         409,
       );
     }
-    if (status === "approved" && body.alwaysAllow) {
+    if (status === "approved" && body.alwaysAllow && !requiresSecret) {
       const rawCommand =
         approval.toolName === "exec" &&
         approval.argumentsJson &&
@@ -173,8 +207,8 @@ approvalRoutes.post("/api/approvals/:id/decision", async (c) => {
     const resolvedInMemory = approvalManager.resolve(id, {
       approved: status === "approved",
       reason: expired ? "approval_expired" : body.reason,
-      ...(status === "approved" && body.secretValues
-        ? { secretValues: body.secretValues }
+      ...(status === "approved" && cleanedSecrets && Object.keys(cleanedSecrets).length > 0
+        ? { secretValues: cleanedSecrets }
         : {}),
     });
     eventBus.append(approval.runId, {

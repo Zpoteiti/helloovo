@@ -9,6 +9,7 @@ import { startCatalogRefreshTimer, stopCatalogRefreshTimer } from "./models/cata
 import { startScheduler, stopScheduler } from "./scheduler/boss.js";
 import { cloudMcpHub } from "./mcp/cloud-hub.js";
 import { channelManager } from "./channels/manager.js";
+import { reapStaleBackgroundTasks } from "./agent/background-tasks.js";
 
 const nodeMajor = Number.parseInt(process.versions.node.split(".")[0] ?? "0", 10);
 if (nodeMajor < 24) {
@@ -20,6 +21,10 @@ if (config.databaseUrl) {
   try {
     await runMigrations();
     console.log("[db] migrations applied");
+    const reapedTasks = await reapStaleBackgroundTasks({ startup: true }).catch(() => 0);
+    if (reapedTasks > 0) {
+      console.log(`[tasks] marked ${reapedTasks} orphaned background task(s) interrupted`);
+    }
   } catch (error) {
     console.error("[db] migration failed — refusing to start", error);
     process.exit(1);

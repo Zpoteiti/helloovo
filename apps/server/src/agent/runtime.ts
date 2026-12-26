@@ -13,6 +13,7 @@ import {
 import { db } from "../db/index.js";
 import {
   agentRuns,
+  backgroundTasks,
   conversations,
   deviceStatusEvents,
   devices,
@@ -45,6 +46,22 @@ import {
   extractCobrowserScreenshot,
   type ToolContext,
 } from "./tools.js";
+import { extractReadImage } from "./read-format.js";
+import {
+  MAX_BACKGROUND_TASKS_PER_CONVERSATION,
+  clearRunWakeups,
+  countActiveBackgroundTasks,
+  drainRunWakeups,
+  enqueueRunWakeup,
+  formatBackgroundTaskNotice,
+  getBackgroundTaskForUser,
+  killBackgroundTask,
+  listBackgroundTasksForConversation,
+  registerBackgroundTask,
+  unregisterBackgroundTask,
+  type BackgroundTaskNotice,
+  type BackgroundTaskStatus,
+} from "./background-tasks.js";
 import {
   SELF_CONFIG_TOOLS,
   callSelfConfigTool,
@@ -319,6 +336,7 @@ async function executeRun(runId: string): Promise<void> {
     error?: { code: string; message: string },
   ) => {
     unregisterActiveRun(runId);
+    clearRunWakeups(runId);
     if (sandbox) {
       try {
         await sandbox.kill();
@@ -1148,6 +1166,157 @@ async function executeRun(runId: string): Promise<void> {
           }),
         });
 
+        if (subInput.background) {
+          if (
+            countActiveBackgroundTasks(run.conversationId) >=
+            MAX_BACKGROUND_TASKS_PER_CONVERSATION
+          ) {
+            return {
+              ok: false,
+              role: roleLabel,
+              error: {
+                code: "task_limit_reached",
+                message: `Maximum ${MAX_BACKGROUND_TASKS_PER_CONVERSATION} concurrent background subagents reached for this conversation. Wait for one to finish or kill it via manage_task.`,
+              },
+            };
+          }
+          const taskId = crypto.randomUUID();
+          const label = subInput.task.trim().replace(/\s+/g, " ").slice(0, 140);
+          const taskAbort = new AbortController();
+          await db.insert(backgroundTasks).values({
+            id: taskId,
+            conversationId: run.conversationId,
+            parentRunId: runId,
+            userId: run.userId,
+            kind: "subagent",
+            role: roleLabel,
+            label,
+            modelId: subModelId,
+            provider: subCred.provider,
+            permissionMode: subagentMode,
+            triggerSource: run.triggerSource,
+            status: "running",
+          });
+          registerBackgroundTask({
+            taskId,
+            conversationId: run.conversationId,
+            parentRunId: runId,
+            userId: run.userId,
+            abort: taskAbort,
+          });
+          const convId = run.conversationId;
+          const ownerUserId = run.userId;
+          void (async () => {
+            let finalStatus: BackgroundTaskStatus = "completed";
+            let summary = "";
+            let errorCode: string | null = null;
+            let errorMessage: string | null = null;
+            try {
+              const out = await subagent.generate({
+                prompt: subInput.task,
+                abortSignal: taskAbort.signal,
+              });
+              summary = (out.text ?? "").trim().slice(0, 8000);
+              if (!summary) summary = "(subagent returned no text summary)";
+            } catch (error) {
+              if (
+                taskAbort.signal.aborted ||
+                (error as { name?: string })?.name === "AbortError"
+              ) {
+                finalStatus = "cancelled";
+                errorCode = "cancelled";
+                errorMessage = "Background subagent was cancelled.";
+              } else {
+                finalStatus = "failed";
+                errorCode =
+                  error &&
+                  typeof error === "object" &&
+                  "code" in error &&
+                  typeof (error as { code?: unknown }).code === "string"
+                    ? (error as { code: string }).code
+                    : "subagent_error";
+                errorMessage =
+                  error instanceof Error ? error.message : String(error);
+              }
+            } finally {
+              unregisterBackgroundTask(taskId);
+            }
+            if (finalStatus === "cancelled") {
+              await db
+                .update(backgroundTasks)
+                .set({
+                  status: "cancelled",
+                  errorCode,
+                  errorMessage,
+                  steps: subSteps,
+                  toolCallCount: subToolCalls,
+                  wakePending: false,
+                  finishedAt: new Date(),
+                  updatedAt: new Date(),
+                })
+                .where(
+                  and(
+                    eq(backgroundTasks.id, taskId),
+                    eq(backgroundTasks.status, "running"),
+                  ),
+                )
+                .catch(() => undefined);
+              return;
+            }
+            const [settled] = await db
+              .update(backgroundTasks)
+              .set({
+                status: finalStatus,
+                resultSummary: summary || null,
+                errorCode,
+                errorMessage,
+                steps: subSteps,
+                toolCallCount: subToolCalls,
+                wakePending: true,
+                finishedAt: new Date(),
+                updatedAt: new Date(),
+              })
+              .where(
+                and(
+                  eq(backgroundTasks.id, taskId),
+                  eq(backgroundTasks.status, "running"),
+                ),
+              )
+              .returning({ id: backgroundTasks.id });
+            if (!settled) return;
+            const notice: BackgroundTaskNotice = {
+              taskId,
+              kind: "subagent",
+              role: roleLabel,
+              modelId: subModelId,
+              status: finalStatus,
+              steps: subSteps,
+              toolCallCount: subToolCalls,
+              summary,
+              errorCode,
+              errorMessage,
+            };
+            if (hasActiveRunHandle(runId)) {
+              enqueueRunWakeup(runId, notice);
+            } else {
+              await triggerBackgroundWakeupRun(convId).catch((err) => {
+                console.warn("[tasks] wakeup run failed", err);
+              });
+            }
+            void ownerUserId;
+          })();
+          return {
+            ok: true,
+            taskId,
+            role: roleLabel,
+            model: subModelId,
+            provider: subCred.provider,
+            ...(subReasoning ? { reasoning: subReasoning } : {}),
+            status: "running" as const,
+            note: "Subagent launched in background. Continue with other work; you will be automatically notified when it completes. Do not poll in a loop.",
+          };
+        }
+
         const combinedSignal =
           subInput.abortSignal && subInput.abortSignal !== abort.signal
             ? AbortSignal.any([abort.signal, subInput.abortSignal])
@@ -1204,11 +1373,74 @@ async function executeRun(runId: string): Promise<void> {
           };
         }
       },
+      manageTasks: async ({ action, taskId }) => {
+        if (action === "list") {
+          const rows = await listBackgroundTasksForConversation(
+            run.conversationId,
+            run.userId,
+            20,
+          );
+          return {
+            ok: true,
+            tasks: rows.map((row) => ({
+              taskId: row.id,
+              kind: row.kind,
+              role: row.role,
+              label: row.label,
+              model: row.modelId,
+              status: row.status,
+              steps: row.steps,
+              toolCallCount: row.toolCallCount,
+              summary: row.resultSummary?.slice(0, 400) ?? null,
+              errorMessage: row.errorMessage ?? null,
+              startedAt: row.startedAt,
+              finishedAt: row.finishedAt,
+            })),
+          };
+        }
+        if (action === "status" && taskId) {
+          const row = await getBackgroundTaskForUser(taskId, run.userId);
+          if (!row || row.conversationId !== run.conversationId) {
+            return {
+              ok: false,
+              error: { code: "not_found", message: `Task not found: ${taskId}` },
+            };
+          }
+          return {
+            ok: true,
+            task: {
+              taskId: row.id,
+              kind: row.kind,
+              role: row.role,
+              label: row.label,
+              model: row.modelId,
+              provider: row.provider,
+              status: row.status,
+              steps: row.steps,
+              toolCallCount: row.toolCallCount,
+              summary: row.resultSummary,
+              errorCode: row.errorCode,
+              errorMessage: row.errorMessage,
+              startedAt: row.startedAt,
+              finishedAt: row.finishedAt,
+            },
+          };
+        }
+        if (action === "kill" && taskId) {
+          return killBackgroundTask(taskId, run.userId, run.conversationId);
+        }
+        return {
+          ok: false,
+          error: { code: "validation_error", message: "Invalid manage_task request" },
+        };
+      },
     };
 
     const tools = createFrozenTools(ctx);
     const reasoningOption = resolveReasoningOption(effectiveReasoning);
     let totalSteps = 0;
+    const injectedWakeups: ModelMessage[] = [];
+    const seenWakeupIds = new Set<string>();
 
     const agent = new ToolLoopAgent({
       id: `ovo-${run.conversationId}`,
@@ -1286,16 +1518,87 @@ async function executeRun(runId: string): Promise<void> {
           contextLimit: catalogEntry?.contextWindow ?? null,
         });
       },
-      prepareStep: async ({ messages: stepMessages }) => ({
-        messages: normalizeMessagesForProvider(stepMessages, {
-          targetProvider: credential.provider,
-          sourceProvider: undefined,
-          supportsVision,
-          chatCompletions: credential.provider === "openai_compatible",
-          reasoning: effectiveReasoning,
-        }),
-        ...(reasoningOption ? { reasoning: reasoningOption } : {}),
-      }),
+      prepareStep: async ({ messages: stepMessages }) => {
+        const memNotices = drainRunWakeups(runId);
+        const dbNotices = await db
+          .select()
+          .from(backgroundTasks)
+          .where(
+            and(
+              eq(backgroundTasks.conversationId, run.conversationId),
+              eq(backgroundTasks.wakePending, true),
+              inArray(backgroundTasks.status, ["completed", "failed", "interrupted"]),
+            ),
+          )
+          .catch(() => []);
+        const fresh: BackgroundTaskNotice[] = [];
+        for (const notice of memNotices) {
+          if (seenWakeupIds.has(notice.taskId)) continue;
+          seenWakeupIds.add(notice.taskId);
+          fresh.push(notice);
+        }
+        const claimedIds: string[] = [];
+        for (const row of dbNotices) {
+          claimedIds.push(row.id);
+          if (seenWakeupIds.has(row.id)) continue;
+          seenWakeupIds.add(row.id);
+          fresh.push({
+            taskId: row.id,
+            kind: row.kind,
+            role: row.role ?? "Subagent",
+            modelId: row.modelId,
+            status: row.status as BackgroundTaskStatus,
+            steps: row.steps,
+            toolCallCount: row.toolCallCount,
+            summary: row.resultSummary ?? "",
+            errorCode: row.errorCode,
+            errorMessage: row.errorMessage,
+          });
+        }
+        if (claimedIds.length > 0) {
+          await db
+            .update(backgroundTasks)
+            .set({ wakePending: false, updatedAt: new Date() })
+            .where(inArray(backgroundTasks.id, claimedIds))
+            .catch(() => undefined);
+        }
+        if (fresh.length > 0) {
+          const text = fresh.map(formatBackgroundTaskNotice).join("\n\n");
+          injectedWakeups.push({ role: "user", content: text });
+          await appendMessage({
+            conversationId: run.conversationId,
+            role: "system_divider",
+            partsJson: fresh.map((item) => ({
+              type: "background-task-notice",
+              taskId: item.taskId,
+              kind: item.kind,
+              role: item.role,
+              modelId: item.modelId ?? null,
+              status: item.status,
+              steps: item.steps,
+              toolCallCount: item.toolCallCount,
+              summary: item.summary.slice(0, 300),
+              errorMessage: item.errorMessage ?? null,
+              text: formatBackgroundTaskNotice(item),
+            })),
+            userId: run.userId,
+          }).catch(() => undefined);
+        }
+        const combinedMessages =
+          injectedWakeups.length > 0
+            ? [...stepMessages, ...injectedWakeups]
+            : stepMessages;
+        return {
+          messages: normalizeMessagesForProvider(combinedMessages, {
+            targetProvider: credential.provider,
+            sourceProvider: undefined,
+            supportsVision,
+            chatCompletions: credential.provider === "openai_compatible",
+            reasoning: effectiveReasoning,
+          }),
+          ...(reasoningOption ? { reasoning: reasoningOption } : {}),
+        };
+      },
     });
 
     const result = await withLangfuseTrace(
@@ -1372,6 +1675,7 @@ async function executeRun(runId: string): Promise<void> {
                 output?: unknown;
               };
               const shot = extractCobrowserScreenshot(toolResult.output);
+              const readImg = shot ? null : extractReadImage(toolResult.output);
               const images = toolImagesByCallId.get(toolResult.toolCallId);
               const persistedOutput = shot
                 ? {
@@ -1382,11 +1686,23 @@ async function executeRun(runId: string): Promise<void> {
                       ...(images && images.length > 0 ? { images } : {}),
                     },
                   }
-                : toolResult.output &&
-                    typeof toolResult.output === "object" &&
-                    "type" in (toolResult.output as object)
-                  ? toolResult.output
-                  : { type: "json", value: toolResult.output ?? null };
+                : readImg
+                  ? {
+                      type: "json",
+                      value: {
+                        ok: true,
+                        type: "image",
+                        path: readImg.path,
+                        mime: readImg.mime,
+                        sizeBytes: readImg.sizeBytes,
+                        dataOmitted: true,
+                      },
+                    }
+                  : toolResult.output &&
+                      typeof toolResult.output === "object" &&
+                      "type" in (toolResult.output as object)
+                    ? toolResult.output
+                    : { type: "json", value: toolResult.output ?? null };
               toolResultParts.push({
                 type: "tool-result",
                 toolCallId: toolResult.toolCallId,
@@ -1472,7 +1788,86 @@ async function executeRun(runId: string): Promise<void> {
     }
   } finally {
     await drainPendingAndContinue(run.conversationId).catch(() => undefined);
+    await triggerBackgroundWakeupRun(run.conversationId).catch(() => undefined);
   }
+}
+
+async function triggerBackgroundWakeupRun(conversationId: string): Promise<void> {
+  const active = await findActiveRun(conversationId);
+  if (active) return;
+  const settled = await db
+    .select()
+    .from(backgroundTasks)
+    .where(
+      and(
+        eq(backgroundTasks.conversationId, conversationId),
+        eq(backgroundTasks.wakePending, true),
+        inArray(backgroundTasks.status, ["completed", "failed", "interrupted"]),
+      ),
+    );
+  if (settled.length === 0) return;
+  const claimed = await db
+    .update(backgroundTasks)
+    .set({ wakePending: false, updatedAt: new Date() })
+    .where(
+      and(
+        inArray(
+          backgroundTasks.id,
+          settled.map((row) => row.id),
+        ),
+        eq(backgroundTasks.wakePending, true),
+      ),
+    )
+    .returning();
+  if (claimed.length === 0) return;
+  const conversation = await findConversationById(conversationId);
+  if (!conversation) return;
+  await appendMessage({
+    conversationId,
+    role: "system_divider",
+    partsJson: claimed.map((row) => {
+      const notice: BackgroundTaskNotice = {
+        taskId: row.id,
+        kind: row.kind,
+        role: row.role ?? "Subagent",
+        modelId: row.modelId,
+        status: row.status as BackgroundTaskStatus,
+        steps: row.steps,
+        toolCallCount: row.toolCallCount,
+        summary: row.resultSummary ?? "",
+        errorCode: row.errorCode,
+        errorMessage: row.errorMessage,
+      };
+      return {
+        type: "background-task-notice",
+        taskId: row.id,
+        kind: row.kind,
+        role: notice.role,
+        modelId: row.modelId ?? null,
+        status: row.status,
+        steps: row.steps,
+        toolCallCount: row.toolCallCount,
+        summary: notice.summary.slice(0, 300),
+        errorMessage: row.errorMessage ?? null,
+        text: formatBackgroundTaskNotice(notice),
+      };
+    }),
+    userId: claimed[0]!.userId,
+  });
+  const latest = claimed[claimed.length - 1]!;
+  const runId = crypto.randomUUID();
+  await db.insert(agentRuns).values({
+    id: runId,
+    conversationId,
+    userId: latest.userId,
+    status: "queued",
+    triggerSource: latest.triggerSource,
+    modelJson: conversation.lastUsedModelJson,
+    permissionMode: conversation.permissionMode,
+  });
+  setImmediate(() => {
+    void executeRun(runId).catch(() => undefined);
+  });
 }
 
 async function drainPendingAndContinue(conversationId: string): Promise<void> {

@@ -15,6 +15,7 @@ import {
   getActiveRunHandle,
   unregisterActiveRun,
 } from "./active-runs.js";
+import { reapStaleBackgroundTasks } from "./background-tasks.js";
 
 const LEASE_DURATION_MS = 60_000;
 
@@ -131,7 +132,12 @@ export async function reapStaleRuns(): Promise<number> {
     if (relevant.length > 0) {
       await db
         .update(pendingApprovals)
-        .set({ status: "cancelled", decisionReason: "run_interrupted", resolvedAt: now })
+        .set({
+          status: "cancelled",
+          decisionReason: "run_interrupted",
+          secretValuesEncrypted: null,
+          resolvedAt: now,
+        })
         .where(inArray(pendingApprovals.id, relevant.map((item) => item.id)));
       for (const approval of relevant) {
         approvalManager.resolve(approval.id, { approved: false, reason: "run_interrupted" });
@@ -184,5 +190,6 @@ export async function reapStaleRuns(): Promise<number> {
     }
     eventBus.appendDone(run.id, "interrupted");
   }
+  await reapStaleBackgroundTasks().catch(() => 0);
   return reapedCount;
 }

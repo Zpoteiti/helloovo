@@ -112,6 +112,7 @@ export async function cancelPendingApprovalsForConversation(
     .set({
       status: "cancelled" satisfies ApprovalStatus,
       decisionReason: reason,
+      secretValuesEncrypted: null,
       resolvedAt: now,
     })
     .where(

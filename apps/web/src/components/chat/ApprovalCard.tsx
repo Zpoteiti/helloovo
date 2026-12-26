@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, KeyRound, ShieldAlert, X } from "lucide-react";
+import { Check, ExternalLink, Eye, EyeOff, KeyRound, Lock, ShieldAlert, X } from "lucide-react";
 import { useI18n } from "../../lib/i18n";
 import { relativeTime } from "../../lib/format";
 import type { PendingApproval } from "../../lib/types";
@@ -25,10 +25,50 @@ function resolveSecretFields(approval: PendingApproval): string[] {
   return needsValue ? [needsValue] : [];
 }
 
+const INTERNAL_APPROVAL_META_KEYS = new Set([
+  "requiresSecret",
+  "secretFields",
+  "requiresApiKey",
+  "authUrl",
+]);
+
+function secretFieldLabel(field: string, lang: string): string {
+  const isZh = lang === "zh";
+  switch (field) {
+    case "apiKey":
+      return isZh ? "API Key" : "API Key";
+    case "secret":
+      return isZh ? "Bearer Token / 密钥" : "Bearer Token / Secret";
+    case "token":
+      return "Token";
+    case "password":
+      return isZh ? "密码" : "Password";
+    default:
+      return field;
+  }
+}
+
+function safeAuthUrl(args: Record<string, unknown> | undefined): string | null {
+  const raw = typeof args?.authUrl === "string" ? args.authUrl.trim() : "";
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
 function summarizeArgs(args: Record<string, unknown> | undefined): string {
   if (!args || Object.keys(args).length === 0) return "";
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(args)) {
+    if (INTERNAL_APPROVAL_META_KEYS.has(key)) continue;
+    cleaned[key] = value;
+  }
+  if (Object.keys(cleaned).length === 0) return "";
   try {
-    const text = JSON.stringify(args, null, 2);
+    const text = JSON.stringify(cleaned, null, 2);
     return text.length > 1200 ? `${text.slice(0, 1200)}\n…` : text;
   } catch {
     return "";
@@ -55,9 +95,11 @@ export function ApprovalCard({
   const [error, setError] = useState<string | null>(null);
   const [secretOpen, setSecretOpen] = useState(false);
   const [secretValues, setSecretValues] = useState<Record<string, string>>({});
+  const [revealed, setRevealed] = useState<Record<string, boolean>>({});
   const [reason, setReason] = useState("");
   const secretFields = resolveSecretFields(approval);
   const argsText = summarizeArgs(approval.argsSummary);
+  const authUrl = safeAuthUrl(approval.argsSummary);
 
   const decide = async (
     decision: "approved" | "rejected",
@@ -73,6 +115,7 @@ export function ApprovalCard({
         ...(extra?.alwaysAllow ? { alwaysAllow: true } : {}),
       });
       setSecretValues({});
+      setRevealed({});
       setSecretOpen(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : t("common.error"));
@@ -135,6 +178,17 @@ export function ApprovalCard({
               <KeyRound className="h-3.5 w-3.5" />
               {t("chat.approvalSecretTitle")}
             </p>
+          ) : null}
+          {authUrl ? (
+            <a
+              href={authUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 text-[11px] font-medium text-accent transition-colors hover:bg-accent/15"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              {lang === "zh" ? "打开授权页面" : "Open authorization page"}
+            </a>
           ) : null}
           {error && !secretOpen ? (
             <div className="mt-2">
@@ -210,23 +264,53 @@ export function ApprovalCard({
           </>
         }
       >
-        <div className="space-y-3">
-          {secretFields.map((field) => (
-            <Field key={field} label={field}>
-              <Input
-                type="password"
-                autoComplete="off"
-                value={secretValues[field] ?? ""}
-                onChange={(event) =>
-                  setSecretValues((prev) => ({ ...prev, [field]: event.target.value }))
-                }
-                placeholder={t("chat.approvalSecretPlaceholder")}
-                autoFocus={secretFields[0] === field}
-              />
-            </Field>
-          ))}
+        <form
+          className="space-y-3"
+          onSubmit={(event) => {
+            event.preventDefault();
+            handleSecretSubmit();
+          }}
+        >
+          {secretFields.map((field) => {
+            const isShown = revealed[field] === true;
+            return (
+              <Field key={field} label={secretFieldLabel(field, lang)}>
+                <div className="relative">
+                  <Input
+                    type={isShown ? "text" : "password"}
+                    autoComplete="off"
+                    value={secretValues[field] ?? ""}
+                    onChange={(event) =>
+                      setSecretValues((prev) => ({ ...prev, [field]: event.target.value }))
+                    }
+                    placeholder={t("chat.approvalSecretPlaceholder")}
+                    autoFocus={secretFields[0] === field}
+                    className="pr-9 font-mono text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setRevealed((prev) => ({ ...prev, [field]: !prev[field] }))
+                    }
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer text-faint hover:text-text"
+                    aria-label={isShown ? "Hide" : "Show"}
+                  >
+                    {isShown ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              </Field>
+            );
+          })}
+          <p className="flex items-start gap-1.5 rounded-lg border border-border/70 bg-surface2/50 px-2.5 py-2 text-[11px] leading-snug text-muted">
+            <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" />
+            <span>
+              {lang === "zh"
+                ? "密钥仅通过加密通道提交，绝不写入聊天记录、SSE 或模型上下文；执行完毕后立即从审批记录清除。"
+                : "Submitted encrypted and never exposed to chat history, SSE, or the model context; wiped immediately after execution."}
+            </span>
+          </p>
           {error ? <InlineAlert tone="error">{error}</InlineAlert> : null}
-        </div>
+        </form>
       </Modal>
     </div>
   );

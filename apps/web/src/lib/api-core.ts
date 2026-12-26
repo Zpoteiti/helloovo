@@ -111,6 +111,17 @@ function extractParts(partsRaw: unknown): {
     const item = part as Record<string, unknown>;
     if (item.type === "text" && typeof item.text === "string") {
       texts.push(item.text);
+    } else if (item.type === "background-task-notice") {
+      const role = typeof item.role === "string" ? item.role : "Subagent";
+      const status = typeof item.status === "string" ? item.status : "completed";
+      const model = typeof item.modelId === "string" && item.modelId ? ` · ${item.modelId}` : "";
+      const summary =
+        typeof item.errorMessage === "string" && item.errorMessage
+          ? item.errorMessage
+          : typeof item.summary === "string"
+            ? item.summary.replace(/\s+/g, " ").trim().slice(0, 100)
+            : "";
+      texts.push(`${role}${model} · ${status}${summary ? ` — ${summary}` : ""}`);
     } else if (item.type === "reasoning" && typeof item.text === "string") {
       thoughts.push(item.text);
     } else if (item.type === "tool-call" && typeof item.toolCallId === "string") {

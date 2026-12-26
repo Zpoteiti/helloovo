@@ -1,38 +1,39 @@
 # OpenSandbox (`sandbox.helloovo.com`)
 
-Hardened, pluggable OpenSandbox deployment bundle usable on either a home Linux PC (with zero router port-forwards) or a dedicated cloud VPS. When this machine is powered off or booted into another OS, `helloovo` automatically probes with a 2-second timeout, trips its 20-second circuit breaker, and degrades cloud `exec` cleanly to `sandbox_offline` before asking for HITL approval.
+Generic, pluggable OpenSandbox deployment bundle usable on either a home Linux PC (zero router port-forwards) or a dedicated cloud VPS. Moving to a new VPS later requires only running this exact bundle there and updating the Tunnel/DNS or `OVO_OPENSANDBOX_DOMAIN` — no `helloovo` code changes needed.
+
+When the sandbox host is powered off or unreachable, `helloovo` probes `/health` with a 2-second timeout, trips its 20-second circuit breaker, and degrades cloud `exec` cleanly to `sandbox_offline` before asking for HITL approval.
 
 ## 4-Layer Protection Summary
 
-1. **Ingress**: Control plane binds strictly to `127.0.0.1:8090` (never `0.0.0.0`). Expose outward **only** via `cloudflared` outbound Tunnel (`sandbox.helloovo.com`) protected by **Cloudflare Zero Trust Access Service Token** + `OVO_OPENSANDBOX_API_KEY`. Zero router ports opened.
-2. **Egress (protects home routers & LAN)**: Run `sudo ./lock-egress.sh` after `docker compose up -d`. It installs idempotent `DOCKER-USER` iptables/ip6tables rules on `br-ovosandbox` blocking `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` (home router admin UI & LAN devices), `100.64.0.0/10` (Tailscale/CGNAT), `169.254.0.0/16` (cloud metadata), `fc00::/7`, `fe80::/10`, and outbound SMTP ports `25/465/587`.
-3. **Container escape**: Sandbox containers created by OpenSandbox run non-root with `no-new-privileges`, dropped capabilities, and no `docker.sock`. For public multi-tenant SaaS, switch the Docker runtime to **gVisor (`runsc`)** (or Firecracker on KVM hosts).
-4. **Resource caps**: Mandatory `timeoutSeconds: 600` (never `null`), paired `kill()` + `close()`, `pids_limit: 128`, CPU/RAM limits, and low `OVO_OPENSANDBOX_MAX_ACTIVE`.
+1. **Ingress**: Control plane binds strictly to `127.0.0.1:8090` (never `0.0.0.0`). Expose externally only via `cloudflared` (`--profile tunnel`) protected by `OPENSANDBOX_SERVER_API_KEY` and (recommended) **Cloudflare Zero Trust Access Service Token**.
+2. **Egress (`dns+nft` sidecar + optional `lock-egress.sh`)**: `helloovo` passes a strict `networkPolicy` denying `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` (CGNAT/Tailscale), `169.254.0.0/16` (cloud metadata), `fc00::/7`, `fe80::/10`, and outbound SMTP ports `25/465/587`. OpenSandbox's `dns+nft` egress sidecar enforces these inside each sandbox's network namespace. For belt-and-suspenders host protection on a custom bridge, you can also run `sudo ./lock-egress.sh`.
+3. **Container escape**: Sandbox containers drop `AUDIT_WRITE`, `MKNOD`, `NET_ADMIN`, `NET_RAW`, `SYS_ADMIN`, `SYS_MODULE`, `SYS_PTRACE`, `SYS_TIME`, and `SYS_TTY_CONFIG`, enforce `no_new_privileges = true`, disable arbitrary host bind mounts (`allowed_host_paths`), and never mount `docker.sock`.
+4. **Resource caps**: Configurable `OVO_OPENSANDBOX_CPU` (default `1`), `OVO_OPENSANDBOX_MEMORY` (default `1Gi`), `pids_limit = 256`, `timeoutSeconds = 600`, paired `kill()` + `close()`, and low `OVO_OPENSANDBOX_MAX_ACTIVE`.
 
 ## Quick Start
 
 ```bash
-cd deploy/opensandbox
-cp .env.example .env
-# Edit .env and set OVO_OPENSANDBOX_API_KEY (openssl rand -hex 32)
-chmod +x lock-egress.sh
-docker compose up -d
-sudo ./lock-egress.sh
+mkdir -p ~/.helloovo-opensandbox
+cp deploy/opensandbox/docker-compose.yml deploy/opensandbox/config.toml.example deploy/opensandbox/.env.example ~/.helloovo-opensandbox/
+cd ~/.helloovo-opensandbox
+mv config.toml.example config.toml
+mv .env.example .env
+# Edit .env and set OPENSANDBOX_SERVER_API_KEY (and CLOUDFLARED_TOKEN for tunnel mode)
+docker compose --profile tunnel up -d
 ```
 
-Then configure `cloudflared` using `cloudflared-config.example.yml` so `sandbox.helloovo.com` points to `http://127.0.0.1:8090`, lock the hostname behind Cloudflare Access (Service Token), and set these on your `helloovo` server (`aliyun-ph` `/opt/helloovo/.env`):
+On the `helloovo` server (`/opt/helloovo/.env`):
 
 ```env
 OVO_OPENSANDBOX_DOMAIN=https://sandbox.helloovo.com
 OVO_OPENSANDBOX_API_KEY=<same-key>
+OVO_OPENSANDBOX_USE_SERVER_PROXY=true
+OVO_OPENSANDBOX_CPU=1
+OVO_OPENSANDBOX_MEMORY=1Gi
 OVO_OPENSANDBOX_MAX_ACTIVE=2
 OVO_OPENSANDBOX_TIMEOUT_SECONDS=600
+# Optional (if protected by Cloudflare Access Service Token):
+# OVO_OPENSANDBOX_CF_ACCESS_CLIENT_ID=<client-id>
+# OVO_OPENSANDBOX_CF_ACCESS_CLIENT_SECRET=<client-secret>
 ```
-
-When moving OpenSandbox from your home PC to a dedicated VPS later, run the exact same folder there and repoint the Tunnel/DNS — no `helloovo` code changes needed.
-
-## Teardown / Persist Firewall
-
-- Remove firewall rules: `sudo ./lock-egress.sh --remove`
-- Persist `DOCKER-USER` across reboots with `netfilter-persistent save` (or run `lock-egress.sh` from a systemd unit `After=docker.service`).
-- Verify `lock-egress.sh` blocks LAN access by running a temporary container attached to `helloovo-sandbox-egress` and confirming `curl --max-time 2 http://192.168.1.1` times out while public HTTPS works.

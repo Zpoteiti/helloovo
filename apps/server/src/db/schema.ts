@@ -518,6 +518,48 @@ export const pendingApprovals = pgTable(
   ],
 );
 
+export const backgroundTasks = pgTable(
+  "background_tasks",
+  {
+    id: id(),
+    conversationId: text("conversation_id")
+      .notNull()
+      .references(() => conversations.id, { onDelete: "cascade" }),
+    parentRunId: text("parent_run_id"),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull().default("subagent"),
+    role: text("role"),
+    label: text("label").notNull(),
+    modelId: text("model_id"),
+    provider: text("provider"),
+    permissionMode: permissionModeEnum("permission_mode")
+      .notNull()
+      .default("ask"),
+    triggerSource: triggerSourceEnum("trigger_source").notNull().default("web"),
+    status: text("status").notNull().default("running"),
+    resultSummary: text("result_summary"),
+    errorCode: text("error_code"),
+    errorMessage: text("error_message"),
+    steps: integer("steps").notNull().default(0),
+    toolCallCount: integer("tool_call_count").notNull().default(0),
+    wakePending: boolean("wake_pending").notNull().default(false),
+    startedAt: timestamp("started_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    finishedAt: timestamp("finished_at", { withTimezone: true }),
+    ...timestamps(),
+  },
+  (table) => [
+    index("background_tasks_conversation_status_idx").on(
+      table.conversationId,
+      table.status,
+    ),
+    index("background_tasks_user_status_idx").on(table.userId, table.status),
+  ],
+);
+
 /* ── Provider credentials, endpoints, pricing, usage ──────────────── */
 
 export const providerCredentials = pgTable(
