@@ -101,7 +101,7 @@ export class TelegramAdapter implements ChannelAdapter {
           const handle = text.slice(offset, offset + length).toLowerCase();
           return handle === `@${botUsername.toLowerCase()}`;
         }
-        return false;
+        return true;
       }
       if (type === "text_mention") {
         if (!botUsername) return true;
