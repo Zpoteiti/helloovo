@@ -77,6 +77,50 @@ export function assertSafeOutboundUrl(rawUrl: string | URL): URL {
   return url;
 }
 
+/**
+ * Validate an outbound endpoint URL at write time (e.g. model base URLs or
+ * MCP server URLs): enforces HTTPS when `requireHttps` is true (default),
+ * rejects URL-embedded credentials and localhost, and resolves DNS to reject
+ * any non-public unicast IP address.
+ */
+export async function assertSafeHttpsCredentialUrl(
+  rawUrl: string | URL,
+  options?: {
+    requireHttps?: boolean;
+    resolver?: (hostname: string) => Promise<LookupAddress[]>;
+  },
+): Promise<URL> {
+  const url = assertSafeOutboundUrl(rawUrl);
+  const requireHttps = options?.requireHttps ?? true;
+  if (requireHttps && url.protocol !== "https:") {
+    throw new SsrfBlockedError(
+      "HTTPS is required for external endpoints carrying credentials",
+    );
+  }
+  const hostname = url.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (!ipaddr.isValid(hostname)) {
+    const resolver =
+      options?.resolver ??
+      (async (host: string) => dnsLookup(host, { all: true, verbatim: true }));
+    let records: LookupAddress[];
+    try {
+      records = await resolver(hostname);
+    } catch (error) {
+      if (error instanceof SsrfBlockedError) throw error;
+      throw new SsrfBlockedError(
+        `Unable to resolve outbound host "${hostname}": ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (!records.length) {
+      throw new SsrfBlockedError(`No DNS records found for "${hostname}"`);
+    }
+    for (const record of records) {
+      assertPublicAddress(record.address);
+    }
+  }
+  return url;
+}
+
 type LookupCallback = (
   err: NodeJS.ErrnoException | null,
   address: string | SafeAddress[],

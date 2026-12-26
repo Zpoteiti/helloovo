@@ -11,12 +11,155 @@ export interface ShellScanResult {
   subcommands: string[];
 }
 
+const SHELL_NAMES = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
+const WRAPPER_NAMES = new Set([
+  "command",
+  "builtin",
+  "env",
+  "exec",
+  "nohup",
+  "sudo",
+  "doas",
+  "su",
+  "timeout",
+  "xargs",
+  "nice",
+  "setsid",
+  "stdbuf",
+  "ionice",
+  "chrt",
+  "time",
+]);
+
+const WRAPPER_VALUE_FLAGS: Record<string, Set<string>> = {
+  env: new Set(["-C", "-u", "-S", "-P", "-a", "--chdir", "--unset", "--split-string", "--argv0"]),
+  timeout: new Set(["-k", "-s", "--kill-after", "--signal"]),
+  nice: new Set(["-n", "--adjustment"]),
+  stdbuf: new Set(["-i", "-o", "-e", "--input", "--output", "--error"]),
+  sudo: new Set(["-u", "-g", "-C", "-D", "-p", "-r", "-t", "-U", "-h", "-T", "--user", "--group", "--chdir", "--prompt"]),
+  doas: new Set(["-u", "-C"]),
+  su: new Set(["-s", "-g", "-G", "-u", "--shell", "--group", "--supp-group"]),
+  xargs: new Set(["-I", "-n", "-L", "-d", "-P", "-E", "-s", "-a", "--delimiter", "--max-args", "--max-procs", "--replace", "--arg-file"]),
+  exec: new Set(["-a"]),
+  ionice: new Set(["-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"]),
+  chrt: new Set(["-p", "--pid"]),
+};
+
+function commandBaseName(token: string): string {
+  return token.split("/").pop() ?? token;
+}
+
+interface UnwrappedCommand {
+  commandToken: string | null;
+  baseName: string;
+  args: string[];
+  hadPrivilegeWrapper: boolean;
+  nestedCommands: string[];
+  blockedReason?: string;
+}
+
+/**
+ * Strip leading environment assignments (`FOO=bar`) and wrapper commands
+ * (`env`, `timeout`, `nice`, `stdbuf`, `sudo`, `doas`, `su`, `xargs`, etc.),
+ * skipping option values accurately so wrappers cannot mask dangerous commands.
+ */
+function unwrapShellTokens(tokens: string[]): UnwrappedCommand {
+  let index = 0;
+  let hadPrivilegeWrapper = false;
+  const nestedCommands: string[] = [];
+
+  while (index < tokens.length) {
+    const tok = tokens[index]!;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      index += 1;
+      continue;
+    }
+    const base = commandBaseName(tok);
+    if (!WRAPPER_NAMES.has(base)) break;
+    if (base === "sudo" || base === "su" || base === "doas") {
+      hadPrivilegeWrapper = true;
+    }
+    const valueFlags = WRAPPER_VALUE_FLAGS[base];
+    index += 1;
+    while (index < tokens.length) {
+      const opt = tokens[index]!;
+      if (opt === "--") {
+        index += 1;
+        break;
+      }
+      if (base === "env" && /^[A-Za-z_][A-Za-z0-9_]*=/.test(opt)) {
+        index += 1;
+        continue;
+      }
+      if (!opt.startsWith("-") || opt === "-") break;
+      if (base === "su" && (/^-[A-Za-z]*c[A-Za-z]*$/.test(opt) || opt === "--command")) {
+        return {
+          commandToken: tok,
+          baseName: base,
+          args: tokens.slice(index),
+          hadPrivilegeWrapper,
+          nestedCommands,
+          blockedReason: "su -c is blocked",
+        };
+      }
+      const eqIdx = opt.indexOf("=");
+      const flagName = eqIdx > 0 ? opt.slice(0, eqIdx) : opt;
+      if (base === "env" && (flagName === "-S" || flagName === "--split-string")) {
+        const rawNested =
+          eqIdx > 0 ? opt.slice(eqIdx + 1) : (tokens[index + 1] ?? "");
+        if (rawNested) nestedCommands.push(rawNested);
+        index += eqIdx > 0 ? 1 : 2;
+        continue;
+      }
+      if (eqIdx > 0) {
+        index += 1;
+        continue;
+      }
+      if (valueFlags?.has(flagName)) {
+        index += 2;
+        continue;
+      }
+      // Combined short option with attached value (e.g. `-n10`, `-oL`, `-C/tmp`).
+      if (
+        valueFlags &&
+        flagName.startsWith("-") &&
+        !flagName.startsWith("--") &&
+        flagName.length > 2 &&
+        valueFlags.has(flagName.slice(0, 2))
+      ) {
+        if (base === "env" && flagName.slice(0, 2) === "-S") {
+          nestedCommands.push(flagName.slice(2));
+        }
+        index += 1;
+        continue;
+      }
+      index += 1;
+    }
+    if (base === "timeout" && index < tokens.length) {
+      // Skip mandatory duration operand (e.g. `10`, `5s`, `2m`).
+      index += 1;
+    } else if (base === "chrt" && index < tokens.length && /^\d+$/.test(tokens[index]!)) {
+      index += 1;
+    }
+  }
+
+  const commandToken = tokens[index] ?? null;
+  const baseName = commandToken ? commandBaseName(commandToken) : "";
+  return {
+    commandToken,
+    baseName,
+    args: commandToken ? tokens.slice(index + 1) : [],
+    hadPrivilegeWrapper,
+    nestedCommands,
+  };
+}
+
 /**
  * Static shell subcommand scanner. Splits `&&`, `||`, `;`, `|` and newlines
  * (quote-aware) and hard-blocks dangerous constructs: `eval`, `$(...)`,
- * backticks, and shell `-c` invocations.
+ * backticks, and shell `-c` invocations (including behind wrappers).
  */
-export function scanShellCommand(command: string): ShellScanResult {
+export function scanShellCommand(command: string, depth = 0): ShellScanResult {
   const subcommands: string[] = [];
   let current = "";
   let quote: "'" | '"' | null = null;
@@ -100,31 +243,26 @@ export function scanShellCommand(command: string): ShellScanResult {
     };
   }
 
-  const shellNames = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
-  const wrapperNames = new Set(["command", "builtin", "env", "exec", "nohup", "sudo"]);
   for (const sub of subcommands) {
     const tokens = tokenizeShellWord(sub);
-    let index = 0;
-    // Skip leading VAR=value env assignments and transparent command wrappers.
-    while (index < tokens.length) {
-      const tok = tokens[index]!;
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
-        index += 1;
-        continue;
-      }
-      const wrapperBase = tok.split("/").pop() ?? tok;
-      if (wrapperNames.has(wrapperBase)) {
-        index += 1;
-        while (index < tokens.length && tokens[index]!.startsWith("-")) {
-          index += 1;
-        }
-        continue;
-      }
-      break;
+    const unwrapped = unwrapShellTokens(tokens);
+    if (unwrapped.blockedReason) {
+      return {
+        blocked: true,
+        reason: unwrapped.blockedReason,
+        subcommands,
+      };
     }
-    const commandToken = tokens[index];
-    if (!commandToken) continue;
-    const baseName = commandToken.split("/").pop() ?? commandToken;
+    if (depth < 4) {
+      for (const nested of unwrapped.nestedCommands) {
+        const res = scanShellCommand(nested, depth + 1);
+        if (res.blocked) {
+          return { blocked: true, reason: res.reason, subcommands };
+        }
+      }
+    }
+    if (!unwrapped.commandToken) continue;
+    const { baseName, args } = unwrapped;
     if (baseName === "eval") {
       return {
         blocked: true,
@@ -132,9 +270,16 @@ export function scanShellCommand(command: string): ShellScanResult {
         subcommands,
       };
     }
-    if (shellNames.has(baseName)) {
-      const args = tokens.slice(index + 1);
-      if (args.some((arg) => /^-[A-Za-z]*c[A-Za-z]*$/.test(arg) || arg === "-c")) {
+    if (SHELL_NAMES.has(baseName)) {
+      if (
+        args.some(
+          (arg) =>
+            /^-[A-Za-z]*c[A-Za-z]*$/.test(arg) ||
+            arg === "-c" ||
+            arg === "--command" ||
+            arg.startsWith("--command="),
+        )
+      ) {
         return {
           blocked: true,
           reason: `${baseName} -c is blocked`,
@@ -190,6 +335,117 @@ function tokenizeShellWord(input: string): string[] {
   return tokens;
 }
 
+const PIPE_EXEC_TARGETS = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+  "fish",
+  "python",
+  "python2",
+  "python3",
+  "node",
+  "deno",
+  "bun",
+  "perl",
+  "ruby",
+  "php",
+]);
+
+function hasForcedGitPushRefspec(args: string[]): boolean {
+  if (args[0] !== "push") return false;
+  for (let i = 1; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (
+      arg === "--force" ||
+      arg === "--force-with-lease" ||
+      arg.startsWith("--force-with-lease=") ||
+      arg === "--force-if-includes" ||
+      arg === "-f" ||
+      (/^-[A-Za-z]*f[A-Za-z]*$/.test(arg) && !arg.startsWith("--"))
+    ) {
+      return true;
+    }
+    if (arg.startsWith("+") && arg.length > 1) return true;
+    // Also catch `HEAD:+main` style refspecs.
+    if (arg.includes(":+")) return true;
+  }
+  return false;
+}
+
+function isDestructiveUnwrapped(baseName: string, args: string[]): boolean {
+  const lower = baseName.toLowerCase();
+  if (lower === "sudo" || lower === "su" || lower === "doas" || lower === "pkexec") {
+    return true;
+  }
+  if (lower === "rm") {
+    return args.some(
+      (a) => /^-[A-Za-z]*[rf][A-Za-z]*$/.test(a) || a === "--recursive" || a === "--force",
+    );
+  }
+  if (/^mkfs/.test(lower) || ["fdisk", "parted", "wipefs", "shutdown", "reboot", "poweroff", "halt", "shred", "pkill", "killall"].includes(lower)) {
+    return true;
+  }
+  if (lower === "dd" && args.some((a) => /^of=/i.test(a))) {
+    return true;
+  }
+  if ((lower === "chmod" || lower === "chown") && args.some((a) => /^-[A-Za-z]*R[A-Za-z]*$/.test(a) || a === "--recursive")) {
+    return true;
+  }
+  if (lower === "kill") {
+    return args.some((a, i) => {
+      if (a === "-9" || /^-(?:SIG)?KILL$/i.test(a)) return true;
+      if (a === "-s" && /^(?:9|(?:SIG)?KILL)$/i.test(args[i + 1] ?? "")) return true;
+      if (/^--signal=(?:9|(?:SIG)?KILL)$/i.test(a)) return true;
+      return false;
+    });
+  }
+  if (lower === "find" && args.includes("-delete")) {
+    return true;
+  }
+  if (lower === "truncate") {
+    const joined = args.join(" ");
+    if (/(?:^|\s)(?:-s\s*0|--size(?:=|\s+)0)(?:\s|$)/.test(` ${joined} `)) {
+      return true;
+    }
+  }
+  if (/^python(?:\d(?:\.\d+)?)?$/.test(lower) && args.some((a) => a === "-c" || /^-[A-Za-z]*c/.test(a))) {
+    return true;
+  }
+  if (["node", "deno", "bun"].includes(lower) && args.some((a) => a === "-e" || a === "--eval" || a.startsWith("--eval=") || a === "-p" || a === "--print")) {
+    return true;
+  }
+  if ((lower === "perl" || lower === "ruby") && args.some((a) => a === "-e" || a === "-E")) {
+    return true;
+  }
+  if (lower === "php" && args.some((a) => a === "-r")) {
+    return true;
+  }
+  if (lower === "git") {
+    if (hasForcedGitPushRefspec(args)) return true;
+    if (args[0] === "reset" && args.includes("--hard")) return true;
+    if (args[0] === "clean" && args.some((a) => /^-[A-Za-z]*f/.test(a) || a === "--force")) {
+      return true;
+    }
+  }
+  if (lower === "docker") {
+    const sub = args[0];
+    if (sub === "rm" || sub === "rmi") return true;
+    if ((sub === "system" || sub === "volume") && (args[1] === "prune" || args[1] === "rm")) {
+      return true;
+    }
+  }
+  if (["apt", "apt-get", "yum", "dnf", "brew"].includes(lower) && args.some((a) => ["remove", "purge", "uninstall"].includes(a))) {
+    return true;
+  }
+  if (lower === "npm" && args[0] === "publish") return true;
+  if (lower === "systemctl" && ["stop", "disable", "mask", "restart"].includes(args[0] ?? "")) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Check whether any subcommand in an `exec` call looks destructive or
  * privilege-escalating (used in Build/`ask` mode to auto-allow normal dev
@@ -198,26 +454,25 @@ function tokenizeShellWord(input: string): string[] {
 export function isDestructiveShellCommand(command: string, subcommands?: string[]): boolean {
   const subs = subcommands ?? scanShellCommand(command).subcommands;
   const destructivePatterns = [
-    /^\s*(?:sudo|su|doas)\b/i,
-    /\brm\s+(?:-[a-zA-Z]*[rf][a-zA-Z]*|--recursive|--force)\b/i,
-    /\b(?:mkfs\S*|fdisk|parted|wipefs|shutdown|reboot|poweroff|halt)\b/i,
-    /\bdd\s+.*\bof=/i,
-    /\b(?:chmod|chown)\s+(?:-[a-zA-Z]*R[a-zA-Z]*|--recursive)\b/i,
-    /\bkill\s+-9\b|\b(?:pkill|killall)\b/i,
-    /\bgit\s+push\b.*(?:\s--force(?:-with-lease)?|\s-f\b)/i,
-    /\bgit\s+reset\s+--hard\b/i,
-    /\bgit\s+clean\s+-[a-zA-Z]*f/i,
-    /\bdocker\s+(?:rm|rmi|system\s+prune|volume\s+rm|volume\s+prune)\b/i,
-    /\b(?:apt|apt-get|yum|dnf|brew)\s+(?:remove|purge|uninstall)\b/i,
-    /\bnpm\s+publish\b/i,
-    /\bsystemctl\s+(?:stop|disable|mask|restart)\b/i,
     /\b(?:drop\s+(?:table|database|schema)|truncate\s+table)\b/i,
   ];
+  let prevWasDownloader = false;
   for (const sub of subs) {
     if (destructivePatterns.some((re) => re.test(sub))) return true;
-  }
-  if (/\b(?:curl|wget)\b[^|\n]*\|\s*(?:sh|bash|zsh|dash)\b/i.test(command)) {
-    return true;
+    const tokens = tokenizeShellWord(sub);
+    const unwrapped = unwrapShellTokens(tokens);
+    if (unwrapped.hadPrivilegeWrapper || unwrapped.blockedReason) return true;
+    if (unwrapped.commandToken && isDestructiveUnwrapped(unwrapped.baseName, unwrapped.args)) {
+      return true;
+    }
+    if (unwrapped.nestedCommands.some((nested) => isDestructiveShellCommand(nested))) {
+      return true;
+    }
+    const baseLower = unwrapped.baseName.toLowerCase();
+    if (prevWasDownloader && PIPE_EXEC_TARGETS.has(baseLower)) {
+      return true;
+    }
+    prevWasDownloader = baseLower === "curl" || baseLower === "wget";
   }
   return false;
 }

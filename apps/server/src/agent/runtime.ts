@@ -37,6 +37,7 @@ import {
 } from "../db/conversation-repo.js";
 import {
   approvalManager,
+  approvalSignaturePayload,
   cancelPendingApprovalsForConversation,
 } from "./approvals.js";
 import { eventBus, type RunEventInput } from "./event-bus.js";
@@ -49,9 +50,11 @@ import {
 import { createSharedToolCallbacks } from "./tool-context.js";
 import { extractReadImage } from "./read-format.js";
 import {
-  MAX_BACKGROUND_TASKS_PER_CONVERSATION,
+  BACKGROUND_SUBAGENT_TIMEOUT_MS,
+  MAX_BACKGROUND_WAKEUP_DEPTH,
+  cancelBackgroundTasksForParentRun,
   clearRunWakeups,
-  countActiveBackgroundTasks,
+  countWakeupDepth,
   drainRunWakeups,
   enqueueRunWakeup,
   formatBackgroundTaskNotice,
@@ -59,6 +62,7 @@ import {
   killBackgroundTask,
   listBackgroundTasksForConversation,
   registerBackgroundTask,
+  reserveBackgroundTaskSlot,
   unregisterBackgroundTask,
   type BackgroundTaskNotice,
   type BackgroundTaskStatus,
@@ -565,8 +569,6 @@ async function executeRun(runId: string): Promise<void> {
       requestApproval: async (approvalInput) => {
         const approvalId = crypto.randomUUID();
         const expiresAt = new Date(Date.now() + APPROVAL_TIMEOUT_MS);
-        const payload = `${runId}:${approvalInput.toolCallId}:${run.userId}:${expiresAt.toISOString()}`;
-        const signature = signApprovalPayload(payload);
         const argsWithSecretMeta: Record<string, unknown> = approvalInput.requiresSecret
           ? {
               ...approvalInput.args,
@@ -574,6 +576,16 @@ async function executeRun(runId: string): Promise<void> {
               secretFields: approvalInput.secretFields ?? ["apiKey"],
             }
           : approvalInput.args;
+        const payload = approvalSignaturePayload({
+          runId,
+          toolCallId: approvalInput.toolCallId,
+          toolName: approvalInput.toolName,
+          targetDevice: approvalInput.targetDevice ?? null,
+          argumentsJson: argsWithSecretMeta,
+          requiredApproverUserId: run.userId,
+          expiresAt,
+        });
+        const signature = signApprovalPayload(payload);
         await db.insert(pendingApprovals).values({
           id: approvalId,
           runId,
@@ -965,24 +977,10 @@ async function executeRun(runId: string): Promise<void> {
         });
 
         if (subInput.background) {
-          if (
-            countActiveBackgroundTasks(run.conversationId) >=
-            MAX_BACKGROUND_TASKS_PER_CONVERSATION
-          ) {
-            return {
-              ok: false,
-              role: roleLabel,
-              error: {
-                code: "task_limit_reached",
-                message: `Maximum ${MAX_BACKGROUND_TASKS_PER_CONVERSATION} concurrent background subagents reached for this conversation. Wait for one to finish or kill it via manage_task.`,
-              },
-            };
-          }
           const taskId = crypto.randomUUID();
           const label = subInput.task.trim().replace(/\s+/g, " ").slice(0, 140);
-          const taskAbort = new AbortController();
-          await db.insert(backgroundTasks).values({
-            id: taskId,
+          const reserved = await reserveBackgroundTaskSlot({
+            taskId,
             conversationId: run.conversationId,
             parentRunId: runId,
             userId: run.userId,
@@ -993,8 +991,33 @@ async function executeRun(runId: string): Promise<void> {
             provider: subCred.provider,
             permissionMode: subagentMode,
             triggerSource: run.triggerSource,
-            status: "running",
           });
+          if (!reserved.ok) {
+            return {
+              ok: false,
+              role: roleLabel,
+              error: {
+                code: reserved.code,
+                message: reserved.message,
+              },
+            };
+          }
+          const taskAbort = new AbortController();
+          const onParentAbort = () => {
+            if (
+              abort.signal.reason instanceof Error &&
+              abort.signal.reason.message === "cancelled"
+            ) {
+              taskAbort.abort(new Error("parent_run_cancelled"));
+            }
+          };
+          if (abort.signal.aborted) {
+            onParentAbort();
+          } else {
+            abort.signal.addEventListener("abort", onParentAbort, { once: true });
+          }
+          const timeoutSignal = AbortSignal.timeout(BACKGROUND_SUBAGENT_TIMEOUT_MS);
+          const taskSignal = AbortSignal.any([taskAbort.signal, timeoutSignal]);
           registerBackgroundTask({
             taskId,
             conversationId: run.conversationId,
@@ -1002,6 +1025,35 @@ async function executeRun(runId: string): Promise<void> {
             userId: run.userId,
             abort: taskAbort,
           });
+          if (taskAbort.signal.aborted) {
+            abort.signal.removeEventListener("abort", onParentAbort);
+            unregisterBackgroundTask(taskId);
+            await db
+              .update(backgroundTasks)
+              .set({
+                status: "cancelled",
+                errorCode: "parent_run_cancelled",
+                errorMessage: "Cancelled because parent run was cancelled",
+                wakePending: false,
+                finishedAt: new Date(),
+                updatedAt: new Date(),
+              })
+              .where(
+                and(
+                  eq(backgroundTasks.id, taskId),
+                  eq(backgroundTasks.status, "running"),
+                ),
+              )
+              .catch(() => undefined);
+            return {
+              ok: false,
+              role: roleLabel,
+              error: {
+                code: "parent_run_cancelled",
+                message: "Parent run was cancelled before background subagent started.",
+              },
+            };
+          }
           const convId = run.conversationId;
           const ownerUserId = run.userId;
           void (async () => {
@@ -1012,12 +1064,16 @@ async function executeRun(runId: string): Promise<void> {
             try {
               const out = await subagent.generate({
                 prompt: subInput.task,
-                abortSignal: taskAbort.signal,
+                abortSignal: taskSignal,
               });
               summary = (out.text ?? "").trim().slice(0, 8000);
               if (!summary) summary = "(subagent returned no text summary)";
             } catch (error) {
-              if (
+              if (timeoutSignal.aborted && !taskAbort.signal.aborted) {
+                finalStatus = "failed";
+                errorCode = "timeout";
+                errorMessage = `Background subagent timed out after ${Math.round(BACKGROUND_SUBAGENT_TIMEOUT_MS / 60_000)} minutes.`;
+              } else if (
                 taskAbort.signal.aborted ||
                 (error as { name?: string })?.name === "AbortError"
               ) {
@@ -1037,6 +1093,7 @@ async function executeRun(runId: string): Promise<void> {
                   error instanceof Error ? error.message : String(error);
               }
             } finally {
+              abort.signal.removeEventListener("abort", onParentAbort);
               unregisterBackgroundTask(taskId);
             }
             if (finalStatus === "cancelled") {
@@ -1115,10 +1172,11 @@ async function executeRun(runId: string): Promise<void> {
           };
         }
 
+        const timeoutSignal = AbortSignal.timeout(BACKGROUND_SUBAGENT_TIMEOUT_MS);
         const combinedSignal =
           subInput.abortSignal && subInput.abortSignal !== abort.signal
-            ? AbortSignal.any([abort.signal, subInput.abortSignal])
-            : abort.signal;
+            ? AbortSignal.any([abort.signal, subInput.abortSignal, timeoutSignal])
+            : AbortSignal.any([abort.signal, timeoutSignal]);
         try {
           const out = await subagent.generate({
             prompt: subInput.task,
@@ -1136,6 +1194,18 @@ async function executeRun(runId: string): Promise<void> {
             toolCallCount: subToolCalls,
           };
         } catch (error) {
+          if (timeoutSignal.aborted && !abort.signal.aborted && !subInput.abortSignal?.aborted) {
+            return {
+              ok: false,
+              role: roleLabel,
+              model: subModelId,
+              provider: subCred.provider,
+              error: {
+                code: "timeout",
+                message: `Subagent timed out after ${Math.round(BACKGROUND_SUBAGENT_TIMEOUT_MS / 60_000)} minutes.`,
+              },
+            };
+          }
           if (
             combinedSignal.aborted ||
             (error as { name?: string })?.name === "AbortError"
@@ -1318,9 +1388,11 @@ async function executeRun(runId: string): Promise<void> {
       },
       prepareStep: async ({ messages: stepMessages }) => {
         const memNotices = drainRunWakeups(runId);
+        // Atomically claim pending wakeup notices so prepareStep and
+        // triggerBackgroundWakeupRun can never deliver the same notice twice.
         const dbNotices = await db
-          .select()
-          .from(backgroundTasks)
+          .update(backgroundTasks)
+          .set({ wakePending: false, updatedAt: new Date() })
           .where(
             and(
               eq(backgroundTasks.conversationId, run.conversationId),
@@ -1328,6 +1400,7 @@ async function executeRun(runId: string): Promise<void> {
               inArray(backgroundTasks.status, ["completed", "failed", "interrupted"]),
             ),
           )
+          .returning()
           .catch(() => []);
         const fresh: BackgroundTaskNotice[] = [];
         for (const notice of memNotices) {
@@ -1335,9 +1408,7 @@ async function executeRun(runId: string): Promise<void> {
           seenWakeupIds.add(notice.taskId);
           fresh.push(notice);
         }
-        const claimedIds: string[] = [];
         for (const row of dbNotices) {
-          claimedIds.push(row.id);
           if (seenWakeupIds.has(row.id)) continue;
           seenWakeupIds.add(row.id);
           fresh.push({
@@ -1352,13 +1423,6 @@ async function executeRun(runId: string): Promise<void> {
             errorCode: row.errorCode,
             errorMessage: row.errorMessage,
           });
-        }
-        if (claimedIds.length > 0) {
-          await db
-            .update(backgroundTasks)
-            .set({ wakePending: false, updatedAt: new Date() })
-            .where(inArray(backgroundTasks.id, claimedIds))
-            .catch(() => undefined);
         }
         if (fresh.length > 0) {
           const text = fresh.map(formatBackgroundTaskNotice).join("\n\n");
@@ -1652,6 +1716,13 @@ async function triggerBackgroundWakeupRun(conversationId: string): Promise<void>
     }),
     userId: claimed[0]!.userId,
   });
+  const recentMessages = (await listMessages(conversationId)).slice(-30);
+  if (countWakeupDepth(recentMessages) >= MAX_BACKGROUND_WAKEUP_DEPTH) {
+    console.warn(
+      `[tasks] wakeup chain depth limit (${MAX_BACKGROUND_WAKEUP_DEPTH}) reached for conversation ${conversationId}; skipping automatic wakeup run`,
+    );
+    return;
+  }
   const latest = claimed[claimed.length - 1]!;
   const runId = crypto.randomUUID();
   await db.insert(agentRuns).values({
@@ -1659,7 +1730,9 @@ async function triggerBackgroundWakeupRun(conversationId: string): Promise<void>
     conversationId,
     userId: latest.userId,
     status: "queued",
-    triggerSource: latest.triggerSource,
+    // Automatic wakeups run unattended (cannot execute interactive HITL or
+    // unapproved destructive actions on paired devices).
+    triggerSource: "heartbeat",
     modelJson: conversation.lastUsedModelJson,
     permissionMode: conversation.permissionMode,
   });
@@ -2002,6 +2075,7 @@ export async function cancelRun(runId: string): Promise<boolean> {
     await cancelPendingApprovalsForConversation(run.conversationId, "run_cancelled");
   }
   getActiveRunHandle(runId)?.abort.abort(new Error("cancelled"));
+  await cancelBackgroundTasksForParentRun(runId, "parent_run_cancelled");
   if (!hasActiveRunHandle(runId) && ["queued", "running", "waiting_approval"].includes(run.status)) {
     await db
       .update(agentRuns)

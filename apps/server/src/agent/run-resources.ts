@@ -18,6 +18,7 @@ import { findCatalogEntry, getModelCatalog } from "../models/catalog.js";
 import { CapabilityMismatchError } from "../models/registry.js";
 import { decryptAtRest } from "../lib/crypto.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
+import { canAccessModelCredential } from "../security/access.js";
 
 export function resolveModelRef(input: {
   requested?: ModelRef | null;
@@ -118,21 +119,11 @@ export async function resolveChatCredential(
       if (!options.allowFallback) {
         throw new CapabilityMismatchError(row.capability, "chat");
       }
-    } else if (row.userId && row.userId !== userId) {
-      const memberOrgIds = (
-        await db
-          .select({ orgId: members.organizationId })
-          .from(members)
-          .where(eq(members.userId, userId))
-      ).map((item) => item.orgId);
-      if (!row.orgId || !memberOrgIds.includes(row.orgId)) {
-        if (!options.allowFallback) {
-          throw Object.assign(new Error("Model credential not accessible"), {
-            code: "forbidden",
-          });
-        }
-      } else {
-        usable = true;
+    } else if (!(await canAccessModelCredential(userId, row))) {
+      if (!options.allowFallback) {
+        throw Object.assign(new Error("Model credential not accessible"), {
+          code: "forbidden",
+        });
       }
     } else {
       usable = true;

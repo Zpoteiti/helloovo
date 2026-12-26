@@ -341,19 +341,31 @@ type ToolExecute = (
   },
 ) => Promise<unknown>;
 
+const MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024;
+const ALLOWED_SCREENSHOT_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
 async function persistScreenshotImage(
   ctx: Pick<ToolContext, "workspaceId" | "workspacePrefix" | "storage">,
   toolCallId: string,
   shot: ExtractedScreenshot,
 ): Promise<ToolResultImage[] | undefined> {
   if (!ctx.workspaceId) return undefined;
+  if (!ALLOWED_SCREENSHOT_MIMES.has(shot.mime.toLowerCase())) {
+    console.warn("[tools] refused unsupported screenshot mime", shot.mime);
+    return undefined;
+  }
   const safeId = toolCallId.replace(/[^A-Za-z0-9_-]/g, "_");
   const ext = shot.format === "png" ? "png" : "jpg";
   const relPath = `.screenshots/${safeId}.${ext}`;
   const key = `${ctx.workspacePrefix}/${relPath}`;
   try {
+    // Reject oversized base64 payloads before decoding into a Buffer.
+    if (shot.data.length > Math.ceil((MAX_SCREENSHOT_BYTES * 4) / 3) + 4) {
+      console.warn("[tools] screenshot exceeded max size limit");
+      return undefined;
+    }
     const bytes = Buffer.from(shot.data, "base64");
-    if (bytes.byteLength === 0) return undefined;
+    if (bytes.byteLength === 0 || bytes.byteLength > MAX_SCREENSHOT_BYTES) return undefined;
     await ctx.storage.write(key, bytes, shot.mime);
     const width = typeof shot.metadata.width === "number" ? shot.metadata.width : undefined;
     const height = typeof shot.metadata.height === "number" ? shot.metadata.height : undefined;

@@ -130,6 +130,128 @@ interface BaselineEntry {
   size: number;
 }
 
+const storagePrefixLocks = new Map<string, Promise<unknown>>();
+
+async function withStoragePrefixLock<T>(
+  storagePrefix: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = storagePrefixLocks.get(storagePrefix) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  storagePrefixLocks.set(storagePrefix, next);
+  try {
+    return await next;
+  } finally {
+    if (storagePrefixLocks.get(storagePrefix) === next) {
+      storagePrefixLocks.delete(storagePrefix);
+    }
+  }
+}
+
+export function parseNulScanOutput(stdout: string): Array<{
+  hash: string;
+  size: number;
+  relPath: string;
+}> {
+  if (!stdout) return [];
+  const fields = stdout.split("\0");
+  const records: Array<{ hash: string; size: number; relPath: string }> = [];
+  for (let i = 0; i + 2 < fields.length; i += 3) {
+    const hash = fields[i]!.trim();
+    const size = Number(fields[i + 1]!.trim());
+    const relPath = fields[i + 2]!;
+    if (!hash || !relPath) continue;
+    records.push({ hash, size, relPath });
+  }
+  return records;
+}
+
+const PYTHON_SAFE_READ_SCRIPT = [
+  "import base64, errno, os, stat, sys",
+  "p = sys.argv[1]",
+  "limit = int(sys.argv[2])",
+  "flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)",
+  "try:",
+  "    fd = os.open(p, flags)",
+  "except OSError as e:",
+  "    if e.errno == errno.ELOOP:",
+  "        sys.exit(42)",
+  "    raise",
+  "try:",
+  "    st = os.fstat(fd)",
+  "    if not stat.S_ISREG(st.st_mode):",
+  "        sys.exit(43)",
+  "    if st.st_size > limit:",
+  "        sys.exit(44)",
+  "    chunks = []",
+  "    total = 0",
+  "    while True:",
+  "        chunk = os.read(fd, min(65536, limit + 1 - total))",
+  "        if not chunk:",
+  "            break",
+  "        chunks.append(chunk)",
+  "        total += len(chunk)",
+  "        if total > limit:",
+  "            sys.exit(44)",
+  "    sys.stdout.write(base64.b64encode(b''.join(chunks)).decode('ascii'))",
+  "finally:",
+  "    os.close(fd)",
+].join("\n");
+
+type SafeReadResult =
+  | { ok: true; bytes: Buffer }
+  | { ok: false; reason: "symlink" | "too_large" | "not_regular" | "error"; detail: string };
+
+async function readSandboxFileNoFollow(
+  sandbox: SandboxInstance,
+  absPath: string,
+  maxBytes: number,
+): Promise<SafeReadResult> {
+  // Prefer atomic O_NOFOLLOW + fstat + bounded read inside the container via python3.
+  const cmd = `python3 -c ${shellQuote(PYTHON_SAFE_READ_SCRIPT)} ${shellQuote(absPath)} ${maxBytes}`;
+  const res = await sandbox.exec(cmd, { workingDirectory: "/", timeoutSeconds: 30 });
+  if (res.exitCode === 0) {
+    const bytes = Buffer.from(res.stdout.trim(), "base64");
+    if (bytes.byteLength > maxBytes) {
+      return { ok: false, reason: "too_large", detail: `exceeds ${maxBytes} bytes` };
+    }
+    return { ok: true, bytes };
+  }
+  if (res.exitCode === 42) {
+    return { ok: false, reason: "symlink", detail: "symbolic link refused" };
+  }
+  if (res.exitCode === 43) {
+    return { ok: false, reason: "not_regular", detail: "not a regular file" };
+  }
+  if (res.exitCode === 44) {
+    return { ok: false, reason: "too_large", detail: `exceeds ${maxBytes} bytes` };
+  }
+  if (res.exitCode === 127) {
+    // Container lacks python3; refuse symlinks explicitly before reading.
+    const guard = await sandbox.exec(
+      `[ ! -L ${shellQuote(absPath)} ] && [ -f ${shellQuote(absPath)} ] && wc -c < ${shellQuote(absPath)}`,
+      { workingDirectory: "/", timeoutSeconds: 10 },
+    );
+    if (guard.exitCode !== 0) {
+      return { ok: false, reason: "symlink", detail: "refused non-regular or symlinked file" };
+    }
+    const sz = Number(guard.stdout.trim());
+    if (!Number.isFinite(sz) || sz > maxBytes) {
+      return { ok: false, reason: "too_large", detail: `exceeds ${maxBytes} bytes` };
+    }
+    const bytes = await sandbox.readFile(absPath);
+    if (bytes.byteLength > maxBytes) {
+      return { ok: false, reason: "too_large", detail: `exceeds ${maxBytes} bytes` };
+    }
+    return { ok: true, bytes };
+  }
+  return {
+    ok: false,
+    reason: "error",
+    detail: res.stderr.trim() || `exit ${res.exitCode}`,
+  };
+}
+
 /**
  * Bidirectional, bounded object-storage <-> OpenSandbox workspace synchronizer.
  * Never exposes S3/R2 credentials inside the sandbox container.
@@ -300,85 +422,161 @@ export class SandboxSyncSession {
     };
     if (!this.pulled) return summary;
 
+    let pushedBytes = 0;
     for (const plan of this.plans) {
       if (!plan.writable) continue;
-      const baseline = this.baselines.get(plan.mountPath) ?? new Map<string, BaselineEntry>();
-      this.baselines.set(plan.mountPath, baseline);
+      await withStoragePrefixLock(plan.storagePrefix, async () => {
+        const baseline = this.baselines.get(plan.mountPath) ?? new Map<string, BaselineEntry>();
+        this.baselines.set(plan.mountPath, baseline);
 
-      const scanCap = SANDBOX_MAX_FILES_PER_WORKSPACE + 1;
-      const scanCmd = [
-        `if [ -d ${shellQuote(plan.mountPath)} ]; then`,
-        `cd ${shellQuote(plan.mountPath)} &&`,
-        `find . -type f`,
-        `-not -path './.offload/*' -not -path './.screenshots/*'`,
-        `-not -path '*/node_modules/*' -not -path '*/.git/*'`,
-        `-not -path '*/__pycache__/*' -not -path '*/.venv/*'`,
-        `-size -${SANDBOX_MAX_FILE_BYTES + 1}c`,
-        `2>/dev/null | head -n ${scanCap} | while IFS= read -r f; do`,
-        `rel="\${f#./}";`,
-        `h=$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1);`,
-        `sz=$(wc -c < "$f" 2>/dev/null | tr -d ' ');`,
-        `[ -n "$h" ] && printf '%s\\t%s\\t%s\\n' "$h" "$sz" "$rel";`,
-        `done; fi`,
-      ].join(" ");
+        const scanCap = SANDBOX_MAX_FILES_PER_WORKSPACE + 1;
+        const scanCmd = [
+          `if [ -d ${shellQuote(plan.mountPath)} ]; then`,
+          `cd ${shellQuote(plan.mountPath)} &&`,
+          `count=0;`,
+          `find . -type f`,
+          `-not -path './.offload/*' -not -path './.screenshots/*'`,
+          `-not -path '*/node_modules/*' -not -path '*/.git/*'`,
+          `-not -path '*/__pycache__/*' -not -path '*/.venv/*'`,
+          `-size -${SANDBOX_MAX_FILE_BYTES + 1}c`,
+          `-print0 2>/dev/null | while IFS= read -r -d '' f; do`,
+          `count=$((count + 1));`,
+          `if [ "$count" -gt ${scanCap} ]; then break; fi;`,
+          `[ ! -L "$f" ] && [ -f "$f" ] || continue;`,
+          `rel="\${f#./}";`,
+          `h=$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1);`,
+          `sz=$(wc -c < "$f" 2>/dev/null | tr -d ' ');`,
+          `[ -n "$h" ] && printf '%s\\0%s\\0%s\\0' "$h" "$sz" "$rel";`,
+          `done; fi`,
+        ].join(" ");
 
-      const scan = await this.sandbox.exec(scanCmd, {
-        workingDirectory: "/",
-        timeoutSeconds: 30,
-      });
-      if (scan.exitCode !== 0) {
-        summary.warnings.push(`${plan.mountPath}: push scan failed (exit ${scan.exitCode})`);
-        continue;
-      }
-
-      const lines = scan.stdout
-        .split(/\r?\n/)
-        .map((line) => line.trimEnd())
-        .filter(Boolean);
-      const truncated = lines.length > SANDBOX_MAX_FILES_PER_WORKSPACE;
-      const seen = new Set<string>();
-
-      for (const line of lines.slice(0, SANDBOX_MAX_FILES_PER_WORKSPACE)) {
-        const firstTab = line.indexOf("\t");
-        const secondTab = firstTab === -1 ? -1 : line.indexOf("\t", firstTab + 1);
-        if (firstTab <= 0 || secondTab <= firstTab) continue;
-        const hash = line.slice(0, firstTab).trim();
-        const size = Number(line.slice(firstTab + 1, secondTab).trim());
-        const relPath = line.slice(secondTab + 1);
-        if (isSkippedRelativePath(relPath)) continue;
-        seen.add(relPath);
-        const prev = baseline.get(relPath);
-        if (prev && prev.hash === hash) continue;
-        if (!Number.isFinite(size) || size > SANDBOX_MAX_FILE_BYTES) {
-          summary.skippedFiles += 1;
-          continue;
+        const scan = await this.sandbox.exec(scanCmd, {
+          workingDirectory: "/",
+          timeoutSeconds: 30,
+        });
+        if (scan.exitCode !== 0) {
+          summary.warnings.push(`${plan.mountPath}: push scan failed (exit ${scan.exitCode})`);
+          return;
         }
-        try {
-          const bytes = await this.sandbox.readFile(`${plan.mountPath}/${relPath}`);
-          await this.storage.write(`${plan.storagePrefix}/${relPath}`, bytes);
-          baseline.set(relPath, { hash: sha256Hex(bytes), size: bytes.byteLength });
-          summary.pushedFiles += 1;
-        } catch (error) {
-          summary.warnings.push(
-            `${plan.mountPath}/${relPath}: failed to push (${error instanceof Error ? error.message : String(error)})`,
-          );
-        }
-      }
 
-      // Only propagate deletions for previously synced files when the scan
-      // completed without hitting the file-count cap.
-      if (!truncated) {
-        for (const relPath of [...baseline.keys()]) {
-          if (seen.has(relPath)) continue;
+        const records = parseNulScanOutput(scan.stdout);
+        let truncated = records.length > SANDBOX_MAX_FILES_PER_WORKSPACE;
+        const seen = new Set<string>();
+        const isSharedWorkspace = !plan.isDefault;
+
+        for (const record of records.slice(0, SANDBOX_MAX_FILES_PER_WORKSPACE)) {
+          const { hash, size, relPath } = record;
+          if (isSkippedRelativePath(relPath) || relPath.includes("\n") || relPath.includes("\r")) {
+            summary.skippedFiles += 1;
+            continue;
+          }
+          seen.add(relPath);
+          const prev = baseline.get(relPath);
+          if (prev && prev.hash === hash) continue;
+          if (!Number.isFinite(size) || size < 0 || size > SANDBOX_MAX_FILE_BYTES) {
+            summary.skippedFiles += 1;
+            continue;
+          }
+          if (pushedBytes + size > SANDBOX_MAX_TOTAL_SYNC_BYTES) {
+            summary.skippedFiles += 1;
+            truncated = true;
+            summary.warnings.push(
+              `${plan.mountPath}/${relPath}: total sync byte cap (${SANDBOX_MAX_TOTAL_SYNC_BYTES}) reached`,
+            );
+            continue;
+          }
+          const storageKey = `${plan.storagePrefix}/${relPath}`;
           try {
-            await this.storage.delete(`${plan.storagePrefix}/${relPath}`);
-            baseline.delete(relPath);
-            summary.deletedFiles += 1;
-          } catch {
-            // best effort
+            const readRes = await readSandboxFileNoFollow(
+              this.sandbox,
+              `${plan.mountPath}/${relPath}`,
+              SANDBOX_MAX_FILE_BYTES,
+            );
+            if (!readRes.ok) {
+              summary.skippedFiles += 1;
+              summary.warnings.push(
+                `${plan.mountPath}/${relPath}: skipped (${readRes.detail})`,
+              );
+              continue;
+            }
+            const bytes = readRes.bytes;
+            if (bytes.byteLength > SANDBOX_MAX_FILE_BYTES) {
+              summary.skippedFiles += 1;
+              summary.warnings.push(
+                `${plan.mountPath}/${relPath}: skipped (exceeds ${SANDBOX_MAX_FILE_BYTES} bytes after read)`,
+              );
+              continue;
+            }
+            if (pushedBytes + bytes.byteLength > SANDBOX_MAX_TOTAL_SYNC_BYTES) {
+              summary.skippedFiles += 1;
+              truncated = true;
+              summary.warnings.push(
+                `${plan.mountPath}/${relPath}: total sync byte cap (${SANDBOX_MAX_TOTAL_SYNC_BYTES}) reached`,
+              );
+              continue;
+            }
+            if (isSharedWorkspace) {
+              const currentRemote = await this.storage.read(storageKey);
+              if (currentRemote) {
+                const remoteHash = sha256Hex(currentRemote);
+                if (!prev || remoteHash !== prev.hash) {
+                  baseline.set(relPath, {
+                    hash: remoteHash,
+                    size: currentRemote.byteLength,
+                  });
+                  summary.skippedFiles += 1;
+                  summary.warnings.push(
+                    `${plan.mountPath}/${relPath}: conflict detected in shared workspace; kept newer remote copy`,
+                  );
+                  continue;
+                }
+              }
+            }
+            await this.storage.write(storageKey, bytes);
+            pushedBytes += bytes.byteLength;
+            baseline.set(relPath, { hash: sha256Hex(bytes), size: bytes.byteLength });
+            summary.pushedFiles += 1;
+          } catch (error) {
+            summary.warnings.push(
+              `${plan.mountPath}/${relPath}: failed to push (${error instanceof Error ? error.message : String(error)})`,
+            );
           }
         }
-      }
+
+        // Only propagate deletions for previously synced files when the scan
+        // completed without hitting the file-count or total-byte cap.
+        if (!truncated) {
+          for (const [relPath, prev] of [...baseline.entries()]) {
+            if (seen.has(relPath)) continue;
+            const storageKey = `${plan.storagePrefix}/${relPath}`;
+            try {
+              if (isSharedWorkspace) {
+                const currentRemote = await this.storage.read(storageKey);
+                if (!currentRemote) {
+                  baseline.delete(relPath);
+                  continue;
+                }
+                const remoteHash = sha256Hex(currentRemote);
+                if (remoteHash !== prev.hash) {
+                  baseline.set(relPath, {
+                    hash: remoteHash,
+                    size: currentRemote.byteLength,
+                  });
+                  summary.warnings.push(
+                    `${plan.mountPath}/${relPath}: skipped delete because shared workspace copy changed remotely`,
+                  );
+                  continue;
+                }
+              }
+              await this.storage.delete(storageKey);
+              baseline.delete(relPath);
+              summary.deletedFiles += 1;
+            } catch {
+              // best effort
+            }
+          }
+        }
+      });
     }
 
     return summary;

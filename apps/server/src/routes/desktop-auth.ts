@@ -37,7 +37,7 @@ const exchangeSchema = z.object({
 });
 
 function isAllowedBrowserOrigin(originHeader: string | undefined): boolean {
-  if (!originHeader) return true;
+  if (!originHeader) return false;
   try {
     const allowed = new Set([
       new URL(config.publicBaseUrl).origin,

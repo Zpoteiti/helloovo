@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { defaultConfig, loadConfig, saveConfig } from "../src/config";
 import { JobManager, runCommand } from "../src/exec";
+import { editFileTool, grepTool } from "../src/fs-tools";
 import { buildSanitizedEnv, resolveSafePath, validateDeviceName, verifyServerHandshake } from "../src/security";
 
 describe("buildSanitizedEnv", () => {
@@ -71,6 +72,28 @@ describe("resolveSafePath", () => {
     await expect(resolveSafePath(root, "escape-dir/secret.txt")).rejects.toMatchObject({ code: "path_escape" });
     await expect(resolveSafePath(root, "dangling.txt")).rejects.toMatchObject({ code: "path_escape" });
     expect(await resolveSafePath(root, "inside-link.txt")).toBe(path.join(root, "ok.txt"));
+  });
+
+  it("blocks ReDoS patterns, oversized edits, and binary/oversized single-file grep", async () => {
+    await expect(
+      grepTool(root, { pattern: "(a+)+$" }),
+    ).rejects.toMatchObject({ code: "invalid_pattern" });
+    await expect(
+      grepTool(root, { pattern: "a".repeat(300) }),
+    ).rejects.toMatchObject({ code: "invalid_pattern" });
+
+    const binPath = path.join(root, "bin.dat");
+    await writeFile(binPath, Buffer.from([0x61, 0x00, 0x62]));
+    expect(await grepTool(root, { pattern: "a", path: "bin.dat" })).toEqual([]);
+
+    const bigPath = path.join(root, "big.txt");
+    await writeFile(bigPath, Buffer.alloc(6 * 1024 * 1024, "x"));
+    await expect(
+      editFileTool(root, { path: "big.txt", oldString: "x", newString: "y" }),
+    ).rejects.toMatchObject({ code: "file_too_large" });
+    await expect(
+      grepTool(root, { pattern: "x", path: "big.txt" }),
+    ).rejects.toMatchObject({ code: "file_too_large" });
   });
 });
 

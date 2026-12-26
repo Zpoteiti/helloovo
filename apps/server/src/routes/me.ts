@@ -9,6 +9,7 @@ import {
   userPreferences,
   users,
 } from "../db/schema.js";
+import { canAccessModelCredential } from "../security/access.js";
 import { getServerFingerprint } from "../security/server-identity.js";
 import {
   getMemoryDocuments,
@@ -108,7 +109,10 @@ meRoutes.patch("/api/me", async (c) => {
         .set({ name: body.name, updatedAt: new Date() })
         .where(eq(users.id, user.id));
     }
-    if (body.subagentModel !== undefined && body.subagentModel !== null) {
+    const validateChatModelCredential = async (
+      credentialId: string,
+      label: string,
+    ): Promise<{ status: 404 | 400 | 403; code: string; message: string } | null> => {
       const [cred] = await db
         .select({
           id: providerCredentials.id,
@@ -117,26 +121,39 @@ meRoutes.patch("/api/me", async (c) => {
           capability: providerCredentials.capability,
         })
         .from(providerCredentials)
-        .where(eq(providerCredentials.id, body.subagentModel.credentialId))
+        .where(eq(providerCredentials.id, credentialId))
         .limit(1);
       if (!cred) {
-        return c.json({ error: { code: "not_found", message: "Subagent model credential not found" } }, 404);
+        return { status: 404, code: "not_found", message: `${label} credential not found` };
       }
       if (cred.capability !== "chat") {
-        return c.json(
-          { error: { code: "capability_mismatch", message: `Subagent model credential capability is ${cred.capability}, expected chat` } },
-          400,
-        );
+        return {
+          status: 400,
+          code: "capability_mismatch",
+          message: `${label} credential capability is ${cred.capability}, expected chat`,
+        };
       }
-      if (cred.userId !== user.id) {
-        const memberRows = await db
-          .select({ orgId: members.organizationId })
-          .from(members)
-          .where(eq(members.userId, user.id));
-        const orgIds = memberRows.map((row) => row.orgId);
-        if (!cred.orgId || !orgIds.includes(cred.orgId)) {
-          return c.json({ error: { code: "forbidden", message: "Subagent model credential not accessible" } }, 403);
-        }
+      if (!(await canAccessModelCredential(user.id, cred))) {
+        return { status: 403, code: "forbidden", message: `${label} credential not accessible` };
+      }
+      return null;
+    };
+    if (body.subagentModel !== undefined && body.subagentModel !== null) {
+      const err = await validateChatModelCredential(
+        body.subagentModel.credentialId,
+        "Subagent model",
+      );
+      if (err) {
+        return c.json({ error: { code: err.code, message: err.message } }, err.status);
+      }
+    }
+    if (body.lastUsedModel) {
+      const err = await validateChatModelCredential(
+        body.lastUsedModel.credentialId,
+        "Model",
+      );
+      if (err) {
+        return c.json({ error: { code: err.code, message: err.message } }, err.status);
       }
     }
     const dedupedFavorites =

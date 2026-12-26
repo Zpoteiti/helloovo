@@ -86,6 +86,12 @@ export async function readFileTool(roots: Roots, args: ReadFileArgs) {
   if (!info.isFile()) throw codedError("not_a_file", `Not a file: ${args.path}`);
   const ext = path.extname(abs).toLowerCase();
   if (DOC_EXTENSIONS.has(ext)) {
+    if (info.size > MAX_DOC_READ_BYTES) {
+      throw codedError(
+        "file_too_large",
+        `Document exceeds ${Math.round(MAX_DOC_READ_BYTES / (1024 * 1024))} MB limit: ${args.path}`,
+      );
+    }
     const bytes = await readFile(abs);
     const parsed = await parseDocument(bytes, path.basename(abs), { maxChars: args.maxChars });
     return {
@@ -151,6 +157,14 @@ export async function editFileTool(
 ) {
   if (!args.oldString) throw codedError("invalid_argument", "oldString must not be empty");
   const abs = await resolveSafePath(roots, args.path);
+  const info = await stat(abs);
+  if (!info.isFile()) throw codedError("not_a_file", `Not a file: ${args.path}`);
+  if (info.size > MAX_EDIT_FILE_BYTES) {
+    throw codedError(
+      "file_too_large",
+      `File exceeds ${Math.round(MAX_EDIT_FILE_BYTES / (1024 * 1024))} MB edit limit: ${args.path}`,
+    );
+  }
   const original = await readFile(abs, "utf8");
   const parts = original.split(args.oldString);
   const count = parts.length - 1;
@@ -201,16 +215,36 @@ export interface GrepMatch {
   text: string;
 }
 
+const MAX_DOC_READ_BYTES = 20 * 1024 * 1024;
+const MAX_EDIT_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_GREP_PATTERN_LENGTH = 256;
+
+function compileSafeGrepRegex(pattern: string, caseSensitive?: boolean): RegExp {
+  if (!pattern || pattern.length > MAX_GREP_PATTERN_LENGTH) {
+    throw codedError(
+      "invalid_pattern",
+      `Pattern length must be between 1 and ${MAX_GREP_PATTERN_LENGTH} characters`,
+    );
+  }
+  // Reject classic nested-quantifier ReDoS patterns before compiling.
+  if (/\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]/.test(pattern) || /(?<!\\)[+*]\s*[+*]/.test(pattern)) {
+    throw codedError(
+      "invalid_pattern",
+      "Pattern rejected due to nested quantifiers (potential ReDoS)",
+    );
+  }
+  try {
+    return new RegExp(pattern, caseSensitive ? "" : "i");
+  } catch (err) {
+    throw codedError("invalid_pattern", `Invalid regular expression: ${(err as Error).message}`);
+  }
+}
+
 export async function grepTool(
   roots: Roots,
   args: { pattern: string; path?: string; glob?: string; maxResults?: number; caseSensitive?: boolean },
 ) {
-  let regex: RegExp;
-  try {
-    regex = new RegExp(args.pattern, args.caseSensitive ? "" : "i");
-  } catch (err) {
-    throw codedError("invalid_pattern", `Invalid regular expression: ${(err as Error).message}`);
-  }
+  const regex = compileSafeGrepRegex(args.pattern, args.caseSensitive);
   const base = await resolveSafePath(roots, args.path ?? ".");
   const maxResults = Math.min(Math.max(1, args.maxResults ?? 100), 2000);
   const matches: GrepMatch[] = [];
@@ -228,7 +262,8 @@ export async function grepTool(
         continue;
       }
       if (!entry.isFile()) continue;
-      if (args.glob && !path.matchesGlob(full.slice(base.length + 1).split(path.sep).join("/"), args.glob)) continue;
+      const relToBase = path.relative(base, full).split(path.sep).join("/");
+      if (args.glob && !path.matchesGlob(relToBase, args.glob)) continue;
       let real: string;
       try {
         real = await resolveSafePath(roots, full);
@@ -251,7 +286,11 @@ export async function grepTool(
 
   const info = await stat(base);
   if (info.isFile()) {
+    if (info.size > TEXT_READ_BYTE_CAP) {
+      throw codedError("file_too_large", `File exceeds grep byte cap: ${args.path ?? base}`);
+    }
     const buf = await readFile(base);
+    if (buf.includes(0)) return matches;
     const lines = buf.toString("utf8").split(/\r?\n/);
     lines.forEach((text, i) => {
       if (matches.length < maxResults && regex.test(text)) matches.push({ path: path.basename(base), line: i + 1, text });

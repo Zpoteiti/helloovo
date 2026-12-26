@@ -1,8 +1,12 @@
-import { and, desc, eq, inArray, lt, ne } from "drizzle-orm";
+import { and, count, desc, eq, inArray, lt, ne, sql } from "drizzle-orm";
 import { db } from "../db/index.js";
 import { backgroundTasks } from "../db/schema.js";
+import type { PermissionMode, TriggerSource } from "@helloovo/shared";
 
 export const MAX_BACKGROUND_TASKS_PER_CONVERSATION = 4;
+export const MAX_BACKGROUND_TASKS_PER_USER = 8;
+export const MAX_BACKGROUND_WAKEUP_DEPTH = 4;
+export const BACKGROUND_SUBAGENT_TIMEOUT_MS = 10 * 60 * 1000;
 
 export type BackgroundTaskStatus =
   | "running"
@@ -49,6 +53,140 @@ export function countActiveBackgroundTasks(conversationId: string): number {
     if (handle.conversationId === conversationId) count += 1;
   }
   return count;
+}
+
+export async function reserveBackgroundTaskSlot(input: {
+  taskId: string;
+  conversationId: string;
+  parentRunId: string;
+  userId: string;
+  kind: string;
+  role: string;
+  label: string;
+  modelId: string;
+  provider: string;
+  permissionMode: PermissionMode;
+  triggerSource: TriggerSource;
+}): Promise<{ ok: true } | { ok: false; code: "task_limit_reached"; message: string }> {
+  return db.transaction(async (tx) => {
+    // Lock conversation and user keys in sorted order to avoid deadlocks across
+    // parallel tool calls in one step and across multiple server replicas.
+    const lockKeys = [
+      `bg:conv:${input.conversationId}`,
+      `bg:user:${input.userId}`,
+    ].sort();
+    for (const key of lockKeys) {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`);
+    }
+    const [convCountRow] = await tx
+      .select({ value: count() })
+      .from(backgroundTasks)
+      .where(
+        and(
+          eq(backgroundTasks.conversationId, input.conversationId),
+          eq(backgroundTasks.status, "running"),
+        ),
+      );
+    const convRunning = Number(convCountRow?.value ?? 0);
+    if (convRunning >= MAX_BACKGROUND_TASKS_PER_CONVERSATION) {
+      return {
+        ok: false,
+        code: "task_limit_reached",
+        message: `Maximum ${MAX_BACKGROUND_TASKS_PER_CONVERSATION} concurrent background subagents reached for this conversation. Wait for one to finish or kill it via manage_task.`,
+      };
+    }
+    const [userCountRow] = await tx
+      .select({ value: count() })
+      .from(backgroundTasks)
+      .where(
+        and(
+          eq(backgroundTasks.userId, input.userId),
+          eq(backgroundTasks.status, "running"),
+        ),
+      );
+    const userRunning = Number(userCountRow?.value ?? 0);
+    if (userRunning >= MAX_BACKGROUND_TASKS_PER_USER) {
+      return {
+        ok: false,
+        code: "task_limit_reached",
+        message: `Maximum ${MAX_BACKGROUND_TASKS_PER_USER} concurrent background subagents reached for your account. Wait for one to finish or kill it via manage_task.`,
+      };
+    }
+    await tx.insert(backgroundTasks).values({
+      id: input.taskId,
+      conversationId: input.conversationId,
+      parentRunId: input.parentRunId,
+      userId: input.userId,
+      kind: input.kind,
+      role: input.role,
+      label: input.label,
+      modelId: input.modelId,
+      provider: input.provider,
+      permissionMode: input.permissionMode,
+      triggerSource: input.triggerSource,
+      status: "running",
+    });
+    return { ok: true };
+  });
+}
+
+export async function cancelBackgroundTasksForParentRun(
+  parentRunId: string,
+  reason = "parent_run_cancelled",
+): Promise<number> {
+  const now = new Date();
+  const updated = await db
+    .update(backgroundTasks)
+    .set({
+      status: "cancelled",
+      errorCode: reason,
+      errorMessage: "Cancelled because parent run was cancelled",
+      wakePending: false,
+      finishedAt: now,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(backgroundTasks.parentRunId, parentRunId),
+        eq(backgroundTasks.status, "running"),
+      ),
+    )
+    .returning({ id: backgroundTasks.id });
+  let aborted = 0;
+  for (const [taskId, handle] of [...activeTasks.entries()]) {
+    if (handle.parentRunId !== parentRunId) continue;
+    handle.abort.abort(new Error(reason));
+    activeTasks.delete(taskId);
+    aborted += 1;
+  }
+  return Math.max(updated.length, aborted);
+}
+
+/**
+ * Pure helper counting consecutive background wakeup divider messages since
+ * the most recent user message to bound automatic wakeup chains.
+ */
+export function countWakeupDepth(
+  recentMessages: Array<{ role: string; partsJson?: unknown }>,
+): number {
+  let depth = 0;
+  for (let i = recentMessages.length - 1; i >= 0; i -= 1) {
+    const msg = recentMessages[i]!;
+    if (msg.role === "user") break;
+    if (
+      msg.role === "system_divider" &&
+      Array.isArray(msg.partsJson) &&
+      msg.partsJson.some(
+        (part) =>
+          part &&
+          typeof part === "object" &&
+          (part as { type?: unknown }).type === "background-task-notice",
+      )
+    ) {
+      depth += 1;
+    }
+  }
+  return depth;
 }
 
 export function enqueueRunWakeup(runId: string, notice: BackgroundTaskNotice): void {

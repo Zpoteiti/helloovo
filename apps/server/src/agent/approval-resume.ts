@@ -24,6 +24,7 @@ import { listAccessibleDeviceIds } from "../security/access.js";
 import { workspaceStorage } from "../storage/index.js";
 import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
 import { approvalSignaturePayload } from "./approvals.js";
+import { isGroupChannelConversation } from "../channels/formatting.js";
 import { eventBus } from "./event-bus.js";
 import { createSandboxProvider, type SandboxInstance } from "./sandbox.js";
 import {
@@ -184,9 +185,14 @@ async function executeApprovedTool(
     sandbox = null;
   };
 
+  const conversation = await findConversationById(approval.conversationId);
+  const isGroupChannel = conversation
+    ? isGroupChannelConversation(conversation)
+    : true;
   const sharedCallbacks = createSharedToolCallbacks({
     userId: run.userId,
     conversationId: approval.conversationId,
+    isGroupChannel,
     resolveSelfConfigSecrets: async (secretValues) => {
       let resolvedSecrets = secretValues;
       if (!resolvedSecrets && approval.secretValuesEncrypted) {

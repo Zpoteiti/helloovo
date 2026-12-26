@@ -77,13 +77,35 @@ class ApprovalManager {
 
 export const approvalManager = new ApprovalManager();
 
+function stableJsonStringify(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableJsonStringify(item)).join(",")}]`;
+  }
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJsonStringify(rec[k])}`).join(",")}}`;
+}
+
 export function approvalSignaturePayload(approval: {
   runId: string;
   toolCallId: string;
+  toolName: string;
+  targetDevice?: string | null;
+  argumentsJson?: unknown;
   requiredApproverUserId: string;
   expiresAt: Date;
 }): string {
-  return `${approval.runId}:${approval.toolCallId}:${approval.requiredApproverUserId}:${approval.expiresAt.toISOString()}`;
+  return [
+    approval.runId,
+    approval.toolCallId,
+    approval.toolName,
+    approval.targetDevice ?? "",
+    stableJsonStringify(approval.argumentsJson ?? null),
+    approval.requiredApproverUserId,
+    approval.expiresAt.toISOString(),
+  ].join(":");
 }
 
 /**

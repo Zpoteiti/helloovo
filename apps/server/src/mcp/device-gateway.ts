@@ -648,12 +648,18 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
         // status before listTools() round-trip completes.
         connections.set(resolvedDeviceId, liveConn);
         const toolsResult = await client.listTools();
+        if (closed || connections.get(resolvedDeviceId) !== liveConn) {
+          return;
+        }
         liveConn.tools = (toolsResult.tools ?? []).map((tool) => ({
           name: tool.name,
           description: tool.description,
           inputSchema: tool.inputSchema,
         }));
         await recordDeviceStatusEvent(resolvedDeviceId, resolvedDeviceName, "online");
+        if (closed || connections.get(resolvedDeviceId) !== liveConn) {
+          return;
+        }
         lastFrameAt = Date.now();
         clearHeartbeatTimer();
         heartbeatTimer = setInterval(() => {

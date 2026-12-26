@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, isNull, ne } from "drizzle-orm";
 import { z } from "zod";
 import { ErrorCodes } from "@helloovo/shared";
 import { db } from "../db/index.js";
@@ -107,6 +107,22 @@ skillRoutes.patch("/api/skills/:id", async (c) => {
       return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Skill not found" } }, 404);
     }
     const body = await parseJsonBody(c, patchSkillSchema);
+    if (body.name !== undefined && body.name !== existing.name) {
+      const scopeCond = existing.orgId
+        ? eq(skills.orgId, existing.orgId)
+        : and(eq(skills.ownerUserId, user.id), isNull(skills.orgId));
+      const [duplicate] = await db
+        .select({ id: skills.id })
+        .from(skills)
+        .where(and(scopeCond, eq(skills.name, body.name), ne(skills.id, id)))
+        .limit(1);
+      if (duplicate) {
+        return c.json(
+          { error: { code: ErrorCodes.CONFLICT, message: "A skill with that name already exists" } },
+          409,
+        );
+      }
+    }
     const updates: Record<string, unknown> = { updatedAt: new Date() };
     if (body.name !== undefined) updates.name = body.name;
     if (body.description !== undefined) updates.description = body.description;

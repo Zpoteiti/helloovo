@@ -400,3 +400,19 @@ export async function requireOrgAdminRole(
   const role = await getOrgRole(userId, orgId, database);
   return role === "owner" || role === "admin";
 }
+
+/**
+ * Pure ownership/membership check for a model credential row.
+ * Org-scoped credentials (`orgId != null`) always require active membership,
+ * and credentials missing both `userId` and `orgId` fail closed.
+ */
+export async function canAccessModelCredential(
+  userId: string,
+  credential: { userId: string | null; orgId: string | null },
+  database: Database = db,
+): Promise<boolean> {
+  if (credential.orgId) {
+    return requireOrgMember(userId, credential.orgId, database);
+  }
+  return Boolean(credential.userId && credential.userId === userId);
+}

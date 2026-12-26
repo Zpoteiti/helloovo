@@ -43,8 +43,23 @@ export function DesktopAuthorizePage() {
     setBusy(true);
     try {
       const res = await api.authorizeDesktop({ codeChallenge: challenge, state });
-      setRedirectUrl(res.redirectUrl);
-      window.location.assign(res.redirectUrl);
+      let parsed: URL;
+      try {
+        parsed = new URL(res.redirectUrl);
+      } catch {
+        throw new Error(
+          lang === "zh" ? "桌面端回调地址无效" : "Invalid desktop redirect URL",
+        );
+      }
+      if (parsed.protocol !== "helloovo:") {
+        throw new Error(
+          lang === "zh"
+            ? "拒绝跳转到非 helloovo:// 协议地址"
+            : "Refused redirect to unexpected protocol",
+        );
+      }
+      setRedirectUrl(parsed.toString());
+      window.location.assign(parsed.toString());
     } catch (err) {
       setError(
         err instanceof ApiError

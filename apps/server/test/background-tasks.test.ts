@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  MAX_BACKGROUND_TASKS_PER_USER,
+  MAX_BACKGROUND_WAKEUP_DEPTH,
   clearRunWakeups,
   countActiveBackgroundTasks,
+  countWakeupDepth,
   drainRunWakeups,
   enqueueRunWakeup,
   formatBackgroundTaskNotice,
@@ -144,5 +147,20 @@ describe("background subagents, wakeup notices, and HITL secret safety", () => {
     expect(text).toContain("do NOT paste secrets in chat");
     expect(text).not.toContain("requiresSecret");
     expect(text).not.toContain("secretFields");
+  });
+
+  it("counts consecutive background wakeup dividers since the last user message", () => {
+    expect(MAX_BACKGROUND_TASKS_PER_USER).toBeGreaterThanOrEqual(4);
+    expect(MAX_BACKGROUND_WAKEUP_DEPTH).toBeGreaterThanOrEqual(2);
+    const msgs = [
+      { role: "system_divider", partsJson: [{ type: "background-task-notice" }] },
+      { role: "user", partsJson: [{ type: "text", text: "new turn" }] },
+      { role: "assistant", partsJson: [{ type: "text", text: "launching" }] },
+      { role: "system_divider", partsJson: [{ type: "background-task-notice" }] },
+      { role: "assistant", partsJson: [{ type: "text", text: "got 1" }] },
+      { role: "system_divider", partsJson: [{ type: "background-task-notice" }] },
+    ];
+    expect(countWakeupDepth(msgs)).toBe(2);
+    expect(countWakeupDepth([...msgs, { role: "user", partsJson: [] }])).toBe(0);
   });
 });

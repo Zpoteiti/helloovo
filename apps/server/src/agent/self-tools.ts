@@ -26,7 +26,7 @@ import {
   users,
 } from "../db/schema.js";
 import { encryptAtRest, generateOpaqueCode } from "../lib/crypto.js";
-import { assertSafeOutboundUrl } from "../lib/safe-fetch.js";
+import { assertSafeHttpsCredentialUrl } from "../lib/safe-fetch.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
 import { getDeviceConnections, updateLiveDeviceName } from "../mcp/device-gateway.js";
 import { findCatalogEntry } from "../models/catalog.js";
@@ -680,7 +680,7 @@ export async function callSelfConfigTool(
             orgId: z.string().min(1).optional(),
           })
           .parse(rawArgs);
-        if (body.baseUrl) assertSafeOutboundUrl(body.baseUrl);
+        if (body.baseUrl) await assertSafeHttpsCredentialUrl(body.baseUrl, { requireHttps: true });
         if (body.orgId) {
           const role = await getOrgRole(userId, body.orgId);
           if (!role || !["owner", "admin"].includes(role)) {
@@ -769,7 +769,9 @@ export async function callSelfConfigTool(
             orgId: z.string().min(1).optional(),
           })
           .parse(rawArgs);
-        assertSafeOutboundUrl(body.url);
+        await assertSafeHttpsCredentialUrl(body.url, {
+          requireHttps: body.authType !== "none",
+        });
         if (body.orgId) {
           const role = await getOrgRole(userId, body.orgId);
           if (!role || !["owner", "admin"].includes(role)) {
@@ -827,7 +829,11 @@ export async function callSelfConfigTool(
             return fail("forbidden", "Not allowed to update this MCP server");
           }
         }
-        if (body.url) assertSafeOutboundUrl(body.url);
+        if (body.url) {
+          await assertSafeHttpsCredentialUrl(body.url, {
+            requireHttps: row.authType !== "none",
+          });
+        }
         const [updated] = await db
           .update(mcpServers)
           .set({
@@ -1044,6 +1050,13 @@ export async function callSelfConfigTool(
             permissionMode: PermissionModeSchema.optional(),
           })
           .parse(rawArgs);
+        const permissionMode = body.permissionMode ?? "read_only";
+        if (permissionMode === "turbo") {
+          return fail(
+            "forbidden",
+            "Unattended cron jobs cannot use turbo (full access) permission mode",
+          );
+        }
         const [created] = await db
           .insert(automationJobs)
           .values({
@@ -1053,7 +1066,7 @@ export async function callSelfConfigTool(
             cronExpression: body.cronExpression,
             timezone: body.timezone ?? "UTC",
             prompt: body.prompt,
-            permissionMode: body.permissionMode ?? "read_only",
+            permissionMode,
           })
           .returning();
         if (created) {

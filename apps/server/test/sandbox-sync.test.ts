@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   SandboxSyncSession,
+  parseNulScanOutput,
   resolveSandboxMountPlans,
 } from "../src/agent/sandbox-sync.js";
 import type { AccessibleWorkspaceInfo } from "../src/security/access.js";
@@ -48,18 +49,28 @@ function makeFakeSandbox() {
         const out = scanOverride(cmd);
         if (out !== null) return { exitCode: 0, stdout: out, stderr: "" };
       }
+      if (cmd.startsWith("python3 -c ")) {
+        return { exitCode: 127, stdout: "", stderr: "python3 not found" };
+      }
+      if (cmd.startsWith("[ ! -L ")) {
+        const m = cmd.match(/^\[ ! -L '([^']+)' \]/);
+        const abs = m?.[1];
+        const buf = abs ? fs.get(abs) : undefined;
+        if (!buf) return { exitCode: 1, stdout: "", stderr: "missing" };
+        return { exitCode: 0, stdout: String(buf.byteLength), stderr: "" };
+      }
       const cdMatch = cmd.match(/^if \[ -d '([^']+)' \]/);
       if (cdMatch) {
         const mount = cdMatch[1]!;
         const prefix = `${mount}/`;
-        const lines: string[] = [];
+        const parts: string[] = [];
         for (const [abs, buf] of fs.entries()) {
           if (!abs.startsWith(prefix)) continue;
           const rel = abs.slice(prefix.length);
           if (rel.includes("node_modules/") || rel.startsWith(".offload/")) continue;
-          lines.push(`${sha(buf.toString("utf8"))}\t${buf.byteLength}\t${rel}`);
+          parts.push(sha(buf.toString("utf8")), String(buf.byteLength), rel);
         }
-        return { exitCode: 0, stdout: lines.join("\n"), stderr: "" };
+        return { exitCode: 0, stdout: parts.length ? `${parts.join("\0")}\0` : "", stderr: "" };
       }
       return { exitCode: 0, stdout: "", stderr: "" };
     },
@@ -220,5 +231,71 @@ describe("sandbox workspace sync", () => {
     await session.pullAll();
     await session.mirrorWrite("users/u1/workspace", "src/new.ts", "export const x = 1;\n");
     expect(fs.get("/workspace/src/new.ts")?.toString()).toBe("export const x = 1;\n");
+  });
+
+  it("parses NUL-delimited scans safely and refuses symlinks, oversized reads, and shared conflicts", async () => {
+    const parsed = parseNulScanOutput(
+      ["abc", "12", "normal.txt", "def", "4", "weird\nname.txt", ""].join("\0"),
+    );
+    expect(parsed).toEqual([
+      { hash: "abc", size: 12, relPath: "normal.txt" },
+      { hash: "def", size: 4, relPath: "weird\nname.txt" },
+    ]);
+
+    const { store, storage } = makeFakeStorage({
+      "workspaces/team/shared.md": "v1",
+      "workspaces/team/gone.md": "keep-if-changed",
+    });
+    const { fs, sandbox, setScanOverride } = makeFakeSandbox();
+    const plans = resolveSandboxMountPlans([
+      {
+        id: "team",
+        name: "Team",
+        storagePrefix: "workspaces/team",
+        ownerUserId: null,
+        orgId: "org-1",
+        role: "editor",
+        writable: true,
+        isDefault: false,
+      },
+    ]);
+    const session = new SandboxSyncSession(sandbox, storage, plans);
+    await session.pullAll();
+
+    // Simulate another run updating both files remotely before our push.
+    store.set("workspaces/team/shared.md", Buffer.from("v2-from-other-run", "utf8"));
+    store.set("workspaces/team/gone.md", Buffer.from("v2-must-not-delete", "utf8"));
+    fs.set("/workspaces/team/shared.md", Buffer.from("v2-from-this-run", "utf8"));
+    fs.delete("/workspaces/team/gone.md");
+
+    const pushed = await session.pushAll();
+    expect(pushed.pushedFiles).toBe(0);
+    expect(pushed.deletedFiles).toBe(0);
+    expect(store.get("workspaces/team/shared.md")?.toString()).toBe("v2-from-other-run");
+    expect(store.get("workspaces/team/gone.md")?.toString()).toBe("v2-must-not-delete");
+    expect(pushed.warnings.length).toBeGreaterThanOrEqual(2);
+
+    // Simulate python3 O_NOFOLLOW rejecting a symlink (exit 42) and oversize file (exit 44).
+    const execOrig = sandbox.exec.bind(sandbox);
+    sandbox.exec = async (cmd, opts) => {
+      if (cmd.startsWith("python3 -c ") && cmd.includes("evil-link")) {
+        return { exitCode: 42, stdout: "", stderr: "" };
+      }
+      if (cmd.startsWith("python3 -c ") && cmd.includes("big.bin")) {
+        return { exitCode: 44, stdout: "", stderr: "" };
+      }
+      return execOrig(cmd, opts);
+    };
+    setScanOverride((cmd) => {
+      if (cmd.startsWith("if [ -d ")) {
+        return [sha("x"), "1", "evil-link", sha("y"), "1", "big.bin", ""].join("\0");
+      }
+      return null;
+    });
+    const secPush = await session.pushAll();
+    expect(secPush.pushedFiles).toBe(0);
+    expect(secPush.skippedFiles).toBeGreaterThanOrEqual(2);
+    expect(store.has("workspaces/team/evil-link")).toBe(false);
+    expect(store.has("workspaces/team/big.bin")).toBe(false);
   });
 });

@@ -145,13 +145,24 @@ approvalRoutes.post("/api/approvals/:id/decision", async (c) => {
         );
       }
     }
+    if (!expired && body.decision === "approved" && !requiresSecret && body.secretValues && Object.keys(body.secretValues).length > 0) {
+      return c.json(
+        {
+          error: {
+            code: ErrorCodes.VALIDATION_ERROR,
+            message: "Secret values are not accepted for non-secret approvals",
+          },
+        },
+        400,
+      );
+    }
     const status = expired
       ? ("expired" as const)
       : body.decision === "approved"
         ? ("approved" as const)
         : ("rejected" as const);
     const cleanedSecrets =
-      status === "approved" && body.secretValues
+      status === "approved" && requiresSecret && body.secretValues
         ? Object.fromEntries(
             Object.entries(body.secretValues)
               .filter(([, value]) => typeof value === "string" && value.trim().length > 0)

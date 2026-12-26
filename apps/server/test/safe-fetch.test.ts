@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  assertSafeHttpsCredentialUrl,
   assertSafeOutboundUrl,
   createPinnedLookup,
   isPublicUnicastAddress,
@@ -94,5 +95,35 @@ describe("safe-fetch / pinned-IP SSRF guard", () => {
     expect(v6.err).toBeNull();
     expect(v6.family).toBe(6);
     expect(v6.address).toBe("2606:2800:220:1:248:1893:25c8:1946");
+  });
+
+  it("enforces HTTPS and DNS-level SSRF checks in assertSafeHttpsCredentialUrl", async () => {
+    await expect(
+      assertSafeHttpsCredentialUrl("http://api.example.com/v1", {
+        resolver: async () => [{ address: "93.184.216.34", family: 4 }],
+      }),
+    ).rejects.toThrow(SsrfBlockedError);
+    await expect(
+      assertSafeHttpsCredentialUrl("https://evil.example.com/v1", {
+        resolver: async () => [{ address: "169.254.169.254", family: 4 }],
+      }),
+    ).rejects.toThrow(SsrfBlockedError);
+    await expect(
+      assertSafeHttpsCredentialUrl("https://private.example.com/v1", {
+        resolver: async () => [
+          { address: "93.184.216.34", family: 4 },
+          { address: "10.0.0.5", family: 4 },
+        ],
+      }),
+    ).rejects.toThrow(SsrfBlockedError);
+    const ok = await assertSafeHttpsCredentialUrl("https://api.example.com/v1", {
+      resolver: async () => [{ address: "93.184.216.34", family: 4 }],
+    });
+    expect(ok.href).toBe("https://api.example.com/v1");
+    const httpPublic = await assertSafeHttpsCredentialUrl("http://api.example.com/v1", {
+      requireHttps: false,
+      resolver: async () => [{ address: "93.184.216.34", family: 4 }],
+    });
+    expect(httpPublic.protocol).toBe("http:");
   });
 });

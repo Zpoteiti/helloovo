@@ -124,10 +124,12 @@ export function ChatPage() {
   conversationIdRef.current = conversationId;
 
   const refreshMessages = useCallback(async (): Promise<ChatMessage[]> => {
-    if (!conversationId) return [];
+    const requestedId = conversationId;
+    if (!requestedId) return [];
     try {
-      const res = await api.getMessages(conversationId);
-      queryClient.setQueryData(["messages", conversationId], res);
+      const res = await api.getMessages(requestedId);
+      if (conversationIdRef.current !== requestedId) return [];
+      queryClient.setQueryData(["messages", requestedId], res);
       if (res.pendingApprovals) setApprovals(res.pendingApprovals);
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
       return res.messages;

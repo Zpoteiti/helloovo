@@ -154,6 +154,13 @@ function extractParts(partsRaw: unknown): {
   };
 }
 
+const SAFE_TOOL_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+
 function extractSafeToolImages(rawValue: unknown): ToolResultImage[] | undefined {
   if (!rawValue || typeof rawValue !== "object") return undefined;
   const candidate = (rawValue as Record<string, unknown>).images;
@@ -164,10 +171,11 @@ function extractSafeToolImages(rawValue: unknown): ToolResultImage[] | undefined
     const rec = item as Record<string, unknown>;
     if (typeof rec.url !== "string" || typeof rec.mime !== "string") continue;
     if (!rec.url.startsWith("/api/workspaces/") || rec.url.startsWith("//")) continue;
-    if (!rec.mime.startsWith("image/")) continue;
+    const mime = rec.mime.toLowerCase();
+    if (!SAFE_TOOL_IMAGE_MIMES.has(mime)) continue;
     images.push({
       url: rec.url,
-      mime: rec.mime,
+      mime,
       ...(typeof rec.name === "string" ? { name: rec.name } : {}),
       ...(typeof rec.width === "number" ? { width: rec.width } : {}),
       ...(typeof rec.height === "number" ? { height: rec.height } : {}),

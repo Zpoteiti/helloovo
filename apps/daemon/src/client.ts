@@ -453,6 +453,7 @@ export class DaemonClient {
 
   stop(): void {
     this.stopped = true;
+    this.generation += 1;
     this.wakeSleep?.();
     this.jobs.killAll();
     void this.server?.close().catch(() => {});
@@ -466,6 +467,8 @@ export class DaemonClient {
     void this.localMcp.close().catch(() => {});
     this.onStatus?.("disconnected");
   }
+
+  private generation = 0;
 
   private sleep(ms: number): Promise<void> {
     return new Promise((resolve) => {
@@ -483,7 +486,10 @@ export class DaemonClient {
 
   private async connectOnce(onConnected: () => void): Promise<void> {
     if (this.stopped) return;
+    const gen = ++this.generation;
+    const isStale = () => this.stopped || this.generation !== gen;
     const config = await this.loadDaemonConfig();
+    if (isStale()) return;
     if (!config.serverUrl) throw new Error("Daemon is not paired; run `ovo pair` first");
     this.lastServerUrl = config.serverUrl;
     this.localMcp.setConfigPath(config.localMcpConfigPath);
@@ -494,6 +500,14 @@ export class DaemonClient {
       handshakeFrame(config),
       config.serverFingerprint,
     );
+    if (isStale()) {
+      try {
+        socket.close(1000, "daemon stopping");
+      } catch {
+        // ignore
+      }
+      return;
+    }
     this.socket = socket;
 
     let changed = false;
@@ -509,7 +523,27 @@ export class DaemonClient {
       config.deviceToken = ack.deviceToken;
       changed = true;
     }
-    if (changed) await this.saveDaemonConfig(config);
+    if (changed) {
+      if (isStale()) {
+        if (this.socket === socket) this.socket = undefined;
+        try {
+          socket.close(1000, "daemon stopping");
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      await this.saveDaemonConfig(config);
+      if (isStale()) {
+        if (this.socket === socket) this.socket = undefined;
+        try {
+          socket.close(1000, "daemon stopping");
+        } catch {
+          // ignore
+        }
+        return;
+      }
+    }
 
     const transport = new McpWebSocketTransport(socket as unknown as WebSocketLike, {
       onControlFrame: (frame) => {
@@ -543,14 +577,27 @@ export class DaemonClient {
     } catch (err) {
       await mcp.close().catch(() => {});
       socket.terminate();
+      if (this.server === mcp) this.server = undefined;
+      if (this.socket === socket) this.socket = undefined;
       throw err;
+    }
+    if (isStale()) {
+      await mcp.close().catch(() => {});
+      try {
+        socket.close(1000, "daemon stopping");
+      } catch {
+        // ignore
+      }
+      if (this.server === mcp) this.server = undefined;
+      if (this.socket === socket) this.socket = undefined;
+      return;
     }
     this.log(`connected to ${config.serverUrl} as ${config.deviceName} (${ack.deviceId})`);
     this.onStatus?.("connected");
     onConnected();
     await closedPromise;
-    this.server = undefined;
-    this.socket = undefined;
+    if (this.server === mcp) this.server = undefined;
+    if (this.socket === socket) this.socket = undefined;
     await mcp.close().catch(() => {});
     if (
       closeCode === 4001 &&
