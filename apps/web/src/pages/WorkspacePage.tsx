@@ -9,6 +9,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Share2,
   Trash2,
   Upload,
 } from "lucide-react";
@@ -32,6 +33,7 @@ import { WorkspaceMiniChat } from "../components/workspace/WorkspaceMiniChat";
 import { WorkspaceFileList } from "../components/workspace/WorkspaceFileList";
 import { WorkspacePreview } from "../components/workspace/WorkspacePreview";
 import { WorkspaceNewModal } from "../components/workspace/WorkspaceNewModal";
+import { ResourceShareDialog } from "../components/ResourceShareDialog";
 
 
 export function WorkspacePage() {
@@ -62,6 +64,7 @@ export function WorkspacePage() {
   const [creatingWs, setCreatingWs] = useState(false);
   const [deleteWsOpen, setDeleteWsOpen] = useState(false);
   const [deletingWs, setDeletingWs] = useState(false);
+  const [shareWsOpen, setShareWsOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -293,15 +296,26 @@ export function WorkspacePage() {
               )
             ) : null}
             {workspace && !workspace.isDefault && !readOnly ? (
-              <Button
-                variant="ghost"
-                size="iconSm"
-                onClick={() => setDeleteWsOpen(true)}
-                title={t("workspace.deleteWorkspace")}
-                aria-label={t("workspace.deleteWorkspace")}
-              >
-                <Trash2 className="h-3.5 w-3.5 text-muted hover:text-danger" />
-              </Button>
+              <>
+                <Button
+                  variant="ghost"
+                  size="iconSm"
+                  onClick={() => setShareWsOpen(true)}
+                  title={lang === "zh" ? "共享工作区" : "Share workspace"}
+                  aria-label={lang === "zh" ? "共享工作区" : "Share workspace"}
+                >
+                  <Share2 className="h-3.5 w-3.5 text-muted hover:text-text" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="iconSm"
+                  onClick={() => setDeleteWsOpen(true)}
+                  title={t("workspace.deleteWorkspace")}
+                  aria-label={t("workspace.deleteWorkspace")}
+                >
+                  <Trash2 className="h-3.5 w-3.5 text-muted hover:text-danger" />
+                </Button>
+              </>
             ) : null}
             {readOnly ? (
               <Badge tone="warning">
@@ -522,6 +536,15 @@ export function WorkspacePage() {
         onCreate={() => void createWorkspace()}
         creating={creatingWs}
       />
+      {workspace && !workspace.isDefault ? (
+        <ResourceShareDialog
+          open={shareWsOpen}
+          onClose={() => setShareWsOpen(false)}
+          resourceType="workspace"
+          resourceId={workspace.id}
+          resourceName={workspace.name}
+        />
+      ) : null}
 
       <Modal
         open={deleteWsOpen}

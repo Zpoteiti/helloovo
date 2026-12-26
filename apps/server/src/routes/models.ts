@@ -19,7 +19,11 @@ import {
 } from "../db/schema.js";
 import { encryptAtRest } from "../lib/crypto.js";
 import { assertSafeOutboundUrl } from "../lib/safe-fetch.js";
-import { requireOrgAdminRole as requireOrgAdmin, requireOrgMember } from "../security/access.js";
+import {
+  listSharedResourceIds,
+  requireOrgAdminRole as requireOrgAdmin,
+  requireOrgMember,
+} from "../security/access.js";
 import { findCatalogEntry, getModelCatalog, getCatalogUpdatedAt } from "../models/catalog.js";
 import { testModelConnection } from "../models/connection-test.js";
 import { handleRouteError, parseJsonBody, parseQueryInt, requireUser } from "./helpers.js";
@@ -131,9 +135,25 @@ modelRoutes.get("/api/models/credentials", async (c) => {
             .where(inArray(providerCredentials.orgId, orgIds))
             .orderBy(desc(providerCredentials.createdAt))
         : [];
+    const sharedRoleMap = await listSharedResourceIds(user.id, "provider_credential");
+    const sharedIds = [...sharedRoleMap.keys()];
+    const sharedCredentialRows =
+      sharedIds.length > 0
+        ? await db
+            .select()
+            .from(providerCredentials)
+            .where(inArray(providerCredentials.id, sharedIds))
+            .orderBy(desc(providerCredentials.createdAt))
+        : [];
+    const seenIds = new Set([
+      ...personalRows.map((r) => r.id),
+      ...orgCredentialRows.map((r) => r.id),
+    ]);
+    const extraSharedRows = sharedCredentialRows.filter((r) => !seenIds.has(r.id));
     const allCredIds = [
       ...personalRows.map((row) => row.id),
       ...orgCredentialRows.map((row) => row.id),
+      ...extraSharedRows.map((row) => row.id),
     ];
     const endpointRows =
       allCredIds.length > 0
@@ -160,9 +180,16 @@ modelRoutes.get("/api/models/credentials", async (c) => {
         .map((row) => sanitizeCredential(row, visionByCred.get(row.id))),
     }));
     return c.json({
-      personal: personalRows.map((row) =>
-        sanitizeCredential(row, visionByCred.get(row.id)),
-      ),
+      personal: [
+        ...personalRows.map((row) =>
+          sanitizeCredential(row, visionByCred.get(row.id)),
+        ),
+        ...extraSharedRows.map((row) => ({
+          ...sanitizeCredential(row, visionByCred.get(row.id)),
+          isShared: true,
+          shareRole: sharedRoleMap.get(row.id) ?? "viewer",
+        })),
+      ],
       orgs,
     });
   } catch (error) {

@@ -5,6 +5,7 @@ import {
   Monitor,
   Pencil,
   Server,
+  Share2,
   Trash2,
   Wifi,
   WifiOff,
@@ -14,7 +15,8 @@ import { api, errorText } from "../../lib/api";
 import { formatDateTime } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import type { Device } from "../../lib/types";
-import { Badge, Button, EmptyState, InlineAlert, Input, Select, Spinner, cn } from "../ui";
+import { ResourceShareDialog } from "../ResourceShareDialog";
+import { Badge, Button, EmptyState, InlineAlert, Input, Spinner, cn } from "../ui";
 
 const RESERVED_NAMES = new Set(["server", "cloud", "sandbox"]);
 
@@ -50,6 +52,7 @@ export function DeviceList({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
   const [confirmId, setConfirmId] = useState<string | null>(null);
+  const [shareDevice, setShareDevice] = useState<Device | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -79,23 +82,6 @@ export function DeviceList({
     try {
       await api.updateDevice(device.id, { name });
       setEditingId(null);
-      setNotice(t("devices.deviceUpdated"));
-      refresh();
-    } catch (err) {
-      setError(errorText(err, t("common.error")));
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const updateShare = async (device: Device, mode: "personal" | "orgs") => {
-    setError(null);
-    setNotice(null);
-    setBusyId(device.id);
-    try {
-      await api.updateDevice(device.id, {
-        sharedShares: mode === "orgs" ? ["orgs"] : [],
-      });
       setNotice(t("devices.deviceUpdated"));
       refresh();
     } catch (err) {
@@ -304,23 +290,29 @@ export function DeviceList({
             {!device.isShared ? (
               <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/70 pt-3">
                 <span className="text-[11px] font-medium text-muted">{t("devices.shareTitle")}</span>
-                <Select
-                  value={mode}
-                  onChange={(event) =>
-                    void updateShare(device, event.target.value as "personal" | "orgs")
-                  }
-                  disabled={isBusy}
-                  className="h-8 w-auto min-w-[160px] text-xs"
-                >
-                  <option value="personal">{t("devices.sharePersonal")}</option>
-                  <option value="orgs">{t("devices.shareOrgs")}</option>
-                </Select>
+                <Badge tone={mode === "orgs" ? "accent" : "default"}>
+                  {mode === "orgs" ? t("devices.shareOrgs") : t("devices.sharePersonal")}
+                </Badge>
+                <Button size="sm" variant="secondary" onClick={() => setShareDevice(device)}>
+                  <Share2 className="h-3.5 w-3.5" />
+                  {lang === "zh" ? "管理共享" : "Manage sharing"}
+                </Button>
                 <span className="text-[11px] text-faint">{t("devices.shareHint")}</span>
               </div>
             ) : null}
           </div>
         );
       })}
+      {shareDevice ? (
+        <ResourceShareDialog
+          open={Boolean(shareDevice)}
+          onClose={() => setShareDevice(null)}
+          resourceType="device"
+          resourceId={shareDevice.id}
+          resourceName={shareDevice.name}
+          onSaved={refresh}
+        />
+      ) : null}
     </div>
   );
 }

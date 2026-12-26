@@ -159,6 +159,8 @@ export interface ProviderCredential {
   capability: ModelCapability;
   modelIds?: string[];
   apiKeyMasked?: string | null;
+  isShared?: boolean;
+  shareRole?: string;
   createdAt?: string | null;
 }
 
@@ -439,6 +441,27 @@ export interface ChannelBindInfo {
   platformUserId: string;
   displayName?: string | null;
   expiresAt: string;
+}
+
+export interface ResourceShareEntry {
+  id?: string;
+  targetType: "user" | "org" | "org_group";
+  targetId: string;
+  role: "viewer" | "editor" | "operator" | "admin";
+  targetLabel?: string;
+  createdAt?: string;
+}
+
+export interface ShareTargetsResponse {
+  orgs: Array<{ id: string; name: string }>;
+  groups: Array<{ id: string; orgId: string; orgName: string; name: string }>;
+  users: Array<{ id: string; label: string; email: string }>;
+}
+
+export interface OrgGroupMember {
+  userId: string;
+  name?: string | null;
+  email: string;
 }
 
 export interface Organization {

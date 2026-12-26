@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { KeyRound, Plug, Plus, Trash2, X } from "lucide-react";
+import { KeyRound, Plug, Plus, Share2, Trash2, X } from "lucide-react";
 import { api, errorText } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import type { McpServer } from "../lib/types";
+import { ResourceShareDialog } from "./ResourceShareDialog";
 import {
   Badge,
   Button,
@@ -33,6 +34,7 @@ export function McpServerSection({
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [shareServer, setShareServer] = useState<McpServer | null>(null);
 
   const serversQuery = useQuery({
     queryKey: ["mcp", scope],
@@ -230,14 +232,27 @@ export function McpServerSection({
                     </Button>
                   </div>
                 ) : (
-                  <Button
-                    size="iconSm"
-                    variant="ghost"
-                    onClick={() => setConfirmId(server.id)}
-                    title={t("mcp.deleteServer")}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {!orgId ? (
+                      <Button
+                        size="iconSm"
+                        variant="ghost"
+                        onClick={() => setShareServer(server)}
+                        title="Share"
+                        aria-label="Share"
+                      >
+                        <Share2 className="h-3.5 w-3.5" />
+                      </Button>
+                    ) : null}
+                    <Button
+                      size="iconSm"
+                      variant="ghost"
+                      onClick={() => setConfirmId(server.id)}
+                      title={t("mcp.deleteServer")}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
                 )}
               </div>
               {confirmId === server.id ? (
@@ -247,6 +262,16 @@ export function McpServerSection({
           ))}
         </div>
       )}
+      {shareServer ? (
+        <ResourceShareDialog
+          open={Boolean(shareServer)}
+          onClose={() => setShareServer(null)}
+          resourceType="mcp_server"
+          resourceId={shareServer.id}
+          resourceName={shareServer.name}
+          onSaved={refresh}
+        />
+      ) : null}
     </div>
   );
 }

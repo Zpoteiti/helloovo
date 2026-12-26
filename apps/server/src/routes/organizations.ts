@@ -7,8 +7,10 @@ import {
   channelConversationBindings,
   invitations,
   members,
+  orgGroupMembers,
   orgGroups,
   organizations,
+  resourceShares,
   users,
 } from "../db/schema.js";
 import { generateOpaqueCode } from "../lib/crypto.js";
@@ -36,6 +38,14 @@ const createInviteSchema = z.object({
 
 const createGroupSchema = z.object({
   name: z.string().min(1).max(80),
+});
+
+const patchMemberRoleSchema = z.object({
+  role: z.enum(["member", "admin"]),
+});
+
+const addGroupMemberSchema = z.object({
+  userId: z.string().min(1),
 });
 
 function slugify(name: string): string {
@@ -310,7 +320,295 @@ organizationRoutes.get("/api/organizations/:id/groups", async (c) => {
       .select()
       .from(orgGroups)
       .where(eq(orgGroups.orgId, id));
-    return c.json({ groups: rows });
+    const groupIds = rows.map((g) => g.id);
+    const counts = new Map<string, number>();
+    if (groupIds.length > 0) {
+      const memberRows = await db
+        .select({ groupId: orgGroupMembers.groupId })
+        .from(orgGroupMembers)
+        .where(inArray(orgGroupMembers.groupId, groupIds));
+      for (const mr of memberRows) {
+        counts.set(mr.groupId, (counts.get(mr.groupId) ?? 0) + 1);
+      }
+    }
+    return c.json({
+      groups: rows.map((g) => ({
+        ...g,
+        memberCount: counts.get(g.id) ?? 0,
+      })),
+    });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+organizationRoutes.post("/api/organizations/:id/leave", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const orgId = c.req.param("id");
+    const role = await getMemberRole(user.id, orgId);
+    if (!role) {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Not a member of this organization" } }, 403);
+    }
+    if (role === "owner") {
+      const owners = await db
+        .select({ id: members.id })
+        .from(members)
+        .where(and(eq(members.organizationId, orgId), eq(members.role, "owner")));
+      if (owners.length <= 1) {
+        return c.json(
+          {
+            error: {
+              code: ErrorCodes.CONFLICT,
+              message: "Cannot leave as the last owner. Transfer ownership or delete the organization first.",
+            },
+          },
+          409,
+        );
+      }
+    }
+    await db.transaction(async (tx) => {
+      const groups = await tx
+        .select({ id: orgGroups.id })
+        .from(orgGroups)
+        .where(eq(orgGroups.orgId, orgId));
+      if (groups.length > 0) {
+        await tx
+          .delete(orgGroupMembers)
+          .where(
+            and(
+              eq(orgGroupMembers.userId, user.id),
+              inArray(orgGroupMembers.groupId, groups.map((g) => g.id)),
+            ),
+          );
+      }
+      await tx
+        .delete(resourceShares)
+        .where(
+          and(
+            eq(resourceShares.targetType, "user"),
+            eq(resourceShares.targetId, user.id),
+            eq(resourceShares.ownerUserId, user.id),
+          ),
+        );
+      await tx
+        .delete(members)
+        .where(and(eq(members.organizationId, orgId), eq(members.userId, user.id)));
+    });
+    return c.json({ ok: true });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+organizationRoutes.patch("/api/organizations/:id/members/:userId", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const orgId = c.req.param("id");
+    const targetUserId = c.req.param("userId");
+    const actorRole = await getMemberRole(user.id, orgId);
+    if (actorRole !== "owner" && actorRole !== "admin") {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Admin access required" } }, 403);
+    }
+    const [target] = await db
+      .select()
+      .from(members)
+      .where(and(eq(members.organizationId, orgId), eq(members.userId, targetUserId)))
+      .limit(1);
+    if (!target) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Member not found" } }, 404);
+    }
+    if (target.role === "owner" && actorRole !== "owner") {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Only an owner can modify another owner" } }, 403);
+    }
+    if (actorRole === "admin" && target.role !== "member") {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Admins can only manage regular members" } }, 403);
+    }
+    const body = await parseJsonBody(c, patchMemberRoleSchema);
+    if (target.role === "owner") {
+      const owners = await db
+        .select({ id: members.id })
+        .from(members)
+        .where(and(eq(members.organizationId, orgId), eq(members.role, "owner")));
+      if (owners.length <= 1) {
+        return c.json(
+          {
+            error: {
+              code: ErrorCodes.CONFLICT,
+              message: "Cannot demote the last owner",
+            },
+          },
+          409,
+        );
+      }
+    }
+    const [updated] = await db
+      .update(members)
+      .set({ role: body.role })
+      .where(and(eq(members.organizationId, orgId), eq(members.userId, targetUserId)))
+      .returning({
+        id: members.id,
+        userId: members.userId,
+        role: members.role,
+      });
+    return c.json(updated);
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+organizationRoutes.delete("/api/organizations/:id/members/:userId", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const orgId = c.req.param("id");
+    const targetUserId = c.req.param("userId");
+    const actorRole = await getMemberRole(user.id, orgId);
+    if (actorRole !== "owner" && actorRole !== "admin") {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Admin access required" } }, 403);
+    }
+    const [target] = await db
+      .select()
+      .from(members)
+      .where(and(eq(members.organizationId, orgId), eq(members.userId, targetUserId)))
+      .limit(1);
+    if (!target) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Member not found" } }, 404);
+    }
+    if (target.role === "owner" && actorRole !== "owner") {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Only an owner can remove an owner" } }, 403);
+    }
+    if (actorRole === "admin" && target.role !== "member") {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Admins can only remove regular members" } }, 403);
+    }
+    if (target.role === "owner") {
+      const owners = await db
+        .select({ id: members.id })
+        .from(members)
+        .where(and(eq(members.organizationId, orgId), eq(members.role, "owner")));
+      if (owners.length <= 1) {
+        return c.json(
+          { error: { code: ErrorCodes.CONFLICT, message: "Cannot remove the last owner" } },
+          409,
+        );
+      }
+    }
+    await db.transaction(async (tx) => {
+      const groups = await tx
+        .select({ id: orgGroups.id })
+        .from(orgGroups)
+        .where(eq(orgGroups.orgId, orgId));
+      if (groups.length > 0) {
+        await tx
+          .delete(orgGroupMembers)
+          .where(
+            and(
+              eq(orgGroupMembers.userId, targetUserId),
+              inArray(orgGroupMembers.groupId, groups.map((g) => g.id)),
+            ),
+          );
+      }
+      await tx
+        .delete(members)
+        .where(and(eq(members.organizationId, orgId), eq(members.userId, targetUserId)));
+    });
+    return c.json({ ok: true });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+organizationRoutes.get("/api/organizations/:id/groups/:groupId/members", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const orgId = c.req.param("id");
+    const groupId = c.req.param("groupId");
+    if (!(await getMemberRole(user.id, orgId))) {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Not a member" } }, 403);
+    }
+    const [group] = await db
+      .select({ id: orgGroups.id })
+      .from(orgGroups)
+      .where(and(eq(orgGroups.id, groupId), eq(orgGroups.orgId, orgId)))
+      .limit(1);
+    if (!group) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Group not found" } }, 404);
+    }
+    const rows = await db
+      .select({
+        userId: users.id,
+        name: users.name,
+        email: users.email,
+      })
+      .from(orgGroupMembers)
+      .innerJoin(users, eq(users.id, orgGroupMembers.userId))
+      .where(eq(orgGroupMembers.groupId, groupId));
+    return c.json({ members: rows });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+organizationRoutes.post("/api/organizations/:id/groups/:groupId/members", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const orgId = c.req.param("id");
+    const groupId = c.req.param("groupId");
+    const actorRole = await getMemberRole(user.id, orgId);
+    if (actorRole !== "owner" && actorRole !== "admin") {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Admin access required" } }, 403);
+    }
+    const [group] = await db
+      .select({ id: orgGroups.id })
+      .from(orgGroups)
+      .where(and(eq(orgGroups.id, groupId), eq(orgGroups.orgId, orgId)))
+      .limit(1);
+    if (!group) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Group not found" } }, 404);
+    }
+    const body = await parseJsonBody(c, addGroupMemberSchema);
+    if (!(await getMemberRole(body.userId, orgId))) {
+      return c.json(
+        { error: { code: ErrorCodes.FORBIDDEN, message: "Target user is not a member of this organization" } },
+        403,
+      );
+    }
+    await db
+      .insert(orgGroupMembers)
+      .values({ groupId, userId: body.userId })
+      .onConflictDoNothing();
+    return c.json({ ok: true, groupId, userId: body.userId }, 201);
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+organizationRoutes.delete("/api/organizations/:id/groups/:groupId/members/:userId", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const orgId = c.req.param("id");
+    const groupId = c.req.param("groupId");
+    const targetUserId = c.req.param("userId");
+    const actorRole = await getMemberRole(user.id, orgId);
+    if (actorRole !== "owner" && actorRole !== "admin") {
+      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Admin access required" } }, 403);
+    }
+    const [group] = await db
+      .select({ id: orgGroups.id })
+      .from(orgGroups)
+      .where(and(eq(orgGroups.id, groupId), eq(orgGroups.orgId, orgId)))
+      .limit(1);
+    if (!group) {
+      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Group not found" } }, 404);
+    }
+    await db
+      .delete(orgGroupMembers)
+      .where(
+        and(
+          eq(orgGroupMembers.groupId, groupId),
+          eq(orgGroupMembers.userId, targetUserId),
+        ),
+      );
+    return c.json({ ok: true });
   } catch (error) {
     return handleRouteError(c, error);
   }

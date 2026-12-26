@@ -27,8 +27,11 @@ import type {
   ChannelIdentityInfo,
   OrgChannelsResponse,
   OrgGroup,
+  OrgGroupMember,
   OrgMember,
   Organization,
+  ResourceShareEntry,
+  ShareTargetsResponse,
   PairingCodeResponse,
   PersonalChannelsResponse,
   WeChatQrPollResponse,
@@ -569,6 +572,62 @@ export const api = {
     request<{ ok: boolean }>(
       `/api/organizations/${encodeURIComponent(id)}/groups/${encodeURIComponent(groupId)}`,
       { method: "DELETE" },
+    ),
+  leaveOrganization: (orgId: string) =>
+    request<{ ok: boolean }>(
+      `/api/organizations/${encodeURIComponent(orgId)}/leave`,
+      { method: "POST", body: {} },
+    ),
+  updateOrgMemberRole: (orgId: string, userId: string, role: "member" | "admin") =>
+    request<{ id: string; userId: string; role: string }>(
+      `/api/organizations/${encodeURIComponent(orgId)}/members/${encodeURIComponent(userId)}`,
+      { method: "PATCH", body: { role } },
+    ),
+  removeOrgMember: (orgId: string, userId: string) =>
+    request<{ ok: boolean }>(
+      `/api/organizations/${encodeURIComponent(orgId)}/members/${encodeURIComponent(userId)}`,
+      { method: "DELETE" },
+    ),
+  getOrgGroupMembers: async (orgId: string, groupId: string): Promise<OrgGroupMember[]> => {
+    const raw = await request<{ members?: OrgGroupMember[] }>(
+      `/api/organizations/${encodeURIComponent(orgId)}/groups/${encodeURIComponent(groupId)}/members`,
+    );
+    return asArray<OrgGroupMember>(raw?.members);
+  },
+  addOrgGroupMember: (orgId: string, groupId: string, userId: string) =>
+    request<{ ok: boolean }>(
+      `/api/organizations/${encodeURIComponent(orgId)}/groups/${encodeURIComponent(groupId)}/members`,
+      { method: "POST", body: { userId } },
+    ),
+  removeOrgGroupMember: (orgId: string, groupId: string, userId: string) =>
+    request<{ ok: boolean }>(
+      `/api/organizations/${encodeURIComponent(orgId)}/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}`,
+      { method: "DELETE" },
+    ),
+
+  // Fine-grained resource sharing
+  getShareTargets: () => request<ShareTargetsResponse>("/api/shares/targets"),
+  getResourceShares: async (
+    resourceType: "device" | "workspace" | "mcp_server" | "provider_credential",
+    resourceId: string,
+  ): Promise<ResourceShareEntry[]> => {
+    const raw = await request<{ shares?: ResourceShareEntry[] }>(
+      `/api/shares/${encodeURIComponent(resourceType)}/${encodeURIComponent(resourceId)}`,
+    );
+    return asArray<ResourceShareEntry>(raw?.shares);
+  },
+  putResourceShares: (
+    resourceType: "device" | "workspace" | "mcp_server" | "provider_credential",
+    resourceId: string,
+    shares: Array<{
+      targetType: "user" | "org" | "org_group";
+      targetId: string;
+      role: "viewer" | "editor" | "operator" | "admin";
+    }>,
+  ) =>
+    request<{ ok: boolean; shares: ResourceShareEntry[] }>(
+      `/api/shares/${encodeURIComponent(resourceType)}/${encodeURIComponent(resourceId)}`,
+      { method: "PUT", body: { shares } },
     ),
   getOrgChannelsDetailed: async (orgId: string): Promise<OrgChannelsResponse> => {
     const raw = await request<Partial<OrgChannelsResponse>>(

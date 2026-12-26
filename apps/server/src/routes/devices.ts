@@ -13,14 +13,16 @@ import {
   devicePairingCodes,
   devices,
   members,
-  orgGroups,
-  organizations,
   providerCredentials,
   resourceShares,
   users,
 } from "../db/schema.js";
 import { generateOpaqueCode, sha256Hex } from "../lib/crypto.js";
-import { listAccessibleDeviceIds, requireOrgMember } from "../security/access.js";
+import {
+  listAccessibleDeviceIds,
+  replaceResourceSharesInTx,
+  validateResourceShareTargets,
+} from "../security/access.js";
 import { getServerFingerprint } from "../security/server-identity.js";
 import {
   closeDeviceConnection,
@@ -231,84 +233,16 @@ deviceRoutes.patch("/api/devices/:id", async (c) => {
       }
       updates.name = trimmedName;
     }
-    const dedupedShares = body.sharedShares
-      ? [
-          ...new Map(
-            body.sharedShares.map((share) => [`${share.targetType}:${share.targetId}`, share]),
-          ).values(),
-        ]
-      : undefined;
-    if (dedupedShares) {
-      let callerOrgIds: Set<string> | null = null;
-      for (const share of dedupedShares) {
-        if (share.targetType === "org") {
-          const [org] = await db
-            .select({ id: organizations.id })
-            .from(organizations)
-            .where(eq(organizations.id, share.targetId))
-            .limit(1);
-          if (!org || !(await requireOrgMember(user.id, share.targetId))) {
-            return c.json(
-              {
-                error: {
-                  code: ErrorCodes.FORBIDDEN,
-                  message: `Invalid or inaccessible organization share target: ${share.targetId}`,
-                },
-              },
-              403,
-            );
-          }
-        } else if (share.targetType === "org_group") {
-          const [group] = await db
-            .select({ id: orgGroups.id, orgId: orgGroups.orgId })
-            .from(orgGroups)
-            .where(eq(orgGroups.id, share.targetId))
-            .limit(1);
-          if (!group || !(await requireOrgMember(user.id, group.orgId))) {
-            return c.json(
-              {
-                error: {
-                  code: ErrorCodes.FORBIDDEN,
-                  message: `Invalid or inaccessible group share target: ${share.targetId}`,
-                },
-              },
-              403,
-            );
-          }
-        } else {
-          if (!callerOrgIds) {
-            const rows = await db
-              .select({ orgId: members.organizationId })
-              .from(members)
-              .where(eq(members.userId, user.id));
-            callerOrgIds = new Set(rows.map((r) => r.orgId));
-          }
-          const [sharedMember] =
-            callerOrgIds.size > 0
-              ? await db
-                  .select({ userId: members.userId })
-                  .from(members)
-                  .where(
-                    and(
-                      eq(members.userId, share.targetId),
-                      inArray(members.organizationId, [...callerOrgIds]),
-                    ),
-                  )
-                  .limit(1)
-              : [];
-          if (!sharedMember) {
-            return c.json(
-              {
-                error: {
-                  code: ErrorCodes.FORBIDDEN,
-                  message: `Invalid or inaccessible user share target: ${share.targetId}`,
-                },
-              },
-              403,
-            );
-          }
-        }
+    let validatedShares: Array<{ targetType: "user" | "org" | "org_group"; targetId: string; role?: "viewer" | "editor" | "operator" | "admin" }> | undefined;
+    if (body.sharedShares) {
+      const validation = await validateResourceShareTargets(user.id, body.sharedShares);
+      if (!validation.ok) {
+        return c.json(
+          { error: { code: ErrorCodes.FORBIDDEN, message: validation.message } },
+          403,
+        );
       }
+      validatedShares = validation.deduped;
     }
     let updated: typeof devices.$inferSelect | undefined;
     try {
@@ -318,26 +252,14 @@ deviceRoutes.patch("/api/devices/:id", async (c) => {
           .set(updates)
           .where(eq(devices.id, id))
           .returning();
-        if (dedupedShares) {
-          await tx
-            .delete(resourceShares)
-            .where(
-              and(
-                eq(resourceShares.resourceType, "device"),
-                eq(resourceShares.resourceId, id),
-              ),
-            );
-          for (const share of dedupedShares) {
-            await tx.insert(resourceShares).values({
-              resourceType: "device",
-              resourceId: id,
-              ownerUserId: user.id,
-              targetType: share.targetType,
-              targetId: share.targetId,
-              role: share.role ?? "operator",
-              createdByUserId: user.id,
-            });
-          }
+        if (validatedShares) {
+          await replaceResourceSharesInTx(tx, {
+            userId: user.id,
+            resourceType: "device",
+            resourceId: id,
+            shares: validatedShares,
+            defaultRole: "operator",
+          });
         }
         return row;
       });

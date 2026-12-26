@@ -23,6 +23,7 @@ import { organizationRoutes } from "./routes/organizations.js";
 import { channelRoutes } from "./routes/channels.js";
 import { skillRoutes } from "./routes/skills.js";
 import { desktopAuthRoutes } from "./routes/desktop-auth.js";
+import { shareRoutes } from "./routes/shares.js";
 import { errorResponse } from "./routes/helpers.js";
 
 const SECURITY_HEADERS: Record<string, string> = {
@@ -79,6 +80,7 @@ export function createApp(): Hono {
   app.route("/", channelRoutes);
   app.route("/", skillRoutes);
   app.route("/", desktopAuthRoutes);
+  app.route("/", shareRoutes);
 
   const webDistDir = resolveWebDistDir();
   if (existsSync(path.join(webDistDir, "index.html"))) {

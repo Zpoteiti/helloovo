@@ -7,12 +7,14 @@ import {
   ChevronDown,
   Cpu,
   Plus,
+  Share2,
   Trash2,
   TriangleAlert,
   Zap,
 } from "lucide-react";
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { ResourceShareDialog } from "./ResourceShareDialog";
 import { parseModelIds } from "../lib/format";
 import {
   PROVIDER_PRESETS,
@@ -83,6 +85,7 @@ export function ModelProviderPanel({
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [shareCred, setShareCred] = useState<ProviderCredential | null>(null);
 
   const preset = findProviderPreset(presetId);
   const isCustom = Boolean(preset.isCustom);
@@ -286,9 +289,14 @@ export function ModelProviderPanel({
                         </div>
                         <div className="flex flex-wrap items-center gap-3 text-[11px] text-faint">
                           <span>{cred.apiKeyMasked || t("settings.apiKeyMasked")}</span>
+                          {cred.isShared ? (
+                            <span className="rounded bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                              {cred.shareRole ?? "shared"}
+                            </span>
+                          ) : null}
                         </div>
                       </div>
-                      {confirmDeleteId === cred.id ? (
+                      {cred.isShared ? null : confirmDeleteId === cred.id ? (
                         <div className="flex shrink-0 items-center gap-1.5">
                           <Button
                             size="sm"
@@ -308,15 +316,28 @@ export function ModelProviderPanel({
                           </Button>
                         </div>
                       ) : (
-                        <Button
-                          size="iconSm"
-                          variant="ghost"
-                          onClick={() => setConfirmDeleteId(cred.id)}
-                          title={t("settings.deleteProvider")}
-                          aria-label={t("settings.deleteProvider")}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </Button>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {!orgId ? (
+                            <Button
+                              size="iconSm"
+                              variant="ghost"
+                              onClick={() => setShareCred(cred)}
+                              title="Share"
+                              aria-label="Share"
+                            >
+                              <Share2 className="h-3.5 w-3.5" />
+                            </Button>
+                          ) : null}
+                          <Button
+                            size="iconSm"
+                            variant="ghost"
+                            onClick={() => setConfirmDeleteId(cred.id)}
+                            title={t("settings.deleteProvider")}
+                            aria-label={t("settings.deleteProvider")}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
                       )}
                     </div>
                   </div>
@@ -522,6 +543,16 @@ export function ModelProviderPanel({
           </div>
         )}
       </div>
+      {shareCred ? (
+        <ResourceShareDialog
+          open={Boolean(shareCred)}
+          onClose={() => setShareCred(null)}
+          resourceType="provider_credential"
+          resourceId={shareCred.id}
+          resourceName={shareCred.label}
+          onSaved={() => void refresh()}
+        />
+      ) : null}
     </CollapsibleSection>
   );
 }
