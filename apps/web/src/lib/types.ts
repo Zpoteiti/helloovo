@@ -126,6 +126,7 @@ export interface PendingApproval {
   toolName?: string;
   targetDevice?: string | null;
   argsSummary?: Record<string, unknown>;
+  argumentsJson?: Record<string, unknown>;
   status?: string;
   requiredApproverUserId?: string;
   expiresAt?: string | null;

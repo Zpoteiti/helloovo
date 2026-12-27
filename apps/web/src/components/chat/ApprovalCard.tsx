@@ -5,8 +5,12 @@ import { relativeTime } from "../../lib/format";
 import type { PendingApproval } from "../../lib/types";
 import { Badge, Button, Field, Input, InlineAlert, Modal, Spinner } from "../ui";
 
+function approvalArgsOf(approval: PendingApproval): Record<string, unknown> {
+  return approval.argsSummary ?? approval.argumentsJson ?? {};
+}
+
 function resolveSecretFields(approval: PendingApproval): string[] {
-  const summary = approval.argsSummary ?? {};
+  const summary = approvalArgsOf(approval);
   const raw =
     approval.secretFields ??
     approval.secretKeys ??
@@ -98,8 +102,9 @@ export function ApprovalCard({
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
   const [reason, setReason] = useState("");
   const secretFields = resolveSecretFields(approval);
-  const argsText = summarizeArgs(approval.argsSummary);
-  const authUrl = safeAuthUrl(approval.argsSummary);
+  const approvalArgs = approvalArgsOf(approval);
+  const argsText = summarizeArgs(approvalArgs);
+  const authUrl = safeAuthUrl(approvalArgs);
 
   const decide = async (
     decision: "approved" | "rejected",

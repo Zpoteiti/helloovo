@@ -3,6 +3,7 @@ import { normalizeCloudWorkspacePath } from "../src/agent/tools.js";
 import { sanitizeSandboxMetadataValue } from "../src/agent/sandbox.js";
 import { scoreToolSearchMatch } from "../src/agent/tool-search.js";
 import { searchSelfConfigTools } from "../src/agent/self-tools.js";
+import { sanitizeApproval } from "../src/routes/helpers.js";
 
 describe("trace 11c5b629 bugfixes", () => {
   it("strips leading /workspace/ mount prefix without touching relative workspace folders", () => {
@@ -56,5 +57,27 @@ describe("trace 11c5b629 bugfixes", () => {
     const hits = searchSelfConfigTools("oauth authorize connect mcp server");
     expect(hits.some((tool) => tool.name === "ovo_mcp_add")).toBe(true);
     expect(hits[0]?.name).toMatch(/^ovo_mcp_/);
+  });
+
+  it("exposes argsSummary, requiresSecret, and secretFields when sanitizing persisted approvals", () => {
+    const out = sanitizeApproval({
+      id: "apr-1",
+      hmacSignature: "sig",
+      secretValuesEncrypted: "enc",
+      argumentsJson: {
+        label: "Ant MaaS",
+        requiresSecret: true,
+        secretFields: ["apiKey"],
+      },
+    });
+    expect(out).not.toHaveProperty("hmacSignature");
+    expect(out).not.toHaveProperty("secretValuesEncrypted");
+    expect(out.requiresSecret).toBe(true);
+    expect(out.secretFields).toEqual(["apiKey"]);
+    expect(out.argsSummary).toEqual({
+      label: "Ant MaaS",
+      requiresSecret: true,
+      secretFields: ["apiKey"],
+    });
   });
 });

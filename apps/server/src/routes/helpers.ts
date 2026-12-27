@@ -125,8 +125,28 @@ export function parseQueryInt(value: string | undefined, fallback: number): numb
 }
 
 export function sanitizeApproval<
-  T extends { hmacSignature?: unknown; secretValuesEncrypted?: unknown },
+  T extends {
+    hmacSignature?: unknown;
+    secretValuesEncrypted?: unknown;
+    argumentsJson?: unknown;
+  },
 >(row: T) {
   const { hmacSignature: _hmac, secretValuesEncrypted: _secrets, ...rest } = row;
-  return rest;
+  const argsObj =
+    rest.argumentsJson && typeof rest.argumentsJson === "object" && !Array.isArray(rest.argumentsJson)
+      ? (rest.argumentsJson as Record<string, unknown>)
+      : undefined;
+  const requiresSecret = argsObj?.requiresSecret === true;
+  const secretFields =
+    Array.isArray(argsObj?.secretFields) && argsObj.secretFields.length > 0
+      ? argsObj.secretFields.map(String).filter(Boolean)
+      : requiresSecret
+        ? ["apiKey"]
+        : undefined;
+  return {
+    ...rest,
+    ...(argsObj ? { argsSummary: argsObj } : {}),
+    ...(requiresSecret ? { requiresSecret: true } : {}),
+    ...(secretFields ? { secretFields } : {}),
+  };
 }
