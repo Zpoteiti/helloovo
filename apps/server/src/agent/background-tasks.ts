@@ -39,6 +39,31 @@ export interface BackgroundTaskNotice {
 
 const activeTasks = new Map<string, ActiveBackgroundTaskHandle>();
 const pendingWakeupsByRun = new Map<string, BackgroundTaskNotice[]>();
+const pendingSteersByTask = new Map<string, string[]>();
+
+export function enqueueSubagentSteer(taskId: string, message: string): number {
+  const trimmed = message.trim();
+  if (!trimmed) return pendingSteersByTask.get(taskId)?.length ?? 0;
+  const list = pendingSteersByTask.get(taskId) ?? [];
+  list.push(trimmed);
+  pendingSteersByTask.set(taskId, list);
+  return list.length;
+}
+
+export function drainSubagentSteers(taskId: string): string[] {
+  const list = pendingSteersByTask.get(taskId);
+  if (!list || list.length === 0) return [];
+  pendingSteersByTask.delete(taskId);
+  return list;
+}
+
+export function clearSubagentSteers(taskId: string): void {
+  pendingSteersByTask.delete(taskId);
+}
+
+export function countSubagentSteers(taskId: string): number {
+  return pendingSteersByTask.get(taskId)?.length ?? 0;
+}
 
 export function registerBackgroundTask(handle: ActiveBackgroundTaskHandle): void {
   activeTasks.set(handle.taskId, handle);
@@ -46,6 +71,7 @@ export function registerBackgroundTask(handle: ActiveBackgroundTaskHandle): void
 
 export function unregisterBackgroundTask(taskId: string): void {
   activeTasks.delete(taskId);
+  pendingSteersByTask.delete(taskId);
 }
 
 export function countActiveBackgroundTasks(conversationId: string): number {
@@ -69,6 +95,10 @@ export async function reserveBackgroundTaskSlot(input: {
   targetDevice?: string | null;
   commandSummary?: string | null;
   remoteJobId?: string | null;
+  subagentConversationId?: string | null;
+  credentialId?: string | null;
+  reasoning?: string | null;
+  systemInstructions?: string | null;
   permissionMode: PermissionMode;
   triggerSource: TriggerSource;
 }): Promise<{ ok: true } | { ok: false; code: "task_limit_reached"; message: string }> {
@@ -129,11 +159,163 @@ export async function reserveBackgroundTaskSlot(input: {
       targetDevice: input.targetDevice ?? null,
       commandSummary: input.commandSummary ?? null,
       remoteJobId: input.remoteJobId ?? null,
+      subagentConversationId: input.subagentConversationId ?? null,
+      credentialId: input.credentialId ?? null,
+      reasoning: input.reasoning ?? null,
+      systemInstructions: input.systemInstructions ?? null,
       permissionMode: input.permissionMode,
       triggerSource: input.triggerSource,
       status: "running",
     });
     return { ok: true };
+  });
+}
+
+export type ResumeSlotResult =
+  | { ok: true; task: typeof backgroundTasks.$inferSelect }
+  | {
+      ok: false;
+      code:
+        | "not_found"
+        | "invalid_kind"
+        | "already_running"
+        | "no_session"
+        | "task_limit_reached";
+      message: string;
+    };
+
+/**
+ * Atomically claim a finished subagent task slot and transition the SAME
+ * `taskId` back to `running`, guarded by the same advisory locks and
+ * concurrency limits as `reserveBackgroundTaskSlot`.
+ */
+export async function reserveSubagentResumeSlot(
+  input: {
+    taskId: string;
+    userId: string;
+    conversationId: string;
+    parentRunId: string | null;
+    permissionMode: PermissionMode;
+    triggerSource: TriggerSource;
+    modelId?: string | null;
+    provider?: string | null;
+    credentialId?: string | null;
+    reasoning?: string | null;
+  },
+  database: Pick<typeof db, "transaction"> = db,
+): Promise<ResumeSlotResult> {
+  return database.transaction(async (tx) => {
+    const lockKeys = [
+      `bg:conv:${input.conversationId}`,
+      `bg:user:${input.userId}`,
+    ].sort();
+    for (const key of lockKeys) {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`);
+    }
+    const [existing] = await tx
+      .select()
+      .from(backgroundTasks)
+      .where(
+        and(
+          eq(backgroundTasks.id, input.taskId),
+          eq(backgroundTasks.userId, input.userId),
+          eq(backgroundTasks.conversationId, input.conversationId),
+        ),
+      )
+      .limit(1);
+    if (!existing) {
+      return {
+        ok: false,
+        code: "not_found",
+        message: `Background task not found: ${input.taskId}`,
+      };
+    }
+    if (existing.kind !== "subagent") {
+      return {
+        ok: false,
+        code: "invalid_kind",
+        message: `Task ${input.taskId} is not a resumable subagent`,
+      };
+    }
+    if (existing.status === "running") {
+      return {
+        ok: false,
+        code: "already_running",
+        message: `Subagent ${input.taskId} is currently running`,
+      };
+    }
+    if (!existing.subagentConversationId) {
+      return {
+        ok: false,
+        code: "no_session",
+        message: `Subagent ${input.taskId} has no saved session history to resume`,
+      };
+    }
+    const [convCountRow] = await tx
+      .select({ value: count() })
+      .from(backgroundTasks)
+      .where(
+        and(
+          eq(backgroundTasks.conversationId, input.conversationId),
+          eq(backgroundTasks.status, "running"),
+        ),
+      );
+    if (Number(convCountRow?.value ?? 0) >= MAX_BACKGROUND_TASKS_PER_CONVERSATION) {
+      return {
+        ok: false,
+        code: "task_limit_reached",
+        message: `Maximum ${MAX_BACKGROUND_TASKS_PER_CONVERSATION} concurrent background subagents reached for this conversation. Wait for one to finish or kill it via manage_task.`,
+      };
+    }
+    const [userCountRow] = await tx
+      .select({ value: count() })
+      .from(backgroundTasks)
+      .where(
+        and(
+          eq(backgroundTasks.userId, input.userId),
+          eq(backgroundTasks.status, "running"),
+        ),
+      );
+    if (Number(userCountRow?.value ?? 0) >= MAX_BACKGROUND_TASKS_PER_USER) {
+      return {
+        ok: false,
+        code: "task_limit_reached",
+        message: `Maximum ${MAX_BACKGROUND_TASKS_PER_USER} concurrent background subagents reached for your account. Wait for one to finish or kill it via manage_task.`,
+      };
+    }
+    const now = new Date();
+    const [updated] = await tx
+      .update(backgroundTasks)
+      .set({
+        parentRunId: input.parentRunId,
+        permissionMode: input.permissionMode,
+        triggerSource: input.triggerSource,
+        ...(input.modelId !== undefined ? { modelId: input.modelId } : {}),
+        ...(input.provider !== undefined ? { provider: input.provider } : {}),
+        ...(input.credentialId !== undefined ? { credentialId: input.credentialId } : {}),
+        ...(input.reasoning !== undefined ? { reasoning: input.reasoning } : {}),
+        status: "running",
+        errorCode: null,
+        errorMessage: null,
+        wakePending: false,
+        finishedAt: null,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(backgroundTasks.id, input.taskId),
+          ne(backgroundTasks.status, "running"),
+        ),
+      )
+      .returning();
+    if (!updated) {
+      return {
+        ok: false,
+        code: "already_running",
+        message: `Subagent ${input.taskId} is currently running`,
+      };
+    }
+    return { ok: true, task: updated };
   });
 }
 

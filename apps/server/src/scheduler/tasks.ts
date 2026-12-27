@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, inArray, ne } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, notInArray } from "drizzle-orm";
 import { db } from "../db/index.js";
 import {
   automationJobs,
@@ -46,7 +46,7 @@ export function formatDigestMessageText(rawText: string): string {
 export function isDreamEligibleConversation(
   conv: Pick<Conversation, "kind" | "title">,
 ): boolean {
-  if (conv.kind === "automation") return false;
+  if (conv.kind === "automation" || conv.kind === "subagent") return false;
   if (isGroupChannelConversation(conv)) return false;
   return true;
 }
@@ -59,7 +59,7 @@ async function collectRecentNonGroupDigest(userId: string): Promise<string> {
     .where(
       and(
         eq(conversations.ownerUserId, userId),
-        ne(conversations.kind, "automation"),
+        notInArray(conversations.kind, ["automation", "subagent"]),
         gte(conversations.updatedAt, since),
       ),
     )

@@ -22,6 +22,7 @@ export const conversationKindEnum = pgEnum("conversation_kind", [
   "side_quest",
   "automation",
   "channel_mirror",
+  "subagent",
 ]);
 export const messageRoleEnum = pgEnum("message_role", [
   "user",
@@ -538,6 +539,16 @@ export const backgroundTasks = pgTable(
     targetDevice: text("target_device"),
     commandSummary: text("command_summary"),
     remoteJobId: text("remote_job_id"),
+    subagentConversationId: text("subagent_conversation_id").references(
+      () => conversations.id,
+      { onDelete: "set null" },
+    ),
+    credentialId: text("credential_id").references(
+      () => providerCredentials.id,
+      { onDelete: "set null" },
+    ),
+    reasoning: text("reasoning"),
+    systemInstructions: text("system_instructions"),
     permissionMode: permissionModeEnum("permission_mode")
       .notNull()
       .default("ask"),

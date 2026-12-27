@@ -108,6 +108,10 @@ export function buildVoiceToolSpecs(): VoiceToolSpec[] {
       const props = params.properties as Record<string, unknown> | undefined;
       if (props) delete props.background;
       description = `${description} In voice calls, delegated subagents ALWAYS run asynchronously in the background and report back when done.`;
+    } else if (name === "manage_task") {
+      const props = params.properties as Record<string, unknown> | undefined;
+      if (props) delete props.background;
+      description = `${description} In voice calls, resumed or forked subagents ALWAYS run asynchronously in the background.`;
     }
     specs.push({
       name,
@@ -254,7 +258,27 @@ export async function executeVoiceToolCall(input: {
     manageTasks: createManageTasksHandler({
       conversationId: input.conversation.id,
       userId: input.userId,
+      runId: null,
+      voiceCallId: input.voiceCallId,
+      permissionMode: effectivePermissionMode,
+      unattended: false,
+      triggerSource: "web",
+      workspaceId: defaultWs.id,
+      workspacePrefix: defaultWs.storagePrefix,
+      storage: workspaceStorage,
+      sandboxProvider,
+      savedApprovals: savedApprovalRows.map((row) => ({
+        toolPattern: row.toolPattern,
+        commandPattern: row.commandPattern ?? undefined,
+        targetDevice: row.targetDevice,
+      })),
+      isGroupChannel,
+      userDefaultSubagentModel: preference?.subagentModelJson ?? null,
+      fallbackModelRef,
+      parent: null,
       callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
+      forceBackground: true,
+      onBackgroundWakeup: (convId) => triggerBackgroundWakeupRun(convId),
     }),
   };
 

@@ -190,3 +190,139 @@ export async function listPendingApprovalsForConversation(
       ),
     );
 }
+
+/**
+ * Clone all messages from `sourceConversationId` into `targetConversationId`
+ * inside the caller's transaction/db without mutating the source rows.
+ */
+export async function cloneConversationMessages(
+  sourceConversationId: string,
+  targetConversationId: string,
+  database: Pick<Database, "select" | "insert"> = db,
+): Promise<number> {
+  const sourceRows = await database
+    .select()
+    .from(messages)
+    .where(eq(messages.conversationId, sourceConversationId))
+    .orderBy(asc(messages.seq));
+  if (sourceRows.length === 0) return 0;
+  const cloned = sourceRows.map((msg) => ({
+    conversationId: targetConversationId,
+    seq: msg.seq,
+    role: msg.role,
+    partsJson: structuredClone(msg.partsJson),
+    supersededBySeq: msg.supersededBySeq,
+    isCompactedSummary: msg.isCompactedSummary,
+    userId: msg.userId,
+    createdAt: msg.createdAt,
+    updatedAt: msg.updatedAt,
+  }));
+  await database.insert(messages).values(cloned);
+  return cloned.length;
+}
+
+export interface RepairableMessageLike {
+  role: string;
+  partsJson: unknown;
+  supersededBySeq?: number | null;
+}
+
+/**
+ * Pure helper ensuring every active `assistant` `tool-call` part has a paired
+ * `tool-result` part in the immediately following `tool` message(s) so resuming
+ * a cancelled/failed/interrupted subagent never triggers provider HTTP 400.
+ */
+export function repairDanglingToolCalls<T extends RepairableMessageLike>(
+  rows: T[],
+): {
+  messages: Array<T | { role: "tool"; partsJson: unknown[]; supersededBySeq: null }>;
+  syntheticCount: number;
+  syntheticToolResults: Array<{ toolCallId: string; toolName: string }>;
+  tailSyntheticToolResults: Array<{ toolCallId: string; toolName: string }>;
+} {
+  const out: Array<T | { role: "tool"; partsJson: unknown[]; supersededBySeq: null }> = [];
+  const syntheticToolResults: Array<{ toolCallId: string; toolName: string }> = [];
+  let lastActiveAssistantIdx = -1;
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const r = rows[i]!;
+    if (r.supersededBySeq !== null && r.supersededBySeq !== undefined) continue;
+    if (r.role === "assistant") {
+      lastActiveAssistantIdx = i;
+      break;
+    }
+    if (r.role !== "tool") break;
+  }
+  const tailSyntheticToolResults: Array<{ toolCallId: string; toolName: string }> = [];
+
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!;
+    out.push(row);
+    if (row.role !== "assistant") continue;
+    if (row.supersededBySeq !== null && row.supersededBySeq !== undefined) continue;
+
+    const parts = Array.isArray(row.partsJson) ? row.partsJson : [];
+    const calls: Array<{ toolCallId: string; toolName: string }> = [];
+    for (const part of parts) {
+      if (!part || typeof part !== "object") continue;
+      const item = part as { type?: unknown; toolCallId?: unknown; toolName?: unknown };
+      if (
+        item.type === "tool-call" &&
+        typeof item.toolCallId === "string" &&
+        typeof item.toolName === "string"
+      ) {
+        calls.push({ toolCallId: item.toolCallId, toolName: item.toolName });
+      }
+    }
+    if (calls.length === 0) continue;
+
+    // Collect tool-result IDs in contiguous following `tool` messages.
+    const resolvedIds = new Set<string>();
+    let j = i + 1;
+    while (j < rows.length) {
+      const next = rows[j]!;
+      if (next.supersededBySeq !== null && next.supersededBySeq !== undefined) {
+        j += 1;
+        continue;
+      }
+      if (next.role !== "tool") break;
+      const nextParts = Array.isArray(next.partsJson) ? next.partsJson : [];
+      for (const part of nextParts) {
+        if (!part || typeof part !== "object") continue;
+        const item = part as { type?: unknown; toolCallId?: unknown };
+        if (item.type === "tool-result" && typeof item.toolCallId === "string") {
+          resolvedIds.add(item.toolCallId);
+        }
+      }
+      j += 1;
+    }
+
+    const missing = calls.filter((call) => !resolvedIds.has(call.toolCallId));
+    if (missing.length > 0) {
+      for (const call of missing) {
+        syntheticToolResults.push(call);
+        if (i === lastActiveAssistantIdx) tailSyntheticToolResults.push(call);
+      }
+      out.push({
+        role: "tool",
+        supersededBySeq: null,
+        partsJson: missing.map((call) => ({
+          type: "tool-result",
+          toolCallId: call.toolCallId,
+          toolName: call.toolName,
+          output: {
+            type: "text",
+            value:
+              "Tool execution was interrupted before a result was recorded. Verify state before retrying.",
+          },
+        })),
+      });
+    }
+  }
+
+  return {
+    messages: out,
+    syntheticCount: syntheticToolResults.length,
+    syntheticToolResults,
+    tailSyntheticToolResults,
+  };
+}

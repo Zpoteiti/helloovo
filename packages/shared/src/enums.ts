@@ -5,6 +5,7 @@ export const ConversationKindSchema = z.enum([
   "side_quest",
   "automation",
   "channel_mirror",
+  "subagent",
 ]);
 export type ConversationKind = z.infer<typeof ConversationKindSchema>;
 

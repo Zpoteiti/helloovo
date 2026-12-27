@@ -174,8 +174,12 @@ export interface ToolContext {
     error?: { code: string; message: string };
   }>;
   manageTasks?: (input: {
-    action: "list" | "status" | "kill";
+    action: "list" | "status" | "kill" | "send" | "fork";
     taskId?: string;
+    message?: string;
+    model?: string;
+    reasoning?: string;
+    background?: boolean;
   }) => Promise<unknown>;
   runBackgroundExec?: (input: {
     command: string;
@@ -1386,7 +1390,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const delegateSubagentTool = frozenTool(
     ctx,
     "delegate_subagent",
-    "Spawn an isolated subagent to offload multi-step research, codebase exploration, or parallel file edits and non-destructive tests. Set background=true to return immediately and continue other work — you will be automatically woken up when it finishes. Subagents inherit your permission mode (or clamp to read_only) and never prompt for human approval directly — destructive actions return to you. Leave model empty to use the user's configured default subagent model (or inherit yours); pass model/reasoning to choose a faster/cheaper accessible chat model.",
+    "Spawn an isolated subagent to offload multi-step research, codebase exploration, or parallel file edits and non-destructive tests. Set background=true to return immediately and continue other work — you will be automatically woken up when it finishes. Every subagent keeps a resumable session: use manage_task(action='send') to steer/resume/switch models or manage_task(action='fork') to branch its history. Subagents inherit your permission mode (or clamp to read_only) and never prompt for human approval directly — destructive actions return to you. Leave model empty to use the user's configured default subagent model (or inherit yours); pass model/reasoning to choose a faster/cheaper accessible chat model.",
     {
       type: "object",
       properties: {
@@ -1462,17 +1466,33 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const manageTaskTool = frozenTool(
     ctx,
     "manage_task",
-    "List, inspect (including live exec output), or kill background subagents and background exec commands spawned in this conversation. Do not poll in a loop — you are automatically notified when background tasks finish.",
+    "Manage background tasks and persistent subagent sessions in this conversation: list, status (including live exec output), kill, send (steer a running subagent or resume a finished one with optional model/reasoning switch), or fork (clone a subagent's history into a new independent branch, optionally starting a new prompt). Do not poll in a loop — you are automatically notified when background tasks finish.",
     {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["list", "status", "kill"],
+          enum: ["list", "status", "kill", "send", "fork"],
         },
         task_id: {
           type: "string",
-          description: "Required for 'status' and 'kill'.",
+          description: "Required for 'status', 'kill', 'send', and 'fork'.",
+        },
+        message: {
+          type: "string",
+          description: "Required for 'send' (steer if running, resume if finished). Optional for 'fork' (omit to clone at 0 tokens ready to run later).",
+        },
+        model: {
+          type: "string",
+          description: "Optional chat model ID or '<credentialId>:<modelId>' override for 'send' (on finished subagents) or 'fork'.",
+        },
+        reasoning: {
+          type: "string",
+          description: "Optional reasoning tier override for 'send' or 'fork'.",
+        },
+        background: {
+          type: "boolean",
+          description: "Run resumed/forked turn asynchronously in background (default true).",
         },
       },
       required: ["action"],
@@ -1481,17 +1501,62 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     async (input) => {
       const args = asRecord(input);
       const action = args.action;
-      if (action !== "list" && action !== "status" && action !== "kill") {
-        return errorResult("validation_error", "action must be list, status, or kill");
+      if (
+        action !== "list" &&
+        action !== "status" &&
+        action !== "kill" &&
+        action !== "send" &&
+        action !== "fork"
+      ) {
+        return errorResult(
+          "validation_error",
+          "action must be list, status, kill, send, or fork",
+        );
       }
       if (!ctx.manageTasks) {
-        return errorResult("tasks_unavailable", "Background task management is not available in this context");
+        return errorResult(
+          "tasks_unavailable",
+          "Background task management is not available in this context",
+        );
       }
-      const taskId = typeof args.task_id === "string" && args.task_id.trim() ? args.task_id.trim() : undefined;
-      if ((action === "status" || action === "kill") && !taskId) {
-        return errorResult("validation_error", `task_id is required for action '${action}'`);
+      const taskId =
+        typeof args.task_id === "string" && args.task_id.trim()
+          ? args.task_id.trim()
+          : undefined;
+      if (action !== "list" && !taskId) {
+        return errorResult(
+          "validation_error",
+          `task_id is required for action '${action}'`,
+        );
       }
-      return ctx.manageTasks({ action, taskId });
+      const message =
+        typeof args.message === "string" && args.message.trim()
+          ? args.message.trim()
+          : undefined;
+      if (action === "send" && !message) {
+        return errorResult(
+          "validation_error",
+          "message is required for action 'send'",
+        );
+      }
+      const model =
+        typeof args.model === "string" && args.model.trim()
+          ? args.model.trim()
+          : undefined;
+      const reasoning =
+        typeof args.reasoning === "string" && args.reasoning.trim()
+          ? args.reasoning.trim()
+          : undefined;
+      const background =
+        typeof args.background === "boolean" ? args.background : undefined;
+      return ctx.manageTasks({
+        action,
+        taskId,
+        ...(message !== undefined ? { message } : {}),
+        ...(model !== undefined ? { model } : {}),
+        ...(reasoning !== undefined ? { reasoning } : {}),
+        ...(background !== undefined ? { background } : {}),
+      });
     },
   );
 

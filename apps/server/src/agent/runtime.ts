@@ -1150,7 +1150,37 @@ async function executeRun(runId: string): Promise<void> {
       manageTasks: createManageTasksHandler({
         conversationId: run.conversationId,
         userId: run.userId,
+        runId,
+        permissionMode: run.permissionMode,
+        unattended:
+          run.triggerSource !== "web" &&
+          run.triggerSource !== "im" &&
+          run.triggerSource !== "approval_resume",
+        triggerSource: run.triggerSource,
+        workspaceId: defaultWs.id,
+        workspacePrefix,
+        storage: workspaceStorage,
+        sandboxProvider,
+        savedApprovals: savedApprovalRows.map((row) => ({
+          toolPattern: row.toolPattern,
+          commandPattern: row.commandPattern ?? undefined,
+          targetDevice: row.targetDevice,
+        })),
+        isGroupChannel,
+        userDefaultSubagentModel: preference?.subagentModelJson ?? null,
+        parent: {
+          credential,
+          modelId,
+          reasoning: effectiveReasoning,
+        },
+        parentAbortSignal: abort.signal,
+        getSandbox: () => ctx.getSandbox(),
+        onCloudFileWrite: (relPath, data) =>
+          ctx.onCloudFileWrite ? ctx.onCloudFileWrite(relPath, data) : Promise.resolve(),
+        afterSandboxExec: () =>
+          ctx.afterSandboxExec ? ctx.afterSandboxExec() : Promise.resolve(),
         callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
+        onBackgroundWakeup: (convId) => triggerBackgroundWakeupRun(convId),
       }),
     };
 
