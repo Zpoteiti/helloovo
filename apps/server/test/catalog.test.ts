@@ -7,7 +7,7 @@ import {
 } from "../src/models/catalog.js";
 
 describe("litellm catalog parsing", () => {
-  it("aligns realtime detection with inferCapabilities", () => {
+  it("excludes realtime and live audio-only models from the chat catalog", () => {
     const entries = parseLitellmCatalog({
       "vendor/gemini-2.0-flash-live": {
         litellm_provider: "gemini",
@@ -17,37 +17,6 @@ describe("litellm catalog parsing", () => {
         litellm_provider: "gemini",
         mode: "chat",
       },
-      "vendor/gemini-2.0-flash-live-001": {
-        litellm_provider: "gemini",
-        mode: "chat",
-      },
-      "vendor/gpt-4o-mini": {
-        litellm_provider: "openai",
-        mode: "chat",
-      },
-    });
-    const live = entries.find((entry) => entry.modelId.endsWith("flash-live"));
-    const audio = entries.find((entry) => entry.modelId.endsWith("audio-preview"));
-    const mini = entries.find((entry) => entry.modelId.endsWith("gpt-4o-mini"));
-    expect(live?.capabilities).toEqual(["voice_realtime"]);
-    expect(audio?.capabilities).toEqual(["voice_realtime"]);
-    expect(mini?.capabilities).toContain("chat");
-    for (const modelId of [
-      "gemini-2.0-flash-live",
-      "gemini-2.5-audio-preview",
-      "gemini-3.1-flash-live-preview",
-      "gemini-3.5-live-translate-preview",
-      "gemini-live-1",
-    ]) {
-      expect(parseLitellmCatalog({
-        [modelId]: { litellm_provider: "gemini", mode: "chat" },
-      })[0]?.capabilities).toEqual(inferCapabilities(modelId));
-      expect(inferCapabilities(modelId)).toEqual(["voice_realtime"]);
-    }
-  });
-
-  it("uses authoritative LiteLLM mode and supported_endpoints before regex fallback", () => {
-    const entries = parseLitellmCatalog({
       "vendor/unnamed-duplex-voice-v1": {
         litellm_provider: "gemini",
         mode: "realtime",
@@ -62,14 +31,23 @@ describe("litellm catalog parsing", () => {
         mode: "audio_transcription",
         supported_endpoints: ["/v1/realtime", "/v1/realtime/transcription_sessions"],
       },
+      "vendor/gpt-4o-mini": {
+        litellm_provider: "openai",
+        mode: "chat",
+      },
     });
-    expect(entries.find((e) => e.modelId.endsWith("unnamed-duplex-voice-v1"))?.capabilities).toEqual([
-      "voice_realtime",
-    ]);
-    expect(entries.find((e) => e.modelId.endsWith("endpoint-only-voice-v2"))?.capabilities).toEqual([
-      "voice_realtime",
-    ]);
-    expect(entries.find((e) => e.modelId.endsWith("gpt-realtime-whisper"))).toBeUndefined();
+    expect(entries.map((entry) => entry.modelId)).toEqual(["vendor/gpt-4o-mini"]);
+    expect(entries[0]?.capabilities).toEqual(["chat"]);
+    for (const modelId of [
+      "gemini-2.0-flash-live",
+      "gemini-2.5-audio-preview",
+      "gemini-3.1-flash-live-preview",
+      "gemini-3.5-live-translate-preview",
+      "gemini-live-1",
+    ]) {
+      expect(inferCapabilities(modelId)).toEqual([]);
+      expect(parseLitellmCatalog({ [modelId]: { litellm_provider: "gemini", mode: "chat" } })).toEqual([]);
+    }
   });
 
   it("parses optional >200k tier pricing fields per million", () => {

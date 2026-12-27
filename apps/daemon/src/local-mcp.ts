@@ -4,7 +4,7 @@ import {
   createHash,
   randomBytes,
 } from "node:crypto";
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
@@ -21,7 +21,7 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { stripOvoTargetDevice } from "@helloovo/shared";
 import { z } from "zod";
 import { defaultLocalMcpConfigPath, defaultOAuthTokensPath } from "./config.js";
-import { buildSanitizedEnv } from "./security.js";
+import { buildSanitizedEnv, writeFileAtomic } from "./security.js";
 
 export type LocalMcpTransport = "http" | "sse" | "stdio";
 
@@ -177,17 +177,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 async function writeSecretFileAtomic(filePath: string, payload: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-  try {
-    await writeFile(tempPath, payload, { encoding: "utf8", mode: 0o600 });
-    await chmod(tempPath, 0o600);
-    await rename(tempPath, filePath);
-    await chmod(filePath, 0o600);
-  } catch (error) {
-    await rm(tempPath, { force: true }).catch(() => undefined);
-    throw error;
-  }
+  await writeFileAtomic(filePath, payload, { mode: 0o600, dirMode: 0o700 });
 }
 
 /** Plain JSON token store (mode 0600) — kept for tests and explicit fallbacks. */
@@ -247,18 +237,8 @@ export class EncryptedFileOAuthSecretStore implements OAuthSecretStore {
         // Corrupt/unreadable key store: regenerate below; old tokens become unreadable.
       }
     }
-    await mkdir(path.dirname(this.keyPath), { recursive: true, mode: 0o700 });
     const key = randomBytes(32);
-    const tempPath = `${this.keyPath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-    try {
-      await writeFile(tempPath, key, { mode: 0o600 });
-      await chmod(tempPath, 0o600);
-      await rename(tempPath, this.keyPath);
-      await chmod(this.keyPath, 0o600);
-    } catch (error) {
-      await rm(tempPath, { force: true }).catch(() => undefined);
-      throw error;
-    }
+    await writeFileAtomic(this.keyPath, key, { mode: 0o600, dirMode: 0o700 });
     return key;
   }
 

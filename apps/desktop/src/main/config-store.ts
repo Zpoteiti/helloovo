@@ -11,8 +11,8 @@
  * main process injects `safeStorage`; tests inject a fake.
  */
 
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { randomBytes } from "node:crypto";
+import { writeFileAtomic } from "@helloovo/daemon/security";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 export interface SafeStorageLike {
@@ -253,16 +253,6 @@ export async function writeConfigStoreToFile(
   store: ConfigStore,
   safeStorage: SafeStorageLike | null,
 ): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const payload = `${serializeConfigStore(store, safeStorage)}\n`;
-  const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-  try {
-    await writeFile(tempPath, payload, { encoding: "utf8", mode: 0o600 });
-    await chmod(tempPath, 0o600);
-    await rename(tempPath, filePath);
-    await chmod(filePath, 0o600);
-  } catch (error) {
-    await rm(tempPath, { force: true }).catch(() => undefined);
-    throw error;
-  }
+  await writeFileAtomic(filePath, payload, { mode: 0o600, dirMode: 0o700 });
 }

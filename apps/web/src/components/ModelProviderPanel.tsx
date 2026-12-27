@@ -2,7 +2,6 @@ import { useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
-  AudioLines,
   CheckCircle2,
   ChevronDown,
   Cpu,
@@ -10,7 +9,6 @@ import {
   Share2,
   Trash2,
   TriangleAlert,
-  Zap,
 } from "lucide-react";
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
@@ -41,9 +39,7 @@ import {
   cn,
 } from "./ui";
 
-function CapabilityIcon({ capability }: { capability: ModelCapability }) {
-  if (capability === "fast_decision") return <Zap className="h-4 w-4" />;
-  if (capability === "voice_realtime") return <AudioLines className="h-4 w-4" />;
+function CapabilityIcon({ capability: _capability }: { capability: ModelCapability }) {
   return <Cpu className="h-4 w-4" />;
 }
 

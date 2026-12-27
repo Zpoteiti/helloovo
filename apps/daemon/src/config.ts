@@ -1,4 +1,5 @@
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
+import { writeFileAtomic } from "./security.js";
 import { homedir, hostname } from "node:os";
 import path from "node:path";
 import { z } from "zod";
@@ -68,13 +69,8 @@ export async function loadConfig(configPath = defaultConfigPath()): Promise<Devi
 }
 
 export async function saveConfig(config: DeviceConfig, configPath = defaultConfigPath()): Promise<void> {
-  const dir = path.dirname(configPath);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const tmp = `${configPath}.${process.pid}.tmp`;
   const data = `${JSON.stringify(DeviceConfigSchema.parse(config), null, 2)}\n`;
-  await writeFile(tmp, data, { mode: 0o600 });
-  await rename(tmp, configPath);
-  await chmod(configPath, 0o600);
+  await writeFileAtomic(configPath, data, { mode: 0o600, dirMode: 0o700 });
 }
 
 export async function deleteConfig(configPath = defaultConfigPath()): Promise<void> {

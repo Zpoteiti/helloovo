@@ -5,7 +5,6 @@ import { OvOLogo } from "../Logo";
 import { Badge, Switch } from "../ui";
 import { DevicesPopover } from "./DevicesPopover";
 import { BackgroundTasksPopover } from "./BackgroundTasksPopover";
-import { VoiceCallPopover } from "./VoiceCallPopover";
 import type { BackgroundTask } from "../../lib/types";
 
 export function ChatHeader({
@@ -17,8 +16,6 @@ export function ChatHeader({
   onAllowOthers,
   devices,
   devicesLoading,
-  voiceRealtimeReady,
-  fastDecisionReady,
   backgroundTasks = [],
   onKillTask,
 }: {
@@ -30,8 +27,6 @@ export function ChatHeader({
   onAllowOthers: (next: boolean) => void;
   devices: Device[];
   devicesLoading: boolean;
-  voiceRealtimeReady?: boolean;
-  fastDecisionReady?: boolean;
   backgroundTasks?: BackgroundTask[];
   onKillTask?: (taskId: string) => Promise<void>;
 }) {
@@ -68,10 +63,6 @@ export function ChatHeader({
           {onKillTask && backgroundTasks.length > 0 ? (
             <BackgroundTasksPopover tasks={backgroundTasks} onKill={onKillTask} />
           ) : null}
-          <VoiceCallPopover
-            voiceRealtimeReady={voiceRealtimeReady}
-            fastDecisionReady={fastDecisionReady}
-          />
           <DevicesPopover devices={devices} loading={devicesLoading} />
           {typeof window !== "undefined" &&
           typeof (

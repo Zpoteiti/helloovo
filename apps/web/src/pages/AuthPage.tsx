@@ -16,7 +16,13 @@ type AuthTab = "login" | "signup" | "verify" | "forgot";
 
 function safeNextPath(raw: string | null): string | null {
   if (!raw) return null;
-  if (!raw.startsWith("/desktop-auth")) return null;
+  if (
+    !raw.startsWith("/desktop-auth") &&
+    !raw.startsWith("/c/") &&
+    !raw.startsWith("/api/mcp/oauth/callback")
+  ) {
+    return null;
+  }
   if (raw.startsWith("//") || raw.includes("\\")) return null;
   return raw;
 }
@@ -70,7 +76,10 @@ export function AuthPage() {
     setTab(next);
     setError(null);
     setNotice(null);
-    setSearchParams(next === "login" ? {} : { tab: next }, { replace: true });
+    const params: Record<string, string> = {};
+    if (next !== "login") params.tab = next;
+    if (nextPath) params.next = nextPath;
+    setSearchParams(params, { replace: true });
   };
 
   const finishLogin = async () => {

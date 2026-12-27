@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
-import { Link } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Apple,
-  AudioLines,
   Check,
   Clock,
   Copy,
@@ -14,8 +12,6 @@ import {
   RefreshCw,
   Server,
   Terminal,
-  TriangleAlert,
-  Zap,
 } from "lucide-react";
 import { api, errorText } from "../lib/api";
 import { detectPlatform } from "../lib/format";
@@ -95,9 +91,6 @@ export function DevicesPage() {
   const expiresMs = pairing?.expiresAt ? new Date(pairing.expiresAt).getTime() : 0;
   const remaining = expiresMs - now;
   const expired = pairing ? remaining <= 0 : false;
-  const capabilities = devicesQuery.data?.capabilitiesAvailable ?? {};
-  const missingVoice = capabilities.voiceRealtime === false;
-  const missingFast = capabilities.fastDecision === false;
   const detected = detectPlatform();
   const detectedLabel =
     detected === "win32"
@@ -154,47 +147,6 @@ export function DevicesPage() {
             </Button>
           }
         />
-
-        {missingVoice || missingFast ? (
-          <div className="rounded-xl border border-dashed border-border bg-surface2/40 p-4">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="space-y-2.5">
-                {missingVoice ? (
-                  <div className="flex items-start gap-2.5 text-muted opacity-80">
-                    <AudioLines className="mt-0.5 h-4 w-4 shrink-0 text-faint" />
-                    <div>
-                      <p className="text-xs font-medium text-text">
-                        {t("devices.voiceUnavailableTitle")}
-                      </p>
-                      <p className="mt-0.5 text-[11px] leading-relaxed text-faint">
-                        {t("devices.voiceUnavailableDesc")}
-                      </p>
-                    </div>
-                  </div>
-                ) : null}
-                {missingFast ? (
-                  <div className="flex items-start gap-2.5 text-muted opacity-80">
-                    <Zap className="mt-0.5 h-4 w-4 shrink-0 text-faint" />
-                    <div>
-                      <p className="text-xs font-medium text-text">
-                        {t("devices.fastUnavailableTitle")}
-                      </p>
-                      <p className="mt-0.5 text-[11px] leading-relaxed text-faint">
-                        {t("devices.fastUnavailableDesc")}
-                      </p>
-                    </div>
-                  </div>
-                ) : null}
-              </div>
-              <Link to="/settings">
-                <Button variant="secondary" size="sm">
-                  <TriangleAlert className="h-3.5 w-3.5" />
-                  {t("devices.configureModels")}
-                </Button>
-              </Link>
-            </div>
-          </div>
-        ) : null}
 
         <div className="grid gap-4 lg:grid-cols-2">
           <Card className="flex flex-col p-5">
@@ -431,10 +383,7 @@ export function DevicesPage() {
           ) : devicesQuery.isError ? (
             <InlineAlert tone="error">{t("common.networkError")}</InlineAlert>
           ) : (
-            <DeviceList
-              devices={devicesQuery.data?.devices ?? []}
-              capabilitiesAvailable={capabilities}
-            />
+            <DeviceList devices={devicesQuery.data?.devices ?? []} />
           )}
         </section>
       </div>

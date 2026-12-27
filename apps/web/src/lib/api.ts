@@ -337,7 +337,6 @@ export const api = {
       devices: asArray<Device>(raw.devices),
       serverUrl: raw.serverUrl ?? null,
       serverFingerprint: raw.serverFingerprint ?? null,
-      capabilitiesAvailable: raw.capabilitiesAvailable ?? {},
     };
   },
   createPairingCode: () =>
@@ -723,9 +722,7 @@ export const api = {
       name: string;
       credentials: Record<string, unknown>;
       config?: {
-        groupPolicy?: "mention_only" | "smart_auto";
-        cooldownSeconds?: number;
-        smartAutoCooldownSeconds?: number;
+        groupPolicy?: "mention_only";
         bindHintCooldownSeconds?: number;
         botUsername?: string;
         botUserId?: string;
@@ -743,9 +740,7 @@ export const api = {
       name?: string;
       credentials?: Record<string, unknown>;
       config?: {
-        groupPolicy?: "mention_only" | "smart_auto";
-        cooldownSeconds?: number;
-        smartAutoCooldownSeconds?: number;
+        groupPolicy?: "mention_only";
         bindHintCooldownSeconds?: number;
         botUsername?: string;
         botUserId?: string;
@@ -766,9 +761,7 @@ export const api = {
     connectionId: string,
     bindingId: string,
     patch: {
-      groupPolicy?: "mention_only" | "smart_auto";
-      cooldownSeconds?: number;
-      smartAutoCooldownSeconds?: number;
+      groupPolicy?: "mention_only";
     },
   ) =>
     request<{ ok: boolean; binding: ChannelBindingInfo; config?: Record<string, unknown> }>(

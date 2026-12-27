@@ -407,15 +407,13 @@ async function executeRun(runId: string): Promise<void> {
       emit(runId, { type: "error", code: error.code, message: error.message });
     }
     eventBus.appendDone(runId, status);
-    if (status === "completed") {
+    // Notify only for completed web conversations (including when the user left
+    // a browser tab open); IM channels, heartbeat, cron, and Dream stay quiet
+    // unless an action requires HITL approval (handled separately below).
+    if (status === "completed" && run.triggerSource === "web") {
       void sendPushToUser(run.userId, {
         title: conversation.title?.trim() || "OvO",
-        body:
-          run.triggerSource === "heartbeat"
-            ? "Heartbeat update ready"
-            : run.triggerSource === "cron"
-              ? "Scheduled task finished"
-              : "New reply from OvO",
+        body: "New reply from OvO",
         url: buildConversationDeepLink(run.conversationId),
         tag: `conv:${run.conversationId}`,
         kind: "message",

@@ -112,9 +112,6 @@ export interface ChannelAdapter {
     event: ChannelInboundEvent,
     options?: { transport?: ChannelHttpTransport },
   ): Promise<void>;
-  buildApprovalMarkup?(
-    approvalId: string,
-  ): { replyMarkup?: Record<string, unknown>; components?: unknown[] } | null;
   start?(ctx: AdapterStartContext): Promise<void>;
 }
 

@@ -171,27 +171,6 @@ export class TelegramAdapter implements ChannelAdapter {
     return body;
   }
 
-  buildApprovalMarkup(
-    approvalId: string,
-  ): { replyMarkup: Record<string, unknown> } {
-    return {
-      replyMarkup: {
-        inline_keyboard: [
-          [
-            {
-              text: "✅ Approve",
-              callback_data: `ovo:approval:${approvalId}:approved`,
-            },
-            {
-              text: "❌ Reject",
-              callback_data: `ovo:approval:${approvalId}:rejected`,
-            },
-          ],
-        ],
-      },
-    };
-  }
-
   async send(
     credentials: Record<string, unknown>,
     outbound: ChannelOutbound,

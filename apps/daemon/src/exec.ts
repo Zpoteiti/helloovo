@@ -20,11 +20,42 @@ export interface RunResult {
   truncated: boolean;
 }
 
+export interface ShellSpawnSpec {
+  file: string;
+  args: string[];
+  detached: boolean;
+}
+
+export function buildShellSpawnSpec(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+): ShellSpawnSpec {
+  if (platform === "win32") {
+    // Switch cmd.exe to UTF-8 (65001) so non-ASCII output isn't garbled as CP936/ANSI,
+    // and avoid `detached: true` on Windows where it can defeat `windowsHide: true`
+    // (killProcessTree already uses `taskkill /T /F` on win32).
+    return {
+      file: "cmd.exe",
+      args: ["/d", "/s", "/c", `chcp 65001 >nul 2>nul & ${command}`],
+      detached: false,
+    };
+  }
+  return {
+    file: "/bin/sh",
+    args: ["-c", command],
+    detached: true,
+  };
+}
+
 function spawnShell(command: string, cwd?: string) {
   const env = buildSanitizedEnv();
-  const options = { env, cwd, detached: true, windowsHide: true } as const;
-  if (process.platform === "win32") return spawn("cmd.exe", ["/c", command], options);
-  return spawn("/bin/sh", ["-c", command], options);
+  const spec = buildShellSpawnSpec(command);
+  return spawn(spec.file, spec.args, {
+    env,
+    cwd,
+    detached: spec.detached,
+    windowsHide: true,
+  });
 }
 
 export function killProcessTree(child: ChildProcess): void {

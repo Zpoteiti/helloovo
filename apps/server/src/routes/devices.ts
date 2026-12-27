@@ -85,24 +85,6 @@ function sanitizeDevice(
   };
 }
 
-async function hasCapabilityCredential(userId: string, capability: "voice_realtime" | "fast_decision"): Promise<boolean> {
-  const memberRows = await db
-    .select({ orgId: members.organizationId })
-    .from(members)
-    .where(eq(members.userId, userId));
-  const orgIds = memberRows.map((row) => row.orgId);
-  const conditions = [
-    eq(providerCredentials.userId, userId),
-    ...(orgIds.length > 0 ? [inArray(providerCredentials.orgId, orgIds)] : []),
-  ];
-  const rows = await db
-    .select({ id: providerCredentials.id })
-    .from(providerCredentials)
-    .where(and(eq(providerCredentials.capability, capability), or(...conditions)))
-    .limit(1);
-  return rows.length > 0;
-}
-
 deviceRoutes.get("/api/devices", async (c) => {
   try {
     const user = await requireUser(c);
@@ -136,10 +118,6 @@ deviceRoutes.get("/api/devices", async (c) => {
       devices: formatted,
       serverUrl: config.desktopServerUrl,
       serverFingerprint: await getServerFingerprint(),
-      capabilitiesAvailable: {
-        voiceRealtime: await hasCapabilityCredential(user.id, "voice_realtime"),
-        fastDecision: await hasCapabilityCredential(user.id, "fast_decision"),
-      },
     });
   } catch (error) {
     return handleRouteError(c, error);

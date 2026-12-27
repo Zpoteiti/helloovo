@@ -240,10 +240,6 @@ export interface DevicesResponse {
   devices: Device[];
   serverUrl?: string | null;
   serverFingerprint?: string | null;
-  capabilitiesAvailable?: {
-    voiceRealtime?: boolean;
-    fastDecision?: boolean;
-  };
 }
 
 export interface PairingCodeResponse {
@@ -400,7 +396,7 @@ export interface ChannelBindingInfo {
   channelType: string;
   platformConversationId: string;
   orgId?: string | null;
-  groupPolicy: "mention_only" | "smart_auto" | string;
+  groupPolicy: "mention_only" | string;
   createdAt?: string | null;
   updatedAt?: string | null;
 }

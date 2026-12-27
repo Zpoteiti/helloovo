@@ -1,13 +1,5 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import {
-  approvalDecisionConfirmation,
-  buildApprovalCardText,
-  buildApprovalMarkupForChannel,
-  evaluateApprovalAction,
-  isAuthorizedApprover,
-  parseApprovalCallbackData,
-  parseApprovalDecisionText,
-} from "../src/channels/approval-adapter.js";
+import { buildApprovalCardText } from "../src/channels/approval-adapter.js";
 import {
   sanitizeImOutbound,
   stripReasoningFields,
@@ -52,82 +44,7 @@ beforeAll(async () => {
 });
 
 describe("IM approval safety", () => {
-  const baseApproval = {
-    status: "pending",
-    requiredApproverUserId: "user-1",
-    expiresAt: new Date(Date.now() + 60_000),
-  };
-
-  it("rejects a different group member (anti-hijack) and allows the designated approver", () => {
-    const wrong = evaluateApprovalAction({
-      approval: baseApproval,
-      linkedUserId: "user-2",
-      decision: "approved",
-    });
-    expect(wrong.allowed).toBe(false);
-    expect(wrong.outcome).toBe("forbidden");
-    expect(approvalDecisionConfirmation(wrong.outcome)).toBeNull();
-    expect(isAuthorizedApprover("user-2", "user-1")).toBe(false);
-
-    const right = evaluateApprovalAction({
-      approval: baseApproval,
-      linkedUserId: "user-1",
-      decision: "approved",
-    });
-    expect(right.allowed).toBe(true);
-    expect(right.outcome).toBe("approved");
-    expect(approvalDecisionConfirmation(right.outcome)).toBe("✅ Approved.");
-    expect(isAuthorizedApprover("user-1", "user-1")).toBe(true);
-
-    const rejected = evaluateApprovalAction({
-      approval: baseApproval,
-      linkedUserId: "user-1",
-      decision: "rejected",
-    });
-    expect(rejected.allowed).toBe(true);
-    expect(rejected.outcome).toBe("rejected");
-  });
-
-  it("handles unlinked users, expired approvals and already-resolved approvals", () => {
-    expect(
-      evaluateApprovalAction({
-        approval: baseApproval,
-        linkedUserId: null,
-        decision: "approved",
-      }).outcome,
-    ).toBe("forbidden");
-    expect(
-      evaluateApprovalAction({
-        approval: { ...baseApproval, expiresAt: new Date(Date.now() - 1_000) },
-        linkedUserId: "user-1",
-        decision: "approved",
-      }).outcome,
-    ).toBe("expired");
-    expect(
-      evaluateApprovalAction({
-        approval: { ...baseApproval, status: "approved" },
-        linkedUserId: "user-1",
-        decision: "rejected",
-      }).outcome,
-    ).toBe("already_resolved");
-  });
-
-  it("parses approval callback data and text decisions", () => {
-    expect(parseApprovalCallbackData("ovo:approval:abc:approved")).toEqual({
-      approvalId: "abc",
-      decision: "approved",
-    });
-    expect(parseApprovalCallbackData("ovo:approval:abc:reject")).toEqual({
-      approvalId: "abc",
-      decision: "rejected",
-    });
-    expect(parseApprovalCallbackData("ovo:menu:1")).toBeNull();
-    expect(parseApprovalDecisionText("approve")).toBe("approved");
-    expect(parseApprovalDecisionText("拒绝")).toBe("rejected");
-    expect(parseApprovalDecisionText("hello")).toBeNull();
-  });
-
-  it("builds channel-specific approval cards (buttons for TG/Discord/Slack, text for WeChat/WeCom)", () => {
+  it("builds concise web-link-only approval cards without raw arguments or channel buttons", () => {
     const approval = {
       id: "ap-1",
       runId: "run-1",
@@ -135,26 +52,29 @@ describe("IM approval safety", () => {
       toolCallId: "tc-1",
       toolName: "exec",
       targetDevice: "laptop",
-      argumentsJson: { command: "rm -rf /tmp/foo" },
+      argumentsJson: { command: "rm -rf /tmp/secret-arg" },
       requiredApproverUserId: "user-1",
       expiresAt: new Date("2026-12-25T12:00:00Z"),
     };
-    const tg = buildApprovalMarkupForChannel("telegram", "ap-1");
-    expect(JSON.stringify(tg)).toContain("ovo:approval:ap-1:approved");
-    const dc = buildApprovalMarkupForChannel("discord", "ap-1");
-    expect(JSON.stringify(dc)).toContain("ovo:approval:ap-1:rejected");
-    const slack = buildApprovalMarkupForChannel("slack", "ap-1");
-    expect(JSON.stringify(slack)).toContain("ovo_approval_approved");
-    expect(JSON.stringify(buildApprovalMarkupForChannel("wechat_ilink", "ap-1"))).toBe(
-      "{}",
-    );
-    const text = buildApprovalCardText({
-      approval,
+    for (const channelType of ["telegram", "discord", "slack", "wecom", "wechat_ilink"] as const) {
+      const text = buildApprovalCardText({ approval, channelType });
+      expect(text).toContain("Approval required");
+      expect(text).toContain("Tool: exec");
+      expect(text).toContain("Device: laptop");
+      expect(text).toContain("/c/conv-1?approval=ap-1");
+      expect(text).not.toContain("rm -rf /tmp/secret-arg");
+      expect(text).not.toContain("Reply 'approve' or 'reject'");
+    }
+
+    const secretText = buildApprovalCardText({
+      approval: {
+        ...approval,
+        argumentsJson: { requiresSecret: true, secretFields: ["apiKey"] },
+      },
       channelType: "wechat_ilink",
     });
-    expect(text).toContain("Approval required");
-    expect(text).toContain("exec");
-    expect(text).toContain("Reply 'approve' or 'reject'");
+    expect(secretText).toContain("do NOT paste secrets in chat");
+    expect(secretText).toContain("/c/conv-1?approval=ap-1");
   });
 
   it("strips <think> blocks and reasoning_content before IM delivery", () => {

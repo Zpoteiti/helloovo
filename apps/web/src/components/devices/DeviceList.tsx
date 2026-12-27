@@ -44,10 +44,8 @@ function shareModeOf(device: Device): "personal" | "orgs" {
 
 export function DeviceList({
   devices,
-  capabilitiesAvailable,
 }: {
   devices: Device[];
-  capabilitiesAvailable?: { voiceRealtime?: boolean; fastDecision?: boolean };
 }) {
   const { t, lang } = useI18n();
   const queryClient = useQueryClient();
@@ -215,30 +213,14 @@ export function DeviceList({
                   </div>
                   {!isEditing && (device.capabilities?.length ?? 0) > 0 ? (
                     <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                      {(device.capabilities ?? []).map((cap) => {
-                        const voiceMissing =
-                          cap === "desktop" && capabilitiesAvailable?.voiceRealtime === false;
-                        return (
-                          <span
-                            key={cap}
-                            className={cn(
-                              "rounded-md border px-1.5 py-0.5 font-mono text-[10px]",
-                              voiceMissing
-                                ? "border-border bg-surface2 text-faint opacity-60"
-                                : "border-border bg-surface2 text-muted",
-                            )}
-                            title={voiceMissing ? t("devices.voiceUnavailableTitle") : undefined}
-                          >
-                            {cap}
-                          </span>
-                        );
-                      })}
-                      {capabilitiesAvailable?.voiceRealtime === false &&
-                      device.capabilities?.includes("desktop") ? (
-                        <Badge tone="default" className="opacity-60">
-                          {t("devices.voiceBadge")}
-                        </Badge>
-                      ) : null}
+                      {(device.capabilities ?? []).map((cap) => (
+                        <span
+                          key={cap}
+                          className="rounded-md border border-border bg-surface2 px-1.5 py-0.5 font-mono text-[10px] text-muted"
+                        >
+                          {cap}
+                        </span>
+                      ))}
                     </div>
                   ) : null}
                 </div>

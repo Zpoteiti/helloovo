@@ -7,10 +7,7 @@ import {
   type PendingApproval,
 } from "../db/schema.js";
 import { encryptAtRest } from "../lib/crypto.js";
-import {
-  buildApprovalCardText,
-  buildApprovalMarkupForChannel,
-} from "./approval-adapter.js";
+import { buildApprovalCardText } from "./approval-adapter.js";
 import {
   decryptConnectionCredentials,
 } from "./adapters/wechat-ilink.js";
@@ -376,16 +373,11 @@ export class ChannelManager {
         approval,
         channelType,
       });
-      const markup = buildApprovalMarkupForChannel(
-        channelType,
-        approval.id,
-      );
       return this.sendToConnection(
         connection.id,
         {
           chatId: binding.platformConversationId,
           text,
-          ...markup,
           ...(channelType === "wechat_ilink" &&
           typeof credentials.last_context_token === "string" &&
           credentials.last_context_token

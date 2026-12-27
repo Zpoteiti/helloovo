@@ -39,8 +39,6 @@ const credentialsSchema = z.record(z.string(), z.unknown());
 
 const channelConfigSchema = z.object({
   groupPolicy: GroupPolicySchema.optional(),
-  cooldownSeconds: z.number().int().min(0).max(3600).optional(),
-  smartAutoCooldownSeconds: z.number().int().min(0).max(3600).optional(),
   bindHintCooldownSeconds: z.number().int().min(0).max(86400).optional(),
   botUsername: z.string().max(120).optional(),
   botUserId: z.string().max(120).optional(),
@@ -61,8 +59,6 @@ const updateOrgChannelSchema = z.object({
 
 const bindingPatchSchema = z.object({
   groupPolicy: GroupPolicySchema.optional(),
-  cooldownSeconds: z.number().int().min(0).max(3600).optional(),
-  smartAutoCooldownSeconds: z.number().int().min(0).max(3600).optional(),
 });
 
 const createPersonalChannelSchema = z.object({
@@ -156,12 +152,9 @@ function assertRequiredCredentials(
 function defaultConfig(
   input: z.infer<typeof channelConfigSchema> | undefined,
 ): Record<string, unknown> {
-  const cooldown = input?.cooldownSeconds ?? 60;
   return {
     ...(input ?? {}),
-    groupPolicy: input?.groupPolicy ?? "mention_only",
-    cooldownSeconds: cooldown,
-    smartAutoCooldownSeconds: input?.smartAutoCooldownSeconds ?? cooldown,
+    groupPolicy: "mention_only",
     bindHintCooldownSeconds: input?.bindHintCooldownSeconds ?? 300,
   };
 }
@@ -195,12 +188,9 @@ channelRoutes.get("/api/orgs/:orgId/channels", async (c) => {
             .where(inArray(conversations.id, conversationIds))
         : [];
     const titleMap = new Map(conversationRows.map((row) => [row.id, row.title]));
-    const connectionMap = new Map(rows.map((row) => [row.id, row]));
     return c.json({
       channels: rows.map(sanitizeConnection),
       bindings: bindings.map((binding) => {
-        const connection = connectionMap.get(binding.channelConnectionId);
-        const cfg = sanitizeChannelConfig(connection?.configJson ?? {});
         return {
           id: binding.id,
           conversationId: binding.conversationId,
@@ -210,8 +200,6 @@ channelRoutes.get("/api/orgs/:orgId/channels", async (c) => {
           platformConversationId: binding.platformConversationId,
           orgId: binding.orgId,
           groupPolicy: binding.groupPolicy,
-          cooldownSeconds:
-            cfg.smartAutoCooldownSeconds ?? cfg.cooldownSeconds ?? 60,
           createdAt: binding.createdAt,
           updatedAt: binding.updatedAt,
         };
@@ -383,25 +371,7 @@ async function patchBindingPolicy(
     .set(bindingUpdates)
     .where(eq(channelConversationBindings.id, bindingId))
     .returning();
-  let nextConfig = connection.configJson ?? {};
-  if (
-    body.cooldownSeconds !== undefined ||
-    body.smartAutoCooldownSeconds !== undefined
-  ) {
-    nextConfig = {
-      ...nextConfig,
-      ...(body.cooldownSeconds !== undefined
-        ? { cooldownSeconds: body.cooldownSeconds }
-        : {}),
-      ...(body.smartAutoCooldownSeconds !== undefined
-        ? { smartAutoCooldownSeconds: body.smartAutoCooldownSeconds }
-        : {}),
-    };
-    await db
-      .update(channelConnections)
-      .set({ configJson: nextConfig, updatedAt: new Date() })
-      .where(eq(channelConnections.id, connection.id));
-  }
+  const nextConfig = connection.configJson ?? {};
   return c.json({
     ok: true,
     binding: updatedBinding,
