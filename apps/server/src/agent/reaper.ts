@@ -6,6 +6,7 @@ import {
 } from "../db/schema.js";
 import {
   appendMessage,
+  findActiveRun,
   listMessages,
   listPendingApprovalsForConversation,
 } from "../db/conversation-repo.js";
@@ -19,9 +20,47 @@ import { reapStaleBackgroundTasks } from "./background-tasks.js";
 import { reapStaleVoiceCalls } from "../voice/registry.js";
 
 const LEASE_DURATION_MS = 60_000;
+export const MAX_RESTART_RESUME_ATTEMPTS = 1;
+const RESTART_RESUME_ELIGIBLE_TRIGGERS = new Set(["web", "im", "approval_resume"]);
 
 /** waiting_approval runs are durable and MUST NOT be reaped as crashed. */
 export const REAPABLE_RUN_STATUSES = ["queued", "running"] as const;
+
+export function isRestartResumeEligible(run: {
+  triggerSource: string;
+  cancelRequested?: boolean | null;
+}): boolean {
+  if (run.cancelRequested) return false;
+  return RESTART_RESUME_ELIGIBLE_TRIGGERS.has(run.triggerSource);
+}
+
+/**
+ * Count automatic restart-resume notices since the most recent user message
+ * so repeated crashes on the same turn never trigger a restart loop.
+ */
+export function countRestartResumesSinceLastUser(
+  rows: ReadonlyArray<{ role: string; partsJson?: unknown; supersededBySeq?: number | null }>,
+): number {
+  let count = 0;
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const row = rows[i]!;
+    if (row.supersededBySeq !== null && row.supersededBySeq !== undefined) continue;
+    if (row.role === "user") break;
+    if (
+      row.role === "system_divider" &&
+      Array.isArray(row.partsJson) &&
+      row.partsJson.some(
+        (part) =>
+          part &&
+          typeof part === "object" &&
+          (part as { type?: unknown }).type === "restart-resume-notice",
+      )
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
 
 export interface DanglingToolCall {
   toolCallId: string;
@@ -147,6 +186,10 @@ export async function reapStaleRuns(): Promise<number> {
     const messages = await listMessages(run.conversationId).catch(() => []);
     const dangling = collectDanglingToolCalls(messages);
     const approvalCallIds = new Set(relevant.map((approval) => approval.toolCallId));
+    const canAutoResume =
+      isRestartResumeEligible(run) &&
+      countRestartResumesSinceLastUser(messages) < MAX_RESTART_RESUME_ATTEMPTS &&
+      !(await findActiveRun(run.conversationId).catch(() => null));
     const parts: unknown[] = [
       ...relevant.map((approval) => ({
         type: "tool-result",
@@ -155,7 +198,7 @@ export async function reapStaleRuns(): Promise<number> {
         output: {
           type: "text",
           value:
-            "Run was interrupted after a crash/restart. No retry was attempted; check workspace and external state before retrying.",
+            "Tool execution was interrupted by a server restart before completion. No blind replay was performed; verify workspace and external state or ask the user before retrying side-effecting actions.",
         },
       })),
       ...dangling
@@ -167,7 +210,7 @@ export async function reapStaleRuns(): Promise<number> {
           output: {
             type: "text",
             value:
-              "Tool execution was interrupted after a crash/restart. No automatic retry was attempted; verify workspace and external state before retrying.",
+              "Tool execution was interrupted by a server restart; it may or may not have completed. Read-only steps may continue directly; verify state or ask the user before repeating writes, commands, or external side effects.",
           },
         })),
     ];
@@ -177,7 +220,7 @@ export async function reapStaleRuns(): Promise<number> {
         role: "tool",
         partsJson: parts,
       });
-    } else {
+    } else if (!canAutoResume) {
       await appendMessage({
         conversationId: run.conversationId,
         role: "assistant",
@@ -190,6 +233,30 @@ export async function reapStaleRuns(): Promise<number> {
       });
     }
     eventBus.appendDone(run.id, "interrupted");
+    if (canAutoResume) {
+      await appendMessage({
+        conversationId: run.conversationId,
+        role: "system_divider",
+        partsJson: [
+          {
+            type: "restart-resume-notice",
+            text:
+              "The server restarted while your previous run was in progress. Review the completed steps and any interrupted tool results above. Do NOT blindly repeat writes, commands, or external side effects that may already have succeeded (check state or ask the user if unsure). Read-only work can continue directly to finish the user's request.",
+          },
+        ],
+        userId: run.userId,
+      });
+      const { startRestartResumeRun } = await import("./runtime.js");
+      await startRestartResumeRun({
+        conversationId: run.conversationId,
+        userId: run.userId,
+        triggerSource: run.triggerSource,
+        model: run.modelJson,
+        permissionMode: run.permissionMode,
+      }).catch((err) => {
+        console.warn("[reaper] failed to auto-resume interrupted run", err);
+      });
+    }
   }
   await reapStaleBackgroundTasks().catch(() => 0);
   await reapStaleVoiceCalls({

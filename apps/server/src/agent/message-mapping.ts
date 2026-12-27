@@ -129,7 +129,8 @@ export async function hydrateModelMessages(
         (p): p is { type: string; text?: string } =>
           !!p &&
           typeof p === "object" &&
-          (p as { type?: string }).type === "background-task-notice" &&
+          ((p as { type?: string }).type === "background-task-notice" ||
+            (p as { type?: string }).type === "restart-resume-notice") &&
           typeof (p as { text?: unknown }).text === "string",
       );
       if (notices.length > 0) {
@@ -198,7 +199,8 @@ export function partsToModelMessages(
         (p): p is { type: string; text?: string } =>
           !!p &&
           typeof p === "object" &&
-          (p as { type?: string }).type === "background-task-notice" &&
+          ((p as { type?: string }).type === "background-task-notice" ||
+            (p as { type?: string }).type === "restart-resume-notice") &&
           typeof (p as { text?: unknown }).text === "string",
       );
       if (notices.length > 0) {

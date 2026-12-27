@@ -10,6 +10,7 @@ import { startScheduler, stopScheduler } from "./scheduler/boss.js";
 import { cloudMcpHub } from "./mcp/cloud-hub.js";
 import { channelManager } from "./channels/manager.js";
 import { reapStaleBackgroundTasks } from "./agent/background-tasks.js";
+import { releaseOwnedRunLeases, reapStaleRuns } from "./agent/runtime.js";
 import { reapStaleVoiceCalls } from "./voice/registry.js";
 import { S3WorkspaceStorage, workspaceStorage } from "./storage/index.js";
 
@@ -66,9 +67,20 @@ void startScheduler().then((result) => {
   else console.warn(`[scheduler] disabled: ${result.reason ?? "unknown"}`);
 });
 
-void channelManager.start().catch((error) => {
-  console.warn("[channels] startup skipped", error instanceof Error ? error.name : "error");
-});
+void channelManager
+  .start()
+  .catch((error) => {
+    console.warn("[channels] startup skipped", error instanceof Error ? error.name : "error");
+  })
+  .finally(() => {
+    if (config.databaseUrl) {
+      void reapStaleRuns()
+        .then((count) => {
+          if (count > 0) console.log(`[runs] reaped/resumed ${count} interrupted run(s)`);
+        })
+        .catch(() => 0);
+    }
+  });
 
 let shuttingDown = false;
 async function shutdown(signal: string): Promise<void> {
@@ -81,6 +93,7 @@ async function shutdown(signal: string): Promise<void> {
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
     });
+    await releaseOwnedRunLeases().catch(() => 0);
     await stopScheduler();
     stopCatalogRefreshTimer();
     await channelManager.stop();

@@ -200,12 +200,17 @@ function serializeToolOutputForPersistence(
 export function resolveMirrorFallbackReply(input: {
   conversationKind: string;
   triggerSource: TriggerSource;
+  sourceRef?: string | null;
   status: "completed" | "failed" | "cancelled" | "interrupted";
   lastAssistantText: string;
   error?: { code: string; message: string };
 }): string | null {
   if (input.conversationKind !== "channel_mirror") return null;
-  if (input.triggerSource !== "approval_resume" && input.triggerSource !== "heartbeat") {
+  const isDetachedRun =
+    input.triggerSource === "approval_resume" ||
+    input.triggerSource === "heartbeat" ||
+    input.sourceRef === "restart_resume";
+  if (!isDetachedRun) {
     return null;
   }
   if (input.status === "cancelled" || input.status === "interrupted") return null;
@@ -504,6 +509,7 @@ async function executeRun(runId: string): Promise<void> {
     const mirrorReply = resolveMirrorFallbackReply({
       conversationKind: conversation.kind,
       triggerSource: run.triggerSource,
+      sourceRef: run.sourceRef,
       status,
       lastAssistantText,
       error,
@@ -2078,6 +2084,51 @@ export async function startChannelRun(input: {
     void executeRun(runId).catch(() => undefined);
   });
   return { runId };
+}
+
+export async function releaseOwnedRunLeases(): Promise<number> {
+  const now = new Date();
+  const updated = await db
+    .update(agentRuns)
+    .set({
+      leaseExpiresAt: new Date(now.getTime() - 1000),
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(agentRuns.leaseOwner, REPLICA_ID),
+        inArray(agentRuns.status, ["queued", "running"]),
+      ),
+    )
+    .returning({ id: agentRuns.id })
+    .catch(() => []);
+  return updated.length;
+}
+
+export async function startRestartResumeRun(input: {
+  conversationId: string;
+  userId: string;
+  triggerSource: TriggerSource;
+  model?: ModelRef | null;
+  permissionMode?: PermissionMode;
+}): Promise<string> {
+  const conversation = await findConversationById(input.conversationId);
+  const runId = crypto.randomUUID();
+  await db.insert(agentRuns).values({
+    id: runId,
+    conversationId: input.conversationId,
+    userId: input.userId,
+    status: "queued",
+    triggerSource: input.triggerSource,
+    sourceRef: "restart_resume",
+    modelJson: input.model ?? conversation?.lastUsedModelJson ?? null,
+    permissionMode:
+      input.permissionMode ?? conversation?.permissionMode ?? "ask",
+  });
+  setImmediate(() => {
+    void executeRun(runId).catch(() => undefined);
+  });
+  return runId;
 }
 
 export async function startApprovalResumeRun(input: {
