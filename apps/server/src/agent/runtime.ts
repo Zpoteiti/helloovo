@@ -197,6 +197,31 @@ function serializeToolOutputForPersistence(
   return { type: "json", value: output ?? null };
 }
 
+export function resolveMirrorFallbackReply(input: {
+  conversationKind: string;
+  triggerSource: TriggerSource;
+  status: "completed" | "failed" | "cancelled" | "interrupted";
+  lastAssistantText: string;
+  error?: { code: string; message: string };
+}): string | null {
+  if (input.conversationKind !== "channel_mirror") return null;
+  if (input.triggerSource !== "approval_resume" && input.triggerSource !== "heartbeat") {
+    return null;
+  }
+  if (input.status === "cancelled" || input.status === "interrupted") return null;
+  const trimmed = input.lastAssistantText.trim();
+  if (trimmed && trimmed !== "NO_ACTION" && trimmed !== "no_reply") {
+    return trimmed;
+  }
+  if (input.status === "failed") {
+    if (input.error?.message?.trim()) {
+      return `Sorry, I hit an error (${input.error.code}): ${input.error.message.trim().slice(0, 300)}`;
+    }
+    return "Sorry, I couldn't complete that request. Please check the model configuration and try again.";
+  }
+  return null;
+}
+
 function emit(runId: string, payload: RunEventInput): RunStreamEvent {
   return eventBus.append(runId, payload);
 }
@@ -397,6 +422,7 @@ async function executeRun(runId: string): Promise<void> {
   let sandboxEvicted = false;
   let syncSession: SandboxSyncSession | null = null;
   let sandboxPromise: Promise<SandboxInstance> | null = null;
+  let lastAssistantText = "";
   const sandboxProvider = createSandboxProvider();
   const cleanupSandbox = async () => {
     unregisterActiveSandbox(runId);
@@ -472,6 +498,24 @@ async function executeRun(runId: string): Promise<void> {
         kind: "message",
         conversationId: run.conversationId,
       });
+    }
+    // Deliver replies back to IM channels when the run was not started by
+    // ingress.ts (e.g. durable approval_resume or post-restart wakeup runs).
+    const mirrorReply = resolveMirrorFallbackReply({
+      conversationKind: conversation.kind,
+      triggerSource: run.triggerSource,
+      status,
+      lastAssistantText,
+      error,
+    });
+    if (mirrorReply) {
+      void import("../channels/manager.js")
+        .then(({ channelManager }) =>
+          channelManager.sendToConversation(run.conversationId, mirrorReply),
+        )
+        .catch((err) => {
+          console.warn("[runtime] failed to deliver channel_mirror resume reply", err);
+        });
     }
   };
 
@@ -1333,6 +1377,7 @@ async function executeRun(runId: string): Promise<void> {
         // Persist each completed step atomically so restarts/approvals never lose prior tool steps.
         const stepAssistantParts: unknown[] = [];
         if (step.text?.trim()) {
+          lastAssistantText = step.text.trim();
           stepAssistantParts.push({ type: "text", text: step.text });
         }
         const stepToolCalls = step.toolCalls ?? [];
@@ -1598,6 +1643,9 @@ async function executeRun(runId: string): Promise<void> {
     );
 
     await persistChain;
+    if (!lastAssistantText && result.assistantText.trim()) {
+      lastAssistantText = result.assistantText.trim();
+    }
     if (persistedSteps === 0 && (result.assistantText.trim() || result.assistantParts.length > 0)) {
       const parts: unknown[] = [];
       if (result.assistantText.trim()) {

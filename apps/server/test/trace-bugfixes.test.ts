@@ -4,6 +4,7 @@ import { sanitizeSandboxMetadataValue } from "../src/agent/sandbox.js";
 import { scoreToolSearchMatch } from "../src/agent/tool-search.js";
 import { searchSelfConfigTools } from "../src/agent/self-tools.js";
 import { sanitizeApproval } from "../src/routes/helpers.js";
+import { resolveMirrorFallbackReply } from "../src/agent/runtime.js";
 
 describe("trace 11c5b629 bugfixes", () => {
   it("strips leading /workspace/ mount prefix without touching relative workspace folders", () => {
@@ -79,5 +80,57 @@ describe("trace 11c5b629 bugfixes", () => {
       requiresSecret: true,
       secretFields: ["apiKey"],
     });
+  });
+
+  it("delivers approval_resume and wakeup replies back to channel_mirror without double-sending im runs", () => {
+    expect(
+      resolveMirrorFallbackReply({
+        conversationKind: "channel_mirror",
+        triggerSource: "approval_resume",
+        status: "completed",
+        lastAssistantText: "Done configuring Ant MaaS.",
+      }),
+    ).toBe("Done configuring Ant MaaS.");
+    expect(
+      resolveMirrorFallbackReply({
+        conversationKind: "channel_mirror",
+        triggerSource: "heartbeat",
+        status: "completed",
+        lastAssistantText: "Subagent finished!",
+      }),
+    ).toBe("Subagent finished!");
+    expect(
+      resolveMirrorFallbackReply({
+        conversationKind: "channel_mirror",
+        triggerSource: "im",
+        status: "completed",
+        lastAssistantText: "Handled by ingress.ts",
+      }),
+    ).toBeNull();
+    expect(
+      resolveMirrorFallbackReply({
+        conversationKind: "main",
+        triggerSource: "approval_resume",
+        status: "completed",
+        lastAssistantText: "Web chat only",
+      }),
+    ).toBeNull();
+    expect(
+      resolveMirrorFallbackReply({
+        conversationKind: "channel_mirror",
+        triggerSource: "approval_resume",
+        status: "completed",
+        lastAssistantText: "NO_ACTION",
+      }),
+    ).toBeNull();
+    expect(
+      resolveMirrorFallbackReply({
+        conversationKind: "channel_mirror",
+        triggerSource: "approval_resume",
+        status: "failed",
+        lastAssistantText: "",
+        error: { code: "model_error", message: "Upstream 500" },
+      }),
+    ).toContain("Upstream 500");
   });
 });
