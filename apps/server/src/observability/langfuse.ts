@@ -43,10 +43,6 @@ export function initLangfuse(): boolean {
   return enabled;
 }
 
-export function isLangfuseEnabled(): boolean {
-  return enabled;
-}
-
 export interface TraceContext {
   userId?: string;
   sessionId?: string;

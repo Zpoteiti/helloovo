@@ -58,16 +58,15 @@ import {
   listAccessibleWorkspacesForUser,
 } from "../security/access.js";
 import { invalidateSkillsIndex, shouldInvalidateSkillsForPath } from "../skills/registry.js";
-import { extractReadImage, extractReadPdf } from "./read-format.js";
 import type { SandboxInstance, SandboxProvider } from "./sandbox.js";
 import { SandboxSyncSession, resolveSandboxMountPlans } from "./sandbox-sync.js";
 import type { WorkspaceStorage } from "../storage/index.js";
 import {
   SUBAGENT_TOOL_NAMES,
   createFrozenTools,
-  extractCobrowserScreenshot,
   type ToolContext,
 } from "./tools.js";
+import { serializeToolOutputForPersistence } from "./tool-output-persistence.js";
 import { hasActiveVoiceCall } from "../voice/registry.js";
 
 export function resolveVisionSupport(input: {
@@ -126,56 +125,6 @@ export function unwrapMcpPayload(res: unknown): Record<string, unknown> {
     }
   }
   return obj;
-}
-
-function serializePersistedToolOutput(output: unknown): Record<string, unknown> {
-  const shot = extractCobrowserScreenshot(output);
-  if (shot) {
-    return {
-      type: "json",
-      value: { ok: true, result: { ...shot.metadata, dataOmitted: true } },
-    };
-  }
-  const readImg = extractReadImage(output);
-  if (readImg) {
-    return {
-      type: "json",
-      value: {
-        ok: true,
-        type: "image",
-        path: readImg.path,
-        mime: readImg.mime,
-        sizeBytes: readImg.sizeBytes,
-        dataOmitted: true,
-      },
-    };
-  }
-  const readPdf = extractReadPdf(output);
-  if (readPdf) {
-    return {
-      type: "json",
-      value: {
-        ok: true,
-        type: "pdf",
-        path: readPdf.path,
-        mime: readPdf.mime,
-        sizeBytes: readPdf.sizeBytes,
-        dataOmitted: true,
-      },
-    };
-  }
-  if (
-    output &&
-    typeof output === "object" &&
-    "type" in (output as object) &&
-    typeof (output as { type?: unknown }).type === "string" &&
-    ["text", "json", "error-text", "error-json", "content", "execution-denied"].includes(
-      (output as { type: string }).type,
-    )
-  ) {
-    return output as Record<string, unknown>;
-  }
-  return { type: "json", value: output ?? null };
 }
 
 function buildSubagentInstructions(input: {
@@ -664,7 +613,7 @@ async function executeSubagentTurn(input: {
           type: "tool-result",
           toolCallId: tr.toolCallId,
           toolName: tr.toolName,
-          output: serializePersistedToolOutput(tr.output),
+          output: serializeToolOutputForPersistence(tr.output),
         });
       }
       for (const tc of stepToolCalls) {

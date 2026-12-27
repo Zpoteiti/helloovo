@@ -176,40 +176,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-async function writeSecretFileAtomic(filePath: string, payload: string): Promise<void> {
-  await writeFileAtomic(filePath, payload, { mode: 0o600, dirMode: 0o700 });
-}
-
-/** Plain JSON token store (mode 0600) — kept for tests and explicit fallbacks. */
-export class FileOAuthSecretStore implements OAuthSecretStore {
-  readonly filePath: string;
-
-  constructor(filePath = defaultOAuthTokensPath()) {
-    this.filePath = filePath;
-  }
-
-  async load(): Promise<Record<string, PersistedOAuthEntry>> {
-    let text: string;
-    try {
-      text = await readFile(this.filePath, "utf8");
-    } catch {
-      return {};
-    }
-    if (text.trim().length === 0) return {};
-    try {
-      const parsed: unknown = JSON.parse(text);
-      if (!isPlainObject(parsed)) return {};
-      return parsed as Record<string, PersistedOAuthEntry>;
-    } catch {
-      return {};
-    }
-  }
-
-  async save(data: Record<string, PersistedOAuthEntry>): Promise<void> {
-    await writeSecretFileAtomic(this.filePath, `${JSON.stringify(data, null, 2)}\n`);
-  }
-}
-
 const TOKEN_CIPHER_ALGO = "aes-256-gcm";
 const TOKEN_IV_BYTES = 12;
 const TOKEN_TAG_BYTES = 16;
@@ -290,7 +256,10 @@ export class EncryptedFileOAuthSecretStore implements OAuthSecretStore {
       tag: cipher.getAuthTag().toString("base64"),
       ciphertext: ciphertext.toString("base64"),
     };
-    await writeSecretFileAtomic(this.filePath, `${JSON.stringify(envelope, null, 2)}\n`);
+    await writeFileAtomic(this.filePath, `${JSON.stringify(envelope, null, 2)}\n`, {
+      mode: 0o600,
+      dirMode: 0o700,
+    });
   }
 }
 
@@ -590,7 +559,10 @@ export async function upsertLocalMcpEntry(
   };
   servers[safeName] = stored;
   const nextDoc = { ...root, mcpServers: servers };
-  await writeSecretFileAtomic(configPath, `${JSON.stringify(nextDoc, null, 2)}\n`);
+  await writeFileAtomic(configPath, `${JSON.stringify(nextDoc, null, 2)}\n`, {
+    mode: 0o600,
+    dirMode: 0o700,
+  });
   return normalized;
 }
 
@@ -603,7 +575,10 @@ export async function removeLocalMcpEntry(
   if (!(safeName in servers)) return false;
   delete servers[safeName];
   const nextDoc = { ...root, mcpServers: servers };
-  await writeSecretFileAtomic(configPath, `${JSON.stringify(nextDoc, null, 2)}\n`);
+  await writeFileAtomic(configPath, `${JSON.stringify(nextDoc, null, 2)}\n`, {
+    mode: 0o600,
+    dirMode: 0o700,
+  });
   return true;
 }
 

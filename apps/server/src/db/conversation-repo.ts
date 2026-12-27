@@ -61,17 +61,6 @@ export async function getOrCreateMainConversation(
   return created!;
 }
 
-export async function nextMessageSeq(
-  conversationId: string,
-  database: Database = db,
-): Promise<number> {
-  const [row] = await database
-    .select({ maxSeq: max(messages.seq) })
-    .from(messages)
-    .where(eq(messages.conversationId, conversationId));
-  return (row?.maxSeq ?? 0) + 1;
-}
-
 export interface AppendMessageInput {
   role: "user" | "assistant" | "tool" | "system_divider";
   partsJson: unknown[];

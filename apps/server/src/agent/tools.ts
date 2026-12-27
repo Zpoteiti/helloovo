@@ -1,5 +1,6 @@
 import path from "node:path";
 import { jsonSchema, tool, type ToolSet } from "ai";
+import { globToRegExp } from "../lib/glob.js";
 import {
   DOC_EXTENSIONS,
   MAX_READ_IMAGE_BYTES,
@@ -363,18 +364,6 @@ function summaryOf(result: unknown): string {
   } catch {
     return "[unserializable result]";
   }
-}
-
-function globToRegExp(glob: string): RegExp {
-  const escaped = glob.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-  const withGlob = escaped
-    .replace(/\*\*\//g, "§§SLASH§§")
-    .replace(/\*\*/g, "§§")
-    .replace(/\*/g, "[^/]*")
-    .replace(/\?/g, "[^/]")
-    .replace(/§§SLASH§§/g, "(?:.*/)?")
-    .replace(/§§/g, ".*");
-  return new RegExp(`^${withGlob}$`);
 }
 
 export function normalizeCloudWorkspacePath(rawPath: string): string {

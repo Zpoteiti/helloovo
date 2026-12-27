@@ -261,17 +261,3 @@ export async function safeFetch(
     if (externalSignal) externalSignal.removeEventListener("abort", onAbort);
   }
 }
-
-export async function safeFetchJson<T = unknown>(
-  input: string | URL,
-  init: SafeFetchOptions = {},
-): Promise<T> {
-  const response = await safeFetch(input, init);
-  if (!response.ok) {
-    const body = await response.text().catch(() => "");
-    throw new Error(
-      `Outbound request failed with ${response.status}${body ? `: ${body.slice(0, 300)}` : ""}`,
-    );
-  }
-  return (await response.json()) as T;
-}

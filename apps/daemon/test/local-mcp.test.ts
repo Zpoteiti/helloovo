@@ -9,7 +9,6 @@ import { z } from "zod";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   EncryptedFileOAuthSecretStore,
-  FileOAuthSecretStore,
   LocalMcpManager,
   loadLocalMcpConfig,
   type PersistedOAuthEntry,
@@ -288,14 +287,6 @@ describe("loopback OAuth callback server and encrypted token store", () => {
 
     await writeFile(tokensPath, JSON.stringify({ version: 1, ciphertext: "garbage" }), "utf8");
     expect(await store.load()).toEqual({});
-  });
-
-  it("FileOAuthSecretStore also writes mode 0600", async () => {
-    const tokensPath = path.join(dir, "plain.json");
-    const store = new FileOAuthSecretStore(tokensPath);
-    await store.save({ alpha: { codeVerifier: "v" } });
-    expect((await stat(tokensPath)).mode & 0o777).toBe(0o600);
-    expect(await store.load()).toEqual({ alpha: { codeVerifier: "v" } });
   });
 });
 

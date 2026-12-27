@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../lib/crypto.js";
 import type { WorkspaceStorage } from "../storage/index.js";
 
 export interface BuiltinSkill {
@@ -306,10 +306,6 @@ To connect external SaaS apps (Gmail, Google Calendar, Notion, Slack, GitHub, et
 - During unattended automation runs, use \`message\` to report noteworthy updates, or pass channel \`NO_ACTION\` / \`no_reply\` to exit silently when nothing needs attention.`,
   },
 ];
-
-function sha256Hex(value: string | Buffer): string {
-  return createHash("sha256").update(value).digest("hex");
-}
 
 function quoteYamlScalar(value: string): string {
   return JSON.stringify(value);

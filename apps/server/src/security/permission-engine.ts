@@ -4,6 +4,7 @@ import {
   type PermissionMode,
   type PermissionVerdict,
 } from "@helloovo/shared";
+import { globToRegExp } from "../lib/glob.js";
 
 export interface ShellScanResult {
   blocked: boolean;
@@ -655,12 +656,6 @@ export interface PermissionDecision {
   shellScan?: ShellScanResult;
 }
 
-function globToRegExp(pattern: string): RegExp {
-  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-  const withWildcards = escaped.replace(/\*/g, ".*").replace(/\?/g, ".");
-  return new RegExp(`^${withWildcards}$`, "i");
-}
-
 function matchesPattern(value: string | undefined, pattern: string | undefined): boolean {
   if (!pattern) return true;
   if (!value) return false;
@@ -674,7 +669,7 @@ function matchesPattern(value: string | undefined, pattern: string | undefined):
       return false;
     }
   }
-  return globToRegExp(pattern).test(value);
+  return globToRegExp(pattern, { globstar: false, caseInsensitive: true }).test(value);
 }
 
 function extractCommand(toolName: string, args: unknown, explicit?: string): string | undefined {

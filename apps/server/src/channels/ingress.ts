@@ -64,8 +64,6 @@ import {
 export const STATIC_UNLINKED_GROUP_HINT =
   "Please link your HelloOvO account first — DM me /bind to connect your account, then mention me again.";
 
-export const UNLINKED_SPEAKER_TAG = "untrusted_external_speaker";
-
 export class CooldownGate {
   private readonly last = new Map<string, number>();
 

@@ -149,13 +149,6 @@ export function getMemorySoftLimitWarning(content: string): string | null {
   return null;
 }
 
-export function normalizeDocKey(docKey: string): MemoryDocKey | null {
-  const lower = docKey.trim().toLowerCase();
-  if (lower === "soul.md" || lower === "soul") return "SOUL.md";
-  if (lower === "memory.md" || lower === "memory") return "MEMORY.md";
-  return null;
-}
-
 export async function ensureMemoryDocuments(
   userId: string,
   database: Database = db,

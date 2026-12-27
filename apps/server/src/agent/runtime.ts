@@ -46,11 +46,10 @@ import {
 import { eventBus, type RunEventInput } from "./event-bus.js";
 import {
   createFrozenTools,
-  extractCobrowserScreenshot,
   type ToolContext,
 } from "./tools.js";
 import { createSharedToolCallbacks } from "./tool-context.js";
-import { extractReadImage, extractReadPdf } from "./read-format.js";
+import { serializeToolOutputForPersistence } from "./tool-output-persistence.js";
 import {
   BACKGROUND_EXEC_TIMEOUT_MS,
   MAX_BACKGROUND_WAKEUP_DEPTH,
@@ -120,7 +119,6 @@ import {
 import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
 import { withLangfuseTrace } from "../observability/langfuse.js";
 import {
-  activeRunCount as countActiveRuns,
   getActiveRunHandle,
   hasActiveRunHandle,
   registerActiveRun,
@@ -147,55 +145,6 @@ const REPLICA_ID = `replica_${crypto.randomUUID()}`;
 const LEASE_DURATION_MS = 60_000;
 const LEASE_HEARTBEAT_MS = 20_000;
 const APPROVAL_TIMEOUT_MS = 10 * 60_000;
-
-function serializeToolOutputForPersistence(
-  output: unknown,
-  images?: ToolResultImage[],
-): unknown {
-  const shot = extractCobrowserScreenshot(output);
-  if (shot) {
-    return {
-      type: "json",
-      value: {
-        ok: true,
-        result: { ...shot.metadata, dataOmitted: true },
-        ...(images && images.length > 0 ? { images } : {}),
-      },
-    };
-  }
-  const readImg = extractReadImage(output);
-  if (readImg) {
-    return {
-      type: "json",
-      value: {
-        ok: true,
-        type: "image",
-        path: readImg.path,
-        mime: readImg.mime,
-        sizeBytes: readImg.sizeBytes,
-        dataOmitted: true,
-      },
-    };
-  }
-  const readPdf = extractReadPdf(output);
-  if (readPdf) {
-    return {
-      type: "json",
-      value: {
-        ok: true,
-        type: "pdf",
-        path: readPdf.path,
-        mime: readPdf.mime,
-        sizeBytes: readPdf.sizeBytes,
-        dataOmitted: true,
-      },
-    };
-  }
-  if (output && typeof output === "object" && "type" in (output as object)) {
-    return output;
-  }
-  return { type: "json", value: output ?? null };
-}
 
 export function resolveMirrorFallbackReply(input: {
   conversationKind: string;
@@ -2179,10 +2128,6 @@ export async function cancelRun(runId: string): Promise<boolean> {
     eventBus.appendDone(runId, "cancelled");
   }
   return true;
-}
-
-export async function activeRunCount(): Promise<number> {
-  return countActiveRuns();
 }
 
 export { reapStaleRuns };

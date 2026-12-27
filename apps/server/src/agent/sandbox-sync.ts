@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import path from "node:path";
+import { sha256Hex } from "../lib/crypto.js";
 import type { AccessibleWorkspaceInfo } from "../security/access.js";
 import type { WorkspaceStorage } from "../storage/index.js";
 import type { SandboxInstance } from "./sandbox.js";
@@ -89,10 +89,6 @@ export function resolveSandboxMountPlans(
     });
   }
   return plans;
-}
-
-function sha256Hex(data: Buffer | Uint8Array): string {
-  return createHash("sha256").update(data).digest("hex");
 }
 
 function isSkippedRelativePath(relPath: string): boolean {

@@ -17,6 +17,7 @@ import {
   generateToken,
   sha256Hex,
 } from "../lib/crypto.js";
+import { formatOwnerLabel, isUniqueViolation } from "../lib/pg-errors.js";
 import {
   getServerIdentity,
   signServerChallenge,
@@ -80,19 +81,6 @@ export type DeviceResolveResult =
   | { status: "ok"; device: ConnectedDeviceRef }
   | { status: "not_found" }
   | { status: "ambiguous"; candidates: ConnectedDeviceRef[] };
-
-function formatOwnerLabel(name?: string | null, email?: string | null): string {
-  const trimmedName = name?.trim();
-  if (trimmedName) return trimmedName;
-  const local = email?.split("@")[0]?.trim();
-  return local || "member";
-}
-
-function isUniqueViolation(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const rec = error as { code?: unknown; cause?: { code?: unknown } };
-  return rec.code === "23505" || rec.cause?.code === "23505";
-}
 
 async function loadOwnerName(userId: string): Promise<string> {
   const [owner] = await db

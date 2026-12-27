@@ -402,18 +402,6 @@ export async function routeMcpOAuthCallback(input: {
   return { kind: "cloud", serverId: cloud.serverId };
 }
 
-export async function completeMcpOAuth(input: {
-  userId: string;
-  state: string;
-  code: string;
-}): Promise<{ serverId: string }> {
-  const outcome = await routeMcpOAuthCallback(input);
-  if (outcome.kind !== "cloud") {
-    throw new Error("OAuth state belongs to a device relay flow");
-  }
-  return { serverId: outcome.serverId };
-}
-
 export async function refreshOAuthTokenRow(
   server: typeof mcpServers.$inferSelect,
   row: typeof mcpOauthTokens.$inferSelect,

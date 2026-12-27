@@ -174,10 +174,6 @@ export function verifyApprovalSignature(
   return hmacVerify(`approval:${payload}`, signature, secret);
 }
 
-export function signWebhookPayload(payload: string, secret?: string): string {
-  return hmacSign(`webhook:${payload}`, secret);
-}
-
 export function verifyWebhookSignature(
   payload: string,
   signature: string,
@@ -206,10 +202,6 @@ export function exportPublicKeyPem(publicKey: KeyObject): string {
 
 export function importPrivateKeyPem(pem: string): KeyObject {
   return createPrivateKey({ key: pem, format: "pem" });
-}
-
-export function importPublicKeyPem(pem: string): KeyObject {
-  return createPublicKey({ key: pem, format: "pem" });
 }
 
 export function publicKeyFromPrivate(privateKey: KeyObject): KeyObject {

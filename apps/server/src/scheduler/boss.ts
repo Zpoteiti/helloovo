@@ -24,14 +24,6 @@ export const QUEUE_APPROVAL_RESUME = "ovo.approval_resume";
 let boss: PgBoss | null = null;
 let starting: Promise<{ started: boolean; reason?: string }> | null = null;
 
-export function getBoss(): PgBoss | null {
-  return boss;
-}
-
-export function isSchedulerStarted(): boolean {
-  return boss !== null;
-}
-
 const HEARTBEAT_CRON: Record<Exclude<HeartbeatInterval, "off">, string> = {
   "30m": "*/30 * * * *",
   "1h": "0 * * * *",

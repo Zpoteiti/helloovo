@@ -12,7 +12,7 @@
   ],
   "scripts": {
     "build:packages": "npm run build --workspace @helloovo/shared --workspace @helloovo/mcp-ws-transport",
-    "build:apps": "npm run build --workspace @helloovo/daemon --workspace @helloovo/server --workspace @helloovo/web",
+    "build:apps": "npm run build --workspace @helloovo/daemon --workspace @helloovo/server --workspace @helloovo/web && npm run build:main --workspace @helloovo/desktop",
     "build": "npm run build:packages && npm run build:apps",
     "typecheck": "npm run build:packages && npm run typecheck --workspaces --if-present",
     "test": "npm run build:packages && npm run test --workspaces --if-present",

@@ -1,7 +1,6 @@
-import { randomBytes } from "node:crypto";
-import { chmod, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
-import { codedError, resolveSafePath } from "./security.js";
+import { codedError, resolveSafePath, writeFileAtomic } from "./security.js";
 
 export const TRANSFER_MAX_FILES = 500;
 export const TRANSFER_MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -146,24 +145,13 @@ function transferUrl(serverUrl: string, ticket: string): string {
   return `${serverUrl.replace(/\/+$/, "")}/api/internal/device-transfer/${encodeURIComponent(ticket)}`;
 }
 
-async function writeFileAtomic(absPath: string, bytes: Uint8Array, overwrite: boolean): Promise<void> {
-  if (!overwrite) {
-    try {
-      await stat(absPath);
-      throw codedError("destination_exists", `Destination already exists: ${absPath}`);
-    } catch (err) {
-      if ((err as { code?: string }).code !== "ENOENT") throw err;
-    }
-  }
-  await mkdir(path.dirname(absPath), { recursive: true });
-  const tempPath = `${absPath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+async function assertDestinationAvailable(absPath: string, overwrite: boolean): Promise<void> {
+  if (overwrite) return;
   try {
-    await writeFile(tempPath, bytes);
-    await chmod(tempPath, 0o644).catch(() => undefined);
-    await rename(tempPath, absPath);
+    await stat(absPath);
+    throw codedError("destination_exists", `Destination already exists: ${absPath}`);
   } catch (err) {
-    await rm(tempPath, { force: true }).catch(() => undefined);
-    throw err;
+    if ((err as { code?: string }).code !== "ENOENT") throw err;
   }
 }
 
@@ -207,7 +195,8 @@ export async function filePullBatch(
     if (buf.byteLength > TRANSFER_MAX_FILE_BYTES) {
       throw codedError("file_too_large", `Downloaded file exceeds limit: ${rel}`);
     }
-    await writeFileAtomic(absTarget, buf, overwrite);
+    await assertDestinationAvailable(absTarget, overwrite);
+    await writeFileAtomic(absTarget, buf, { mode: 0o644, dirMode: 0o755 });
     transferredFiles += 1;
     transferredBytes += buf.byteLength;
   });

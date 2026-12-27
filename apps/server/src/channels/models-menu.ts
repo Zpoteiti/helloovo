@@ -246,10 +246,6 @@ function findProvider(
   );
 }
 
-function candidateKey(candidate: ModelCandidate): string {
-  return `${candidate.credentialId}::${candidate.modelId}`;
-}
-
 function currentModelLabel(
   candidates: ModelCandidate[],
   lastUsed: ModelRef | null,
