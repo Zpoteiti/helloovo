@@ -579,11 +579,3 @@ export function ModelProviderPanel({
     </CollapsibleSection>
   );
 }
-
-export function ProviderGroupChevron({ open }: { open?: boolean }) {
-  return (
-    <ChevronDown
-      className={cn("h-4 w-4 text-faint transition-transform", open && "rotate-180")}
-    />
-  );
-}

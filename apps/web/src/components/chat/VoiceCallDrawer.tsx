@@ -9,6 +9,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { formatDuration } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import { useVoiceCall } from "../../lib/voice/useVoiceCall";
 import type { PermissionMode, VoiceModelOption } from "../../lib/types";
@@ -28,13 +29,6 @@ function clampPermissionMode(
   cap: PermissionMode,
 ): PermissionMode {
   return PERMISSION_RANK[requested] <= PERMISSION_RANK[cap] ? requested : cap;
-}
-
-function formatDuration(seconds: number): string {
-  const safe = Math.max(0, Math.floor(seconds));
-  const mins = Math.floor(safe / 60);
-  const secs = safe % 60;
-  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
 export interface VoiceCallDrawerState {

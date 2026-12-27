@@ -1,0 +1,233 @@
+import { describe, expect, it } from "vitest";
+import { ApiError, errorText, normalizeMessagesWithToolResults } from "../src/lib/api-core";
+import { formatDuration } from "../src/lib/format";
+import { approvalArgsOf } from "../src/components/chat/ApprovalCard";
+import { groupDisplayMessages } from "../src/components/chat/ChatThread";
+import type { ChatMessage } from "../src/lib/types";
+import type { LiveRun } from "../src/components/chat/useRunStream";
+
+describe("api-core", () => {
+  it("formats ApiError, Error, and unknown values via errorText", () => {
+    expect(errorText(new ApiError(400, "bad_req", "Bad input"), "fallback")).toBe("Bad input");
+    expect(errorText(new ApiError(500, "err", ""), "fallback")).toBe("fallback");
+    expect(errorText(new Error("boom"), "fallback")).toBe("boom");
+    expect(errorText("oops", "fallback")).toBe("fallback");
+  });
+
+  it("extracts voice-meta, merges tool-results, and strips SVG tool images", () => {
+    const raw = [
+      {
+        id: "m1",
+        role: "assistant",
+        partsJson: [
+          { type: "voice-meta", voiceCallId: "vc-1" },
+          { type: "text", text: "Searching now" },
+          {
+            type: "tool-call",
+            toolCallId: "tc-1",
+            toolName: "web_search",
+            input: { query: "helloovo" },
+          },
+          {
+            type: "tool-call",
+            toolCallId: "tc-2",
+            toolName: "exec",
+            input: { command: "false" },
+          },
+        ],
+      },
+      {
+        id: "m2",
+        role: "tool",
+        partsJson: [
+          {
+            type: "tool-result",
+            toolCallId: "tc-1",
+            toolName: "web_search",
+            output: {
+              value: {
+                ok: true,
+                images: [
+                  { url: "/api/workspaces/w1/files/raw?path=a.png", mime: "image/png", name: "ok" },
+                  { url: "/api/workspaces/w1/files/raw?path=b.svg", mime: "image/svg+xml", name: "svg" },
+                  { url: "https://evil.example/x.png", mime: "image/png", name: "ext" },
+                  { url: "//evil.example/y.png", mime: "image/png", name: "proto" },
+                ],
+              },
+            },
+          },
+          {
+            type: "tool-result",
+            toolCallId: "tc-2",
+            toolName: "exec",
+            output: { type: "error-text", value: "Command failed" },
+          },
+        ],
+      },
+    ];
+
+    const normalized = normalizeMessagesWithToolResults(raw);
+    expect(normalized).toHaveLength(2);
+    const assistant = normalized[0]!;
+    expect(assistant.source).toBe("voice");
+    expect(assistant.voiceCallId).toBe("vc-1");
+    expect(assistant.content).toBe("Searching now");
+    expect(assistant.toolCalls).toHaveLength(2);
+    expect(assistant.toolCalls![0]).toMatchObject({
+      toolCallId: "tc-1",
+      ok: true,
+      status: "ok",
+    });
+    expect(assistant.toolCalls![0]!.images).toEqual([
+      { url: "/api/workspaces/w1/files/raw?path=a.png", mime: "image/png", name: "ok" },
+    ]);
+    expect(assistant.toolCalls![1]).toMatchObject({
+      toolCallId: "tc-2",
+      ok: false,
+      status: "error",
+      summary: "Command failed",
+    });
+  });
+});
+
+describe("formatDuration", () => {
+  it("formats numeric seconds in clock style by default and compact style on request", () => {
+    expect(formatDuration(0)).toBe("00:00");
+    expect(formatDuration(65.9)).toBe("01:05");
+    expect(formatDuration(-5)).toBe("00:00");
+    expect(formatDuration(Number.NaN)).toBe("");
+    expect(formatDuration(42, "compact")).toBe("42s");
+    expect(formatDuration(125, "compact")).toBe("2m 5s");
+  });
+
+  it("formats start/finish timestamp ranges in compact style by default and clock style on request", () => {
+    expect(
+      formatDuration({
+        startedAt: "2026-12-27T10:00:00.000Z",
+        finishedAt: "2026-12-27T10:00:45.400Z",
+      }),
+    ).toBe("45s");
+    expect(
+      formatDuration({
+        startedAt: "2026-12-27T10:00:00.000Z",
+        finishedAt: "2026-12-27T10:02:05.000Z",
+      }),
+    ).toBe("2m 5s");
+    expect(
+      formatDuration(
+        {
+          startedAt: "2026-12-27T10:00:00.000Z",
+          finishedAt: "2026-12-27T10:02:05.000Z",
+        },
+        "clock",
+      ),
+    ).toBe("02:05");
+    expect(formatDuration({ startedAt: "invalid", finishedAt: null })).toBe("");
+  });
+});
+
+describe("approvalArgsOf", () => {
+  it("prefers argsSummary and falls back to argumentsJson or empty object", () => {
+    expect(
+      approvalArgsOf({
+        id: "a1",
+        argsSummary: { path: "/safe" },
+        argumentsJson: { path: "/fallback" },
+      }),
+    ).toEqual({ path: "/safe" });
+    expect(
+      approvalArgsOf({
+        id: "a2",
+        argumentsJson: { command: "ls" },
+      }),
+    ).toEqual({ command: "ls" });
+    expect(approvalArgsOf({ id: "a3" })).toEqual({});
+  });
+});
+
+describe("groupDisplayMessages", () => {
+  it("merges consecutive assistant steps across invisible tool rows, merges trailing live, respects boundaries, and dedupes toolCallIds", () => {
+    const persisted: ChatMessage[] = [
+      { id: "u1", role: "user", content: "hi" },
+      {
+        id: "a1",
+        role: "assistant",
+        content: "Step 1",
+        thinking: "Plan A",
+        toolCalls: [
+          { toolCallId: "tc-1", toolName: "read_file", status: "running" },
+        ],
+      },
+      { id: "t1", role: "tool", content: "" },
+      {
+        id: "a2",
+        role: "assistant",
+        content: "Step 2",
+        thinking: "Plan B",
+        source: "voice",
+        toolCalls: [
+          { toolCallId: "tc-1", toolName: "read_file", status: "ok", summary: "done" },
+          { toolCallId: "tc-2", toolName: "web_search", status: "ok" },
+        ],
+      },
+      { id: "div1", role: "system_divider", content: "Compacted" },
+      {
+        id: "a3",
+        role: "assistant",
+        content: "After divider",
+        toolCalls: [{ toolCallId: "tc-3", toolName: "exec", status: "running" }],
+      },
+    ];
+    const live: LiveRun = {
+      runId: "r1",
+      startedAt: "2026-12-27T10:00:00.000Z",
+      content: "Final text",
+      thinking: "Final thought",
+      thinkingActive: true,
+      toolCalls: [
+        { toolCallId: "tc-3", toolName: "exec", status: "ok", summary: "exit 0" },
+      ],
+      error: null,
+      failed: false,
+    };
+
+    const merged = groupDisplayMessages(persisted, live, {
+      canMergeLive: true,
+      streaming: true,
+    });
+    expect(merged.liveMerged).toBe(true);
+    expect(merged.items.map((item) => item.role)).toEqual([
+      "user",
+      "assistant",
+      "system_divider",
+      "assistant",
+    ]);
+
+    const firstAssistant = merged.items[1]!;
+    expect(firstAssistant.content).toBe("Step 1\n\nStep 2");
+    expect(firstAssistant.thinking).toBe("Plan A\n\nPlan B");
+    expect(firstAssistant.source).toBe("voice");
+    expect(firstAssistant.toolCalls).toHaveLength(2);
+    expect(firstAssistant.toolCalls[0]).toMatchObject({
+      toolCallId: "tc-1",
+      status: "ok",
+      summary: "done",
+    });
+
+    const lastAssistant = merged.items[3]!;
+    expect(lastAssistant.content).toBe("After divider\n\nFinal text");
+    expect(lastAssistant.thinking).toBe("Final thought");
+    expect(lastAssistant.streaming).toBe(true);
+    expect(lastAssistant.thinkingActive).toBe(true);
+    expect(lastAssistant.toolCalls).toEqual([
+      { toolCallId: "tc-3", toolName: "exec", status: "ok", summary: "exit 0" },
+    ]);
+
+    const unmerged = groupDisplayMessages(persisted, live, {
+      canMergeLive: false,
+      streaming: true,
+    });
+    expect(unmerged.liveMerged).toBe(false);
+    expect(unmerged.items[3]!.content).toBe("After divider");
+  });
+});

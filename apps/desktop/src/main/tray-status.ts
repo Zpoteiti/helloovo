@@ -7,13 +7,6 @@ import type { DeviceConnectionStatus } from "../shared/ipc-contract";
 
 export type TrayDotState = "online" | "reconnecting" | "needs_pairing" | "idle";
 
-export const TRAY_DOT_COLORS: Record<TrayDotState, string> = {
-  online: "#10b981",
-  reconnecting: "#f59e0b",
-  needs_pairing: "#8b5cf6",
-  idle: "#94a3b8",
-};
-
 export function statusToTrayDot(status: DeviceConnectionStatus): TrayDotState {
   switch (status) {
     case "online":

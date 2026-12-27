@@ -83,7 +83,3 @@ export async function streamRun(
     throw error;
   }
 }
-
-export function getSseErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "Stream disconnected";
-}

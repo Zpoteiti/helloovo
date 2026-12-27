@@ -5,7 +5,7 @@ import { relativeTime } from "../../lib/format";
 import type { PendingApproval } from "../../lib/types";
 import { Badge, Button, Field, Input, InlineAlert, Modal, Spinner } from "../ui";
 
-function approvalArgsOf(approval: PendingApproval): Record<string, unknown> {
+export function approvalArgsOf(approval: PendingApproval): Record<string, unknown> {
   return approval.argsSummary ?? approval.argumentsJson ?? {};
 }
 

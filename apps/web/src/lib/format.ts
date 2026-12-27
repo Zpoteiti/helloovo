@@ -111,18 +111,27 @@ export function relativeTime(
   return rtf.format(Math.round(diffMs / 86_400_000), "day");
 }
 
-export function maskEmail(email: string | null | undefined): string {
-  if (!email) return "";
-  return email;
-}
-
-export function initials(name: string | null | undefined, email?: string | null): string {
-  const source = (name || email || "O").trim();
-  const parts = source.split(/\s+/).filter(Boolean);
-  if (parts.length >= 2) {
-    return `${parts[0]?.[0] ?? ""}${parts[1]?.[0] ?? ""}`.toUpperCase();
+export function formatDuration(
+  input: number | { startedAt: string; finishedAt?: string | null },
+  style: "clock" | "compact" = typeof input === "number" ? "clock" : "compact",
+): string {
+  let totalSeconds: number;
+  if (typeof input === "number") {
+    if (!Number.isFinite(input)) return "";
+    totalSeconds = Math.max(0, Math.floor(input));
+  } else {
+    const start = new Date(input.startedAt).getTime();
+    const end = input.finishedAt ? new Date(input.finishedAt).getTime() : Date.now();
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return "";
+    totalSeconds = Math.max(0, Math.round((end - start) / 1000));
   }
-  return source.slice(0, 2).toUpperCase();
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  if (style === "clock") {
+    return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  return `${mins}m ${secs}s`;
 }
 
 export function parseModelIds(raw: string): string[] {

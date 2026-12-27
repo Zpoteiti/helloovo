@@ -1,19 +1,10 @@
 import { useState } from "react";
 import { CheckCircle2, Layers, Loader2, Square, XCircle } from "lucide-react";
+import { formatDuration } from "../../lib/format";
 import { useClickOutside } from "../../lib/hooks";
 import { useI18n } from "../../lib/i18n";
 import type { BackgroundTask } from "../../lib/types";
 import { cn } from "../ui";
-
-function formatDuration(startedAt: string, finishedAt?: string | null): string {
-  const start = new Date(startedAt).getTime();
-  const end = finishedAt ? new Date(finishedAt).getTime() : Date.now();
-  if (!Number.isFinite(start) || !Number.isFinite(end)) return "";
-  const secs = Math.max(0, Math.round((end - start) / 1000));
-  if (secs < 60) return `${secs}s`;
-  const mins = Math.floor(secs / 60);
-  return `${mins}m ${secs % 60}s`;
-}
 
 export function BackgroundTasksPopover({
   tasks,
@@ -107,7 +98,7 @@ export function BackgroundTasksPopover({
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
                       <span className="font-mono text-[10px] text-faint">
-                        {formatDuration(task.startedAt, task.finishedAt)}
+                        {formatDuration({ startedAt: task.startedAt, finishedAt: task.finishedAt })}
                       </span>
                       {running ? (
                         <button

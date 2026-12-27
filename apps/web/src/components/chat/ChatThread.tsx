@@ -73,7 +73,7 @@ interface DisplayMessage {
   source?: "voice";
 }
 
-function groupDisplayMessages(
+export function groupDisplayMessages(
   persisted: ChatMessage[],
   live: LiveRun | null,
   opts: { canMergeLive: boolean; streaming: boolean },

@@ -13,6 +13,7 @@ import type {
   TestConnectionInput,
   TodoItem,
   ToolResultImage,
+  VoiceProtocol,
 } from "@helloovo/shared";
 
 export type {
@@ -30,6 +31,7 @@ export type {
   TestConnectionInput,
   TodoItem,
   ToolResultImage,
+  VoiceProtocol,
 };
 
 export interface User {
@@ -591,8 +593,6 @@ export interface BackgroundTask {
   startedAt: string;
   finishedAt?: string | null;
 }
-
-export type VoiceProtocol = "openai_webrtc" | "gemini_live_ws";
 
 export interface VoiceModelOption {
   credentialId: string;

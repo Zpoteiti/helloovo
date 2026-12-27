@@ -25,14 +25,6 @@ export function providerLabel(
     .join(" ");
 }
 
-export function providerDefaultBaseUrl(presetOrProvider: string | null | undefined): string {
-  return findProviderPreset(presetOrProvider).displayBaseUrl;
-}
-
-export function providerModelPlaceholder(presetOrProvider: string | null | undefined): string {
-  return findProviderPreset(presetOrProvider).modelPlaceholder;
-}
-
 export function capabilityTitleKey(capability: ModelCapability): TranslationKey {
   return capability === "voice_realtime" ? "settings.voiceModels" : "settings.chatModels";
 }
@@ -41,8 +33,4 @@ export function capabilityDescKey(capability: ModelCapability): TranslationKey {
   return capability === "voice_realtime"
     ? "settings.voiceModelsDesc"
     : "settings.chatModelsDesc";
-}
-
-export function shortCapabilityLabel(capability: ModelCapability): string {
-  return capability === "voice_realtime" ? "Voice" : "Chat";
 }
