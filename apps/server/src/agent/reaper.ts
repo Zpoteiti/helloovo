@@ -16,6 +16,7 @@ import {
   unregisterActiveRun,
 } from "./active-runs.js";
 import { reapStaleBackgroundTasks } from "./background-tasks.js";
+import { reapStaleVoiceCalls } from "../voice/registry.js";
 
 const LEASE_DURATION_MS = 60_000;
 
@@ -191,5 +192,11 @@ export async function reapStaleRuns(): Promise<number> {
     eventBus.appendDone(run.id, "interrupted");
   }
   await reapStaleBackgroundTasks().catch(() => 0);
+  await reapStaleVoiceCalls({
+    onConversationReleased: async (convId) => {
+      const { triggerBackgroundWakeupRun } = await import("./runtime.js");
+      await triggerBackgroundWakeupRun(convId).catch(() => undefined);
+    },
+  }).catch(() => 0);
   return reapedCount;
 }

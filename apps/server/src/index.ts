@@ -10,6 +10,7 @@ import { startScheduler, stopScheduler } from "./scheduler/boss.js";
 import { cloudMcpHub } from "./mcp/cloud-hub.js";
 import { channelManager } from "./channels/manager.js";
 import { reapStaleBackgroundTasks } from "./agent/background-tasks.js";
+import { reapStaleVoiceCalls } from "./voice/registry.js";
 import { S3WorkspaceStorage, workspaceStorage } from "./storage/index.js";
 
 const nodeMajor = Number.parseInt(process.versions.node.split(".")[0] ?? "0", 10);
@@ -25,6 +26,10 @@ if (config.databaseUrl) {
     const reapedTasks = await reapStaleBackgroundTasks({ startup: true }).catch(() => 0);
     if (reapedTasks > 0) {
       console.log(`[tasks] marked ${reapedTasks} orphaned background task(s) interrupted`);
+    }
+    const reapedVoice = await reapStaleVoiceCalls({ startup: true }).catch(() => 0);
+    if (reapedVoice > 0) {
+      console.log(`[voice] marked ${reapedVoice} orphaned voice call(s) failed`);
     }
   } catch (error) {
     console.error("[db] migration failed — refusing to start", error);

@@ -74,6 +74,10 @@ export function unregisterBackgroundTask(taskId: string): void {
   pendingSteersByTask.delete(taskId);
 }
 
+export function hasActiveBackgroundTask(taskId: string): boolean {
+  return activeTasks.has(taskId);
+}
+
 export function countActiveBackgroundTasks(conversationId: string): number {
   let count = 0;
   for (const handle of activeTasks.values()) {

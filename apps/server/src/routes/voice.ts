@@ -24,6 +24,7 @@ import {
 } from "../security/access.js";
 import { clampSubagentMode } from "../security/permission-engine.js";
 import { CapabilityMismatchError } from "../models/registry.js";
+import { findCatalogEntry } from "../models/catalog.js";
 import { getMemoryDocuments } from "../memory/service.js";
 import { isGroupChannelConversation } from "../channels/formatting.js";
 import {
@@ -37,6 +38,7 @@ import { buildVoiceSystemInstructions } from "../voice/context.js";
 import {
   hasActiveVoiceCall,
   registerActiveVoiceCall,
+  touchActiveVoiceCall,
   unregisterActiveVoiceCall,
 } from "../voice/registry.js";
 import { buildVoiceToolSpecs, executeVoiceToolCall } from "../voice/tools.js";
@@ -233,7 +235,11 @@ voiceRoutes.get("/api/voice/models", async (c) => {
       const { defaultVoice, voices } = voicesForProvider(provider);
       const configured = (cred.modelIdsJson ?? [])
         .map((id) => id.trim())
-        .filter((id) => id && id !== "*");
+        .filter((id) => {
+          if (!id || id === "*") return false;
+          const catalog = findCatalogEntry(id);
+          return !catalog || catalog.capabilities.includes("voice_realtime");
+        });
       const modelIds =
         configured.length > 0 ? configured : defaultModelsForProvider(provider);
       for (const modelId of modelIds) {
@@ -422,6 +428,36 @@ voiceRoutes.post("/api/voice/calls/:id/turns", async (c) => {
     if (!call) {
       throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Voice call not found");
     }
+    const endedGraceMs = 10_000;
+    if (
+      call.status === "failed" ||
+      (call.status === "ended" &&
+        call.endedAt &&
+        Date.now() - call.endedAt.getTime() > endedGraceMs)
+    ) {
+      throw new ApiHttpError(
+        409,
+        "voice_call_inactive",
+        "Voice call is no longer active",
+      );
+    }
+    const conversation = await findConversationForUser(
+      call.conversationId,
+      user.id,
+    );
+    if (!conversation) {
+      throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Conversation not found");
+    }
+    assertConversationWritable(conversation);
+
+    if (call.status === "active") {
+      touchActiveVoiceCall(call.conversationId, call.id);
+      await db
+        .update(voiceCalls)
+        .set({ updatedAt: new Date() })
+        .where(and(eq(voiceCalls.id, call.id), eq(voiceCalls.status, "active")))
+        .catch(() => undefined);
+    }
 
     const nonEmpty = body.turns
       .map((t) => ({ role: t.role, text: t.text.trim() }))
@@ -477,6 +513,13 @@ voiceRoutes.post("/api/voice/calls/:id/tool-call", async (c) => {
     }
     assertConversationWritable(conversation);
 
+    touchActiveVoiceCall(call.conversationId, call.id);
+    await db
+      .update(voiceCalls)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(voiceCalls.id, call.id), eq(voiceCalls.status, "active")))
+      .catch(() => undefined);
+
     const outcome = await executeVoiceToolCall({
       voiceCallId: call.id,
       voiceCallPermissionMode: call.permissionMode,
@@ -507,13 +550,32 @@ voiceRoutes.get("/api/voice/calls/:id/notices", async (c) => {
       throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Voice call not found");
     }
 
-    const claimed =
-      call.status !== "active"
-        ? []
-        : await db.transaction(async (tx) => {
+    const claimed = await db.transaction(async (tx) => {
+      // Lock and re-verify call status inside the transaction so /notices and
+      // /end can never race and silently drop a completion notice.
+      const [locked] = await tx
+        .select({
+          id: voiceCalls.id,
+          status: voiceCalls.status,
+          updatedAt: voiceCalls.updatedAt,
+        })
+        .from(voiceCalls)
+        .where(and(eq(voiceCalls.id, callId), eq(voiceCalls.userId, user.id)))
+        .for("update")
+        .limit(1);
+      if (!locked || locked.status !== "active") {
+        return [];
+      }
+      const now = new Date();
+      if (now.getTime() - locked.updatedAt.getTime() > 10_000) {
+        await tx
+          .update(voiceCalls)
+          .set({ updatedAt: now })
+          .where(eq(voiceCalls.id, locked.id));
+      }
       const updated = await tx
         .update(backgroundTasks)
-        .set({ wakePending: false, updatedAt: new Date() })
+        .set({ wakePending: false, updatedAt: now })
         .where(
           and(
             eq(backgroundTasks.conversationId, call.conversationId),
@@ -568,6 +630,9 @@ voiceRoutes.get("/api/voice/calls/:id/notices", async (c) => {
       }
       return updated;
     });
+    if (call.status === "active") {
+      touchActiveVoiceCall(call.conversationId, call.id);
+    }
 
     const activeRows = await db
       .select()

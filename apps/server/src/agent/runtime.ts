@@ -377,6 +377,7 @@ async function executeRun(runId: string): Promise<void> {
       // best effort
     }
     sandbox = null;
+    sandboxPromise = null;
   };
   registerActiveRun(runId, {
     abort,

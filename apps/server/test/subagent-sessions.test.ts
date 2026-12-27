@@ -5,7 +5,10 @@ import {
   countSubagentSteers,
   drainSubagentSteers,
   enqueueSubagentSteer,
+  hasActiveBackgroundTask,
+  registerBackgroundTask,
   reserveSubagentResumeSlot,
+  unregisterBackgroundTask,
 } from "../src/agent/background-tasks.js";
 import {
   cloneConversationMessages,
@@ -126,15 +129,29 @@ describe("Phase 2: resumable, steerable, forkable subagents", () => {
     expect(repaired.tailSyntheticToolResults.map((r) => r.toolCallId)).toEqual([
       "tail-1",
     ]);
-    // Mid-history synthetic tool message lands right after the assistant row (before "continue").
+    // Mid-history partial completion merges synthetic tool(miss-1) into the contiguous tool block.
     expect(repaired.messages[2]?.role).toBe("tool");
-    expect((repaired.messages[2]?.partsJson as Array<{ toolCallId: string }>)[0]?.toolCallId).toBe("miss-1");
-    expect(repaired.messages[3]?.role).toBe("tool");
-    expect((repaired.messages[3]?.partsJson as Array<{ toolCallId: string }>)[0]?.toolCallId).toBe("ok-1");
-    expect(repaired.messages[4]?.role).toBe("user");
+    const mergedMidParts = repaired.messages[2]?.partsJson as Array<{ toolCallId: string }>;
+    expect(mergedMidParts.map((p) => p.toolCallId)).toEqual(["ok-1", "miss-1"]);
+    expect(repaired.messages[3]?.role).toBe("user");
     // Tail synthetic tool message lands right after the tail assistant row.
-    expect(repaired.messages[6]?.role).toBe("tool");
-    expect((repaired.messages[6]?.partsJson as Array<{ toolCallId: string }>)[0]?.toolCallId).toBe("tail-1");
+    expect(repaired.messages[5]?.role).toBe("tool");
+    expect((repaired.messages[5]?.partsJson as Array<{ toolCallId: string }>)[0]?.toolCallId).toBe("tail-1");
+  });
+
+  it("tracks in-memory active handles so dead running rows reject steers", () => {
+    const tid = "dead-steer-check-1";
+    expect(hasActiveBackgroundTask(tid)).toBe(false);
+    registerBackgroundTask({
+      taskId: tid,
+      conversationId: "c-dead",
+      parentRunId: null,
+      userId: "u-dead",
+      abort: new AbortController(),
+    });
+    expect(hasActiveBackgroundTask(tid)).toBe(true);
+    unregisterBackgroundTask(tid);
+    expect(hasActiveBackgroundTask(tid)).toBe(false);
   });
 
   it("extends manage_task schema with send/fork and hides background param on voice tool specs", async () => {

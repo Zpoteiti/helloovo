@@ -275,8 +275,10 @@ export function repairDanglingToolCalls<T extends RepairableMessageLike>(
     }
     if (calls.length === 0) continue;
 
-    // Collect tool-result IDs in contiguous following `tool` messages.
+    // Collect contiguous following `tool` messages so missing synthetic
+    // results merge into the existing tool block rather than splitting it.
     const resolvedIds = new Set<string>();
+    const toolIndices: number[] = [];
     let j = i + 1;
     while (j < rows.length) {
       const next = rows[j]!;
@@ -285,6 +287,7 @@ export function repairDanglingToolCalls<T extends RepairableMessageLike>(
         continue;
       }
       if (next.role !== "tool") break;
+      toolIndices.push(j);
       const nextParts = Array.isArray(next.partsJson) ? next.partsJson : [];
       for (const part of nextParts) {
         if (!part || typeof part !== "object") continue;
@@ -302,20 +305,39 @@ export function repairDanglingToolCalls<T extends RepairableMessageLike>(
         syntheticToolResults.push(call);
         if (i === lastActiveAssistantIdx) tailSyntheticToolResults.push(call);
       }
-      out.push({
-        role: "tool",
-        supersededBySeq: null,
-        partsJson: missing.map((call) => ({
-          type: "tool-result",
-          toolCallId: call.toolCallId,
-          toolName: call.toolName,
-          output: {
-            type: "text",
-            value:
-              "Tool execution was interrupted before a result was recorded. Verify state before retrying.",
-          },
-        })),
-      });
+      const syntheticParts = missing.map((call) => ({
+        type: "tool-result",
+        toolCallId: call.toolCallId,
+        toolName: call.toolName,
+        output: {
+          type: "text",
+          value:
+            "Tool execution was interrupted before a result was recorded. Verify state before retrying.",
+        },
+      }));
+      if (toolIndices.length > 0) {
+        const lastToolIdx = toolIndices[toolIndices.length - 1]!;
+        for (let k = i + 1; k < j; k += 1) {
+          const next = rows[k]!;
+          if (k === lastToolIdx) {
+            const existingParts = Array.isArray(next.partsJson) ? next.partsJson : [];
+            out.push({
+              ...next,
+              role: "tool",
+              partsJson: [...existingParts, ...syntheticParts],
+            });
+          } else {
+            out.push(next);
+          }
+        }
+        i = j - 1;
+      } else {
+        out.push({
+          role: "tool",
+          supersededBySeq: null,
+          partsJson: syntheticParts,
+        });
+      }
     }
   }
 

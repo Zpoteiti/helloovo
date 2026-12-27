@@ -49,9 +49,20 @@ const GOOGLE_TOKEN_TTL_MS = 30 * 60 * 1000;
 const GOOGLE_NEW_SESSION_TTL_MS = 2 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 15_000;
 
-function normalizeBaseUrl(raw: string | null | undefined, fallback: string): string {
+function normalizeBaseUrl(
+  raw: string | null | undefined,
+  fallback: string,
+  defaultPath: string,
+): string {
   const trimmed = raw?.trim();
-  return (trimmed ? trimmed : fallback).replace(/\/+$/, "");
+  if (!trimmed) {
+    return fallback;
+  }
+  assertSafeOutboundUrl(trimmed);
+  const parsed = new URL(trimmed);
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  const nextPath = cleanPath === "" ? defaultPath : cleanPath;
+  return `${parsed.origin}${nextPath}`;
 }
 
 function sanitizeSecretText(text: string, secrets: Array<string | null | undefined>): string {
@@ -119,7 +130,7 @@ async function issueOpenAiSession(
   input: IssueVoiceSessionInput,
   fetchFn?: typeof fetch,
 ): Promise<VoiceSessionBootstrap> {
-  const baseUrl = normalizeBaseUrl(input.baseUrl, DEFAULT_OPENAI_BASE_URL);
+  const baseUrl = normalizeBaseUrl(input.baseUrl, DEFAULT_OPENAI_BASE_URL, "/v1");
   const secretUrl = `${baseUrl}/realtime/client_secrets`;
   const endpointUrl = `${baseUrl}/realtime/calls`;
 
@@ -209,7 +220,7 @@ async function issueGoogleSession(
   input: IssueVoiceSessionInput,
   fetchFn?: typeof fetch,
 ): Promise<VoiceSessionBootstrap> {
-  const baseUrl = normalizeBaseUrl(input.baseUrl, DEFAULT_GOOGLE_BASE_URL);
+  const baseUrl = normalizeBaseUrl(input.baseUrl, DEFAULT_GOOGLE_BASE_URL, "/v1beta");
   const tokenUrl = `${baseUrl}/auth_tokens`;
 
   if (input.baseUrl?.trim()) {

@@ -123,6 +123,41 @@ describe("voice adapters", () => {
     expect(bootstrap.voice).toBeNull();
   });
 
+  it("appends /v1 and /v1beta when custom baseUrl is a bare origin", async () => {
+    const openaiFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ value: "ek_bare_1", expires_at: 1756310500 }), {
+        status: 200,
+      }),
+    );
+    const openaiBoot = await issueVoiceSession(
+      baseInput({ baseUrl: "https://openai-proxy.example.com" }),
+      openaiFetch,
+    );
+    expect(openaiFetch.mock.calls[0]![0]).toBe(
+      "https://openai-proxy.example.com/v1/realtime/client_secrets",
+    );
+    expect(openaiBoot.endpointUrl).toBe("https://openai-proxy.example.com/v1/realtime/calls");
+
+    const googleFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({ name: "auth_tokens/bare1", expireTime: "2026-12-27T10:30:00Z" }),
+        { status: 200 },
+      ),
+    );
+    await issueVoiceSession(
+      baseInput({
+        provider: "google",
+        modelId: "gemini-live-1",
+        apiKey: "AIzaSyBareOriginKey1234567890",
+        baseUrl: "https://google-proxy.example.com/",
+      }),
+      googleFetch,
+    );
+    expect(googleFetch.mock.calls[0]![0]).toBe(
+      "https://google-proxy.example.com/v1beta/auth_tokens",
+    );
+  });
+
   it("issues Google Live v1beta auth_tokens with BidiGenerateContentConstrained URL", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(

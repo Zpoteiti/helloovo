@@ -34,8 +34,18 @@ const MAX_SUMMARY_CHARS = 1_500;
 const MAX_TURN_CHARS = 400;
 const DEFAULT_MAX_RECENT_TURNS = 8;
 
+const CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
+const CLOSING_CONTEXT_TAG_RE =
+  /<\s*\/\s*(soul|memory|recent_conversation|conversation_summary|user_profile|running_background_tasks)\s*>/gi;
+
+export function sanitizeVoiceContextText(text: string): string {
+  return text
+    .replace(CONTROL_CHARS_RE, "")
+    .replace(CLOSING_CONTEXT_TAG_RE, "[/$1]");
+}
+
 function truncate(text: string, maxChars: number): string {
-  const clean = text.trim();
+  const clean = sanitizeVoiceContextText(text).trim();
   if (clean.length <= maxChars) return clean;
   return `${clean.slice(0, maxChars).trimEnd()}…`;
 }
@@ -90,11 +100,11 @@ export function buildVoiceSystemInstructions(
 
   // Layer 1: Profile, Soul, Memory
   const profileLines: string[] = [];
-  if (input.userName?.trim()) profileLines.push(`User name: ${input.userName.trim()}`);
-  if (input.timezone?.trim()) profileLines.push(`User timezone: ${input.timezone.trim()}`);
+  if (input.userName?.trim()) profileLines.push(`User name: ${truncate(input.userName, 120)}`);
+  if (input.timezone?.trim()) profileLines.push(`User timezone: ${truncate(input.timezone, 80)}`);
   if (input.language?.trim()) {
     profileLines.push(
-      `Preferred language: ${input.language === "zh" ? "Simplified Chinese (zh)" : input.language.trim()}`,
+      `Preferred language: ${input.language === "zh" ? "Simplified Chinese (zh)" : truncate(input.language, 40)}`,
     );
   }
   if (profileLines.length > 0) {
@@ -150,8 +160,8 @@ export function buildVoiceSystemInstructions(
   const runningTasks = input.activeTasks.filter((task) => task.status === "running");
   if (runningTasks.length > 0) {
     const taskLines = runningTasks.map((task) => {
-      const role = task.role?.trim() || "Subagent";
-      const model = task.modelId ? ` (${task.modelId})` : "";
+      const role = truncate(task.role?.trim() || "Subagent", 80);
+      const model = task.modelId ? ` (${truncate(task.modelId, 80)})` : "";
       return `- [${task.id}] ${role}${model}: ${truncate(task.label, 120)}`;
     });
     sections.push(`<running_background_tasks>\n${taskLines.join("\n")}\n</running_background_tasks>`);

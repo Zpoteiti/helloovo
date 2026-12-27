@@ -32,6 +32,7 @@ import {
   enqueueRunWakeup,
   enqueueSubagentSteer,
   getBackgroundTaskForUser,
+  hasActiveBackgroundTask,
   killBackgroundTask,
   listBackgroundTasksForConversation,
   registerBackgroundTask,
@@ -466,9 +467,14 @@ async function executeSubagentTurn(input: {
       ownedSandbox = null;
     };
 
+    // Background subagents outlive their parent chat run, so they MUST manage
+    // their own lazy sandbox lifecycle instead of reusing a parent closure that
+    // may already be killed or cleaned up mid-exec.
+    const reuseParentSandbox = !input.isBackground && Boolean(ctx.getSandbox);
     const getSandbox: () => Promise<SandboxInstance> =
-      ctx.getSandbox ??
-      (async () => {
+      reuseParentSandbox
+        ? ctx.getSandbox!
+        : async () => {
         if (ownedSandbox) return ownedSandbox;
         if (!ownedSandboxPromise) {
           const accessibleWorkspaces = await listAccessibleWorkspacesForUser(
@@ -493,43 +499,45 @@ async function executeSubagentTurn(input: {
               });
               return instance;
             })
-            .catch((error) => {
-              ownedSandboxPromise = null;
-              throw error;
-            });
-        }
-        return ownedSandboxPromise;
-      });
+          .catch((error) => {
+            ownedSandboxPromise = null;
+            throw error;
+          });
+      }
+      return ownedSandboxPromise;
+    };
 
     const onCloudFileWrite: ToolContext["onCloudFileWrite"] =
-      ctx.onCloudFileWrite ??
-      (async (relPath, data) => {
-        if (ownedSyncSession) {
-          await ownedSyncSession.mirrorWrite(ctx.workspacePrefix, relPath, data);
-          if (shouldInvalidateSkillsForPath(relPath)) {
-            await invalidateSkillsIndex(
-              ctx.userId,
-              ctx.storage,
-              ctx.workspacePrefix,
-            );
-          }
-        }
-      });
+      reuseParentSandbox && ctx.onCloudFileWrite
+        ? ctx.onCloudFileWrite
+        : async (relPath, data) => {
+            if (ownedSyncSession) {
+              await ownedSyncSession.mirrorWrite(ctx.workspacePrefix, relPath, data);
+              if (shouldInvalidateSkillsForPath(relPath)) {
+                await invalidateSkillsIndex(
+                  ctx.userId,
+                  ctx.storage,
+                  ctx.workspacePrefix,
+                );
+              }
+            }
+          };
 
     const afterSandboxExec: ToolContext["afterSandboxExec"] =
-      ctx.afterSandboxExec ??
-      (async () => {
-        if (ownedSyncSession) {
-          const pushed = await ownedSyncSession.pushAll();
-          if (pushed.skillsChanged) {
-            await invalidateSkillsIndex(
-              ctx.userId,
-              ctx.storage,
-              ctx.workspacePrefix,
-            );
-          }
-        }
-      });
+      reuseParentSandbox && ctx.afterSandboxExec
+        ? ctx.afterSandboxExec
+        : async () => {
+            if (ownedSyncSession) {
+              const pushed = await ownedSyncSession.pushAll();
+              if (pushed.skillsChanged) {
+                await invalidateSkillsIndex(
+                  ctx.userId,
+                  ctx.storage,
+                  ctx.workspacePrefix,
+                );
+              }
+            }
+          };
 
     const ownerTag = ctx.runId ?? ctx.voiceCallId ?? ctx.conversationId;
     const subCtx: ToolContext = {
@@ -1068,23 +1076,32 @@ export function createRunSubagentHandler(
       permissionMode: subagentMode,
     });
 
-    const reserved = await reserveBackgroundTaskSlot({
-      taskId,
-      conversationId: ctx.conversationId,
-      parentRunId: ctx.runId,
-      userId: ctx.userId,
-      kind: "subagent",
-      role: roleLabel,
-      label,
-      modelId: resolved.modelId,
-      provider: resolved.credential.provider,
-      subagentConversationId,
-      credentialId: resolved.credential.id,
-      reasoning: resolved.reasoning ?? null,
-      systemInstructions: instructions,
-      permissionMode: subagentMode,
-      triggerSource: ctx.triggerSource,
-    });
+    let reserved: Awaited<ReturnType<typeof reserveBackgroundTaskSlot>>;
+    try {
+      reserved = await reserveBackgroundTaskSlot({
+        taskId,
+        conversationId: ctx.conversationId,
+        parentRunId: ctx.runId,
+        userId: ctx.userId,
+        kind: "subagent",
+        role: roleLabel,
+        label,
+        modelId: resolved.modelId,
+        provider: resolved.credential.provider,
+        subagentConversationId,
+        credentialId: resolved.credential.id,
+        reasoning: resolved.reasoning ?? null,
+        systemInstructions: instructions,
+        permissionMode: subagentMode,
+        triggerSource: ctx.triggerSource,
+      });
+    } catch (error) {
+      await db
+        .delete(conversations)
+        .where(eq(conversations.id, subagentConversationId))
+        .catch(() => undefined);
+      throw error;
+    }
     if (!reserved.ok) {
       await db
         .delete(conversations)
@@ -1261,6 +1278,15 @@ export function createManageTasksHandler(
         };
       }
       if (row.status === "running") {
+        if (!hasActiveBackgroundTask(taskId)) {
+          return {
+            ok: false,
+            error: {
+              code: "task_not_running",
+              message: `Subagent ${taskId} is not active in memory (may be finishing or awaiting reaper). Retry shortly or fork a new branch.`,
+            },
+          };
+        }
         const queuedSteers = enqueueSubagentSteer(taskId, trimmedMessage);
         const note = model?.trim()
           ? "Steer message queued for the next step of the running subagent. Model switching applies once the current turn finishes; send again after completion to switch models."
@@ -1511,23 +1537,32 @@ export function createManageTasksHandler(
         };
       }
 
-      const reserved = await reserveBackgroundTaskSlot({
-        taskId: newTaskId,
-        conversationId: ctx.conversationId,
-        parentRunId: ctx.runId,
-        userId: ctx.userId,
-        kind: "subagent",
-        role: roleLabel,
-        label: trimmedMessage.replace(/\s+/g, " ").slice(0, 140),
-        modelId: resolved.modelId,
-        provider: resolved.credential.provider,
-        subagentConversationId: newConvId,
-        credentialId: resolved.credential.id,
-        reasoning: resolved.reasoning ?? null,
-        systemInstructions: instructions,
-        permissionMode: effectiveMode,
-        triggerSource: ctx.triggerSource,
-      });
+      let reserved: Awaited<ReturnType<typeof reserveBackgroundTaskSlot>>;
+      try {
+        reserved = await reserveBackgroundTaskSlot({
+          taskId: newTaskId,
+          conversationId: ctx.conversationId,
+          parentRunId: ctx.runId,
+          userId: ctx.userId,
+          kind: "subagent",
+          role: roleLabel,
+          label: trimmedMessage.replace(/\s+/g, " ").slice(0, 140),
+          modelId: resolved.modelId,
+          provider: resolved.credential.provider,
+          subagentConversationId: newConvId,
+          credentialId: resolved.credential.id,
+          reasoning: resolved.reasoning ?? null,
+          systemInstructions: instructions,
+          permissionMode: effectiveMode,
+          triggerSource: ctx.triggerSource,
+        });
+      } catch (error) {
+        await db
+          .delete(conversations)
+          .where(eq(conversations.id, newConvId))
+          .catch(() => undefined);
+        throw error;
+      }
       if (!reserved.ok) {
         await db
           .delete(conversations)
