@@ -70,6 +70,7 @@ export interface CobrowserOptions {
   onAgentAction?: (label: string | null) => void;
   onContextToChat?: (ctx: CoBrowserContextPayload) => void;
   onElementPicked?: (element: CoBrowserPickedElement) => void;
+  onBeforeInputShortcut?: (input: Electron.Input) => boolean;
   openExternalUrl?: (url: string) => void | Promise<void>;
 }
 
@@ -648,6 +649,11 @@ export class CobrowserManager {
       },
     });
     this.toolbarView = view;
+    view.webContents.on("before-input-event", (event, input) => {
+      if (this.options.onBeforeInputShortcut?.(input)) {
+        event.preventDefault();
+      }
+    });
     void view.webContents.loadURL(buildCobrowserToolbarDataUrl()).catch(() => undefined);
   }
 
@@ -766,7 +772,11 @@ export class CobrowserManager {
       this._refreshTab(tab);
       this._emitState();
     });
-    wc.on("before-input-event", (_event, input) => {
+    wc.on("before-input-event", (event, input) => {
+      if (this.options.onBeforeInputShortcut?.(input)) {
+        event.preventDefault();
+        return;
+      }
       if (
         this.agentDispatchDepth === 0 &&
         this.visible &&

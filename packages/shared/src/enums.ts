@@ -110,7 +110,7 @@ export const ApprovalStatusSchema = z.enum([
 ]);
 export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>;
 
-export const GroupPolicySchema = z.enum(["mention_only", "smart_auto"]);
+export const GroupPolicySchema = z.enum(["mention_only"]);
 export type GroupPolicy = z.infer<typeof GroupPolicySchema>;
 
 export const HeartbeatIntervalSchema = z.enum(["off", "30m", "1h", "2h", "6h"]);

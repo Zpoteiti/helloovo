@@ -90,10 +90,7 @@ export const approvalStatusEnum = pgEnum("approval_status", [
   "rejected",
   "expired",
 ]);
-export const groupPolicyEnum = pgEnum("group_policy", [
-  "mention_only",
-  "smart_auto",
-]);
+export const groupPolicyEnum = pgEnum("group_policy", ["mention_only"]);
 export const heartbeatIntervalEnum = pgEnum("heartbeat_interval", [
   "off",
   "30m",

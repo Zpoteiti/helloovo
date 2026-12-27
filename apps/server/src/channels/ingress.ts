@@ -1,5 +1,5 @@
-import { and, eq, inArray, or } from "drizzle-orm";
-import type { GroupPolicy, ModelRef } from "@helloovo/shared";
+import { and, eq, inArray } from "drizzle-orm";
+import type { ModelRef } from "@helloovo/shared";
 import { config } from "../config.js";
 import { db, type Database } from "../db/index.js";
 import {
@@ -8,9 +8,7 @@ import {
   conversations,
   members,
   messages,
-  modelEndpoints,
   pendingApprovals,
-  providerCredentials,
   type Conversation,
   type MessageRow,
   type PendingApproval,
@@ -23,10 +21,7 @@ import {
 import { compactConversation } from "../agent/compaction.js";
 import { eventBus } from "../agent/event-bus.js";
 import { startChannelRun } from "../agent/runtime.js";
-import { pickDefaultModelIdForCredential } from "../agent/run-resources.js";
-import { createLanguageModel } from "../models/registry.js";
-import { generateText, Output } from "ai";
-import { z } from "zod";
+import { buildApprovalDeepLink } from "../notifications/web-push.js";
 import { requireOrgMember } from "../security/access.js";
 import { workspaceStorage, type WorkspaceStorage } from "../storage/index.js";
 import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
@@ -40,12 +35,6 @@ import {
   type AttachmentRefPart,
   type ChannelMetaPart,
 } from "./attachments.js";
-import {
-  approvalDecisionConfirmation,
-  parseApprovalCallbackData,
-  parseApprovalDecisionText,
-  resolveApprovalFromChannel,
-} from "./approval-adapter.js";
 import {
   buildChannelMirrorTitle,
   chunkText,
@@ -156,23 +145,11 @@ export interface ChannelIngressDeps {
   send: (input: ChannelIngressSendInput) => Promise<ChannelSendResult>;
   sendTyping?: (input: ChannelIngressSendInput) => Promise<void>;
   sendAck?: (input: ChannelIngressSendInput) => Promise<void>;
-  smartAutoDecider?: (input: {
-    connection: ChannelConnectionLike;
-    conversation: Conversation;
-    event: ChannelInboundEvent;
-    linkedUserId: string;
-    text: string;
-  }) => Promise<boolean>;
   storage?: WorkspaceStorage;
   fetchImpl?: typeof fetch;
   clock?: () => number;
   pageSize?: number;
   database?: Database;
-}
-
-function resolveGroupPolicy(connection: ChannelConnectionLike): GroupPolicy {
-  const raw = getString(connection.configJson, "groupPolicy");
-  return raw === "smart_auto" ? "smart_auto" : "mention_only";
 }
 
 function isMenuNavigationText(text: string): boolean {
@@ -237,7 +214,6 @@ export class ChannelIngressService {
   private readonly fetchImpl?: typeof fetch;
   private readonly now: () => number;
   private readonly unlinkedHintCooldown = new CooldownGate();
-  private readonly smartAutoCooldown = new CooldownGate();
   private readonly menus = new Map<string, ModelsMenuService>();
 
   constructor(deps: ChannelIngressDeps) {
@@ -390,7 +366,7 @@ export class ChannelIngressService {
         channelType: connection.channelType,
         platformConversationId: event.externalChatId,
         orgId: connection.orgId,
-        groupPolicy: resolveGroupPolicy(connection),
+        groupPolicy: "mention_only",
       })
       .onConflictDoNothing()
       .returning();
@@ -656,105 +632,6 @@ export class ChannelIngressService {
     }
   }
 
-  private async resolveSmartAutoModel(
-    linkedUserId: string,
-    orgId: string | null,
-  ): Promise<Awaited<ReturnType<typeof createLanguageModel>> | null> {
-    try {
-      const conditions = [eq(providerCredentials.userId, linkedUserId)];
-      if (orgId) conditions.push(eq(providerCredentials.orgId, orgId));
-      const [credential] = await db
-        .select()
-        .from(providerCredentials)
-        .where(
-          and(
-            eq(providerCredentials.capability, "chat"),
-            or(...conditions),
-          ),
-        )
-        .limit(1);
-      if (!credential) return null;
-      let modelId = credential.modelIdsJson.find((id) => Boolean(id?.trim()));
-      if (!modelId) {
-        const [endpoint] = await db
-          .select({ modelId: modelEndpoints.modelId })
-          .from(modelEndpoints)
-          .where(eq(modelEndpoints.credentialId, credential.id))
-          .limit(1);
-        if (endpoint?.modelId && endpoint.modelId !== "*") {
-          modelId = endpoint.modelId;
-        }
-      }
-      if (!modelId) {
-        try {
-          modelId = pickDefaultModelIdForCredential(credential);
-        } catch {
-          return null;
-        }
-      }
-      return createLanguageModel(
-        {
-          id: credential.id,
-          provider: credential.provider,
-          capability: credential.capability,
-          baseUrl: credential.baseUrl,
-          encryptedApiKey: credential.encryptedApiKey,
-        },
-        modelId,
-        { capability: "chat" },
-      );
-    } catch {
-      return null;
-    }
-  }
-
-  private async decideSmartAuto(input: {
-    connection: ChannelConnectionLike;
-    conversation: Conversation;
-    event: ChannelInboundEvent;
-    linkedUserId: string;
-    text: string;
-  }): Promise<boolean> {
-    if (this.deps.smartAutoDecider) {
-      try {
-        return await this.deps.smartAutoDecider(input);
-      } catch {
-        return false;
-      }
-    }
-    try {
-      const model = await this.resolveSmartAutoModel(
-        input.linkedUserId,
-        input.connection.orgId,
-      );
-      if (!model) return false;
-      const { output } = await generateText({
-        model,
-        reasoning: "none",
-        output: Output.object({
-          schema: z.object({
-            reply: z.boolean(),
-            reason: z.string(),
-          }),
-        }),
-        prompt: [
-          "You are the group-chat engagement gate for OvO, a helpful assistant.",
-          "Decide whether OvO should reply to this unmentioned group message.",
-          "Reply true only when the message is clearly addressed to OvO, asks a question OvO can help with, or needs a concise clarification.",
-          "Never reply to idle chatter, bot-to-bot messages, or messages between other people.",
-          `Speaker: ${input.event.displayName ?? "unknown"}`,
-          input.conversation.title ? `Recent context: ${input.conversation.title.slice(0, 1500)}` : "",
-          `Message: ${input.text.slice(0, 2000)}`,
-        ]
-          .filter(Boolean)
-          .join("\n"),
-      });
-      return output.reply;
-    } catch {
-      return false;
-    }
-  }
-
   private async waitForRunDone(
     runId: string,
     timeoutMs = 15 * 60_000,
@@ -849,33 +726,8 @@ export class ChannelIngressService {
       const linkedUserId = identity.userId;
       const text = event.text ?? "";
 
-      // 1) Approval callback buttons / model menu callbacks.
+      // 1) Interactive model menu callbacks (approvals are always confirmed on web/PWA).
       if (event.callbackData) {
-        const approvalCallback = parseApprovalCallbackData(event.callbackData);
-        if (approvalCallback) {
-          const resolved = await resolveApprovalFromChannel({
-            connectionId: connection.id,
-            platformConversationId: event.externalChatId,
-            platformUserId: event.externalUserId,
-            approvalId: approvalCallback.approvalId,
-            decision: approvalCallback.decision,
-            nowMs: now,
-          });
-          if (resolved.allowed) {
-            const confirmation = approvalDecisionConfirmation(resolved.outcome);
-            if (confirmation) {
-              await this.sendText(connection, credentials, event, confirmation);
-            }
-          }
-          return {
-            handled: true,
-            reason: resolved.allowed
-              ? "approval_resolved"
-              : `approval_${resolved.outcome}`,
-            conversationId: conversation.id,
-            linkedUserId,
-          };
-        }
         if (
           linkedUserId &&
           event.callbackData.startsWith("ovo:menu:") &&
@@ -970,56 +822,20 @@ export class ChannelIngressService {
         }
       }
 
-      // 3) Text reply to a pending approval (DM or group; anti-hijack enforced).
+      // 3) Remind the requester to confirm pending approvals via the web/PWA link.
       if (linkedUserId && text.trim()) {
         const pending = await this.findPendingApproval(conversation.id);
-        if (pending) {
-          const decision = parseApprovalDecisionText(text);
-          if (decision) {
-            const resolved = await resolveApprovalFromChannel({
-              connectionId: connection.id,
-              platformConversationId: event.externalChatId,
-              platformUserId: event.externalUserId,
-              decision,
-              nowMs: now,
-            });
-            if (resolved.allowed) {
-              const confirmation = approvalDecisionConfirmation(resolved.outcome);
-              if (confirmation) {
-                await this.sendText(
-                  connection,
-                  credentials,
-                  event,
-                  confirmation,
-                );
-              }
-              return {
-                handled: true,
-                reason: "approval_resolved",
-                conversationId: conversation.id,
-                linkedUserId,
-                reply: confirmation,
-              };
-            }
-            return {
-              handled: true,
-              reason: "approval_forbidden",
-              conversationId: conversation.id,
-              linkedUserId,
-            };
-          }
-          if (pending.requiredApproverUserId === linkedUserId) {
-            const notice =
-              "There is a pending approval for this conversation. Reply 'approve' or 'reject' to decide.";
-            await this.sendText(connection, credentials, event, notice);
-            return {
-              handled: true,
-              reason: "approval_pending_notice",
-              conversationId: conversation.id,
-              linkedUserId,
-              reply: notice,
-            };
-          }
+        if (pending && pending.requiredApproverUserId === linkedUserId) {
+          const confirmLink = buildApprovalDeepLink(conversation.id, pending.id);
+          const notice = `There is a pending approval for this conversation. Open helloovo to review and approve or reject:\n${confirmLink}`;
+          await this.sendText(connection, credentials, event, notice);
+          return {
+            handled: true,
+            reason: "approval_pending_notice",
+            conversationId: conversation.id,
+            linkedUserId,
+            reply: notice,
+          };
         }
       }
 
@@ -1117,14 +933,13 @@ export class ChannelIngressService {
         }
       }
 
-      // 5) Group gating for linked speakers.
+      // 5) Group gating for linked speakers (mention-only).
       if (event.isGroup) {
-        const policy = binding.groupPolicy ?? "mention_only";
         const menu = this.getMenu(connection, event);
         const menuKey = this.menuKey(connection, event);
         const bypassForMenu =
           menu.hasPending(menuKey) && isMenuNavigationText(text);
-        if (policy === "mention_only" && !event.mentionedBot && !bypassForMenu) {
+        if (!event.mentionedBot && !bypassForMenu) {
           const stored = await this.appendContextMessage(
             conversation.id,
             linkedUserId,
@@ -1138,53 +953,6 @@ export class ChannelIngressService {
             linkedUserId,
             messageId: stored.id,
           };
-        }
-        if (policy === "smart_auto" && !event.mentionedBot && !bypassForMenu) {
-          const gateKey = `${connection.id}:${event.externalChatId}`;
-          const cooldownSeconds = getNumber(
-            connection.configJson,
-            "smartAutoCooldownSeconds",
-            getNumber(connection.configJson, "cooldownSeconds", 60),
-          );
-          const cooldownMs = cooldownSeconds * 1000;
-          if (this.smartAutoCooldown.isCoolingDown(gateKey, now, cooldownMs)) {
-            const stored = await this.appendContextMessage(
-              conversation.id,
-              linkedUserId,
-              `[${event.displayName}]: ${text}`,
-              event,
-            );
-            return {
-              handled: false,
-              reason: "gated_cooldown",
-              conversationId: conversation.id,
-              linkedUserId,
-              messageId: stored.id,
-            };
-          }
-          const shouldReply = await this.decideSmartAuto({
-            connection,
-            conversation,
-            event,
-            linkedUserId,
-            text,
-          });
-          if (!shouldReply) {
-            const stored = await this.appendContextMessage(
-              conversation.id,
-              linkedUserId,
-              `[${event.displayName}]: ${text}`,
-              event,
-            );
-            return {
-              handled: false,
-              reason: "gated_not_selected",
-              conversationId: conversation.id,
-              linkedUserId,
-              messageId: stored.id,
-            };
-          }
-          this.smartAutoCooldown.mark(gateKey, now);
         }
       }
 

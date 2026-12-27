@@ -396,7 +396,7 @@ export interface ChannelBindingInfo {
   channelType: string;
   platformConversationId: string;
   orgId?: string | null;
-  groupPolicy: "mention_only" | "smart_auto" | string;
+  groupPolicy: "mention_only" | string;
   createdAt?: string | null;
   updatedAt?: string | null;
 }

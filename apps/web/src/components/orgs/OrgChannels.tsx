@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import {
@@ -35,16 +35,12 @@ const PLATFORMS: OrgChannelType[] = ["discord", "telegram", "slack", "wecom"];
 interface BotFormState {
   channelType: OrgChannelType;
   name: string;
-  groupPolicy: "mention_only" | "smart_auto";
-  cooldownSeconds: number;
   credentials: Record<string, string>;
 }
 
 const EMPTY_FORM: BotFormState = {
   channelType: "discord",
   name: "",
-  groupPolicy: "mention_only",
-  cooldownSeconds: 60,
   credentials: {},
 };
 
@@ -85,52 +81,12 @@ function credentialFieldsFor(kind: OrgChannelType): Array<{
   }
 }
 
-function BindingPolicyRow({
-  orgId,
+function BindingRow({
   binding,
-  connection,
-  onChanged,
 }: {
-  orgId: string;
   binding: ChannelBindingInfo;
-  connection: ChannelConnectionInfo | undefined;
-  onChanged: () => void;
 }) {
   const { t } = useI18n();
-  const initialCooldown = Number(
-    connection?.config?.smartAutoCooldownSeconds ??
-      connection?.config?.cooldownSeconds ??
-      60,
-  );
-  const [policy, setPolicy] = useState(binding.groupPolicy);
-  const [cooldown, setCooldown] = useState(initialCooldown);
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    setPolicy(binding.groupPolicy);
-  }, [binding.groupPolicy]);
-  useEffect(() => {
-    setCooldown(initialCooldown);
-  }, [initialCooldown]);
-
-  const save = async (next: {
-    groupPolicy?: "mention_only" | "smart_auto";
-    cooldownSeconds?: number;
-  }) => {
-    setBusy(true);
-    try {
-      await api.updateOrgChannelBinding(
-        orgId,
-        binding.channelConnectionId,
-        binding.id,
-        next,
-      );
-      onChanged();
-    } finally {
-      setBusy(false);
-    }
-  };
-
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-surface2/40 px-3.5 py-3">
       <div className="min-w-0">
@@ -149,35 +105,7 @@ function BindingPolicyRow({
         </p>
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        <Select
-          value={policy}
-          disabled={busy}
-          onChange={(event) => {
-            const next = event.target.value as "mention_only" | "smart_auto";
-            setPolicy(next);
-            void save({ groupPolicy: next });
-          }}
-          aria-label={t("orgs.groupPolicy")}
-          className="h-8 w-36 text-xs"
-        >
-          <option value="mention_only">{t("orgs.mentionOnly")}</option>
-          <option value="smart_auto">{t("orgs.smartAuto")}</option>
-        </Select>
-        <Input
-          type="number"
-          min={0}
-          max={3600}
-          value={cooldown}
-          disabled={busy}
-          onChange={(event) => setCooldown(Number(event.target.value))}
-          onBlur={() => {
-            if (cooldown !== initialCooldown) {
-              void save({ cooldownSeconds: cooldown });
-            }
-          }}
-          className="h-8 w-20 text-xs"
-          title={t("orgs.smartAutoCooldown")}
-        />
+        <Badge tone="default">{t("orgs.mentionOnly")}</Badge>
         {binding.conversationId ? (
           <Link
             to={`/c/${binding.conversationId}`}
@@ -209,10 +137,6 @@ export function OrgChannels({ org }: { org: Organization }) {
   });
   const channels = channelsQuery.data?.channels ?? [];
   const bindings = channelsQuery.data?.bindings ?? [];
-  const connectionById = useMemo(
-    () => new Map(channels.map((channel) => [channel.id, channel])),
-    [channels],
-  );
 
   const refresh = () =>
     queryClient.invalidateQueries({ queryKey: ["orgChannels", org.id] });
@@ -225,16 +149,10 @@ export function OrgChannels({ org }: { org: Organization }) {
   };
 
   const openEdit = (channel: ChannelConnectionInfo) => {
-    const config = channel.config ?? {};
     setEditing(channel);
     setForm({
       channelType: channel.channelType as OrgChannelType,
       name: channel.name,
-      groupPolicy:
-        config.groupPolicy === "smart_auto" ? "smart_auto" : "mention_only",
-      cooldownSeconds: Number(
-        config.smartAutoCooldownSeconds ?? config.cooldownSeconds ?? 60,
-      ),
       credentials: {},
     });
     setError(null);
@@ -266,9 +184,7 @@ export function OrgChannels({ org }: { org: Organization }) {
     setError(null);
     try {
       const config = {
-        groupPolicy: form.groupPolicy,
-        cooldownSeconds: form.cooldownSeconds,
-        smartAutoCooldownSeconds: form.cooldownSeconds,
+        groupPolicy: "mention_only" as const,
       };
       if (editing) {
         await api.updateOrgChannel(org.id, editing.id, {
@@ -348,9 +264,6 @@ export function OrgChannels({ org }: { org: Organization }) {
           </div>
         ) : (
           channels.map((channel) => {
-            const config = channel.config ?? {};
-            const policy =
-              config.groupPolicy === "smart_auto" ? "smart_auto" : "mention_only";
             return (
               <div
                 key={channel.id}
@@ -367,21 +280,8 @@ export function OrgChannels({ org }: { org: Organization }) {
                       </span>
                       <Badge tone="accent">{channel.channelType}</Badge>
                       <Badge tone="default">{channel.status}</Badge>
-                      <Badge tone="default">
-                        {policy === "smart_auto"
-                          ? t("orgs.smartAuto")
-                          : t("orgs.mentionOnly")}
-                      </Badge>
+                      <Badge tone="default">{t("orgs.mentionOnly")}</Badge>
                     </div>
-                    <p className="mt-0.5 text-[11px] text-faint">
-                      {t("orgs.smartAutoCooldown")}:{" "}
-                      {String(
-                        config.smartAutoCooldownSeconds ??
-                          config.cooldownSeconds ??
-                          60,
-                      )}
-                      {t("common.seconds")}
-                    </p>
                   </div>
                 </div>
                 <div className="flex items-center gap-1">
@@ -425,13 +325,7 @@ export function OrgChannels({ org }: { org: Organization }) {
             </p>
           ) : (
             bindings.map((binding) => (
-              <BindingPolicyRow
-                key={binding.id}
-                orgId={org.id}
-                binding={binding}
-                connection={connectionById.get(binding.channelConnectionId)}
-                onChanged={() => void refresh()}
-              />
+              <BindingRow key={binding.id} binding={binding} />
             ))
           )}
         </div>
@@ -525,44 +419,6 @@ export function OrgChannels({ org }: { org: Organization }) {
                 </Field>
               ))}
             </div>
-          </div>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field label={t("orgs.groupPolicy")}>
-              <Select
-                value={form.groupPolicy}
-                onChange={(event) =>
-                  setForm((prev) => ({
-                    ...prev,
-                    groupPolicy: event.target.value as
-                      | "mention_only"
-                      | "smart_auto",
-                  }))
-                }
-              >
-                <option value="mention_only">{t("orgs.mentionOnly")}</option>
-                <option value="smart_auto">{t("orgs.smartAuto")}</option>
-              </Select>
-            </Field>
-            <Field
-              label={t("orgs.smartAutoCooldown")}
-              hint={t("orgs.smartAutoCooldownHint")}
-            >
-              <Input
-                type="number"
-                min={0}
-                max={3600}
-                value={form.cooldownSeconds}
-                onChange={(event) =>
-                  setForm((prev) => ({
-                    ...prev,
-                    cooldownSeconds: Math.max(
-                      0,
-                      Number(event.target.value) || 0,
-                    ),
-                  }))
-                }
-              />
-            </Field>
           </div>
           {error ? <InlineAlert tone="error">{error}</InlineAlert> : null}
         </div>

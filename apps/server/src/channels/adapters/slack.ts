@@ -43,18 +43,7 @@ function parseBlockActions(
   const actionId = asString(action.action_id);
   const value = asString(action.value);
   if (!actionId && !value) return null;
-  let callbackData = "";
-  if (actionId === "ovo_approval_approved" && value) {
-    callbackData = `ovo:approval:${value}:approved`;
-  } else if (actionId === "ovo_approval_rejected" && value) {
-    callbackData = `ovo:approval:${value}:rejected`;
-  } else if (actionId.startsWith("ovo:approval:")) {
-    callbackData = actionId;
-  } else if (value.startsWith("ovo:approval:")) {
-    callbackData = value;
-  } else {
-    callbackData = value || actionId;
-  }
+  const callbackData = value || actionId;
   const user = asRecord(payload.user);
   const channel = asRecord(payload.channel ?? payload.container);
   const channelId =
@@ -203,37 +192,6 @@ export class SlackAdapter implements ChannelAdapter {
     }
     body.mrkdwn = true;
     return body;
-  }
-
-  buildApprovalMarkup(approvalId: string): {
-    replyMarkup: Record<string, unknown>;
-  } {
-    return {
-      replyMarkup: {
-        blocks: [
-          {
-            type: "actions",
-            block_id: `ovo_approval_${approvalId}`,
-            elements: [
-              {
-                type: "button",
-                text: { type: "plain_text", text: "✅ Approve" },
-                style: "primary",
-                action_id: "ovo_approval_approved",
-                value: approvalId,
-              },
-              {
-                type: "button",
-                text: { type: "plain_text", text: "❌ Reject" },
-                style: "danger",
-                action_id: "ovo_approval_rejected",
-                value: approvalId,
-              },
-            ],
-          },
-        ],
-      },
-    };
   }
 
   async send(

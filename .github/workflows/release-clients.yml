@@ -59,7 +59,7 @@ jobs:
           > **Unsigned pre-release builds.** These desktop artifacts are built in unsigned preview mode (no Windows or macOS signing certificates). Windows SmartScreen / macOS Gatekeeper may warn. Verify the source and checksums before running.
 
           - Linux: AppImage + deb (x64)
-          - Windows: NSIS installer + portable (x64)
+          - Windows: NSIS installer (x64)
           - macOS: DMG (arm64 + x64)
           EOF
             )

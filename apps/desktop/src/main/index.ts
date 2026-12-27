@@ -675,6 +675,15 @@ function loadTrayImage(iconPath: string): Electron.NativeImage {
   const image = nativeImage.createFromPath(iconPath);
   if (image.isEmpty()) return image;
   const size = trayIconSize();
+  if (process.platform === "darwin") {
+    // Provide both 1x (18pt) and 2x (36px) representations for sharp Retina menu bars.
+    const out = nativeImage.createEmpty();
+    const img1x = image.resize({ width: size, height: size });
+    const img2x = image.resize({ width: size * 2, height: size * 2 });
+    out.addRepresentation({ scaleFactor: 1, width: size, height: size, buffer: img1x.toPNG() });
+    out.addRepresentation({ scaleFactor: 2, width: size * 2, height: size * 2, buffer: img2x.toPNG() });
+    return out;
+  }
   return image.resize({ width: size, height: size });
 }
 
@@ -734,6 +743,11 @@ function initCobrowser(): void {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send(IPC_CHANNELS.cobrowserElementPicked, element);
       }
+    },
+    onBeforeInputShortcut: (input) => {
+      if (!isToggleCobrowserShortcut(input)) return false;
+      toggleCobrowserFromShell();
+      return true;
     },
     openExternalUrl: openExternalSafely,
   });

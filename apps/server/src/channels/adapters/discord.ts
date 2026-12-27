@@ -177,32 +177,6 @@ export class DiscordAdapter implements ChannelAdapter {
     return body;
   }
 
-  buildApprovalMarkup(
-    approvalId: string,
-  ): { components: unknown[] } {
-    return {
-      components: [
-        {
-          type: 1,
-          components: [
-            {
-              type: 2,
-              style: 3,
-              label: "✅ Approve",
-              custom_id: `ovo:approval:${approvalId}:approved`,
-            },
-            {
-              type: 2,
-              style: 4,
-              label: "❌ Reject",
-              custom_id: `ovo:approval:${approvalId}:rejected`,
-            },
-          ],
-        },
-      ],
-    };
-  }
-
   async send(
     credentials: Record<string, unknown>,
     outbound: ChannelOutbound,

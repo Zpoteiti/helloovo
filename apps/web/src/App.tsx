@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { BrowserRouter, Link, Navigate, Outlet, Route, Routes } from "react-router";
+import { BrowserRouter, Link, Navigate, Outlet, Route, Routes, useLocation } from "react-router";
 import { RefreshCw } from "lucide-react";
 import { AuthProvider, useAuth } from "./lib/auth";
 import { useI18n } from "./lib/i18n";
@@ -35,9 +35,17 @@ function FullScreenLoading() {
 
 function AuthGate({ children }: { children: ReactNode }) {
   const { t } = useI18n();
+  const location = useLocation();
   const { me, isLoading, isUnauthorized, error, refetch } = useAuth();
   if (isLoading) return <FullScreenLoading />;
-  if (isUnauthorized) return <Navigate to="/auth" replace />;
+  if (isUnauthorized) {
+    const returnTo = `${location.pathname}${location.search}`;
+    const shouldPreserve = returnTo.startsWith("/c/");
+    const target = shouldPreserve
+      ? `/auth?next=${encodeURIComponent(returnTo)}`
+      : "/auth";
+    return <Navigate to={target} replace />;
+  }
   if (!me) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-bg px-4">

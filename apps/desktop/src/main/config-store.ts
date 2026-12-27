@@ -11,8 +11,8 @@
  * main process injects `safeStorage`; tests inject a fake.
  */
 
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { randomBytes } from "node:crypto";
+import { writeFileAtomic } from "@helloovo/daemon/security";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 export interface SafeStorageLike {
@@ -248,39 +248,11 @@ export async function loadConfigStoreFromFile(
   }
 }
 
-const TRANSIENT_RENAME_ERROR_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
-
-async function renameWithRetry(fromPath: string, toPath: string): Promise<void> {
-  const attempts = 4;
-  for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    try {
-      await rename(fromPath, toPath);
-      return;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException)?.code;
-      if (!code || !TRANSIENT_RENAME_ERROR_CODES.has(code) || attempt >= attempts) {
-        throw error;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 25 * attempt));
-    }
-  }
-}
-
 export async function writeConfigStoreToFile(
   filePath: string,
   store: ConfigStore,
   safeStorage: SafeStorageLike | null,
 ): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const payload = `${serializeConfigStore(store, safeStorage)}\n`;
-  const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-  try {
-    await writeFile(tempPath, payload, { encoding: "utf8", mode: 0o600 });
-    await chmod(tempPath, 0o600).catch(() => undefined);
-    await renameWithRetry(tempPath, filePath);
-    await chmod(filePath, 0o600).catch(() => undefined);
-  } catch (error) {
-    await rm(tempPath, { force: true }).catch(() => undefined);
-    throw error;
-  }
+  await writeFileAtomic(filePath, payload, { mode: 0o600, dirMode: 0o700 });
 }

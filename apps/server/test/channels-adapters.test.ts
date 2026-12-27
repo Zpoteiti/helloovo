@@ -120,28 +120,26 @@ describe("adapter payload formatting/parsing (no network)", () => {
         update_id: 11,
         callback_query: {
           id: "cb-1",
-          data: "ovo:approval:ap-1:approved",
+          data: "ovo:menu:1",
           from: { id: 99, first_name: "Alice" },
           message: { message_id: 56, chat: { id: 99, type: "private" } },
         },
       },
       {},
     );
-    expect(callback?.callbackData).toBe("ovo:approval:ap-1:approved");
+    expect(callback?.callbackData).toBe("ovo:menu:1");
     expect(callback?.isGroup).toBe(false);
 
     const payload = adapter.buildSendMessagePayload({
       chatId: "-1001",
       text: "reply",
       replyToMessageId: "55",
-      replyMarkup: adapter.buildApprovalMarkup("ap-1").replyMarkup,
+      replyMarkup: { inline_keyboard: [[{ text: "1", callback_data: "ovo:menu:1" }]] },
     });
     expect(payload.chat_id).toBe("-1001");
     expect(payload.reply_to_message_id).toBe(55);
     expect(payload.allow_sending_without_reply).toBe(true);
-    expect(JSON.stringify(payload.reply_markup)).toContain(
-      "ovo:approval:ap-1:approved",
-    );
+    expect(JSON.stringify(payload.reply_markup)).toContain("ovo:menu:1");
   });
 
   it("Discord parses MESSAGE_CREATE and component interactions and formats payloads", () => {
@@ -184,29 +182,27 @@ describe("adapter payload formatting/parsing (no network)", () => {
           channel_id: "chan-1",
           guild_id: "guild-1",
           member: { user: { id: "u-2", username: "bob" } },
-          data: { custom_id: "ovo:approval:ap-2:rejected" },
+          data: { custom_id: "ovo:menu:2" },
           message: { id: "msg-2" },
         },
       },
       {},
     );
-    expect(component?.callbackData).toBe("ovo:approval:ap-2:rejected");
+    expect(component?.callbackData).toBe("ovo:menu:2");
     expect(component?.externalUserId).toBe("u-2");
 
     const payload = adapter.buildSendMessagePayload({
       chatId: "chan-1",
       text: "hello",
       replyToMessageId: "msg-1",
-      components: adapter.buildApprovalMarkup("ap-2").components,
+      components: [{ type: 1, components: [{ type: 2, custom_id: "ovo:menu:2" }] }],
     });
     expect(payload.content).toBe("hello");
     expect(payload.message_reference).toEqual({
       message_id: "msg-1",
       fail_if_not_exists: false,
     });
-    expect(JSON.stringify(payload.components)).toContain(
-      "ovo:approval:ap-2:approved",
-    );
+    expect(JSON.stringify(payload.components)).toContain("ovo:menu:2");
   });
 
   it("Slack parses Socket Mode envelopes and Block Kit approval actions", () => {
@@ -255,25 +251,25 @@ describe("adapter payload formatting/parsing (no network)", () => {
           message: { ts: "1700000000.000100" },
           actions: [
             {
-              action_id: "ovo_approval_approved",
-              value: "ap-3",
+              action_id: "ovo_menu_1",
+              value: "ovo:menu:1",
             },
           ],
         },
       },
       {},
     );
-    expect(actionEvent?.callbackData).toBe("ovo:approval:ap-3:approved");
+    expect(actionEvent?.callbackData).toBe("ovo:menu:1");
 
     const payload = adapter.buildPostMessagePayload({
       chatId: "C123",
       text: "reply",
       threadTs: "1700000000.000100",
-      replyMarkup: adapter.buildApprovalMarkup("ap-3").replyMarkup,
+      replyMarkup: { blocks: [{ type: "actions", block_id: "ovo_menu" }] },
     });
     expect(payload.channel).toBe("C123");
     expect(payload.thread_ts).toBe("1700000000.000100");
-    expect(JSON.stringify(payload.blocks)).toContain("ovo_approval_rejected");
+    expect(JSON.stringify(payload.blocks)).toContain("ovo_menu");
   });
 
   it("WeCom builds subscribe/send frames and parses AI Bot WS message callbacks", () => {
@@ -409,8 +405,7 @@ describe("adapter payload formatting/parsing (no network)", () => {
 
   it("sanitizes channel configs and validates required credentials", () => {
     const sanitized = sanitizeChannelConfig({
-      groupPolicy: "smart_auto",
-      cooldownSeconds: 45,
+      groupPolicy: "mention_only",
       bot_token: "secret-token",
       app_token: "secret-app",
       secret: "secret-wecom",
@@ -418,8 +413,7 @@ describe("adapter payload formatting/parsing (no network)", () => {
       bot_username: "OvOBot",
     });
     expect(sanitized).toEqual({
-      groupPolicy: "smart_auto",
-      cooldownSeconds: 45,
+      groupPolicy: "mention_only",
       bot_username: "OvOBot",
     });
     expect(hasRequiredCredentials("telegram", { bot_token: "x" })).toBe(true);
