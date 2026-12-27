@@ -114,7 +114,7 @@ export const zhApp = {
   "mcp.skillUpdated": "Skill 已更新",
   "mcp.skillDeleted": "Skill 已删除",
   "mcp.skillComposioName": "Composio",
-  "mcp.skillComposioDesc": "通过 Composio 连接 Gmail、日历、Notion、Slack、GitHub 以及数百款应用。",
+  "mcp.skillComposioDesc": "通过第三方服务 Composio 连接 Gmail、日历、Notion、Slack、GitHub 以及数百款应用（与 helloovo 无隶属关系）。",
   "mcp.skillSearchName": "网页搜索",
   "mcp.skillSearchDesc": "通过你配置的 SearXNG 实例进行私密网页搜索。",
   "mcp.skillDocsName": "文档解析",

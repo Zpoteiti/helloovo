@@ -114,7 +114,7 @@ export const enApp = {
   "mcp.skillUpdated": "Skill updated",
   "mcp.skillDeleted": "Skill deleted",
   "mcp.skillComposioName": "Composio",
-  "mcp.skillComposioDesc": "Connect Gmail, Calendar, Notion, Slack, GitHub, and hundreds of apps through Composio.",
+  "mcp.skillComposioDesc": "Connect Gmail, Calendar, Notion, Slack, GitHub, and hundreds of apps through Composio, a third-party service (not affiliated with helloovo).",
   "mcp.skillSearchName": "Web Search",
   "mcp.skillSearchDesc": "Search the web privately through your configured SearXNG instance.",
   "mcp.skillDocsName": "Documents",

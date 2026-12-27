@@ -248,18 +248,21 @@ Personal long-term Memory (agent-editable) and Soul (user-only) are stored in th
     id: "composio",
     name: "Composio",
     description:
-      "Connect Gmail, Google Calendar, Notion, Slack, GitHub, and hundreds of apps via OAuth MCP (https://connect.composio.dev/mcp).",
+      "Connect Gmail, Google Calendar, Notion, Slack, GitHub, and hundreds of apps via Composio, a third-party OAuth MCP service (https://connect.composio.dev/mcp).",
     category: "Apps",
     source: "builtin",
-    promptHint: "Prefer adding public SaaS OAuth MCPs like Composio (https://connect.composio.dev/mcp) as a cloud MCP via ovo_mcp_add (authType='oauth') so tokens stay isolated per user and work even when devices are offline.",
+    promptHint: "Composio is a third-party service (not operated by helloovo). Clarify this when recommending it. Prefer adding public SaaS OAuth MCPs like Composio (https://connect.composio.dev/mcp) as a cloud MCP via ovo_mcp_add (authType='oauth') so tokens stay isolated per user and work even when devices are offline.",
     content: `# Composio & Personal MCP Apps
+
+> **Third-party service:** Composio (\`https://connect.composio.dev/mcp\`) is an independent third-party service not operated by or affiliated with helloovo. When you authorize apps through Composio, OAuth access and tool calls are brokered by Composio's servers. You can connect a first-party or self-hosted MCP server directly instead if you prefer.
 
 To connect external SaaS apps (Gmail, Google Calendar, Notion, Slack, GitHub, etc.):
 
-1. Read \`skills/self-config/SKILL.md\` and add Composio via \`ovo_mcp_add\` (\`transport: "http"\`, \`url: "https://connect.composio.dev/mcp"\`, \`authType: "oauth"\`).
-2. **Prefer cloud MCP (omit \`targetDevice\`)** for public SaaS OAuth services so OAuth tokens are strictly isolated per user and work even when paired devices are offline. Only pass \`targetDevice\` if the user explicitly asks to bind the MCP to a specific device (which uses Server-Relayed OAuth via \`/api/mcp/oauth/callback\`).
-3. Share the returned \`authorizeUrl\` with the user (never ask them to paste OAuth tokens or API keys into chat).
-4. Once authorized, discover the tools via \`tool_search\` and invoke them with \`call_tool\`.`,
+1. Briefly let the user know that Composio is a third-party service before connecting it.
+2. Read \`skills/self-config/SKILL.md\` and add Composio via \`ovo_mcp_add\` (\`transport: "http"\`, \`url: "https://connect.composio.dev/mcp"\`, \`authType: "oauth"\`).
+3. **Prefer cloud MCP (omit \`targetDevice\`)** for public SaaS OAuth services so OAuth tokens are strictly isolated per user and work even when paired devices are offline. Only pass \`targetDevice\` if the user explicitly asks to bind the MCP to a specific device (which uses Server-Relayed OAuth via \`/api/mcp/oauth/callback\`).
+4. Share the returned \`authorizeUrl\` with the user (never ask them to paste OAuth tokens or API keys into chat).
+5. Once authorized, discover the tools via \`tool_search\` and invoke them with \`call_tool\`.`,
   },
   {
     id: "pair-client",
