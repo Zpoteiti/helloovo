@@ -25,6 +25,7 @@ import { skillRoutes } from "./routes/skills.js";
 import { desktopAuthRoutes } from "./routes/desktop-auth.js";
 import { shareRoutes } from "./routes/shares.js";
 import { pushRoutes } from "./routes/push.js";
+import { voiceRoutes } from "./routes/voice.js";
 import { deviceTransferRoutes } from "./mcp/transfer-tickets.js";
 import { errorResponse } from "./routes/helpers.js";
 
@@ -40,12 +41,12 @@ const SECURITY_HEADERS: Record<string, string> = {
     "img-src 'self' data: blob: https:",
     "font-src 'self' data: https://fonts.gstatic.com",
     "frame-src https://challenges.cloudflare.com",
-    "connect-src 'self' ws: wss: https://challenges.cloudflare.com",
+    "connect-src 'self' ws: wss: https://challenges.cloudflare.com https://api.openai.com https://generativelanguage.googleapis.com",
     "frame-ancestors 'none'",
     "base-uri 'self'",
     "form-action 'self'",
   ].join("; "),
-  "permissions-policy": "camera=(), microphone=(), geolocation=()",
+  "permissions-policy": "camera=(), microphone=(self), geolocation=()",
 };
 
 function resolveWebDistDir(): string {
@@ -84,6 +85,7 @@ export function createApp(): Hono {
   app.route("/", desktopAuthRoutes);
   app.route("/", shareRoutes);
   app.route("/", pushRoutes);
+  app.route("/", voiceRoutes);
   app.route("/", deviceTransferRoutes);
 
   const webDistDir = resolveWebDistDir();

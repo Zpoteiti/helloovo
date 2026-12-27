@@ -113,6 +113,13 @@
       "when": 1798316000000,
       "tag": "0015_scope_pricing_overrides_per_user",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1798322000000,
+      "tag": "0016_voice_realtime",
+      "breakpoints": true
     }
   ]
 }

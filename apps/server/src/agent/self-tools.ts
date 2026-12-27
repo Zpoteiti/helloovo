@@ -155,7 +155,7 @@ export const SELF_CONFIG_TOOLS: readonly SelfConfigToolDef[] = [
         },
         capability: {
           type: "string",
-          enum: ["chat"],
+          enum: ["chat", "voice_realtime"],
         },
         baseUrl: { type: "string", description: "Optional HTTPS base URL for custom/compatible endpoints." },
         modelIds: { type: "array", items: { type: "string" } },

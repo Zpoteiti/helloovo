@@ -59,7 +59,7 @@ export function countActiveBackgroundTasks(conversationId: string): number {
 export async function reserveBackgroundTaskSlot(input: {
   taskId: string;
   conversationId: string;
-  parentRunId: string;
+  parentRunId: string | null;
   userId: string;
   kind: string;
   role: string;

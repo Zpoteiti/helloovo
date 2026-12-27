@@ -77,6 +77,12 @@ describe("waiting_approval cancellation on new message", () => {
     const updates: Array<Record<string, unknown>> = [];
     const inserts: Array<Record<string, unknown>> = [];
     const fakeDb = {
+      async execute() {
+        return undefined;
+      },
+      async transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
+        return fn(fakeDb);
+      },
       select(fields?: Record<string, unknown>) {
         return {
           from() {

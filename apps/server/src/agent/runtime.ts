@@ -44,7 +44,6 @@ import {
 } from "./approvals.js";
 import { eventBus, type RunEventInput } from "./event-bus.js";
 import {
-  SUBAGENT_TOOL_NAMES,
   createFrozenTools,
   extractCobrowserScreenshot,
   type ToolContext,
@@ -53,7 +52,6 @@ import { createSharedToolCallbacks } from "./tool-context.js";
 import { extractReadImage, extractReadPdf } from "./read-format.js";
 import {
   BACKGROUND_EXEC_TIMEOUT_MS,
-  BACKGROUND_SUBAGENT_TIMEOUT_MS,
   MAX_BACKGROUND_WAKEUP_DEPTH,
   cancelBackgroundTasksForParentRun,
   clearRunWakeups,
@@ -61,15 +59,20 @@ import {
   drainRunWakeups,
   enqueueRunWakeup,
   formatBackgroundTaskNotice,
-  getBackgroundTaskForUser,
-  killBackgroundTask,
-  listBackgroundTasksForConversation,
   registerBackgroundTask,
   reserveBackgroundTaskSlot,
   unregisterBackgroundTask,
   type BackgroundTaskNotice,
   type BackgroundTaskStatus,
 } from "./background-tasks.js";
+import {
+  createManageTasksHandler,
+  createRunSubagentHandler,
+  resolvePdfSupport,
+  resolveVisionSupport,
+  unwrapMcpPayload,
+} from "./subagent-runner.js";
+import { hasActiveVoiceCall } from "../voice/registry.js";
 import {
   SELF_CONFIG_TOOLS,
   isSelfConfigTool,
@@ -106,7 +109,6 @@ import {
   type DeviceStatusEventLike,
 } from "./device-updates.js";
 import { listAccessibleDeviceIds, listAccessibleWorkspacesForUser } from "../security/access.js";
-import { clampSubagentMode } from "../security/permission-engine.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
 import { getMemoryDocuments } from "../memory/service.js";
 import {
@@ -134,7 +136,6 @@ import {
   fetchPricingOverride,
   resolveChatCredential,
   resolveModelRef,
-  resolveSubagentModel,
   searchCloudToolsForUser,
   validateReasoningForModel,
 } from "./run-resources.js";
@@ -833,486 +834,41 @@ async function executeRun(runId: string): Promise<void> {
       resolveMcpTool: sharedCallbacks.resolveMcpTool,
       mcpCallTool: sharedCallbacks.mcpCallTool,
       sendExternalMessage: sharedCallbacks.sendExternalMessage,
-      runSubagent: async (subInput) => {
-        const subagentMode: PermissionMode = clampSubagentMode(
-          run.permissionMode,
-          subInput.mode,
-        );
-        const roleLabel = subInput.role ?? "Subagent";
-        const maxSteps = Math.min(25, Math.max(1, subInput.maxSteps ?? 15));
-        let subResolved: Awaited<ReturnType<typeof resolveSubagentModel>>;
-        try {
-          subResolved = await resolveSubagentModel({
-            userId: run.userId,
-            requestedModel: subInput.model,
-            requestedReasoning: subInput.reasoning,
-            userDefault: preference?.subagentModelJson ?? null,
-            parent: {
-              credential,
-              modelId,
-              reasoning: effectiveReasoning,
-            },
-          });
-        } catch (error) {
-          const code =
-            error &&
-            typeof error === "object" &&
-            "code" in error &&
-            typeof (error as { code?: unknown }).code === "string"
-              ? (error as { code: string }).code
-              : "model_error";
-          return {
-            ok: false,
-            role: roleLabel,
-            error: {
-              code,
-              message: error instanceof Error ? error.message : String(error),
-            },
-          };
-        }
-
-        const subCred = subResolved.credential;
-        const subModelId = subResolved.modelId;
-        const subReasoning = subResolved.reasoning;
-        const subReasoningOption = resolveReasoningOption(subReasoning);
-        const subCatalog = findCatalogEntry(subModelId);
-        const subPreset = findProviderPresetForCredential(
-          subCred.provider,
-          subCred.baseUrl,
-        );
-        const subEndpoints = await db
-          .select({
-            modelId: modelEndpoints.modelId,
-            supportsVision: modelEndpoints.supportsVision,
-          })
-          .from(modelEndpoints)
-          .where(eq(modelEndpoints.credentialId, subCred.id));
-        const subExplicitEndpoint =
-          subEndpoints.find((row) => row.modelId === subModelId) ??
-          subEndpoints.find((row) => row.modelId === "*");
-        const subSupportsVision = resolveVisionSupport({
-          isCustom: Boolean(subPreset?.isCustom),
-          catalogSupportsVision: subCatalog?.supportsVision,
-          endpointSupportsVision: subExplicitEndpoint?.supportsVision,
-        });
-        const subSupportsPdf = resolvePdfSupport({
-          provider: subCred.provider,
-          isCustom: Boolean(subPreset?.isCustom),
-          supportsVision: subSupportsVision,
-          catalogSupportsPdf: subCatalog?.supportsPdf,
-        });
-        const subOverride = await fetchPricingOverride(subModelId, run.userId);
-        const subLanguageModel = createLanguageModel(
-          {
-            id: subCred.id,
-            provider: subCred.provider,
-            capability: subCred.capability,
-            baseUrl: subCred.baseUrl,
-            encryptedApiKey: subCred.encryptedApiKey,
-          },
-          subModelId,
-          { capability: "chat" },
-        );
-
-        const subCtx: ToolContext = {
-          runId,
-          conversationId: run.conversationId,
-          userId: run.userId,
-          permissionMode: subagentMode,
-          unattended: ctx.unattended,
-          triggerSource: run.triggerSource,
-          workspaceId: defaultWs.id,
-          workspacePrefix,
-          storage: workspaceStorage,
-          sandboxProvider,
-          getSandbox: ctx.getSandbox,
-          onCloudFileWrite: ctx.onCloudFileWrite,
-          afterSandboxExec: ctx.afterSandboxExec,
-          callDeviceBuiltin: ctx.callDeviceBuiltin,
-          savedApprovals: ctx.savedApprovals,
-          isVisionModel: subSupportsVision,
-          supportsPdf: subSupportsPdf,
-          isGroupChannel,
-          // Keep subagent internal tool events isolated from parent flat trace.
-          emit: (payload) =>
-            ({
-              ...payload,
-              seq: 0,
-              runId,
-            }) as RunStreamEvent,
-          requestApproval: async () => ({
-            approved: false,
-            reason:
-              "Subagent cannot prompt for human approval directly; return this action to the parent agent so it can request approval.",
-          }),
-        };
-
-        const allSubCandidates = createFrozenTools(subCtx);
-        const subTools: Record<string, (typeof allSubCandidates)[string]> = {};
-        for (const name of SUBAGENT_TOOL_NAMES) {
-          if (name === "memory_search" && isGroupChannel) continue;
-          const entry = allSubCandidates[name];
-          if (entry) subTools[name] = entry;
-        }
-
-        let subSteps = 0;
-        let subToolCalls = 0;
-        const subInstructions = [
-          `You are a focused subagent (${roleLabel}) delegated by OvO.`,
-          `Permission mode: ${subagentMode}.`,
-          "Complete the assigned task directly using your available tools and return a concise, factual summary (paths touched, commands run, findings, and any actions blocked by approval policy that the parent agent must run).",
-          "You cannot ask the user for approval directly or spawn nested subagents. If a tool returns approval_denied explaining that a subagent cannot prompt for approval, stop attempting that risky action and clearly list it for the parent agent.",
-          isGroupChannel
-            ? "This task originated from a group chat. Personal memory is forbidden."
-            : "",
-        ]
-          .filter(Boolean)
-          .join("\n\n");
-
-        const subagent = new ToolLoopAgent({
-          id: `ovo-sub-${runId}-${subInput.toolCallId}`,
-          model: subLanguageModel,
-          instructions: subInstructions,
-          tools: subTools,
-          stopWhen: stepCountIs(maxSteps),
-          onStepFinish: async (step) => {
-            const usage = step.usage;
-            const inputTokens = usage.inputTokens ?? 0;
-            const outputTokens = usage.outputTokens ?? 0;
-            const cacheReadTokens = usage.inputTokenDetails?.cacheReadTokens ?? 0;
-            const cacheWriteTokens = usage.inputTokenDetails?.cacheWriteTokens ?? 0;
-            const reasoningTokens = usage.outputTokenDetails?.reasoningTokens ?? 0;
-            let costUsd: number;
-            if (subOverride) {
-              const rates = resolveUsageRates({
-                pricing: subCatalog,
-                override: subOverride,
-                inputTokens,
-              });
-              const uncached = Math.max(
-                0,
-                inputTokens - cacheReadTokens - cacheWriteTokens,
-              );
-              costUsd =
-                (uncached * rates.inputCostPerMillion +
-                  cacheReadTokens * rates.cacheReadCostPerMillion +
-                  cacheWriteTokens * rates.cacheWriteCostPerMillion +
-                  outputTokens * rates.outputCostPerMillion) /
-                1_000_000;
-            } else {
-              costUsd = computeUsageCost({
-                modelId: subModelId,
-                inputTokens,
-                outputTokens,
-                cacheReadTokens,
-                cacheWriteTokens,
-              });
-            }
-            subSteps += 1;
-            subToolCalls += step.toolCalls?.length ?? 0;
-            await db
-              .insert(usageLedger)
-              .values({
-                userId: run.userId,
-                orgId: subCred.orgId ?? null,
-                conversationId: run.conversationId,
-                runId,
-                credentialId: subCred.id,
-                stepIndex: step.stepNumber,
-                provider: step.model.provider,
-                modelId: step.model.modelId,
-                capability: "chat",
-                source:
-                  run.triggerSource === "web" || run.triggerSource === "im"
-                    ? "chat"
-                    : run.triggerSource,
-                inputTokens,
-                outputTokens,
-                cacheReadTokens,
-                cacheWriteTokens,
-                reasoningTokens,
-                costUsd,
-              })
-              .catch(() => undefined);
-          },
-          prepareStep: async ({ messages: stepMessages }) => ({
-            messages: normalizeMessagesForProvider(stepMessages, {
-              targetProvider: subCred.provider,
-              sourceProvider: undefined,
-              supportsVision: subSupportsVision,
-              supportsPdf: subSupportsPdf,
-              chatCompletions: subCred.provider === "openai_compatible",
-              reasoning: subReasoning,
-            }),
-            ...(subReasoningOption ? { reasoning: subReasoningOption } : {}),
-          }),
-        });
-
-        if (subInput.background) {
-          const taskId = crypto.randomUUID();
-          const label = subInput.task.trim().replace(/\s+/g, " ").slice(0, 140);
-          const reserved = await reserveBackgroundTaskSlot({
-            taskId,
-            conversationId: run.conversationId,
-            parentRunId: runId,
-            userId: run.userId,
-            kind: "subagent",
-            role: roleLabel,
-            label,
-            modelId: subModelId,
-            provider: subCred.provider,
-            permissionMode: subagentMode,
-            triggerSource: run.triggerSource,
-          });
-          if (!reserved.ok) {
-            return {
-              ok: false,
-              role: roleLabel,
-              error: {
-                code: reserved.code,
-                message: reserved.message,
-              },
-            };
-          }
-          const taskAbort = new AbortController();
-          const onParentAbort = () => {
-            if (
-              abort.signal.reason instanceof Error &&
-              abort.signal.reason.message === "cancelled"
-            ) {
-              taskAbort.abort(new Error("parent_run_cancelled"));
-            }
-          };
-          if (abort.signal.aborted) {
-            onParentAbort();
-          } else {
-            abort.signal.addEventListener("abort", onParentAbort, { once: true });
-          }
-          const timeoutSignal = AbortSignal.timeout(BACKGROUND_SUBAGENT_TIMEOUT_MS);
-          const taskSignal = AbortSignal.any([taskAbort.signal, timeoutSignal]);
-          registerBackgroundTask({
-            taskId,
-            conversationId: run.conversationId,
-            parentRunId: runId,
-            userId: run.userId,
-            abort: taskAbort,
-          });
-          if (taskAbort.signal.aborted) {
-            abort.signal.removeEventListener("abort", onParentAbort);
-            unregisterBackgroundTask(taskId);
-            await db
-              .update(backgroundTasks)
-              .set({
-                status: "cancelled",
-                errorCode: "parent_run_cancelled",
-                errorMessage: "Cancelled because parent run was cancelled",
-                wakePending: false,
-                finishedAt: new Date(),
-                updatedAt: new Date(),
-              })
-              .where(
-                and(
-                  eq(backgroundTasks.id, taskId),
-                  eq(backgroundTasks.status, "running"),
-                ),
-              )
-              .catch(() => undefined);
-            return {
-              ok: false,
-              role: roleLabel,
-              error: {
-                code: "parent_run_cancelled",
-                message: "Parent run was cancelled before background subagent started.",
-              },
-            };
-          }
-          const convId = run.conversationId;
-          const ownerUserId = run.userId;
-          void (async () => {
-            let finalStatus: BackgroundTaskStatus = "completed";
-            let summary = "";
-            let errorCode: string | null = null;
-            let errorMessage: string | null = null;
-            try {
-              const out = await subagent.generate({
-                prompt: subInput.task,
-                abortSignal: taskSignal,
-              });
-              summary = (out.text ?? "").trim().slice(0, 8000);
-              if (!summary) summary = "(subagent returned no text summary)";
-            } catch (error) {
-              if (timeoutSignal.aborted && !taskAbort.signal.aborted) {
-                finalStatus = "failed";
-                errorCode = "timeout";
-                errorMessage = `Background subagent timed out after ${Math.round(BACKGROUND_SUBAGENT_TIMEOUT_MS / 60_000)} minutes.`;
-              } else if (
-                taskAbort.signal.aborted ||
-                (error as { name?: string })?.name === "AbortError"
-              ) {
-                finalStatus = "cancelled";
-                errorCode = "cancelled";
-                errorMessage = "Background subagent was cancelled.";
-              } else {
-                finalStatus = "failed";
-                errorCode =
-                  error &&
-                  typeof error === "object" &&
-                  "code" in error &&
-                  typeof (error as { code?: unknown }).code === "string"
-                    ? (error as { code: string }).code
-                    : "subagent_error";
-                errorMessage =
-                  error instanceof Error ? error.message : String(error);
-              }
-            } finally {
-              abort.signal.removeEventListener("abort", onParentAbort);
-              unregisterBackgroundTask(taskId);
-            }
-            if (finalStatus === "cancelled") {
-              await db
-                .update(backgroundTasks)
-                .set({
-                  status: "cancelled",
-                  errorCode,
-                  errorMessage,
-                  steps: subSteps,
-                  toolCallCount: subToolCalls,
-                  wakePending: false,
-                  finishedAt: new Date(),
-                  updatedAt: new Date(),
-                })
-                .where(
-                  and(
-                    eq(backgroundTasks.id, taskId),
-                    eq(backgroundTasks.status, "running"),
-                  ),
-                )
-                .catch(() => undefined);
-              return;
-            }
-            const [settled] = await db
-              .update(backgroundTasks)
-              .set({
-                status: finalStatus,
-                resultSummary: summary || null,
-                errorCode,
-                errorMessage,
-                steps: subSteps,
-                toolCallCount: subToolCalls,
-                wakePending: true,
-                finishedAt: new Date(),
-                updatedAt: new Date(),
-              })
-              .where(
-                and(
-                  eq(backgroundTasks.id, taskId),
-                  eq(backgroundTasks.status, "running"),
-                ),
-              )
-              .returning({ id: backgroundTasks.id });
-            if (!settled) return;
-            const notice: BackgroundTaskNotice = {
-              taskId,
-              kind: "subagent",
-              role: roleLabel,
-              modelId: subModelId,
-              status: finalStatus,
-              steps: subSteps,
-              toolCallCount: subToolCalls,
-              summary,
-              errorCode,
-              errorMessage,
-            };
-            if (hasActiveRunHandle(runId)) {
-              enqueueRunWakeup(runId, notice);
-            } else {
-              await triggerBackgroundWakeupRun(convId).catch((err) => {
-                console.warn("[tasks] wakeup run failed", err);
-              });
-            }
-            void ownerUserId;
-          })();
-          return {
-            ok: true,
-            taskId,
-            role: roleLabel,
-            model: subModelId,
-            provider: subCred.provider,
-            ...(subReasoning ? { reasoning: subReasoning } : {}),
-            status: "running" as const,
-            note: "Subagent launched in background. Continue with other work; you will be automatically notified when it completes. Do not poll in a loop.",
-          };
-        }
-
-        const timeoutSignal = AbortSignal.timeout(BACKGROUND_SUBAGENT_TIMEOUT_MS);
-        const combinedSignal =
-          subInput.abortSignal && subInput.abortSignal !== abort.signal
-            ? AbortSignal.any([abort.signal, subInput.abortSignal, timeoutSignal])
-            : AbortSignal.any([abort.signal, timeoutSignal]);
-        try {
-          const out = await subagent.generate({
-            prompt: subInput.task,
-            abortSignal: combinedSignal,
-          });
-          const summary = (out.text ?? "").trim().slice(0, 8000);
-          return {
-            ok: true,
-            role: roleLabel,
-            model: subModelId,
-            provider: subCred.provider,
-            ...(subReasoning ? { reasoning: subReasoning } : {}),
-            summary: summary || "(subagent returned no text summary)",
-            steps: subSteps,
-            toolCallCount: subToolCalls,
-          };
-        } catch (error) {
-          if (timeoutSignal.aborted && !abort.signal.aborted && !subInput.abortSignal?.aborted) {
-            return {
-              ok: false,
-              role: roleLabel,
-              model: subModelId,
-              provider: subCred.provider,
-              error: {
-                code: "timeout",
-                message: `Subagent timed out after ${Math.round(BACKGROUND_SUBAGENT_TIMEOUT_MS / 60_000)} minutes.`,
-              },
-            };
-          }
-          if (
-            combinedSignal.aborted ||
-            (error as { name?: string })?.name === "AbortError"
-          ) {
-            return {
-              ok: false,
-              role: roleLabel,
-              model: subModelId,
-              provider: subCred.provider,
-              aborted: true,
-              error: {
-                code: "aborted",
-                message: "Subagent run was cancelled.",
-              },
-            };
-          }
-          const code =
-            error &&
-            typeof error === "object" &&
-            "code" in error &&
-            typeof (error as { code?: unknown }).code === "string"
-              ? (error as { code: string }).code
-              : "subagent_error";
-          return {
-            ok: false,
-            role: roleLabel,
-            model: subModelId,
-            provider: subCred.provider,
-            error: {
-              code,
-              message: error instanceof Error ? error.message : String(error),
-            },
-          };
-        }
-      },
+      runSubagent: createRunSubagentHandler({
+        conversationId: run.conversationId,
+        userId: run.userId,
+        runId,
+        permissionMode: run.permissionMode,
+        unattended:
+          run.triggerSource !== "web" &&
+          run.triggerSource !== "im" &&
+          run.triggerSource !== "approval_resume",
+        triggerSource: run.triggerSource,
+        workspaceId: defaultWs.id,
+        workspacePrefix,
+        storage: workspaceStorage,
+        sandboxProvider,
+        savedApprovals: savedApprovalRows.map((row) => ({
+          toolPattern: row.toolPattern,
+          commandPattern: row.commandPattern ?? undefined,
+          targetDevice: row.targetDevice,
+        })),
+        isGroupChannel,
+        userDefaultSubagentModel: preference?.subagentModelJson ?? null,
+        parent: {
+          credential,
+          modelId,
+          reasoning: effectiveReasoning,
+        },
+        parentAbortSignal: abort.signal,
+        getSandbox: () => ctx.getSandbox(),
+        onCloudFileWrite: (relPath, data) =>
+          ctx.onCloudFileWrite ? ctx.onCloudFileWrite(relPath, data) : Promise.resolve(),
+        afterSandboxExec: () =>
+          ctx.afterSandboxExec ? ctx.afterSandboxExec() : Promise.resolve(),
+        callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
+        onBackgroundWakeup: (convId) => triggerBackgroundWakeupRun(convId),
+      }),
       runBackgroundExec: async (execInput) => {
         const target = execInput.targetDevice ?? "server";
         const isCloud = isReservedCloudTarget(execInput.targetDevice);
@@ -1412,6 +968,8 @@ async function executeRun(runId: string): Promise<void> {
           };
           if (hasActiveRunHandle(runId)) {
             enqueueRunWakeup(runId, notice);
+          } else if (hasActiveVoiceCall(convId)) {
+            // Leave wakePending=true so the active voice call owns completion delivery.
           } else {
             await triggerBackgroundWakeupRun(convId).catch((err) => {
               console.warn("[tasks] exec wakeup run failed", err);
@@ -1589,100 +1147,11 @@ async function executeRun(runId: string): Promise<void> {
           note: `Background exec launched on ${target}. Continue with other work; you will be automatically notified when it finishes. Use manage_task only to inspect output or kill it.`,
         };
       },
-      manageTasks: async ({ action, taskId }) => {
-        if (action === "list") {
-          const rows = await listBackgroundTasksForConversation(
-            run.conversationId,
-            run.userId,
-            20,
-          );
-          return {
-            ok: true,
-            tasks: rows.map((row) => ({
-              taskId: row.id,
-              kind: row.kind,
-              role: row.role,
-              label: row.label,
-              model: row.modelId,
-              status: row.status,
-              steps: row.steps,
-              toolCallCount: row.toolCallCount,
-              summary: row.resultSummary?.slice(0, 400) ?? null,
-              errorMessage: row.errorMessage ?? null,
-              startedAt: row.startedAt,
-              finishedAt: row.finishedAt,
-            })),
-          };
-        }
-          if (action === "status" && taskId) {
-          const row = await getBackgroundTaskForUser(taskId, run.userId);
-          if (!row || row.conversationId !== run.conversationId) {
-            return {
-              ok: false,
-              error: { code: "not_found", message: `Task not found: ${taskId}` },
-            };
-          }
-          let liveOutput: string | undefined;
-          if (
-            row.kind === "exec" &&
-            row.status === "running" &&
-            row.targetDevice &&
-            !isReservedCloudTarget(row.targetDevice) &&
-            row.remoteJobId
-          ) {
-            try {
-              const pollRaw = await sharedCallbacks.callDeviceBuiltin!(
-                row.targetDevice,
-                "exec_poll",
-                { jobId: row.remoteJobId },
-              );
-              const poll = unwrapMcpPayload(pollRaw) as { stdout?: string; stderr?: string };
-              liveOutput = [poll.stdout, poll.stderr].filter(Boolean).join("\n").slice(-2000) || undefined;
-            } catch {
-              // ignore transient poll error
-            }
-          }
-          return {
-            ok: true,
-            task: {
-              taskId: row.id,
-              kind: row.kind,
-              role: row.role,
-              label: row.label,
-              model: row.modelId,
-              provider: row.provider,
-              targetDevice: row.targetDevice,
-              status: row.status,
-              steps: row.steps,
-              toolCallCount: row.toolCallCount,
-              summary: row.resultSummary ?? liveOutput ?? null,
-              errorCode: row.errorCode,
-              errorMessage: row.errorMessage,
-              startedAt: row.startedAt,
-              finishedAt: row.finishedAt,
-            },
-          };
-        }
-        if (action === "kill" && taskId) {
-          const row = await getBackgroundTaskForUser(taskId, run.userId);
-          if (
-            row?.kind === "exec" &&
-            row.status === "running" &&
-            row.targetDevice &&
-            !isReservedCloudTarget(row.targetDevice) &&
-            row.remoteJobId
-          ) {
-            await sharedCallbacks
-              .callDeviceBuiltin!(row.targetDevice, "exec_kill", { jobId: row.remoteJobId })
-              .catch(() => undefined);
-          }
-          return killBackgroundTask(taskId, run.userId, run.conversationId);
-        }
-        return {
-          ok: false,
-          error: { code: "validation_error", message: "Invalid manage_task request" },
-        };
-      },
+      manageTasks: createManageTasksHandler({
+        conversationId: run.conversationId,
+        userId: run.userId,
+        callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
+      }),
     };
 
     const tools = createFrozenTools(ctx);
@@ -1770,20 +1239,21 @@ async function executeRun(runId: string): Promise<void> {
       },
       prepareStep: async ({ messages: stepMessages }) => {
         const memNotices = drainRunWakeups(runId);
-        // Atomically claim pending wakeup notices so prepareStep and
-        // triggerBackgroundWakeupRun can never deliver the same notice twice.
-        const dbNotices = await db
-          .update(backgroundTasks)
-          .set({ wakePending: false, updatedAt: new Date() })
-          .where(
-            and(
-              eq(backgroundTasks.conversationId, run.conversationId),
-              eq(backgroundTasks.wakePending, true),
-              inArray(backgroundTasks.status, ["completed", "failed", "interrupted"]),
-            ),
-          )
-          .returning()
-          .catch(() => []);
+        // Active voice calls own background task completion delivery via /notices.
+        const dbNotices = hasActiveVoiceCall(run.conversationId)
+          ? []
+          : await db
+              .update(backgroundTasks)
+              .set({ wakePending: false, updatedAt: new Date() })
+              .where(
+                and(
+                  eq(backgroundTasks.conversationId, run.conversationId),
+                  eq(backgroundTasks.wakePending, true),
+                  inArray(backgroundTasks.status, ["completed", "failed", "interrupted"]),
+                ),
+              )
+              .returning()
+              .catch(() => []);
         const fresh: BackgroundTaskNotice[] = [];
         for (const notice of memNotices) {
           if (seenWakeupIds.has(notice.taskId)) continue;
@@ -2050,9 +1520,10 @@ async function executeRun(runId: string): Promise<void> {
   }
 }
 
-async function triggerBackgroundWakeupRun(conversationId: string): Promise<void> {
+export async function triggerBackgroundWakeupRun(conversationId: string): Promise<void> {
   const active = await findActiveRun(conversationId);
   if (active) return;
+  if (hasActiveVoiceCall(conversationId)) return;
   const settled = await db
     .select()
     .from(backgroundTasks)
@@ -2171,42 +1642,7 @@ async function drainPendingAndContinue(conversationId: string): Promise<void> {
   });
 }
 
-export function resolveVisionSupport(input: {
-  isCustom: boolean;
-  catalogSupportsVision?: boolean;
-  endpointSupportsVision?: boolean;
-}): boolean {
-  if (input.isCustom && input.endpointSupportsVision !== undefined) {
-    return input.endpointSupportsVision;
-  }
-  if (input.catalogSupportsVision !== undefined) {
-    return input.catalogSupportsVision;
-  }
-  if (input.endpointSupportsVision !== undefined) {
-    return input.endpointSupportsVision;
-  }
-  return input.isCustom ? false : true;
-}
-
-/**
- * Resolve native `application/pdf` capability separately from vision.
- * OpenAI-compatible `/chat/completions` and custom gateways always default to
- * `false` so incompatible proxies never enter an HTTP 400 loop on `type: "file"`.
- */
-export function resolvePdfSupport(input: {
-  provider: ProviderKind;
-  isCustom: boolean;
-  supportsVision: boolean;
-  catalogSupportsPdf?: boolean;
-}): boolean {
-  if (input.provider === "openai_compatible" || input.isCustom) {
-    return false;
-  }
-  if (input.catalogSupportsPdf !== undefined) {
-    return input.catalogSupportsPdf;
-  }
-  return input.supportsVision;
-}
+export { resolveVisionSupport, resolvePdfSupport, unwrapMcpPayload };
 
 async function listAccessibleWorkspacePrefixes(userId: string): Promise<string[]> {
   const memberRows = await db
@@ -2504,27 +1940,6 @@ export async function cancelRun(runId: string): Promise<boolean> {
 
 export async function activeRunCount(): Promise<number> {
   return countActiveRuns();
-}
-
-export function unwrapMcpPayload(res: unknown): Record<string, unknown> {
-  if (!res || typeof res !== "object") return {};
-  const obj = res as Record<string, unknown>;
-  if (Array.isArray(obj.content)) {
-    for (const item of obj.content) {
-      if (item && typeof item === "object" && (item as { type?: unknown }).type === "text") {
-        const txt = (item as { text?: unknown }).text;
-        if (typeof txt === "string") {
-          try {
-            const parsed = JSON.parse(txt);
-            if (parsed && typeof parsed === "object") return parsed as Record<string, unknown>;
-          } catch {
-            // ignore non-JSON text payloads
-          }
-        }
-      }
-    }
-  }
-  return obj;
 }
 
 export { reapStaleRuns };

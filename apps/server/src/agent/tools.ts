@@ -87,6 +87,12 @@ export const SUBAGENT_TOOL_NAMES = [
   "memory_search",
 ] as const;
 
+export const VOICE_TOOL_NAMES = [
+  "delegate_subagent",
+  "manage_task",
+  "web_search",
+] as const;
+
 export interface ToolContext {
   runId: string;
   conversationId: string;

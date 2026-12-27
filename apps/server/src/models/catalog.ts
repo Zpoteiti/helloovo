@@ -211,6 +211,150 @@ const BUILTIN_SNAPSHOT: CatalogEntry[] = [
     supportsTools: true,
     supportsReasoning: true,
   }),
+  entry(
+    {
+      modelId: "gpt-realtime-2.1",
+      provider: "openai",
+      litellmProvider: "openai",
+      contextWindow: 128_000,
+      maxOutputTokens: 32_000,
+      inputCostPerMillion: 4,
+      outputCostPerMillion: 24,
+      cacheReadCostPerMillion: null,
+      cacheWriteCostPerMillion: null,
+      supportsVision: false,
+      supportsPdf: false,
+      supportsTools: true,
+      supportsReasoning: false,
+    },
+    { mode: "realtime" },
+  ),
+  entry(
+    {
+      modelId: "gpt-realtime-2.1-mini",
+      provider: "openai",
+      litellmProvider: "openai",
+      contextWindow: 128_000,
+      maxOutputTokens: 32_000,
+      inputCostPerMillion: 0.6,
+      outputCostPerMillion: 2.4,
+      cacheReadCostPerMillion: null,
+      cacheWriteCostPerMillion: null,
+      supportsVision: false,
+      supportsPdf: false,
+      supportsTools: true,
+      supportsReasoning: false,
+    },
+    { mode: "realtime" },
+  ),
+  entry(
+    {
+      modelId: "gpt-realtime",
+      provider: "openai",
+      litellmProvider: "openai",
+      contextWindow: 32_000,
+      maxOutputTokens: 4_096,
+      inputCostPerMillion: 4,
+      outputCostPerMillion: 16,
+      cacheReadCostPerMillion: null,
+      cacheWriteCostPerMillion: null,
+      supportsVision: false,
+      supportsPdf: false,
+      supportsTools: true,
+      supportsReasoning: false,
+    },
+    { mode: "realtime" },
+  ),
+  entry(
+    {
+      modelId: "gpt-realtime-mini",
+      provider: "openai",
+      litellmProvider: "openai",
+      contextWindow: 32_000,
+      maxOutputTokens: 4_096,
+      inputCostPerMillion: 0.6,
+      outputCostPerMillion: 2.4,
+      cacheReadCostPerMillion: null,
+      cacheWriteCostPerMillion: null,
+      supportsVision: false,
+      supportsPdf: false,
+      supportsTools: true,
+      supportsReasoning: false,
+    },
+    { mode: "realtime" },
+  ),
+  entry(
+    {
+      modelId: "gemini-2.5-flash-native-audio-latest",
+      provider: "google",
+      litellmProvider: "gemini",
+      contextWindow: 131_072,
+      maxOutputTokens: 8_192,
+      inputCostPerMillion: 0.5,
+      outputCostPerMillion: 2,
+      cacheReadCostPerMillion: null,
+      cacheWriteCostPerMillion: null,
+      supportsVision: true,
+      supportsPdf: false,
+      supportsTools: true,
+      supportsReasoning: false,
+    },
+    { mode: "realtime" },
+  ),
+  entry(
+    {
+      modelId: "gemini-3.8-live",
+      provider: "google",
+      litellmProvider: "gemini",
+      contextWindow: 131_072,
+      maxOutputTokens: 65_536,
+      inputCostPerMillion: 0.75,
+      outputCostPerMillion: 4.5,
+      cacheReadCostPerMillion: null,
+      cacheWriteCostPerMillion: null,
+      supportsVision: true,
+      supportsPdf: false,
+      supportsTools: true,
+      supportsReasoning: false,
+    },
+    { mode: "realtime" },
+  ),
+  entry(
+    {
+      modelId: "gemini-4-live",
+      provider: "google",
+      litellmProvider: "gemini",
+      contextWindow: 131_072,
+      maxOutputTokens: 65_536,
+      inputCostPerMillion: 0.75,
+      outputCostPerMillion: 4.5,
+      cacheReadCostPerMillion: null,
+      cacheWriteCostPerMillion: null,
+      supportsVision: true,
+      supportsPdf: false,
+      supportsTools: true,
+      supportsReasoning: false,
+    },
+    { mode: "realtime" },
+  ),
+  entry(
+    {
+      modelId: "gemini-live-1",
+      provider: "google",
+      litellmProvider: "gemini",
+      contextWindow: 131_072,
+      maxOutputTokens: 65_536,
+      inputCostPerMillion: 0.75,
+      outputCostPerMillion: 4.5,
+      cacheReadCostPerMillion: null,
+      cacheWriteCostPerMillion: null,
+      supportsVision: true,
+      supportsPdf: false,
+      supportsTools: true,
+      supportsReasoning: false,
+    },
+    { mode: "realtime" },
+  ),
   entry({
     modelId: "deepseek-chat",
     provider: "openai_compatible",
@@ -265,8 +409,8 @@ function isRealtimeModel(
 }
 
 /**
- * Capability inference for chat models. Realtime/live audio-only models are
- * excluded from chat capabilities.
+ * Capability inference strictly separates voice_realtime from chat so a
+ * realtime voice credential can never instantiate expensive chat models.
  */
 export function inferCapabilities(
   modelId: string,
@@ -277,7 +421,7 @@ export function inferCapabilities(
     supportedEndpoints?: string[];
   } = {},
 ): ModelCapability[] {
-  if (isRealtimeModel(modelId, hints)) return [];
+  if (isRealtimeModel(modelId, hints)) return ["voice_realtime"];
   return ["chat"];
 }
 
@@ -303,8 +447,8 @@ export function parseLitellmCatalog(
       ? info.supported_endpoints.filter((ep): ep is string => typeof ep === "string")
       : undefined;
     if (mode === "audio_transcription" || mode === "audio_speech") continue;
-    if (isRealtimeModel(modelId, { mode, supportedEndpoints })) continue;
-    if (!["chat", "responses"].includes(mode)) continue;
+    const realtime = isRealtimeModel(modelId, { mode, supportedEndpoints });
+    if (!realtime && !["chat", "responses"].includes(mode)) continue;
     const inputPerToken = numberOrUndefined(info.input_cost_per_token);
     const outputPerToken = numberOrUndefined(info.output_cost_per_token);
     const cacheRead = numberOrUndefined(info.cache_read_input_token_cost);

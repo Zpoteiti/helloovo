@@ -223,8 +223,8 @@ export function matchSubagentModelCandidate<T extends SubagentCredentialLike>(in
   requestedModel: string;
   credentials: T[];
   endpointModelIdsByCredential?: Map<string, string[]>;
-  parentCredentialId: string;
-  parentModelId: string;
+  parentCredentialId?: string | null;
+  parentModelId?: string | null;
   userId: string;
 }): { credential: T; modelId: string } | null {
   const raw = input.requestedModel.trim();
@@ -248,9 +248,15 @@ export function matchSubagentModelCandidate<T extends SubagentCredentialLike>(in
 
   for (const cred of input.credentials) {
     const scopeBonus = cred.userId === input.userId ? 20 : 0;
-    const parentBonus = cred.id === input.parentCredentialId ? 10 : 0;
+    const parentBonus =
+      input.parentCredentialId && cred.id === input.parentCredentialId ? 10 : 0;
 
-    if (cred.id === input.parentCredentialId && input.parentModelId.toLowerCase() === needle) {
+    if (
+      input.parentCredentialId &&
+      input.parentModelId &&
+      cred.id === input.parentCredentialId &&
+      input.parentModelId.toLowerCase() === needle
+    ) {
       ranked.push({ score: 100 + scopeBonus + parentBonus, credential: cred, modelId: input.parentModelId });
       continue;
     }
@@ -294,16 +300,18 @@ export async function resolveSubagentModel(input: {
   requestedModel?: string | null;
   requestedReasoning?: string | null;
   userDefault?: ModelRef | null;
-  parent: {
+  /** Optional fallback chat model ref used when no parent chat model exists (e.g. voice callers). */
+  fallbackModelRef?: ModelRef | null;
+  parent?: {
     credential: typeof providerCredentials.$inferSelect;
     modelId: string;
     reasoning?: Exclude<ReasoningTier, "provider-default">;
-  };
+  } | null;
 }): Promise<{
   credential: typeof providerCredentials.$inferSelect;
   modelId: string;
   reasoning?: Exclude<ReasoningTier, "provider-default">;
-  source: "override" | "user_default" | "parent";
+  source: "override" | "user_default" | "parent" | "fallback";
 }> {
   const requested = input.requestedModel?.trim();
   if (requested) {
@@ -339,8 +347,8 @@ export async function resolveSubagentModel(input: {
       requestedModel: requested,
       credentials: creds,
       endpointModelIdsByCredential: endpointMap,
-      parentCredentialId: input.parent.credential.id,
-      parentModelId: input.parent.modelId,
+      parentCredentialId: input.parent?.credential.id ?? null,
+      parentModelId: input.parent?.modelId ?? null,
       userId: input.userId,
     });
     if (!matched) {
@@ -377,18 +385,35 @@ export async function resolveSubagentModel(input: {
         source: "user_default",
       };
     } catch {
-      // Stale/deleted default subagent credential gracefully falls back to parent.
+      // Stale/deleted default subagent credential gracefully falls back to parent/chat fallback.
     }
   }
 
+  if (input.parent && input.parent.credential.capability === "chat") {
+    return {
+      credential: input.parent.credential,
+      modelId: input.parent.modelId,
+      reasoning: validateReasoningForModel(
+        input.parent.modelId,
+        input.requestedReasoning ?? input.parent.reasoning,
+      ),
+      source: "parent",
+    };
+  }
+
+  const fallback = await resolveChatCredential(
+    input.userId,
+    input.fallbackModelRef ?? null,
+    { allowFallback: true },
+  );
   return {
-    credential: input.parent.credential,
-    modelId: input.parent.modelId,
+    credential: fallback.credential,
+    modelId: fallback.modelId,
     reasoning: validateReasoningForModel(
-      input.parent.modelId,
-      input.requestedReasoning ?? input.parent.reasoning,
+      fallback.modelId,
+      input.requestedReasoning ?? input.fallbackModelRef?.reasoning,
     ),
-    source: "parent",
+    source: "fallback",
   };
 }
 

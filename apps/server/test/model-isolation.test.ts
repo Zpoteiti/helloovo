@@ -4,7 +4,7 @@ import {
   ServerHandshakeAckSchema,
   PairDeviceHandshakeSchema,
 } from "@helloovo/shared";
-import { createLanguageModel } from "../src/models/registry.js";
+import { CapabilityMismatchError, createLanguageModel } from "../src/models/registry.js";
 import {
   getModelCatalog,
   inferCapabilities,
@@ -20,15 +20,38 @@ describe("model capability & reserved device names", () => {
     expect(model).toBeTruthy();
   });
 
-  it("excludes realtime/live audio models from chat catalog", () => {
-    expect(inferCapabilities("gpt-4o-realtime-preview")).toEqual([]);
-    expect(inferCapabilities("gemini-2.0-flash-live-001")).toEqual([]);
+  it("strictly isolates voice_realtime from chat in catalog and provider factory", () => {
+    expect(inferCapabilities("gpt-4o-realtime-preview")).toEqual(["voice_realtime"]);
+    expect(inferCapabilities("gpt-realtime-2.1")).toEqual(["voice_realtime"]);
+    expect(inferCapabilities("gemini-2.0-flash-live-001")).toEqual(["voice_realtime"]);
+    expect(inferCapabilities("gemini-4-live")).toEqual(["voice_realtime"]);
     expect(inferCapabilities("gpt-4o-mini")).toEqual(["chat"]);
 
     const chatModels = getModelCatalog("chat");
     expect(chatModels.every((model) => model.capabilities.includes("chat"))).toBe(true);
     expect(chatModels.some((model) => model.modelId.includes("realtime"))).toBe(false);
     expect(chatModels.some((model) => model.modelId.includes("-live"))).toBe(false);
+
+    const voiceModels = getModelCatalog("voice_realtime");
+    expect(voiceModels.length).toBeGreaterThan(0);
+    expect(voiceModels.every((model) => model.capabilities.includes("voice_realtime"))).toBe(true);
+    expect(voiceModels.some((model) => model.modelId === "gpt-realtime-2.1")).toBe(true);
+    expect(voiceModels.some((model) => model.modelId === "gemini-2.5-flash-native-audio-latest")).toBe(true);
+
+    expect(() =>
+      createLanguageModel(
+        { id: "cred-voice", provider: "openai", capability: "voice_realtime", apiKey: "sk-test" },
+        "gpt-4.1-mini",
+        { capability: "chat" },
+      ),
+    ).toThrow(CapabilityMismatchError);
+    expect(() =>
+      createLanguageModel(
+        { id: "cred-chat", provider: "openai", capability: "chat", apiKey: "sk-test" },
+        "gpt-realtime-2.1",
+        { capability: "voice_realtime" },
+      ),
+    ).toThrow(CapabilityMismatchError);
   });
 
   it("rejects reserved device names server/cloud/sandbox", () => {

@@ -7,7 +7,7 @@ import {
 } from "../src/models/catalog.js";
 
 describe("litellm catalog parsing", () => {
-  it("excludes realtime and live audio-only models from the chat catalog", () => {
+  it("strictly separates realtime/live models into voice_realtime and excludes them from chat", () => {
     const entries = parseLitellmCatalog({
       "vendor/gemini-2.0-flash-live": {
         litellm_provider: "gemini",
@@ -36,17 +36,32 @@ describe("litellm catalog parsing", () => {
         mode: "chat",
       },
     });
-    expect(entries.map((entry) => entry.modelId)).toEqual(["vendor/gpt-4o-mini"]);
-    expect(entries[0]?.capabilities).toEqual(["chat"]);
+    const chatEntries = entries.filter((entry) => entry.capabilities.includes("chat"));
+    const voiceEntries = entries.filter((entry) => entry.capabilities.includes("voice_realtime"));
+    expect(chatEntries.map((entry) => entry.modelId)).toEqual(["vendor/gpt-4o-mini"]);
+    expect(voiceEntries.map((entry) => entry.modelId)).toEqual([
+      "vendor/gemini-2.0-flash-live",
+      "vendor/gemini-2.5-audio-preview",
+      "vendor/unnamed-duplex-voice-v1",
+      "vendor/endpoint-only-voice-v2",
+    ]);
+    expect(
+      entries.some((entry) => entry.modelId === "openai/gpt-realtime-whisper"),
+    ).toBe(false);
     for (const modelId of [
       "gemini-2.0-flash-live",
       "gemini-2.5-audio-preview",
       "gemini-3.1-flash-live-preview",
       "gemini-3.5-live-translate-preview",
       "gemini-live-1",
+      "gpt-realtime-2.1",
+      "gemini-4-live",
     ]) {
-      expect(inferCapabilities(modelId)).toEqual([]);
-      expect(parseLitellmCatalog({ [modelId]: { litellm_provider: "gemini", mode: "chat" } })).toEqual([]);
+      expect(inferCapabilities(modelId)).toEqual(["voice_realtime"]);
+      const [parsed] = parseLitellmCatalog({
+        [modelId]: { litellm_provider: modelId.startsWith("gpt") ? "openai" : "gemini", mode: "chat" },
+      });
+      expect(parsed?.capabilities).toEqual(["voice_realtime"]);
     }
   });
 

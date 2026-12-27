@@ -37,8 +37,17 @@ export const ApprovalDecisionChannelSchema = z.enum([
 ]);
 export type ApprovalDecisionChannel = z.infer<typeof ApprovalDecisionChannelSchema>;
 
-export const ModelCapabilitySchema = z.enum(["chat"]);
+export const ModelCapabilitySchema = z.enum(["chat", "voice_realtime"]);
 export type ModelCapability = z.infer<typeof ModelCapabilitySchema>;
+
+export const VoiceProtocolSchema = z.enum([
+  "openai_webrtc",
+  "gemini_live_ws",
+]);
+export type VoiceProtocol = z.infer<typeof VoiceProtocolSchema>;
+
+export const VoiceCallStatusSchema = z.enum(["active", "ended", "failed"]);
+export type VoiceCallStatus = z.infer<typeof VoiceCallStatusSchema>;
 
 export const ProviderKindSchema = z.enum([
   "openai",

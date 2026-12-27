@@ -37,7 +37,15 @@ export const channelTypeEnum = pgEnum("channel_type", [
   "telegram",
   "discord",
 ]);
-export const modelCapabilityEnum = pgEnum("model_capability", ["chat"]);
+export const modelCapabilityEnum = pgEnum("model_capability", [
+  "chat",
+  "voice_realtime",
+]);
+export const voiceCallStatusEnum = pgEnum("voice_call_status", [
+  "active",
+  "ended",
+  "failed",
+]);
 export const providerKindEnum = pgEnum("provider_kind", [
   "openai",
   "anthropic",
@@ -1180,6 +1188,46 @@ export type ChannelIdentity = typeof channelIdentities.$inferSelect;
 export type ChannelConversationBinding =
   typeof channelConversationBindings.$inferSelect;
 
+export const voiceCalls = pgTable(
+  "voice_calls",
+  {
+    id: id(),
+    conversationId: text("conversation_id")
+      .notNull()
+      .references(() => conversations.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    orgId: text("org_id").references(() => organizations.id, {
+      onDelete: "set null",
+    }),
+    credentialId: text("credential_id").references(() => providerCredentials.id, {
+      onDelete: "set null",
+    }),
+    provider: text("provider").notNull(),
+    modelId: text("model_id").notNull(),
+    protocol: text("protocol").notNull(),
+    voice: text("voice"),
+    permissionMode: permissionModeEnum("permission_mode")
+      .notNull()
+      .default("read_only"),
+    status: voiceCallStatusEnum("status").notNull().default("active"),
+    startedAt: timestamp("started_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    endedAt: timestamp("ended_at", { withTimezone: true }),
+    durationSeconds: integer("duration_seconds"),
+    ...timestamps(),
+  },
+  (table) => [
+    index("voice_calls_conversation_started_idx").on(
+      table.conversationId,
+      table.startedAt,
+    ),
+    index("voice_calls_user_status_idx").on(table.userId, table.status),
+  ],
+);
+
 export const schema = {
   users,
   sessions,
@@ -1201,6 +1249,7 @@ export const schema = {
   providerCredentials,
   modelEndpoints,
   modelPricingOverrides,
+  voiceCalls,
   usageLedger,
   memoryDocuments,
   memoryDocumentVersions,
