@@ -21,6 +21,7 @@
     "dev:daemon": "npm run dev --workspace @helloovo/daemon"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "@types/node": "^26.6.12",
     "tsx": "^4.23.16",
     "typescript": "^5.9.3",

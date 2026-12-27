@@ -240,7 +240,7 @@ export function AuthPage() {
           <h1 className="mt-3 font-serif text-2xl font-medium tracking-tight text-text">
             {t("auth.title")}
           </h1>
-          <p className="mt-1.5 max-w-xs text-sm leading-relaxed text-muted">
+          <p className="mt-1.5 max-w-xs text-balance text-sm leading-relaxed text-muted">
             {t("auth.subtitle")}
           </p>
         </div>

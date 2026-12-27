@@ -1292,7 +1292,7 @@ async function probeServer(raw: string, timeoutMs = 8000): Promise<DeviceProbeSe
         ok: false,
         normalizedUrl: validation.normalizedUrl,
         host: validation.host,
-        error: `server_probe_failed: HTTP ${response.status}`,
+        error: `Could not reach the server (HTTP ${response.status}).`,
       };
     }
     return {
@@ -1313,7 +1313,7 @@ async function probeServer(raw: string, timeoutMs = 8000): Promise<DeviceProbeSe
       ok: false,
       normalizedUrl: validation.normalizedUrl,
       host: validation.host,
-      error: `server_probe_failed: ${message}`,
+      error: `Could not reach the server (${message.replace(/^net::/, "")}).`,
     };
   } finally {
     clearTimeout(timeout);

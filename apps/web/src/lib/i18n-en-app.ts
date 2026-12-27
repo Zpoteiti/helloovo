@@ -12,7 +12,7 @@ export const enApp = {
 
   // Automations
   "automations.title": "Automations",
-  "automations.subtitle": "Gentle background rituals and scheduled tasks that run on your personal OvO.",
+  "automations.subtitle": "Background tasks and scheduled runs on your personal OvO.",
   "automations.heartbeatTitle": "Heartbeat",
   "automations.heartbeatDesc": "OvO wakes up on your chosen interval and follows this prompt. Leave it off to stay quiet.",
   "automations.heartbeatPrompt": "What should OvO check in on?",

@@ -266,7 +266,7 @@ export const zhCore = {
   "devices.detectedFor": "已识别你的系统",
   "devices.downloadFor": "下载 {os} 版",
   "devices.allReleases": "所有版本",
-  "devices.deepLinkNote": "深链接使用 helloovo://pair 协议（不再复用旧的 openoctopus:// 链接）。",
+  "devices.deepLinkNote": "深链接使用 helloovo://pair 协议。",
   "devices.connectedTitle": "已连接设备",
   "devices.connectedDesc": "设备在线时可以共享文件、执行命令并使用本地工具。",
   "devices.noDevices": "还没有配对设备",
