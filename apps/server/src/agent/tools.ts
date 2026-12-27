@@ -377,8 +377,16 @@ function globToRegExp(glob: string): RegExp {
   return new RegExp(`^${withGlob}$`);
 }
 
+export function normalizeCloudWorkspacePath(rawPath: string): string {
+  let clean = rawPath.trim().replace(/\\/g, "/");
+  if (/^\/workspace(?:\/|$)/.test(clean)) {
+    clean = clean.slice("/workspace".length);
+  }
+  return clean.replace(/^\.?\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
+}
+
 function workspaceKey(ctx: Pick<ToolContext, "workspacePrefix">, path: string): string {
-  const clean = path.replace(/\\/g, "/").replace(/^\.?\//, "").replace(/^\/+/, "");
+  const clean = normalizeCloudWorkspacePath(path);
   if (!clean || clean.includes("..")) {
     throw Object.assign(new Error("Invalid workspace path"), { code: "invalid_path" });
   }
@@ -664,7 +672,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const readFileHandler = createRoutedHandler(ctx, "read_file", async (input) => {
     const args = asRecord(input);
     const rawPath = String(args.path ?? "").trim();
-    const cleanedPath = rawPath.replace(/\\/g, "/").replace(/^\.?\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
+    const cleanedPath = normalizeCloudWorkspacePath(rawPath);
     const offset = typeof args.offset === "number" ? args.offset : undefined;
     const limit = typeof args.limit === "number" ? args.limit : undefined;
 
@@ -1039,7 +1047,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     createRoutedHandler(ctx, "glob", async (input) => {
       const args = asRecord(input);
       const pattern = String(args.pattern ?? "**/*");
-      const subPath = String(args.path ?? "").replace(/^\/+|\/+$/g, "");
+      const subPath = normalizeCloudWorkspacePath(String(args.path ?? ""));
       const explicitSkills =
         subPath === "skills" ||
         subPath.startsWith("skills/") ||
@@ -1083,7 +1091,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       async (input) => {
         const args = asRecord(input);
         const pattern = String(args.pattern ?? "");
-        const subPath = String(args.path ?? "").replace(/^\/+|\/+$/g, "");
+        const subPath = normalizeCloudWorkspacePath(String(args.path ?? ""));
         const explicitSkills = subPath === "skills" || subPath.startsWith("skills/");
         const maxResults = Math.min(200, Math.max(1, Number(args.max_results ?? 50)));
         let regex: RegExp;

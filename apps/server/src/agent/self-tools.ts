@@ -39,6 +39,7 @@ import {
 } from "../mcp/device-gateway.js";
 import { registerDeviceOAuthRelayState, startMcpOAuth } from "../mcp/oauth.js";
 import { findCatalogEntry } from "../models/catalog.js";
+import { scoreToolSearchMatch } from "./tool-search.js";
 import {
   syncCronSchedule,
   syncDreamSchedule,
@@ -466,11 +467,15 @@ export function isSelfConfigTool(toolName: string): boolean {
 }
 
 export function searchSelfConfigTools(query: string): SelfConfigToolDef[] {
-  const needle = query.trim().toLowerCase();
+  const needle = query.trim();
   if (!needle) return [...SELF_CONFIG_TOOLS];
-  return SELF_CONFIG_TOOLS.filter((tool) =>
-    `${tool.name} ${tool.description}`.toLowerCase().includes(needle),
-  );
+  return SELF_CONFIG_TOOLS.map((tool) => ({
+    tool,
+    score: scoreToolSearchMatch(`${tool.name} ${tool.description}`, needle),
+  }))
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .map((entry) => entry.tool);
 }
 
 /**

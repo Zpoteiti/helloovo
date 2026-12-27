@@ -140,6 +140,7 @@ import {
   validateReasoningForModel,
 } from "./run-resources.js";
 import { reapStaleRuns } from "./reaper.js";
+import { scoreToolSearchMatch } from "./tool-search.js";
 
 const REPLICA_ID = `replica_${crypto.randomUUID()}`;
 const LEASE_DURATION_MS = 60_000;
@@ -576,7 +577,7 @@ async function executeRun(runId: string): Promise<void> {
         if (!sandboxPromise) {
           sandboxPromise = sandboxProvider
             .create({
-              workspaceId: workspacePrefix,
+              workspaceId: defaultWs.id,
               env: { OVO_WORKSPACE: "/workspace" },
             })
             .then(async (instance) => {
@@ -800,10 +801,8 @@ async function executeRun(runId: string): Promise<void> {
           inputSchema?: unknown;
         }> = [];
         if (conversation.kind === "channel_mirror") {
-          const needle = query.trim().toLowerCase();
-          const haystack =
-            `${READ_CHANNEL_ATTACHMENT_TOOL.name} ${READ_CHANNEL_ATTACHMENT_TOOL.description}`.toLowerCase();
-          if (!needle || haystack.includes(needle)) {
+          const haystack = `${READ_CHANNEL_ATTACHMENT_TOOL.name} ${READ_CHANNEL_ATTACHMENT_TOOL.description}`;
+          if (scoreToolSearchMatch(haystack, query) > 0) {
             channelTools.push({
               name: READ_CHANNEL_ATTACHMENT_TOOL.name,
               description: READ_CHANNEL_ATTACHMENT_TOOL.description,

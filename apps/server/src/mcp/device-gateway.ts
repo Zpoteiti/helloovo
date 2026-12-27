@@ -21,6 +21,7 @@ import {
   getServerIdentity,
   signServerChallenge,
 } from "../security/server-identity.js";
+import { scoreToolSearchMatch } from "../agent/tool-search.js";
 
 export interface DeviceToolInfo {
   name: string;
@@ -391,27 +392,32 @@ export async function listDeviceTools(
     nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
   }
 
-  const out: Array<
-    DeviceToolInfo & {
+  const scored: Array<{
+    score: number;
+    tool: DeviceToolInfo & {
       deviceId: string;
       deviceName: string;
       ownerName: string;
       qualifiedName: string;
-    }
-  > = [];
+    };
+  }> = [];
   for (const conn of scopedConnections) {
     const hasCollision = (nameCounts.get(conn.name.toLowerCase()) ?? 0) > 1;
     const prefix = hasCollision ? `${conn.ownerName}/${conn.name}` : conn.name;
     for (const tool of conn.tools) {
       if (INTERNAL_DEVICE_RPC_TOOLS.has(tool.name)) continue;
-      const haystack = `${tool.name} ${tool.description ?? ""} ${conn.name} ${conn.ownerName}`.toLowerCase();
-      if (needle && !haystack.includes(needle)) continue;
-      out.push({
-        ...tool,
-        deviceId: conn.deviceId,
-        deviceName: conn.name,
-        ownerName: conn.ownerName,
-        qualifiedName: `${prefix}__${tool.name}`,
+      const haystack = `${tool.name} ${tool.description ?? ""} ${conn.name} ${conn.ownerName}`;
+      const score = needle ? scoreToolSearchMatch(haystack, needle) : 1;
+      if (score <= 0) continue;
+      scored.push({
+        score,
+        tool: {
+          ...tool,
+          deviceId: conn.deviceId,
+          deviceName: conn.name,
+          ownerName: conn.ownerName,
+          qualifiedName: `${prefix}__${tool.name}`,
+        },
       });
     }
     if (conn.localMcpTools) {
@@ -420,21 +426,27 @@ export async function listDeviceTools(
         if (route.oauth && preferredOwnerUserId && conn.userId !== preferredOwnerUserId) {
           continue;
         }
-        const haystack = `${key} ${route.serverName} ${route.toolName} ${route.description ?? ""} ${conn.name} ${conn.ownerName}`.toLowerCase();
-        if (needle && !haystack.includes(needle)) continue;
-        out.push({
-          name: key,
-          description: route.description,
-          inputSchema: route.inputSchema,
-          deviceId: conn.deviceId,
-          deviceName: conn.name,
-          ownerName: conn.ownerName,
-          qualifiedName: hasCollision ? `${prefix}__${key}` : key,
+        const haystack = `${key} ${route.serverName} ${route.toolName} ${route.description ?? ""} ${conn.name} ${conn.ownerName}`;
+        const score = needle ? scoreToolSearchMatch(haystack, needle) : 1;
+        if (score <= 0) continue;
+        scored.push({
+          score,
+          tool: {
+            name: key,
+            description: route.description,
+            inputSchema: route.inputSchema,
+            deviceId: conn.deviceId,
+            deviceName: conn.name,
+            ownerName: conn.ownerName,
+            qualifiedName: hasCollision ? `${prefix}__${key}` : key,
+          },
         });
       }
     }
   }
-  return out;
+  return scored
+    .sort((a, b) => b.score - a.score)
+    .map((entry) => entry.tool);
 }
 
 export function findConnectedDevice(

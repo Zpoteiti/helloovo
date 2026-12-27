@@ -23,6 +23,7 @@ import {
   resolveUserMcpBearerToken,
 } from "../mcp/oauth.js";
 import { canAccessModelCredential } from "../security/access.js";
+import { scoreToolSearchMatch } from "./tool-search.js";
 
 export function resolveModelRef(input: {
   requested?: ModelRef | null;
@@ -419,7 +420,10 @@ export async function resolveSubagentModel(input: {
 
 export async function searchCloudToolsForUser(userId: string, query: string) {
   const servers = await listAccessibleMcpServers(userId);
-  const results: Array<{ name: string; description?: string; inputSchema?: unknown }> = [];
+  const scored: Array<{
+    score: number;
+    tool: { name: string; description?: string; inputSchema?: unknown };
+  }> = [];
   for (const server of servers) {
     try {
       const bearerToken = await resolveUserMcpBearerToken(userId, server);
@@ -432,17 +436,23 @@ export async function searchCloudToolsForUser(userId: string, query: string) {
         bearerToken,
       });
       for (const tool of tools) {
-        const hay = `${tool.name} ${tool.description ?? ""}`.toLowerCase();
-        if (query && !hay.includes(query.toLowerCase())) continue;
-        results.push({
-          name: `${server.name}__${tool.name}`,
-          description: tool.description,
-          inputSchema: tool.inputSchema,
+        const hay = `${server.name} ${tool.name} ${tool.description ?? ""}`;
+        const score = scoreToolSearchMatch(hay, query);
+        if (score <= 0) continue;
+        scored.push({
+          score,
+          tool: {
+            name: `${server.name}__${tool.name}`,
+            description: tool.description,
+            inputSchema: tool.inputSchema,
+          },
         });
       }
     } catch {
       // Unreachable cloud server is ignored for search.
     }
   }
-  return results;
+  return scored
+    .sort((a, b) => b.score - a.score)
+    .map((entry) => entry.tool);
 }

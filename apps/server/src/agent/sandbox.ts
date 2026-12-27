@@ -255,6 +255,15 @@ export interface OpenSandboxProviderDeps {
   offlineCooldownMs?: number;
 }
 
+export function sanitizeSandboxMetadataValue(value: string): string {
+  const sanitized = value
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/-+/g, "-")
+    .slice(0, 63)
+    .replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, "");
+  return sanitized || "workspace";
+}
+
 export class OpenSandboxProvider implements SandboxProvider {
   readonly enabled = true;
   readonly kind = "opensandbox" as const;
@@ -360,7 +369,7 @@ export class OpenSandboxProvider implements SandboxProvider {
         },
         image: opts.image ?? this.cfg.image,
         timeoutSeconds: this.cfg.timeoutSeconds,
-        metadata: { workspaceId: opts.workspaceId },
+        metadata: { workspaceId: sanitizeSandboxMetadataValue(opts.workspaceId) },
         env: opts.env,
         resource: {
           cpu: this.cfg.cpu ?? "1",

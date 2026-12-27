@@ -232,7 +232,7 @@ async function executeApprovedTool(
       if (!sandboxPromise) {
         sandboxPromise = sandboxProvider
           .create({
-            workspaceId: workspacePrefix,
+            workspaceId: defaultWs.id,
             env: { OVO_WORKSPACE: "/workspace" },
           })
           .then((instance) => {

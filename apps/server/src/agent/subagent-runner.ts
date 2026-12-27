@@ -483,7 +483,7 @@ async function executeSubagentTurn(input: {
           const sandboxPlans = resolveSandboxMountPlans(accessibleWorkspaces);
           ownedSandboxPromise = ctx.sandboxProvider
             .create({
-              workspaceId: ctx.workspacePrefix,
+              workspaceId: ctx.workspaceId,
               env: { OVO_WORKSPACE: "/workspace" },
             })
             .then(async (instance) => {

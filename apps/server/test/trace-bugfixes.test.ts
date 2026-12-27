@@ -1,0 +1,60 @@
+import { describe, expect, it } from "vitest";
+import { normalizeCloudWorkspacePath } from "../src/agent/tools.js";
+import { sanitizeSandboxMetadataValue } from "../src/agent/sandbox.js";
+import { scoreToolSearchMatch } from "../src/agent/tool-search.js";
+import { searchSelfConfigTools } from "../src/agent/self-tools.js";
+
+describe("trace 11c5b629 bugfixes", () => {
+  it("strips leading /workspace/ mount prefix without touching relative workspace folders", () => {
+    expect(normalizeCloudWorkspacePath("/workspace/skills/composio/SKILL.md")).toBe(
+      "skills/composio/SKILL.md",
+    );
+    expect(normalizeCloudWorkspacePath("/workspace")).toBe("");
+    expect(normalizeCloudWorkspacePath("/workspace/")).toBe("");
+    expect(normalizeCloudWorkspacePath("skills/composio/SKILL.md")).toBe(
+      "skills/composio/SKILL.md",
+    );
+    expect(normalizeCloudWorkspacePath("./notes/todo.md")).toBe("notes/todo.md");
+    expect(normalizeCloudWorkspacePath("workspace/notes.md")).toBe("workspace/notes.md");
+    expect(normalizeCloudWorkspacePath("\\workspace\\a\\b.txt")).toBe("a/b.txt");
+  });
+
+  it("sanitizes OpenSandbox metadata labels to valid K8s label values", () => {
+    const label = sanitizeSandboxMetadataValue(
+      "users/EdpW5x3EYUSZ41kARa7nnbMfWDQVwgGC/workspace",
+    );
+    expect(label.length).toBeLessThanOrEqual(63);
+    expect(label).toMatch(/^[a-zA-Z0-9]([a-zA-Z0-9._-]*[a-zA-Z0-9])?$/);
+    expect(label).not.toContain("/");
+
+    const long = sanitizeSandboxMetadataValue(`${"a".repeat(80)}---`);
+    expect(long.length).toBeLessThanOrEqual(63);
+    expect(long).toMatch(/^[a-zA-Z0-9]([a-zA-Z0-9._-]*[a-zA-Z0-9])?$/);
+
+    expect(sanitizeSandboxMetadataValue("///")).toBe("workspace");
+  });
+
+  it("matches multi-word tool_search queries by tokenized terms and ranks stronger hits first", () => {
+    expect(
+      scoreToolSearchMatch(
+        "ovo_mcp_add Add a cloud MCP server (supports authType='oauth')",
+        "oauth authorize connect mcp server",
+      ),
+    ).toBeGreaterThan(
+      scoreToolSearchMatch(
+        "ovo_org_create Create an organization",
+        "oauth authorize connect mcp server",
+      ),
+    );
+    expect(
+      scoreToolSearchMatch(
+        "ovo_org_create Create an organization",
+        "oauth authorize connect mcp server",
+      ),
+    ).toBe(0);
+
+    const hits = searchSelfConfigTools("oauth authorize connect mcp server");
+    expect(hits.some((tool) => tool.name === "ovo_mcp_add")).toBe(true);
+    expect(hits[0]?.name).toMatch(/^ovo_mcp_/);
+  });
+});
