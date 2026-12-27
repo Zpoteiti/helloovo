@@ -1,4 +1,5 @@
 import path from "node:path";
+import { isRedisEnabled, withRedisLock } from "../infra/redis.js";
 import { sha256Hex } from "../lib/crypto.js";
 import type { AccessibleWorkspaceInfo } from "../security/access.js";
 import type { WorkspaceStorage } from "../storage/index.js";
@@ -136,7 +137,14 @@ async function withStoragePrefixLock<T>(
   fn: () => Promise<T>,
 ): Promise<T> {
   const prev = storagePrefixLocks.get(storagePrefix) ?? Promise.resolve();
-  const next = prev.catch(() => undefined).then(fn);
+  const run = () =>
+    isRedisEnabled()
+      ? withRedisLock(`ovo:lock:sync:${sha256Hex(storagePrefix)}`, fn, {
+          ttlSeconds: 60,
+          waitMs: 30_000,
+        })
+      : fn();
+  const next = prev.catch(() => undefined).then(run);
   storagePrefixLocks.set(storagePrefix, next);
   try {
     return await next;

@@ -14,7 +14,7 @@ import {
   type ChannelConnection as ChannelConnectionRow,
 } from "../db/schema.js";
 import { encryptAtRest } from "../lib/crypto.js";
-import { consumeBindTokenNonce, verifyBindToken } from "../channels/bind-token.js";
+import { consumeBindTokenNonceAsync, verifyBindToken } from "../channels/bind-token.js";
 import { channelManager } from "../channels/manager.js";
 import {
   decryptConnectionCredentials,
@@ -712,7 +712,7 @@ channelRoutes.post("/api/channels/bind", async (c) => {
         "This platform identity is already linked to another user",
       );
     }
-    if (!consumeBindTokenNonce(payload.nonce, payload.exp)) {
+    if (!(await consumeBindTokenNonceAsync(payload.nonce, payload.exp))) {
       throw new ApiHttpError(
         409,
         ErrorCodes.CONFLICT,

@@ -11,8 +11,8 @@ import {
 import {
   callDeviceTool,
   createAmbiguousDeviceError,
-  getDeviceConnections,
   getDeviceLocalMcpRoute,
+  getOnlineDeviceSnapshot,
   listDeviceTools,
   resolveConnectedDevice,
 } from "../mcp/device-gateway.js";
@@ -48,7 +48,7 @@ async function matchDeviceTool(
     return { deviceId: matches[0]!.deviceId, name: matches[0]!.name };
   }
   const owned = matches.filter(
-    (m) => getDeviceConnections().get(m.deviceId)?.userId === userId,
+    (m) => getOnlineDeviceSnapshot(m.deviceId)?.userId === userId,
   );
   if (owned.length === 1) {
     return { deviceId: owned[0]!.deviceId, name: owned[0]!.name };
@@ -58,7 +58,7 @@ async function matchDeviceTool(
     matches.map((m) => ({
       deviceId: m.deviceId,
       name: m.deviceName,
-      ownerUserId: getDeviceConnections().get(m.deviceId)?.userId ?? "",
+      ownerUserId: getOnlineDeviceSnapshot(m.deviceId)?.userId ?? "",
       ownerName: m.ownerName,
     })),
   );
@@ -201,7 +201,7 @@ export function createSharedToolCallbacks(
           });
         }
         const rawRoute = getDeviceLocalMcpRoute(resolved.device.deviceId, toolName);
-        if (rawRoute?.oauth && getDeviceConnections().get(resolved.device.deviceId)?.userId !== userId) {
+        if (rawRoute?.oauth && getOnlineDeviceSnapshot(resolved.device.deviceId)?.userId !== userId) {
           throw Object.assign(
             new Error("This OAuth-authenticated local MCP server is restricted to the device owner."),
             { code: "forbidden" },

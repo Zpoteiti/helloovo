@@ -3,11 +3,18 @@ import { and, desc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { ErrorCodes } from "@helloovo/shared";
 import { db } from "../db/index.js";
-import { pendingApprovals, savedApprovals } from "../db/schema.js";
+import { agentRuns, pendingApprovals, savedApprovals } from "../db/schema.js";
 import {
   approvalManager,
   approvalSignaturePayload,
+  type ApprovalDecision,
 } from "../agent/approvals.js";
+import {
+  REPLICA_ID,
+  approvalRpcChannel,
+  isRedisEnabled,
+  sendRpcToReplica,
+} from "../infra/redis.js";
 import { enqueueApprovalResume } from "../scheduler/boss.js";
 import { eventBus } from "../agent/event-bus.js";
 import { encryptAtRest, verifyApprovalSignature } from "../lib/crypto.js";
@@ -208,20 +215,52 @@ approvalRoutes.post("/api/approvals/:id/decision", async (c) => {
         targetDevice: approval.targetDevice ?? null,
       });
     }
-    const resolvedInMemory = approvalManager.resolve(id, {
+    const decision: ApprovalDecision = {
       approved: status === "approved",
       reason: expired ? "approval_expired" : body.reason,
       ...(status === "approved" && cleanedSecrets && Object.keys(cleanedSecrets).length > 0
         ? { secretValues: cleanedSecrets }
         : {}),
-    });
-    eventBus.append(approval.runId, {
-      type: "approval_resolved",
-      approvalId: id,
-      status,
-      decidedByUserId: user.id,
-    });
-    if (!resolvedInMemory) {
+    };
+    const resolvedInMemory = approvalManager.resolve(id, decision);
+    let resolved = resolvedInMemory;
+    if (!resolved && isRedisEnabled()) {
+      const [run] = await db
+        .select({ leaseOwner: agentRuns.leaseOwner })
+        .from(agentRuns)
+        .where(eq(agentRuns.id, approval.runId))
+        .limit(1);
+      if (run?.leaseOwner && run.leaseOwner !== REPLICA_ID) {
+        try {
+          const rpcRes = await sendRpcToReplica<
+            { approvalId: string; decision: ApprovalDecision },
+            { resolved: boolean }
+          >(
+            run.leaseOwner,
+            approvalRpcChannel(run.leaseOwner),
+            { approvalId: id, decision },
+            3_000,
+          );
+          resolved = Boolean(rpcRes?.resolved);
+        } catch (error) {
+          console.warn(
+            "[approvals] remote RPC resolve failed; falling back to durable resume:",
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+      }
+    }
+    // Only emit directly on the owning replica (or single-node mode) so a non-owning
+    // replica never injects a colliding seq: 1 or poisons getSinceAsync(runId).
+    if (resolvedInMemory || !isRedisEnabled()) {
+      eventBus.append(approval.runId, {
+        type: "approval_resolved",
+        approvalId: id,
+        status,
+        decidedByUserId: user.id,
+      });
+    }
+    if (!resolved) {
       try {
         await enqueueApprovalResume(id);
       } catch (error) {

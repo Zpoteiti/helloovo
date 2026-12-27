@@ -36,7 +36,7 @@ import { triggerBackgroundWakeupRun } from "../agent/runtime.js";
 import { issueVoiceSession } from "../voice/adapters.js";
 import { buildVoiceSystemInstructions } from "../voice/context.js";
 import {
-  hasActiveVoiceCall,
+  hasActiveVoiceCallAsync,
   registerActiveVoiceCall,
   touchActiveVoiceCall,
   unregisterActiveVoiceCall,
@@ -719,7 +719,7 @@ voiceRoutes.post("/api/voice/calls/:id/end", async (c) => {
       if (row) updated = row;
     }
 
-    if (!hasActiveVoiceCall(existing.conversationId)) {
+    if (!(await hasActiveVoiceCallAsync(existing.conversationId))) {
       void triggerBackgroundWakeupRun(existing.conversationId).catch(() => undefined);
     }
 

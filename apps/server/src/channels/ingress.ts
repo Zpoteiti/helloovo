@@ -634,33 +634,38 @@ export class ChannelIngressService {
     runId: string,
     timeoutMs = 15 * 60_000,
   ): Promise<{ status: string } | null> {
-    return new Promise((resolve) => {
-      let settled = false;
-      let unsubscribe: (() => void) | null = null;
-      const finish = (value: { status: string } | null) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        unsubscribe?.();
-        resolve(value);
-      };
-      const existing = eventBus.getSince(runId, 0).events;
-      const done = existing.find((event) => event.type === "done");
-      if (done && done.type === "done") {
-        resolve({ status: done.status });
-        return;
+    const deadline = Date.now() + timeoutMs;
+    let lastSeq = 0;
+    for (;;) {
+      const existing = await eventBus.getSinceAsync(runId, lastSeq);
+      const done = existing.events.find((event) => event.type === "done");
+      if (done && done.type === "done") return { status: done.status };
+      if (existing.events.length > 0) {
+        lastSeq = existing.nextSeq;
       }
-      const timer = setTimeout(() => finish(null), timeoutMs);
-      timer.unref?.();
-      unsubscribe = eventBus.subscribe(runId, (event) => {
-        if (event.type === "done") finish({ status: event.status });
-      });
-      const refreshed = eventBus.getSince(runId, 0).events;
-      const lateDone = refreshed.find((event) => event.type === "done");
-      if (lateDone && lateDone.type === "done") {
-        finish({ status: lateDone.status });
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return null;
+      const batch = await eventBus.waitForEvents(
+        runId,
+        lastSeq,
+        Math.min(remaining, 15_000),
+      );
+      if (batch && batch.events.length > 0) {
+        const batchDone = batch.events.find((event) => event.type === "done");
+        if (batchDone && batchDone.type === "done") {
+          return { status: batchDone.status };
+        }
+        lastSeq = Math.max(lastSeq, batch.nextSeq);
+      } else if (await eventBus.isDoneAsync(runId)) {
+        const finalBatch = await eventBus.getSinceAsync(runId, 0);
+        const finalDone = finalBatch.events.find((event) => event.type === "done");
+        if (finalDone && finalDone.type === "done") {
+          return { status: finalDone.status };
+        }
+        const status = await eventBus.getDoneStatusAsync(runId);
+        return status ? { status } : null;
       }
-    });
+    }
   }
 
   private async deliverRunReply(
@@ -691,7 +696,7 @@ export class ChannelIngressService {
       }
     }
     if (!finalText && terminal.status === "failed") {
-      const errorEvent = [...eventBus.getSince(runId, 0).events]
+      const errorEvent = [...(await eventBus.getSinceAsync(runId, 0)).events]
         .reverse()
         .find((ev) => ev.type === "error");
       if (errorEvent && errorEvent.type === "error" && errorEvent.message) {

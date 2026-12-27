@@ -11,7 +11,7 @@ import {
 } from "../security/access.js";
 import {
   callDeviceTool,
-  getDeviceConnections,
+  getOnlineDeviceSnapshot,
   refreshDeviceLocalMcpTools,
   unwrapMcpJsonResult,
 } from "./device-gateway.js";
@@ -370,7 +370,7 @@ export async function routeMcpOAuthCallback(input: {
     throw new Error("Invalid, mismatched, or expired OAuth state");
   }
   if (consumed.targetDeviceId && consumed.targetServerName) {
-    const conn = getDeviceConnections().get(consumed.targetDeviceId);
+    const conn = getOnlineDeviceSnapshot(consumed.targetDeviceId);
     if (!conn || conn.userId !== input.userId) {
       return {
         kind: "device_offline",

@@ -3,6 +3,11 @@ import type { ApprovalStatus } from "@helloovo/shared";
 import { db, type Database } from "../db/index.js";
 import { pendingApprovals } from "../db/schema.js";
 import { appendMessage } from "../db/conversation-repo.js";
+import {
+  REPLICA_ID,
+  approvalRpcChannel,
+  registerRpcHandler,
+} from "../infra/redis.js";
 
 export interface ApprovalDecision {
   approved: boolean;
@@ -76,6 +81,28 @@ class ApprovalManager {
 }
 
 export const approvalManager = new ApprovalManager();
+
+let unregisterApprovalRpc: (() => void) | null = null;
+
+export function initApprovalsCluster(): void {
+  unregisterApprovalRpc?.();
+  unregisterApprovalRpc = registerRpcHandler<
+    { approvalId?: string; decision?: ApprovalDecision },
+    { resolved: boolean }
+  >(approvalRpcChannel(REPLICA_ID), async (payload) => {
+    if (
+      !payload ||
+      typeof payload.approvalId !== "string" ||
+      !payload.decision ||
+      typeof payload.decision.approved !== "boolean"
+    ) {
+      return { resolved: false };
+    }
+    return {
+      resolved: approvalManager.resolve(payload.approvalId, payload.decision),
+    };
+  });
+}
 
 function stableJsonStringify(value: unknown): string {
   if (value === null || value === undefined) return "null";

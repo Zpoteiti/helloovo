@@ -4,7 +4,8 @@ import {
   TRANSFER_MAX_FILES,
   TRANSFER_MAX_FILE_BYTES,
   TRANSFER_MAX_TOTAL_BYTES,
-  issueTransferTicket,
+  issueTransferTicketAsync,
+  type issueTransferTicket,
 } from "../mcp/transfer-tickets.js";
 import {
   callDeviceTool,
@@ -129,7 +130,9 @@ export interface FileTransferDeps {
     userId: string,
     target: string,
   ) => Promise<{ deviceId: string; name: string }>;
-  issueTicket?: typeof issueTransferTicket;
+  issueTicket?: (
+    input: Parameters<typeof issueTransferTicket>[0],
+  ) => string | Promise<string>;
 }
 
 async function defaultResolveDevice(
@@ -172,7 +175,7 @@ export async function executeFileTransfer(
   const dstIsCloud = isReservedCloudTarget(input.dst_device);
   const callDevice = deps.callDevice ?? callDeviceTool;
   const resolveDev = deps.resolveDevice ?? defaultResolveDevice;
-  const mkTicket = deps.issueTicket ?? issueTransferTicket;
+  const mkTicket = deps.issueTicket ?? issueTransferTicketAsync;
 
   if (mode === "move" && !srcIsCloud) {
     throw Object.assign(
@@ -223,15 +226,17 @@ export async function executeFileTransfer(
   if (srcIsCloud && !dstIsCloud) {
     const dstDev = await resolveDev(ctx.userId, input.dst_device);
     const plan = await inspectCloudSource(ctx.storage, ctx.workspacePrefix, srcRel);
-    const items = plan.files.map((file) => ({
-      relPath: file.relPath,
-      ticket: mkTicket({
-        deviceId: dstDev.deviceId,
-        direction: "download",
-        storageKey: file.key,
-        maxBytes: TRANSFER_MAX_FILE_BYTES,
-      }),
-    }));
+    const items = await Promise.all(
+      plan.files.map(async (file) => ({
+        relPath: file.relPath,
+        ticket: await mkTicket({
+          deviceId: dstDev.deviceId,
+          direction: "download",
+          storageKey: file.key,
+          maxBytes: TRANSFER_MAX_FILE_BYTES,
+        }),
+      })),
+    );
     const raw = await callDevice(dstDev.deviceId, "file_pull_batch", {
       dstPath: input.dst_path,
       kind: plan.kind,
@@ -294,7 +299,7 @@ export async function executeFileTransfer(
       }
       items.push({
         relPath: file.relPath,
-        ticket: mkTicket({
+        ticket: await mkTicket({
           deviceId: srcDev.deviceId,
           direction: "upload",
           storageKey: targetKey,
@@ -345,19 +350,21 @@ export async function executeFileTransfer(
   const relayPrefix = `transfers/${ctx.runId}/${crypto.randomUUID()}`;
   const relayKeys: string[] = [];
   try {
-    const pushItems = files.map((file) => {
-      const relayKey = sanitizeStorageKey(`${relayPrefix}/${file.relPath}`);
-      relayKeys.push(relayKey);
-      return {
-        relPath: file.relPath,
-        ticket: mkTicket({
-          deviceId: srcDev.deviceId,
-          direction: "upload",
-          storageKey: relayKey,
-          maxBytes: TRANSFER_MAX_FILE_BYTES,
-        }),
-      };
-    });
+    const pushItems = await Promise.all(
+      files.map(async (file) => {
+        const relayKey = sanitizeStorageKey(`${relayPrefix}/${file.relPath}`);
+        relayKeys.push(relayKey);
+        return {
+          relPath: file.relPath,
+          ticket: await mkTicket({
+            deviceId: srcDev.deviceId,
+            direction: "upload",
+            storageKey: relayKey,
+            maxBytes: TRANSFER_MAX_FILE_BYTES,
+          }),
+        };
+      }),
+    );
     const pushRaw = await callDevice(srcDev.deviceId, "file_push_batch", {
       srcPath: input.src_path,
       kind,
@@ -365,15 +372,17 @@ export async function executeFileTransfer(
     });
     assertDeviceResultOk(pushRaw, "Source batch push failed");
 
-    const pullItems = files.map((file, i) => ({
-      relPath: file.relPath,
-      ticket: mkTicket({
-        deviceId: dstDev.deviceId,
-        direction: "download",
-        storageKey: relayKeys[i]!,
-        maxBytes: TRANSFER_MAX_FILE_BYTES,
-      }),
-    }));
+    const pullItems = await Promise.all(
+      files.map(async (file, i) => ({
+        relPath: file.relPath,
+        ticket: await mkTicket({
+          deviceId: dstDev.deviceId,
+          direction: "download",
+          storageKey: relayKeys[i]!,
+          maxBytes: TRANSFER_MAX_FILE_BYTES,
+        }),
+      })),
+    );
     const pullRaw = await callDevice(dstDev.deviceId, "file_pull_batch", {
       dstPath: input.dst_path,
       kind,

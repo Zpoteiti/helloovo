@@ -33,7 +33,8 @@ import { cloudMcpHub } from "../mcp/cloud-hub.js";
 import {
   callDeviceTool,
   createAmbiguousDeviceError,
-  getDeviceConnections,
+  getOnlineDeviceSnapshot,
+  isDeviceOnline,
   refreshDeviceLocalMcpTools,
   resolveConnectedDevice,
   unwrapMcpJsonResult,
@@ -602,7 +603,7 @@ async function resolveOwnedOnlineDevice(
   if (resolved.status !== "ok") {
     return { ok: false, code: "device_offline", message: `Device "${targetDevice}" is offline or not accessible` };
   }
-  const conn = getDeviceConnections().get(resolved.device.deviceId);
+  const conn = getOnlineDeviceSnapshot(resolved.device.deviceId);
   if (!conn || conn.userId !== userId) {
     return { ok: false, code: "forbidden", message: "Only the device owner may inspect or modify local MCP servers" };
   }
@@ -1786,12 +1787,11 @@ export async function callSelfConfigTool(
           })
           .from(devices)
           .where(and(inArray(devices.id, [...allowedIds]), isNull(devices.revokedAt)));
-        const live = getDeviceConnections();
         return {
           ok: true,
           devices: rows.map((row) => ({
             ...row,
-            online: live.has(row.id),
+            online: isDeviceOnline(row.id),
             shared: row.ownerUserId !== userId,
           })),
         };

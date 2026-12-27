@@ -28,7 +28,7 @@ import { getServerFingerprint } from "../security/server-identity.js";
 import {
   callDeviceTool,
   closeDeviceConnection,
-  getDeviceConnections,
+  isDeviceOnline,
   refreshDeviceLocalMcpTools,
   unwrapMcpJsonResult,
   updateLiveDeviceName,
@@ -55,7 +55,7 @@ function sanitizeDevice(
   row: typeof devices.$inferSelect,
   opts?: { ownerName?: string | null; isShared?: boolean },
 ) {
-  const online = getDeviceConnections().has(row.id);
+  const online = isDeviceOnline(row.id);
   return {
     id: row.id,
     name: row.name,
@@ -294,7 +294,7 @@ deviceRoutes.get("/api/devices/:id/local-mcp", async (c) => {
     if (device.ownerUserId !== user.id) {
       return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Only the device owner can view local MCP servers" } }, 403);
     }
-    if (!getDeviceConnections().has(id)) {
+    if (!isDeviceOnline(id)) {
       return c.json({ error: { code: ErrorCodes.CONFLICT, message: "Device is offline" } }, 409);
     }
     const raw = await callDeviceTool(id, "local_mcp_list", {});
@@ -319,7 +319,7 @@ deviceRoutes.put("/api/devices/:id/local-mcp", async (c) => {
     if (device.ownerUserId !== user.id) {
       return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Only the device owner can configure local MCP servers" } }, 403);
     }
-    if (!getDeviceConnections().has(id)) {
+    if (!isDeviceOnline(id)) {
       return c.json({ error: { code: ErrorCodes.CONFLICT, message: "Device is offline" } }, 409);
     }
     const body = await parseJsonBody(c, localMcpUpsertSchema);
@@ -354,7 +354,7 @@ deviceRoutes.post("/api/devices/:id/local-mcp/:name/oauth/start", async (c) => {
         403,
       );
     }
-    if (!getDeviceConnections().has(id)) {
+    if (!isDeviceOnline(id)) {
       return c.json({ error: { code: ErrorCodes.CONFLICT, message: "Device is offline" } }, 409);
     }
     const redirectUrl = `${config.publicBaseUrl.replace(/\/+$/, "")}/api/mcp/oauth/callback`;
@@ -407,7 +407,7 @@ deviceRoutes.delete("/api/devices/:id/local-mcp/:name", async (c) => {
     if (device.ownerUserId !== user.id) {
       return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Only the device owner can remove local MCP servers" } }, 403);
     }
-    if (!getDeviceConnections().has(id)) {
+    if (!isDeviceOnline(id)) {
       return c.json({ error: { code: ErrorCodes.CONFLICT, message: "Device is offline" } }, 409);
     }
     const raw = await callDeviceTool(id, "local_mcp_remove", { name });

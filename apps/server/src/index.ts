@@ -13,6 +13,13 @@ import { reapStaleBackgroundTasks } from "./agent/background-tasks.js";
 import { releaseOwnedRunLeases, reapStaleRuns } from "./agent/runtime.js";
 import { reapStaleVoiceCalls } from "./voice/registry.js";
 import { S3WorkspaceStorage, workspaceStorage } from "./storage/index.js";
+import {
+  closeRedis,
+  hasAnyOtherAliveReplica,
+  initRedis,
+  isRedisEnabled,
+} from "./infra/redis.js";
+import { initClusterListeners } from "./infra/cluster.js";
 
 const nodeMajor = Number.parseInt(process.versions.node.split(".")[0] ?? "0", 10);
 if (nodeMajor < 24) {
@@ -20,15 +27,26 @@ if (nodeMajor < 24) {
   process.exit(1);
 }
 
+if (config.redisUrl) {
+  try {
+    await initRedis(config.redisUrl);
+    initClusterListeners();
+  } catch (error) {
+    console.error("[redis] initialization failed — refusing to start", error);
+    process.exit(1);
+  }
+}
+
 if (config.databaseUrl) {
   try {
     await runMigrations();
     console.log("[db] migrations applied");
-    const reapedTasks = await reapStaleBackgroundTasks({ startup: true }).catch(() => 0);
+    const peerAlive = isRedisEnabled() ? await hasAnyOtherAliveReplica() : false;
+    const reapedTasks = await reapStaleBackgroundTasks({ startup: !peerAlive }).catch(() => 0);
     if (reapedTasks > 0) {
       console.log(`[tasks] marked ${reapedTasks} orphaned background task(s) interrupted`);
     }
-    const reapedVoice = await reapStaleVoiceCalls({ startup: true }).catch(() => 0);
+    const reapedVoice = await reapStaleVoiceCalls({ startup: !peerAlive }).catch(() => 0);
     if (reapedVoice > 0) {
       console.log(`[voice] marked ${reapedVoice} orphaned voice call(s) failed`);
     }
@@ -98,6 +116,7 @@ async function shutdown(signal: string): Promise<void> {
     stopCatalogRefreshTimer();
     await channelManager.stop();
     await cloudMcpHub.closeAll();
+    await closeRedis().catch(() => undefined);
     await closeDb();
     await shutdownLangfuse();
   } catch (error) {

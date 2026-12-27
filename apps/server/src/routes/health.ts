@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { config } from "../config.js";
 import { checkDbHealth } from "../db/index.js";
+import { checkRedisHealth } from "../infra/redis.js";
 import { listConfiguredOAuthProviders } from "../auth/index.js";
 import { isSearchEnabled } from "../agent/search.js";
 
@@ -9,13 +10,21 @@ export const healthRoutes = new Hono();
 healthRoutes.get("/health", (c) => c.json({ ok: true }));
 
 healthRoutes.get("/ready", async (c) => {
-  const db = await checkDbHealth();
-  return c.json({
-    ok: db,
-    db,
-    sandbox: config.openSandbox ? "enabled" : "disabled",
-    search: isSearchEnabled() ? "enabled" : "disabled",
-  });
+  const [db, redisHealth] = await Promise.all([
+    checkDbHealth(),
+    checkRedisHealth(),
+  ]);
+  const ok = db && redisHealth !== false;
+  return c.json(
+    {
+      ok,
+      db,
+      redis: redisHealth === null ? "disabled" : redisHealth,
+      sandbox: config.openSandbox ? "enabled" : "disabled",
+      search: isSearchEnabled() ? "enabled" : "disabled",
+    },
+    ok ? 200 : 503,
+  );
 });
 
 healthRoutes.get("/api/auth/config", (c) =>

@@ -1,3 +1,10 @@
+import {
+  REDIS_CHANNELS,
+  REPLICA_ID,
+  isRedisEnabled,
+  publishJson,
+  subscribeJson,
+} from "../infra/redis.js";
 import { sha256Hex } from "../lib/crypto.js";
 import type { WorkspaceStorage } from "../storage/index.js";
 
@@ -336,6 +343,21 @@ export const BUILTIN_BUILD_HASH = sha256Hex(
 
 const syncedBuildByUser = new Map<string, string>();
 const memoryIndexByUser = new Map<string, SkillSummary[]>();
+let unsubscribeSkillsInvalidate: (() => void) | null = null;
+
+export function initSkillsCluster(): void {
+  unsubscribeSkillsInvalidate?.();
+  unsubscribeSkillsInvalidate = subscribeJson(
+    REDIS_CHANNELS.CTRL_SKILLS_INVALIDATE,
+    (payload) => {
+      const msg = payload as { userId?: unknown; originReplicaId?: unknown } | null;
+      if (!msg || msg.originReplicaId === REPLICA_ID) return;
+      if (typeof msg.userId === "string" && msg.userId) {
+        memoryIndexByUser.delete(msg.userId);
+      }
+    },
+  );
+}
 
 export function slugifySkillId(input: string): string {
   const slug = input
@@ -443,6 +465,12 @@ export async function invalidateSkillsIndex(
   memoryIndexByUser.delete(userId);
   if (storage && workspacePrefix) {
     await storage.delete(`${workspacePrefix}/${SKILLS_INDEX_REL}`).catch(() => undefined);
+  }
+  if (isRedisEnabled()) {
+    await publishJson(REDIS_CHANNELS.CTRL_SKILLS_INVALIDATE, {
+      userId,
+      originReplicaId: REPLICA_ID,
+    });
   }
 }
 

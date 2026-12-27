@@ -5,6 +5,7 @@ import { ErrorCodes } from "@helloovo/shared";
 import { db } from "../db/index.js";
 import { devices } from "../db/schema.js";
 import { sha256Hex } from "../lib/crypto.js";
+import { getRedisClient, isRedisEnabled } from "../infra/redis.js";
 import { workspaceStorage } from "../storage/index.js";
 
 export const TRANSFER_TICKET_TTL_MS = 5 * 60 * 1000;
@@ -67,6 +68,69 @@ export function consumeTransferTicket(
   return rec;
 }
 
+const TRANSFER_TICKET_TTL_SECONDS = Math.ceil(TRANSFER_TICKET_TTL_MS / 1000);
+
+function transferTicketKey(ticket: string): string {
+  return `ovo:transfer:${ticket}`;
+}
+
+export async function issueTransferTicketAsync(input: {
+  deviceId: string;
+  direction: TransferTicketDirection;
+  storageKey: string;
+  maxBytes?: number;
+}): Promise<string> {
+  if (!isRedisEnabled()) {
+    return issueTransferTicket(input);
+  }
+  const client = getRedisClient();
+  if (!client) return issueTransferTicket(input);
+  const ticket = randomBytes(24).toString("base64url");
+  const record: TransferTicketRecord = {
+    deviceId: input.deviceId,
+    direction: input.direction,
+    storageKey: input.storageKey,
+    maxBytes: input.maxBytes ?? TRANSFER_MAX_FILE_BYTES,
+    expiresAt: Date.now() + TRANSFER_TICKET_TTL_MS,
+  };
+  await client.set(
+    transferTicketKey(ticket),
+    JSON.stringify(record),
+    "EX",
+    TRANSFER_TICKET_TTL_SECONDS,
+  );
+  return ticket;
+}
+
+export async function consumeTransferTicketAsync(
+  ticket: string,
+  expectedDeviceId: string,
+  expectedDirection: TransferTicketDirection,
+): Promise<TransferTicketRecord | null> {
+  if (!isRedisEnabled()) {
+    return consumeTransferTicket(ticket, expectedDeviceId, expectedDirection);
+  }
+  const client = getRedisClient();
+  if (!client) {
+    return consumeTransferTicket(ticket, expectedDeviceId, expectedDirection);
+  }
+  const raw = await client.getdel(transferTicketKey(ticket));
+  if (!raw) return null;
+  let rec: TransferTicketRecord;
+  try {
+    rec = JSON.parse(raw) as TransferTicketRecord;
+  } catch {
+    return null;
+  }
+  if (!rec || typeof rec.expiresAt !== "number" || rec.expiresAt <= Date.now()) {
+    return null;
+  }
+  if (rec.deviceId !== expectedDeviceId || rec.direction !== expectedDirection) {
+    return null;
+  }
+  return rec;
+}
+
 export function clearTransferTicketsForTests(): void {
   ticketStore.clear();
 }
@@ -116,7 +180,7 @@ deviceTransferRoutes.get("/api/internal/device-transfer/:ticket", async (c) => {
   if (!device) {
     return c.json({ error: { code: ErrorCodes.UNAUTHORIZED, message: "Invalid device token" } }, 401);
   }
-  const ticket = consumeTransferTicket(c.req.param("ticket"), device.deviceId, "download");
+  const ticket = await consumeTransferTicketAsync(c.req.param("ticket"), device.deviceId, "download");
   if (!ticket) {
     return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Invalid, used, or expired transfer ticket" } }, 404);
   }
@@ -138,7 +202,7 @@ deviceTransferRoutes.put("/api/internal/device-transfer/:ticket", async (c) => {
   if (!device) {
     return c.json({ error: { code: ErrorCodes.UNAUTHORIZED, message: "Invalid device token" } }, 401);
   }
-  const ticket = consumeTransferTicket(c.req.param("ticket"), device.deviceId, "upload");
+  const ticket = await consumeTransferTicketAsync(c.req.param("ticket"), device.deviceId, "upload");
   if (!ticket) {
     return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Invalid, used, or expired transfer ticket" } }, 404);
   }

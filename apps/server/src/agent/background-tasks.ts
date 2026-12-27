@@ -1,6 +1,14 @@
 import { and, count, desc, eq, inArray, lt, ne, sql } from "drizzle-orm";
 import { db } from "../db/index.js";
 import { backgroundTasks } from "../db/schema.js";
+import {
+  REDIS_CHANNELS,
+  getRedisClient,
+  isRedisEnabled,
+  publishJson,
+  registerHeartbeatCallback,
+  subscribeJson,
+} from "../infra/redis.js";
 import type { PermissionMode, TriggerSource } from "@helloovo/shared";
 
 export const MAX_BACKGROUND_TASKS_PER_CONVERSATION = 4;
@@ -8,6 +16,7 @@ export const MAX_BACKGROUND_TASKS_PER_USER = 8;
 export const MAX_BACKGROUND_WAKEUP_DEPTH = 4;
 export const BACKGROUND_SUBAGENT_TIMEOUT_MS = 10 * 60 * 1000;
 export const BACKGROUND_EXEC_TIMEOUT_MS = 30 * 60 * 1000;
+const TASK_ALIVE_TTL_SECONDS = 45;
 
 export type BackgroundTaskStatus =
   | "running"
@@ -40,6 +49,61 @@ export interface BackgroundTaskNotice {
 const activeTasks = new Map<string, ActiveBackgroundTaskHandle>();
 const pendingWakeupsByRun = new Map<string, BackgroundTaskNotice[]>();
 const pendingSteersByTask = new Map<string, string[]>();
+let unregisterTaskHeartbeat: (() => void) | null = null;
+let unsubscribeKillTask: (() => void) | null = null;
+let unsubscribeSteerTask: (() => void) | null = null;
+
+function taskAliveKey(taskId: string): string {
+  return `ovo:task:${taskId}:alive`;
+}
+
+async function mirrorTaskAliveToRedis(taskId: string): Promise<void> {
+  const cmd = getRedisClient();
+  if (!cmd) return;
+  try {
+    await cmd.set(taskAliveKey(taskId), String(Date.now()), "EX", TASK_ALIVE_TTL_SECONDS);
+  } catch {
+    // Best-effort heartbeat; next tick retries.
+  }
+}
+
+async function removeTaskAliveFromRedis(taskId: string): Promise<void> {
+  const cmd = getRedisClient();
+  if (!cmd) return;
+  try {
+    await cmd.del(taskAliveKey(taskId));
+  } catch {
+    // Best-effort cleanup; TTL expires orphaned keys.
+  }
+}
+
+export function initBackgroundTasksCluster(): void {
+  unregisterTaskHeartbeat?.();
+  unsubscribeKillTask?.();
+  unsubscribeSteerTask?.();
+
+  unregisterTaskHeartbeat = registerHeartbeatCallback(async () => {
+    if (!isRedisEnabled()) return;
+    await Promise.all([...activeTasks.keys()].map((id) => mirrorTaskAliveToRedis(id)));
+  });
+
+  unsubscribeKillTask = subscribeJson(REDIS_CHANNELS.CTRL_KILL_TASK, (payload) => {
+    const taskId = (payload as { taskId?: unknown } | null)?.taskId;
+    if (typeof taskId !== "string" || !taskId) return;
+    const handle = activeTasks.get(taskId);
+    if (!handle) return;
+    handle.abort.abort(new Error("cancelled"));
+    activeTasks.delete(taskId);
+    void removeTaskAliveFromRedis(taskId);
+  });
+
+  unsubscribeSteerTask = subscribeJson(REDIS_CHANNELS.CTRL_STEER_TASK, (payload) => {
+    const msg = payload as { taskId?: unknown; message?: unknown } | null;
+    if (!msg || typeof msg.taskId !== "string" || typeof msg.message !== "string") return;
+    if (!activeTasks.has(msg.taskId)) return;
+    enqueueSubagentSteer(msg.taskId, msg.message);
+  });
+}
 
 export function enqueueSubagentSteer(taskId: string, message: string): number {
   const trimmed = message.trim();
@@ -67,15 +131,45 @@ export function countSubagentSteers(taskId: string): number {
 
 export function registerBackgroundTask(handle: ActiveBackgroundTaskHandle): void {
   activeTasks.set(handle.taskId, handle);
+  if (isRedisEnabled()) {
+    void mirrorTaskAliveToRedis(handle.taskId);
+  }
 }
 
 export function unregisterBackgroundTask(taskId: string): void {
   activeTasks.delete(taskId);
   pendingSteersByTask.delete(taskId);
+  if (isRedisEnabled()) {
+    void removeTaskAliveFromRedis(taskId);
+  }
 }
 
 export function hasActiveBackgroundTask(taskId: string): boolean {
   return activeTasks.has(taskId);
+}
+
+export async function hasActiveBackgroundTaskAsync(taskId: string): Promise<boolean> {
+  if (activeTasks.has(taskId)) return true;
+  const cmd = getRedisClient();
+  if (!cmd) return false;
+  try {
+    return (await cmd.exists(taskAliveKey(taskId))) > 0;
+  } catch {
+    return false;
+  }
+}
+
+export async function sendSteerToBackgroundTaskAsync(
+  taskId: string,
+  message: string,
+): Promise<number> {
+  if (activeTasks.has(taskId)) {
+    return enqueueSubagentSteer(taskId, message);
+  }
+  const trimmed = message.trim();
+  if (!trimmed || !isRedisEnabled()) return 0;
+  await publishJson(REDIS_CHANNELS.CTRL_STEER_TASK, { taskId, message: trimmed });
+  return 1;
 }
 
 export function countActiveBackgroundTasks(conversationId: string): number {
@@ -346,11 +440,23 @@ export async function cancelBackgroundTasksForParentRun(
     )
     .returning({ id: backgroundTasks.id });
   let aborted = 0;
+  const abortedLocalIds = new Set<string>();
   for (const [taskId, handle] of [...activeTasks.entries()]) {
     if (handle.parentRunId !== parentRunId) continue;
     handle.abort.abort(new Error(reason));
     activeTasks.delete(taskId);
+    abortedLocalIds.add(taskId);
+    if (isRedisEnabled()) {
+      void removeTaskAliveFromRedis(taskId);
+    }
     aborted += 1;
+  }
+  if (isRedisEnabled()) {
+    for (const row of updated) {
+      if (!abortedLocalIds.has(row.id)) {
+        void publishJson(REDIS_CHANNELS.CTRL_KILL_TASK, { taskId: row.id });
+      }
+    }
   }
   return Math.max(updated.length, aborted);
 }
@@ -491,6 +597,11 @@ export async function killBackgroundTask(
   if (handle) {
     handle.abort.abort(new Error("cancelled"));
     activeTasks.delete(taskId);
+    if (isRedisEnabled()) {
+      void removeTaskAliveFromRedis(taskId);
+    }
+  } else if (isRedisEnabled()) {
+    await publishJson(REDIS_CHANNELS.CTRL_KILL_TASK, { taskId });
   }
   return { ok: true, status: "cancelled" };
 }
@@ -517,7 +628,18 @@ export async function reapStaleBackgroundTasks(
     .from(backgroundTasks)
     .where(and(...conds));
   if (rows.length === 0) return 0;
-  const ids = rows.map((row) => row.id);
+  let ids = rows.map((row) => row.id);
+  const cmd = !options.startup ? getRedisClient() : null;
+  if (cmd && ids.length > 0) {
+    try {
+      const aliveValues = await cmd.mget(...ids.map(taskAliveKey));
+      ids = ids.filter((_, idx) => aliveValues[idx] === null || aliveValues[idx] === undefined);
+    } catch {
+      // Transient Redis error: skip reaping so healthy remote tasks are not interrupted.
+      return 0;
+    }
+    if (ids.length === 0) return 0;
+  }
   const updated = await db
     .update(backgroundTasks)
     .set({

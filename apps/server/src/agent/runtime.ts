@@ -72,7 +72,14 @@ import {
   resolveVisionSupport,
   unwrapMcpPayload,
 } from "./subagent-runner.js";
-import { hasActiveVoiceCall } from "../voice/registry.js";
+import { hasActiveVoiceCallAsync } from "../voice/registry.js";
+import {
+  REDIS_CHANNELS,
+  REPLICA_ID,
+  isRedisEnabled,
+  isReplicaAlive,
+  publishJson,
+} from "../infra/redis.js";
 import {
   SELF_CONFIG_TOOLS,
   isSelfConfigTool,
@@ -101,7 +108,7 @@ import { workspaceStorage } from "../storage/index.js";
 import { decryptAtRest, signApprovalPayload } from "../lib/crypto.js";
 import {
   INTERNAL_DEVICE_RPC_TOOLS,
-  getDeviceConnections,
+  getOnlineDeviceSnapshot,
   listDeviceTools,
 } from "../mcp/device-gateway.js";
 import {
@@ -141,7 +148,6 @@ import {
 import { reapStaleRuns } from "./reaper.js";
 import { scoreToolSearchMatch } from "./tool-search.js";
 
-const REPLICA_ID = `replica_${crypto.randomUUID()}`;
 const LEASE_DURATION_MS = 60_000;
 const LEASE_HEARTBEAT_MS = 20_000;
 const APPROVAL_TIMEOUT_MS = 10 * 60_000;
@@ -237,14 +243,13 @@ async function attachDynamicTrailingContext(input: {
               ),
             )
         : [];
-    const connections = getDeviceConnections();
     const deviceSummaries = accessibleDevices
       .map((device) => {
         const ownerLabel =
           device.ownerName?.trim() ||
           device.ownerEmail?.split("@")[0]?.trim() ||
           "member";
-        const conn = connections.get(device.id);
+        const conn = getOnlineDeviceSnapshot(device.id);
         const groupCounts = new Map<string, number>();
         if (conn) {
           for (const tool of conn.tools) {
@@ -1017,7 +1022,7 @@ async function executeRun(runId: string): Promise<void> {
           };
           if (hasActiveRunHandle(runId)) {
             enqueueRunWakeup(runId, notice);
-          } else if (hasActiveVoiceCall(convId)) {
+          } else if (await hasActiveVoiceCallAsync(convId)) {
             // Leave wakePending=true so the active voice call owns completion delivery.
           } else {
             await triggerBackgroundWakeupRun(convId).catch((err) => {
@@ -1400,7 +1405,7 @@ async function executeRun(runId: string): Promise<void> {
       prepareStep: async ({ messages: stepMessages }) => {
         const memNotices = drainRunWakeups(runId);
         // Active voice calls own background task completion delivery via /notices.
-        const dbNotices = hasActiveVoiceCall(run.conversationId)
+        const dbNotices = (await hasActiveVoiceCallAsync(run.conversationId))
           ? []
           : await db
               .update(backgroundTasks)
@@ -1670,7 +1675,7 @@ async function executeRun(runId: string): Promise<void> {
 export async function triggerBackgroundWakeupRun(conversationId: string): Promise<void> {
   const active = await findActiveRun(conversationId);
   if (active) return;
-  if (hasActiveVoiceCall(conversationId)) return;
+  if (await hasActiveVoiceCallAsync(conversationId)) return;
   const settled = await db
     .select()
     .from(backgroundTasks)
@@ -2118,9 +2123,19 @@ export async function cancelRun(runId: string): Promise<boolean> {
   if (run.status === "waiting_approval") {
     await cancelPendingApprovalsForConversation(run.conversationId, "run_cancelled");
   }
-  getActiveRunHandle(runId)?.abort.abort(new Error("cancelled"));
+  const localHandle = getActiveRunHandle(runId);
+  localHandle?.abort.abort(new Error("cancelled"));
+  let remoteOwnerAlive = false;
+  if (!localHandle && isRedisEnabled() && run.leaseOwner && run.leaseOwner !== REPLICA_ID) {
+    await publishJson(REDIS_CHANNELS.CTRL_CANCEL_RUN, { runId });
+    remoteOwnerAlive = await isReplicaAlive(run.leaseOwner);
+  }
   await cancelBackgroundTasksForParentRun(runId, "parent_run_cancelled");
-  if (!hasActiveRunHandle(runId) && ["queued", "running", "waiting_approval"].includes(run.status)) {
+  if (
+    !hasActiveRunHandle(runId) &&
+    !remoteOwnerAlive &&
+    ["queued", "running", "waiting_approval"].includes(run.status)
+  ) {
     await db
       .update(agentRuns)
       .set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date() })

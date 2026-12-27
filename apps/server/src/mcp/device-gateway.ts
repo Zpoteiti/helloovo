@@ -13,6 +13,19 @@ import {
 import { db } from "../db/index.js";
 import { devicePairingCodes, deviceStatusEvents, devices, users } from "../db/schema.js";
 import {
+  REDIS_CHANNELS,
+  REPLICA_ID,
+  deviceRpcChannel,
+  getRedisClient,
+  isRedisEnabled,
+  isReplicaAlive,
+  publishJson,
+  registerHeartbeatCallback,
+  registerRpcHandler,
+  sendRpcToReplica,
+  subscribeJson,
+} from "../infra/redis.js";
+import {
   buildDeviceHandshakePayload,
   generateToken,
   sha256Hex,
@@ -124,14 +137,278 @@ export function createAmbiguousDeviceError(
   );
 }
 
-export function updateLiveDeviceName(deviceId: string, name: string): void {
-  const conn = connections.get(deviceId);
-  if (conn) {
-    conn.name = name;
+export interface OnlineDeviceSnapshot {
+  deviceId: string;
+  userId: string;
+  ownerName: string;
+  name: string;
+  tools: DeviceToolInfo[];
+  localMcpTools: Map<string, LocalMcpRoute>;
+  isLocal: boolean;
+  replicaId: string;
+}
+
+interface RedisDeviceRecord {
+  deviceId: string;
+  userId: string;
+  ownerName: string;
+  name: string;
+  replicaId: string;
+  tools: DeviceToolInfo[];
+  localMcpTools: Array<[string, LocalMcpRoute]>;
+  updatedAt: string;
+}
+
+type DevicesSyncMessage =
+  | { action: "upsert"; device: RedisDeviceRecord }
+  | { action: "remove"; deviceId: string; replicaId: string };
+
+type DeviceRpcCommand =
+  | {
+      action: "callDeviceTool";
+      deviceId: string;
+      toolName: string;
+      args: Record<string, unknown>;
+    }
+  | {
+      action: "closeDeviceConnection";
+      deviceId: string;
+      code?: number;
+      reason?: string;
+    }
+  | {
+      action: "refreshDeviceLocalMcpTools";
+      deviceId: string;
+    }
+  | {
+      action: "updateLiveDeviceName";
+      deviceId: string;
+      name: string;
+    };
+
+const DEVICES_REDIS_HASH = "ovo:devices";
+const connections = new Map<string, DeviceConnection>();
+const remoteDevices = new Map<string, OnlineDeviceSnapshot>();
+let deviceClusterInitialized = false;
+
+function serializeDeviceConnection(conn: DeviceConnection): RedisDeviceRecord {
+  return {
+    deviceId: conn.deviceId,
+    userId: conn.userId,
+    ownerName: conn.ownerName,
+    name: conn.name,
+    replicaId: REPLICA_ID,
+    tools: conn.tools,
+    localMcpTools: [...conn.localMcpTools.entries()],
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function toLocalSnapshot(conn: DeviceConnection): OnlineDeviceSnapshot {
+  return {
+    deviceId: conn.deviceId,
+    userId: conn.userId,
+    ownerName: conn.ownerName,
+    name: conn.name,
+    tools: conn.tools,
+    localMcpTools: conn.localMcpTools,
+    isLocal: true,
+    replicaId: REPLICA_ID,
+  };
+}
+
+function deserializeRemoteDevice(raw: unknown): OnlineDeviceSnapshot | null {
+  let obj: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== "object") return null;
+  const rec = obj as Partial<RedisDeviceRecord>;
+  if (
+    typeof rec.deviceId !== "string" ||
+    !rec.deviceId ||
+    typeof rec.userId !== "string" ||
+    !rec.userId ||
+    typeof rec.replicaId !== "string" ||
+    !rec.replicaId ||
+    rec.replicaId === REPLICA_ID
+  ) {
+    return null;
+  }
+  const localMcpTools = new Map<string, LocalMcpRoute>();
+  if (Array.isArray(rec.localMcpTools)) {
+    for (const pair of rec.localMcpTools) {
+      if (
+        Array.isArray(pair) &&
+        pair.length === 2 &&
+        typeof pair[0] === "string" &&
+        pair[1] &&
+        typeof pair[1] === "object"
+      ) {
+        localMcpTools.set(pair[0], pair[1] as LocalMcpRoute);
+      }
+    }
+  }
+  return {
+    deviceId: rec.deviceId,
+    userId: rec.userId,
+    ownerName: typeof rec.ownerName === "string" ? rec.ownerName : "",
+    name: typeof rec.name === "string" ? rec.name : rec.deviceId,
+    tools: Array.isArray(rec.tools) ? rec.tools : [],
+    localMcpTools,
+    isLocal: false,
+    replicaId: rec.replicaId,
+  };
+}
+
+async function syncDeviceToRedis(conn: DeviceConnection): Promise<void> {
+  const redis = getRedisClient();
+  if (!redis) return;
+  try {
+    const record = serializeDeviceConnection(conn);
+    await redis.hset(DEVICES_REDIS_HASH, conn.deviceId, JSON.stringify(record));
+    await publishJson(REDIS_CHANNELS.DEVICES_SYNC, {
+      action: "upsert",
+      device: record,
+    } satisfies DevicesSyncMessage);
+  } catch (error) {
+    console.warn(
+      "[device-gateway] failed to sync device to redis:",
+      error instanceof Error ? error.message : String(error),
+    );
   }
 }
 
-const connections = new Map<string, DeviceConnection>();
+const REMOVE_OWNED_DEVICE_LUA = `
+local raw = redis.call("hget", KEYS[1], ARGV[1])
+if not raw then return 0 end
+local ok, parsed = pcall(cjson.decode, raw)
+if ok and type(parsed) == "table" and parsed.replicaId and parsed.replicaId ~= ARGV[2] then
+  return 0
+end
+return redis.call("hdel", KEYS[1], ARGV[1])
+`;
+
+async function removeDeviceFromRedis(deviceId: string): Promise<void> {
+  const redis = getRedisClient();
+  if (!redis) return;
+  try {
+    const deleted = await redis.eval(
+      REMOVE_OWNED_DEVICE_LUA,
+      1,
+      DEVICES_REDIS_HASH,
+      deviceId,
+      REPLICA_ID,
+    );
+    if (Number(deleted) > 0) {
+      await publishJson(REDIS_CHANNELS.DEVICES_SYNC, {
+        action: "remove",
+        deviceId,
+        replicaId: REPLICA_ID,
+      } satisfies DevicesSyncMessage);
+    }
+  } catch (error) {
+    console.warn(
+      "[device-gateway] failed to remove device from redis:",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+}
+
+async function refreshAllLocalDevicesToRedis(): Promise<void> {
+  const redis = getRedisClient();
+  if (!redis || connections.size === 0) return;
+  for (const conn of connections.values()) {
+    try {
+      const record = serializeDeviceConnection(conn);
+      await redis.hset(DEVICES_REDIS_HASH, conn.deviceId, JSON.stringify(record));
+    } catch {
+      // Best-effort heartbeat refresh.
+    }
+  }
+}
+
+async function refreshRemoteDevicesFromRedis(): Promise<void> {
+  const redis = getRedisClient();
+  if (!redis) return;
+  try {
+    const all = await redis.hgetall(DEVICES_REDIS_HASH);
+    const aliveCache = new Map<string, boolean>();
+    const next = new Map<string, OnlineDeviceSnapshot>();
+    for (const raw of Object.values(all)) {
+      const snap = deserializeRemoteDevice(raw);
+      if (!snap) continue;
+      let alive = aliveCache.get(snap.replicaId);
+      if (alive === undefined) {
+        alive = await isReplicaAlive(snap.replicaId);
+        aliveCache.set(snap.replicaId, alive);
+      }
+      if (!alive) continue;
+      next.set(snap.deviceId, snap);
+    }
+    remoteDevices.clear();
+    for (const [id, snap] of next.entries()) {
+      remoteDevices.set(id, snap);
+    }
+  } catch (error) {
+    console.warn(
+      "[device-gateway] failed to refresh remote devices:",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+}
+
+export function isDeviceOnline(deviceId: string): boolean {
+  return connections.has(deviceId) || remoteDevices.has(deviceId);
+}
+
+export function getOnlineDeviceIds(): Set<string> {
+  const ids = new Set<string>(connections.keys());
+  for (const id of remoteDevices.keys()) ids.add(id);
+  return ids;
+}
+
+export function getOnlineDeviceSnapshot(deviceId: string): OnlineDeviceSnapshot | null {
+  const local = connections.get(deviceId);
+  if (local) return toLocalSnapshot(local);
+  return remoteDevices.get(deviceId) ?? null;
+}
+
+export function listOnlineDevices(): OnlineDeviceSnapshot[] {
+  const out = new Map<string, OnlineDeviceSnapshot>();
+  for (const [id, snap] of remoteDevices.entries()) {
+    out.set(id, snap);
+  }
+  for (const [id, conn] of connections.entries()) {
+    out.set(id, toLocalSnapshot(conn));
+  }
+  return [...out.values()];
+}
+
+function updateLocalLiveDeviceName(deviceId: string, name: string): boolean {
+  const conn = connections.get(deviceId);
+  if (!conn) return false;
+  conn.name = name;
+  void syncDeviceToRedis(conn);
+  return true;
+}
+
+export function updateLiveDeviceName(deviceId: string, name: string): void {
+  if (updateLocalLiveDeviceName(deviceId, name)) return;
+  const remote = remoteDevices.get(deviceId);
+  if (remote && isRedisEnabled()) {
+    remote.name = name;
+    void sendRpcToReplica<DeviceRpcCommand, unknown>(
+      remote.replicaId,
+      deviceRpcChannel(remote.replicaId),
+      { action: "updateLiveDeviceName", deviceId, name },
+    ).catch(() => undefined);
+  }
+}
 
 async function recordDeviceStatusEvent(
   deviceId: string,
@@ -151,7 +428,7 @@ export function getDeviceConnections(): Map<string, DeviceConnection> {
   return connections;
 }
 
-export function closeDeviceConnection(
+function closeLocalDeviceConnection(
   deviceId: string,
   code = 1000,
   reason = "server_closed",
@@ -161,6 +438,7 @@ export function closeDeviceConnection(
   connections.delete(deviceId);
   conn.abort.abort();
   void recordDeviceStatusEvent(deviceId, conn.name, "offline");
+  void removeDeviceFromRedis(deviceId);
   try {
     conn.close(code, reason);
   } catch {
@@ -170,12 +448,31 @@ export function closeDeviceConnection(
   return true;
 }
 
-function toConnectedRef(conn: DeviceConnection): ConnectedDeviceRef {
+export function closeDeviceConnection(
+  deviceId: string,
+  code = 1000,
+  reason = "server_closed",
+): boolean {
+  if (closeLocalDeviceConnection(deviceId, code, reason)) return true;
+  const remote = remoteDevices.get(deviceId);
+  if (remote && isRedisEnabled()) {
+    remoteDevices.delete(deviceId);
+    void sendRpcToReplica<DeviceRpcCommand, unknown>(
+      remote.replicaId,
+      deviceRpcChannel(remote.replicaId),
+      { action: "closeDeviceConnection", deviceId, code, reason },
+    ).catch(() => undefined);
+    return true;
+  }
+  return false;
+}
+
+function toConnectedRef(snap: OnlineDeviceSnapshot): ConnectedDeviceRef {
   return {
-    deviceId: conn.deviceId,
-    name: conn.name,
-    ownerUserId: conn.userId,
-    ownerName: conn.ownerName,
+    deviceId: snap.deviceId,
+    name: snap.name,
+    ownerUserId: snap.userId,
+    ownerName: snap.ownerName,
   };
 }
 
@@ -188,12 +485,12 @@ export function resolveConnectedDevice(
   if (!needle) return { status: "not_found" };
   const needleLower = needle.toLowerCase();
 
-  const accessible = [...connections.values()].filter(
-    (conn) => !allowedDeviceIds || allowedDeviceIds.has(conn.deviceId),
+  const accessible = listOnlineDevices().filter(
+    (snap) => !allowedDeviceIds || allowedDeviceIds.has(snap.deviceId),
   );
 
   // 1. Exact deviceId match is always unambiguous.
-  const byId = accessible.find((conn) => conn.deviceId === needle);
+  const byId = accessible.find((snap) => snap.deviceId === needle);
   if (byId) {
     return { status: "ok", device: toConnectedRef(byId) };
   }
@@ -204,10 +501,10 @@ export function resolveConnectedDevice(
     const ownerPart = needle.slice(0, slashIdx).trim().toLowerCase();
     const namePart = needle.slice(slashIdx + 1).trim().toLowerCase();
     const byOwnerAndName = accessible.filter(
-      (conn) =>
-        conn.name.toLowerCase() === namePart &&
-        (conn.ownerName.toLowerCase() === ownerPart ||
-          conn.userId.toLowerCase() === ownerPart),
+      (snap) =>
+        snap.name.toLowerCase() === namePart &&
+        (snap.ownerName.toLowerCase() === ownerPart ||
+          snap.userId.toLowerCase() === ownerPart),
     );
     if (byOwnerAndName.length === 1) {
       return { status: "ok", device: toConnectedRef(byOwnerAndName[0]!) };
@@ -223,13 +520,13 @@ export function resolveConnectedDevice(
   }
 
   // 3. Case-insensitive name match; prefer caller's own unique device if present.
-  const byName = accessible.filter((conn) => conn.name.toLowerCase() === needleLower);
+  const byName = accessible.filter((snap) => snap.name.toLowerCase() === needleLower);
   if (byName.length === 0) return { status: "not_found" };
   if (byName.length === 1) {
     return { status: "ok", device: toConnectedRef(byName[0]!) };
   }
   if (preferredOwnerUserId) {
-    const owned = byName.filter((conn) => conn.userId === preferredOwnerUserId);
+    const owned = byName.filter((snap) => snap.userId === preferredOwnerUserId);
     if (owned.length === 1) {
       return { status: "ok", device: toConnectedRef(owned[0]!) };
     }
@@ -252,12 +549,12 @@ export function getDeviceLocalMcpRoute(
   toolName: string,
   requesterUserId?: string,
 ): LocalMcpRoute | null {
-  const conn = connections.get(deviceId);
-  if (!conn) return null;
-  const route = conn.localMcpTools?.get(toolName) ?? null;
+  const snap = getOnlineDeviceSnapshot(deviceId);
+  if (!snap) return null;
+  const route = snap.localMcpTools?.get(toolName) ?? null;
   if (!route) return null;
   // Hard isolation: OAuth-authenticated local MCP tools belong strictly to the device owner.
-  if (route.oauth && requesterUserId && conn.userId !== requesterUserId) return null;
+  if (route.oauth && requesterUserId && snap.userId !== requesterUserId) return null;
   return route;
 }
 
@@ -287,7 +584,7 @@ export function unwrapMcpJsonResult(raw: unknown): Record<string, unknown> {
  * stdio/http/sse MCP tools participate directly in `tool_search` / `call_tool`
  * without requiring a two-hop `local_mcp_list` -> `local_mcp_call`.
  */
-export async function refreshDeviceLocalMcpTools(deviceId: string): Promise<void> {
+async function refreshLocalDeviceLocalMcpTools(deviceId: string): Promise<void> {
   const conn = connections.get(deviceId);
   if (!conn) return;
   try {
@@ -334,8 +631,24 @@ export async function refreshDeviceLocalMcpTools(deviceId: string): Promise<void
       }
     }
     conn.localMcpTools = next;
+    void syncDeviceToRedis(conn);
   } catch {
     // Device may not support local_mcp_list or may be offline; leave existing catalog untouched.
+  }
+}
+
+export async function refreshDeviceLocalMcpTools(deviceId: string): Promise<void> {
+  if (connections.has(deviceId)) {
+    await refreshLocalDeviceLocalMcpTools(deviceId);
+    return;
+  }
+  const remote = remoteDevices.get(deviceId);
+  if (remote && isRedisEnabled()) {
+    await sendRpcToReplica<DeviceRpcCommand, unknown>(
+      remote.replicaId,
+      deviceRpcChannel(remote.replicaId),
+      { action: "refreshDeviceLocalMcpTools", deviceId },
+    ).catch(() => undefined);
   }
 }
 
@@ -355,7 +668,7 @@ export async function listDeviceTools(
   >
 > {
   const needle = query?.trim().toLowerCase();
-  let scopedConnections: DeviceConnection[];
+  let scopedConnections: OnlineDeviceSnapshot[];
   if (targetDevice) {
     const resolved = resolveConnectedDevice(
       targetDevice,
@@ -366,11 +679,11 @@ export async function listDeviceTools(
       throw createAmbiguousDeviceError(targetDevice, resolved.candidates);
     }
     if (resolved.status === "not_found") return [];
-    const conn = connections.get(resolved.device.deviceId);
-    scopedConnections = conn ? [conn] : [];
+    const snap = getOnlineDeviceSnapshot(resolved.device.deviceId);
+    scopedConnections = snap ? [snap] : [];
   } else {
-    scopedConnections = [...connections.values()].filter(
-      (conn) => !allowedDeviceIds || allowedDeviceIds.has(conn.deviceId),
+    scopedConnections = listOnlineDevices().filter(
+      (snap) => !allowedDeviceIds || allowedDeviceIds.has(snap.deviceId),
     );
   }
 
@@ -451,7 +764,7 @@ export function findConnectedDevice(
   return { deviceId: resolved.device.deviceId, name: resolved.device.name };
 }
 
-export async function callDeviceTool(
+async function callLocalDeviceTool(
   deviceId: string,
   toolName: string,
   args: Record<string, unknown>,
@@ -472,6 +785,91 @@ export async function callDeviceTool(
     }
     throw error;
   }
+}
+
+export async function callDeviceTool(
+  deviceId: string,
+  toolName: string,
+  args: Record<string, unknown>,
+): Promise<unknown> {
+  if (connections.has(deviceId)) {
+    return callLocalDeviceTool(deviceId, toolName, args);
+  }
+  const remote = remoteDevices.get(deviceId);
+  if (remote && isRedisEnabled()) {
+    return sendRpcToReplica<DeviceRpcCommand, unknown>(
+      remote.replicaId,
+      deviceRpcChannel(remote.replicaId),
+      { action: "callDeviceTool", deviceId, toolName, args },
+    );
+  }
+  throw Object.assign(new Error("Device offline"), { code: "device_offline" });
+}
+
+export function initDeviceGatewayCluster(): void {
+  if (deviceClusterInitialized) return;
+  deviceClusterInitialized = true;
+  registerRpcHandler<DeviceRpcCommand, unknown>(
+    deviceRpcChannel(REPLICA_ID),
+    async (cmd) => {
+      switch (cmd.action) {
+        case "callDeviceTool":
+          return callLocalDeviceTool(cmd.deviceId, cmd.toolName, cmd.args);
+        case "refreshDeviceLocalMcpTools":
+          await refreshLocalDeviceLocalMcpTools(cmd.deviceId);
+          return { ok: true };
+        case "closeDeviceConnection":
+          return {
+            closed: closeLocalDeviceConnection(
+              cmd.deviceId,
+              cmd.code,
+              cmd.reason,
+            ),
+          };
+        case "updateLiveDeviceName":
+          return { updated: updateLocalLiveDeviceName(cmd.deviceId, cmd.name) };
+      }
+    },
+  );
+  subscribeJson(REDIS_CHANNELS.DEVICES_SYNC, async (raw) => {
+    const msg = raw as Partial<DevicesSyncMessage>;
+    if (msg.action === "upsert" && msg.device) {
+      const snap = deserializeRemoteDevice(msg.device);
+      if (!snap) return;
+      if (await isReplicaAlive(snap.replicaId)) {
+        remoteDevices.set(snap.deviceId, snap);
+        // Evict any stale local socket if this device failed over to another replica.
+        const staleLocal = connections.get(snap.deviceId);
+        if (staleLocal && snap.replicaId !== REPLICA_ID) {
+          connections.delete(snap.deviceId);
+          staleLocal.abort.abort();
+          try {
+            staleLocal.close(1000, "replaced_on_other_replica");
+          } catch {
+            // best effort
+          }
+          void staleLocal.client.close().catch(() => undefined);
+        }
+      }
+      return;
+    }
+    if (
+      msg.action === "remove" &&
+      typeof msg.deviceId === "string" &&
+      typeof msg.replicaId === "string" &&
+      msg.replicaId !== REPLICA_ID
+    ) {
+      const existing = remoteDevices.get(msg.deviceId);
+      if (existing?.replicaId === msg.replicaId) {
+        remoteDevices.delete(msg.deviceId);
+      }
+    }
+  });
+  registerHeartbeatCallback(async () => {
+    await refreshAllLocalDevicesToRedis();
+    await refreshRemoteDevicesFromRedis();
+  });
+  void refreshRemoteDevicesFromRedis();
 }
 
 /**
@@ -588,6 +986,7 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
         connections.delete(deviceId);
         existing.abort.abort();
         void recordDeviceStatusEvent(deviceId, existing.name, "offline");
+        void removeDeviceFromRedis(deviceId);
       }
     }
     transport?.close().catch(() => undefined);
@@ -789,6 +1188,7 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
         // Register immediately once MCP connects so /api/devices reflects online
         // status before listTools() round-trip completes.
         connections.set(resolvedDeviceId, liveConn);
+        void syncDeviceToRedis(liveConn);
         client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
           if (closed || connections.get(resolvedDeviceId) !== liveConn) return;
           try {
@@ -799,6 +1199,7 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
               description: tool.description,
               inputSchema: tool.inputSchema,
             }));
+            void syncDeviceToRedis(liveConn);
           } catch {
             // ignore transient refresh failure
           }
@@ -813,6 +1214,7 @@ export const deviceWebSocketHandler = upgradeWebSocket(() => {
           description: tool.description,
           inputSchema: tool.inputSchema,
         }));
+        void syncDeviceToRedis(liveConn);
         await recordDeviceStatusEvent(resolvedDeviceId, resolvedDeviceName, "online");
         if (closed || connections.get(resolvedDeviceId) !== liveConn) {
           return;

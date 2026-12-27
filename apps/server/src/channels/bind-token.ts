@@ -1,4 +1,5 @@
 import { hmacSign, hmacVerify } from "../lib/crypto.js";
+import { getRedisClient, isRedisEnabled } from "../infra/redis.js";
 import type { ChannelKind } from "./types.js";
 
 export interface BindTokenPayload {
@@ -49,6 +50,31 @@ export function consumeBindTokenNonce(
   }
   consumedNonces.set(nonce, expSeconds);
   return true;
+}
+
+export async function consumeBindTokenNonceAsync(
+  nonce: string,
+  expSeconds: number,
+  nowMs = Date.now(),
+): Promise<boolean> {
+  if (!nonce) return false;
+  if (!isRedisEnabled()) {
+    return consumeBindTokenNonce(nonce, expSeconds, nowMs);
+  }
+  const client = getRedisClient();
+  if (!client) {
+    return consumeBindTokenNonce(nonce, expSeconds, nowMs);
+  }
+  const nowSeconds = Math.floor(nowMs / 1000);
+  const ttlSeconds = Math.max(1, Math.floor(expSeconds - nowSeconds));
+  const res = await client.set(
+    `ovo:bind-nonce:${nonce}`,
+    "1",
+    "NX",
+    "EX",
+    ttlSeconds,
+  );
+  return res === "OK";
 }
 
 function signPayload(payloadB64: string, secret?: string): string {

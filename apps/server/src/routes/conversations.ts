@@ -571,7 +571,7 @@ conversationRoutes.get("/api/runs/:runId/stream", async (c) => {
         }
         return false;
       };
-      const initial = eventBus.getSince(runId, afterSeq);
+      const initial = await eventBus.getSinceAsync(runId, afterSeq);
       if (await writeEvents(initial.events)) {
         await stream.close();
         return;
@@ -605,12 +605,12 @@ conversationRoutes.get("/api/runs/:runId/stream", async (c) => {
         );
         if (stream.aborted) break;
         if (!batch || batch.events.length === 0) {
-          if (eventBus.isDone(runId)) break;
+          if (await eventBus.isDoneAsync(runId)) break;
           await stream.write(": ping\n\n");
           continue;
         }
         if (await writeEvents(batch.events)) break;
-        if (eventBus.isDone(runId)) break;
+        if (await eventBus.isDoneAsync(runId)) break;
       }
       await stream.close();
     });

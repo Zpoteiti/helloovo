@@ -1,10 +1,77 @@
 import { and, eq, inArray, lt } from "drizzle-orm";
 import { db } from "../db/index.js";
 import { voiceCalls } from "../db/schema.js";
+import {
+  getRedisClient,
+  isRedisEnabled,
+  registerHeartbeatCallback,
+} from "../infra/redis.js";
 
 export const VOICE_CALL_STALE_MS = 45_000;
+const VOICE_SET_TTL_SECONDS = 60;
+const VOICE_CALL_TTL_SECONDS = 45;
 
 const activeVoiceCallsByConversation = new Map<string, Map<string, number>>();
+let unregisterVoiceHeartbeat: (() => void) | null = null;
+
+function voiceSetKey(conversationId: string): string {
+  return `ovo:voice:set:${conversationId}`;
+}
+
+function voiceCallKey(voiceCallId: string): string {
+  return `ovo:voice:call:${voiceCallId}`;
+}
+
+async function mirrorVoiceCallToRedis(
+  conversationId: string,
+  voiceCallId: string,
+  now: number,
+): Promise<void> {
+  const cmd = getRedisClient();
+  if (!cmd) return;
+  try {
+    await Promise.all([
+      cmd.sadd(voiceSetKey(conversationId), voiceCallId).then(() =>
+        cmd.expire(voiceSetKey(conversationId), VOICE_SET_TTL_SECONDS),
+      ),
+      cmd.set(voiceCallKey(voiceCallId), String(now), "EX", VOICE_CALL_TTL_SECONDS),
+    ]);
+  } catch {
+    // Best-effort cluster mirror; next heartbeat or poll retries.
+  }
+}
+
+async function removeVoiceCallFromRedis(
+  conversationId: string,
+  voiceCallId: string,
+): Promise<void> {
+  const cmd = getRedisClient();
+  if (!cmd) return;
+  try {
+    await Promise.all([
+      cmd.srem(voiceSetKey(conversationId), voiceCallId),
+      cmd.del(voiceCallKey(voiceCallId)),
+    ]);
+  } catch {
+    // Best-effort cleanup; TTL expires orphaned keys.
+  }
+}
+
+export function initVoiceRegistryCluster(): void {
+  unregisterVoiceHeartbeat?.();
+  unregisterVoiceHeartbeat = registerHeartbeatCallback(async () => {
+    if (!isRedisEnabled()) return;
+    const now = Date.now();
+    const refreshes: Array<Promise<void>> = [];
+    for (const [convId, map] of activeVoiceCallsByConversation.entries()) {
+      for (const [callId, lastSeenAt] of map.entries()) {
+        if (now - lastSeenAt > VOICE_CALL_STALE_MS) continue;
+        refreshes.push(mirrorVoiceCallToRedis(convId, callId, lastSeenAt));
+      }
+    }
+    await Promise.all(refreshes);
+  });
+}
 
 function pruneConversation(conversationId: string, now: number, maxAgeMs: number): string[] {
   const map = activeVoiceCallsByConversation.get(conversationId);
@@ -33,6 +100,9 @@ export function registerActiveVoiceCall(
     activeVoiceCallsByConversation.set(conversationId, map);
   }
   map.set(voiceCallId, now);
+  if (isRedisEnabled()) {
+    void mirrorVoiceCallToRedis(conversationId, voiceCallId, now);
+  }
 }
 
 /** Refresh liveness timestamp for an already-registered active voice call. */
@@ -44,6 +114,9 @@ export function touchActiveVoiceCall(
   const map = activeVoiceCallsByConversation.get(conversationId);
   if (!map || !map.has(voiceCallId)) return;
   map.set(voiceCallId, now);
+  if (isRedisEnabled()) {
+    void mirrorVoiceCallToRedis(conversationId, voiceCallId, now);
+  }
 }
 
 export function unregisterActiveVoiceCall(
@@ -51,10 +124,14 @@ export function unregisterActiveVoiceCall(
   voiceCallId: string,
 ): void {
   const map = activeVoiceCallsByConversation.get(conversationId);
-  if (!map) return;
-  map.delete(voiceCallId);
-  if (map.size === 0) {
-    activeVoiceCallsByConversation.delete(conversationId);
+  if (map) {
+    map.delete(voiceCallId);
+    if (map.size === 0) {
+      activeVoiceCallsByConversation.delete(conversationId);
+    }
+  }
+  if (isRedisEnabled()) {
+    void removeVoiceCallFromRedis(conversationId, voiceCallId);
   }
 }
 
@@ -66,6 +143,36 @@ export function hasActiveVoiceCall(
   pruneConversation(conversationId, now, maxAgeMs);
   const map = activeVoiceCallsByConversation.get(conversationId);
   return Boolean(map && map.size > 0);
+}
+
+export async function hasActiveVoiceCallAsync(
+  conversationId: string,
+  now = Date.now(),
+  maxAgeMs = VOICE_CALL_STALE_MS,
+): Promise<boolean> {
+  if (hasActiveVoiceCall(conversationId, now, maxAgeMs)) return true;
+  const cmd = getRedisClient();
+  if (!cmd) return false;
+  try {
+    const callIds = await cmd.smembers(voiceSetKey(conversationId));
+    if (callIds.length === 0) return false;
+    const values = await cmd.mget(...callIds.map(voiceCallKey));
+    const staleIds: string[] = [];
+    let alive = false;
+    for (let i = 0; i < callIds.length; i += 1) {
+      if (values[i] !== null && values[i] !== undefined) {
+        alive = true;
+      } else {
+        staleIds.push(callIds[i]!);
+      }
+    }
+    if (staleIds.length > 0) {
+      void cmd.srem(voiceSetKey(conversationId), ...staleIds).catch(() => undefined);
+    }
+    return alive;
+  } catch {
+    return false;
+  }
 }
 
 export function activeVoiceCallCount(
@@ -133,7 +240,23 @@ export async function reapStaleVoiceCalls(
 
   let reapedCount = 0;
   const nowDate = new Date(nowMs);
+  const cmd = !options.startup ? getRedisClient() : null;
+  let aliveIds = new Set<string>();
+  if (cmd && staleRows.length > 0) {
+    try {
+      const vals = await cmd.mget(...staleRows.map((row) => voiceCallKey(row.id)));
+      for (let i = 0; i < staleRows.length; i += 1) {
+        if (vals[i] !== null && vals[i] !== undefined) {
+          aliveIds.add(staleRows[i]!.id);
+        }
+      }
+    } catch {
+      // Transient Redis error: skip reaping to avoid dropping live remote calls.
+      aliveIds = new Set(staleRows.map((row) => row.id));
+    }
+  }
   for (const row of staleRows) {
+    if (aliveIds.has(row.id)) continue;
     const durationSeconds = Math.max(
       0,
       Math.round((nowMs - row.startedAt.getTime()) / 1000),
@@ -156,6 +279,11 @@ export async function reapStaleVoiceCalls(
 
   if (evicted.length > 0) {
     const evictedIds = evicted.map((item) => item.voiceCallId);
+    if (isRedisEnabled()) {
+      for (const item of evicted) {
+        void removeVoiceCallFromRedis(item.conversationId, item.voiceCallId);
+      }
+    }
     await db
       .update(voiceCalls)
       .set({
@@ -171,7 +299,7 @@ export async function reapStaleVoiceCalls(
 
   if (options.onConversationReleased) {
     for (const convId of releasedConversations) {
-      if (!hasActiveVoiceCall(convId, nowMs, maxAgeMs)) {
+      if (!(await hasActiveVoiceCallAsync(convId, nowMs, maxAgeMs))) {
         await options.onConversationReleased(convId).catch(() => undefined);
       }
     }

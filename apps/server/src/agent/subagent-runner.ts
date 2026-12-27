@@ -30,14 +30,14 @@ import {
   countSubagentSteers,
   drainSubagentSteers,
   enqueueRunWakeup,
-  enqueueSubagentSteer,
   getBackgroundTaskForUser,
-  hasActiveBackgroundTask,
+  hasActiveBackgroundTaskAsync,
   killBackgroundTask,
   listBackgroundTasksForConversation,
   registerBackgroundTask,
   reserveBackgroundTaskSlot,
   reserveSubagentResumeSlot,
+  sendSteerToBackgroundTaskAsync,
   unregisterBackgroundTask,
   type BackgroundTaskNotice,
   type BackgroundTaskStatus,
@@ -67,7 +67,7 @@ import {
   type ToolContext,
 } from "./tools.js";
 import { serializeToolOutputForPersistence } from "./tool-output-persistence.js";
-import { hasActiveVoiceCall } from "../voice/registry.js";
+import { hasActiveVoiceCallAsync } from "../voice/registry.js";
 
 export function resolveVisionSupport(input: {
   isCustom: boolean;
@@ -871,7 +871,7 @@ async function executeSubagentTurn(input: {
       };
       if (ctx.runId && hasActiveRunHandle(ctx.runId)) {
         enqueueRunWakeup(ctx.runId, notice);
-      } else if (hasActiveVoiceCall(convId)) {
+      } else if (await hasActiveVoiceCallAsync(convId)) {
         // Leave wakePending=true so the active voice call claims and announces it once.
       } else if (ctx.onBackgroundWakeup) {
         await ctx.onBackgroundWakeup(convId).catch((err) => {
@@ -1227,7 +1227,7 @@ export function createManageTasksHandler(
         };
       }
       if (row.status === "running") {
-        if (!hasActiveBackgroundTask(taskId)) {
+        if (!(await hasActiveBackgroundTaskAsync(taskId))) {
           return {
             ok: false,
             error: {
@@ -1236,7 +1236,7 @@ export function createManageTasksHandler(
             },
           };
         }
-        const queuedSteers = enqueueSubagentSteer(taskId, trimmedMessage);
+        const queuedSteers = await sendSteerToBackgroundTaskAsync(taskId, trimmedMessage);
         const note = model?.trim()
           ? "Steer message queued for the next step of the running subagent. Model switching applies once the current turn finishes; send again after completion to switch models."
           : "Steer message queued for the next step of the running subagent.";
