@@ -125,6 +125,7 @@ export function ChatThread({
                 failed={message.status === "failed"}
                 timestamp={message.createdAt}
                 timezone={timezone}
+                source={message.source}
               />
             ))}
             {typingDots ? (

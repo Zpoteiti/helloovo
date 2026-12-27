@@ -5,7 +5,8 @@ import { OvOLogo } from "../Logo";
 import { Badge, Switch } from "../ui";
 import { DevicesPopover } from "./DevicesPopover";
 import { BackgroundTasksPopover } from "./BackgroundTasksPopover";
-import type { BackgroundTask } from "../../lib/types";
+import { VoiceCallButton, type VoiceButtonStatus } from "./VoiceCallButton";
+import type { BackgroundTask, VoiceModelOption } from "../../lib/types";
 
 export function ChatHeader({
   streaming,
@@ -18,6 +19,11 @@ export function ChatHeader({
   devicesLoading,
   backgroundTasks = [],
   onKillTask,
+  voiceModels = [],
+  voiceOpen = false,
+  voiceStatus = "idle",
+  voiceDurationSeconds = 0,
+  onToggleVoice,
 }: {
   streaming: boolean;
   isChannelMirror: boolean;
@@ -29,6 +35,11 @@ export function ChatHeader({
   devicesLoading: boolean;
   backgroundTasks?: BackgroundTask[];
   onKillTask?: (taskId: string) => Promise<void>;
+  voiceModels?: VoiceModelOption[];
+  voiceOpen?: boolean;
+  voiceStatus?: VoiceButtonStatus;
+  voiceDurationSeconds?: number;
+  onToggleVoice?: () => void;
 }) {
   const { t } = useI18n();
   const statusLabel = streaming ? t("chat.activeRun") : t("chat.statusReady");
@@ -60,6 +71,15 @@ export function ChatHeader({
           ) : null}
         </div>
         <div className="flex shrink-0 items-center gap-2">
+          {!isChannelMirror && onToggleVoice && voiceModels.length > 0 ? (
+            <VoiceCallButton
+              models={voiceModels}
+              open={voiceOpen}
+              status={voiceStatus}
+              durationSeconds={voiceDurationSeconds}
+              onClick={onToggleVoice}
+            />
+          ) : null}
           {onKillTask && backgroundTasks.length > 0 ? (
             <BackgroundTasksPopover tasks={backgroundTasks} onKill={onKillTask} />
           ) : null}

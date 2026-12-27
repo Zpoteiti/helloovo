@@ -21,6 +21,10 @@ import { ChatComposerBar } from "../components/chat/ChatComposerBar";
 import { ChatHeader } from "../components/chat/ChatHeader";
 import { ChatThread } from "../components/chat/ChatThread";
 import { TodoPanel, extractLatestTodos } from "../components/chat/TodoPanel";
+import {
+  VoiceCallDrawer,
+  type VoiceCallDrawerState,
+} from "../components/chat/VoiceCallDrawer";
 import { useRunStream } from "../components/chat/useRunStream";
 
 const COMMANDS = ["/new", "/compact", "/undo", "/help"] as const;
@@ -51,6 +55,16 @@ export function ChatPage() {
     staleTime: 30_000,
     retry: false,
   });
+
+  const voiceModelsQuery = useQuery({
+    queryKey: ["voice-models"],
+    queryFn: api.getVoiceModels,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const voiceModels = voiceModelsQuery.isError
+    ? []
+    : (voiceModelsQuery.data?.models ?? []);
 
   const messagesQuery = useQuery({
     queryKey: ["messages", conversationId],
@@ -122,6 +136,11 @@ export function ChatPage() {
   const [typingDots, setTypingDots] = useState(false);
   const [soulSaving, setSoulSaving] = useState(false);
   const [soulDone, setSoulDone] = useState(false);
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [voiceState, setVoiceState] = useState<VoiceCallDrawerState>({
+    status: "idle",
+    durationSeconds: 0,
+  });
   const resumedRef = useRef<string | null>(null);
   const seedStartedRef = useRef<string | null>(null);
   const revealTimersRef = useRef<number[]>([]);
@@ -246,6 +265,8 @@ export function ChatPage() {
     setVisibleLimit(null);
     setTypingDots(false);
     setSoulDone(false);
+    setVoiceOpen(false);
+    setVoiceState({ status: "idle", durationSeconds: 0 });
     resumedRef.current = null;
     seedStartedRef.current = null;
   }, [conversationId, clear]);
@@ -536,6 +557,21 @@ export function ChatPage() {
     [visiblePersisted, live?.toolCalls],
   );
 
+  const handleVoiceMessagesUpdated = useCallback(() => {
+    void refreshMessages();
+    if (conversationId) {
+      void queryClient.invalidateQueries({ queryKey: ["tasks", conversationId] });
+    }
+  }, [refreshMessages, queryClient, conversationId]);
+
+  const handleVoiceStateChange = useCallback((next: VoiceCallDrawerState) => {
+    setVoiceState((prev) =>
+      prev.status === next.status && prev.durationSeconds === next.durationSeconds
+        ? prev
+        : next,
+    );
+  }, []);
+
   const starterPrompt = (prompt: string) => setComposerInitial(prompt);
 
   if (!paramId && conversationsQuery.isLoading && !conversationId) {
@@ -561,7 +597,7 @@ export function ChatPage() {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="relative flex h-full min-h-0 flex-col">
       <ChatHeader
         streaming={streaming}
         isChannelMirror={isChannelMirror}
@@ -573,7 +609,24 @@ export function ChatPage() {
         devicesLoading={devicesQuery.isLoading}
         backgroundTasks={backgroundTasks}
         onKillTask={handleKillTask}
+        voiceModels={voiceModels}
+        voiceOpen={voiceOpen}
+        voiceStatus={voiceState.status}
+        voiceDurationSeconds={voiceState.durationSeconds}
+        onToggleVoice={() => setVoiceOpen((prev) => !prev)}
       />
+      {!isChannelMirror && (voiceModels.length > 0 || voiceOpen || voiceState.status === "active" || voiceState.status === "connecting" || voiceState.status === "ending") ? (
+        <VoiceCallDrawer
+          key={conversationId}
+          open={voiceOpen}
+          onClose={() => setVoiceOpen(false)}
+          conversationId={conversationId}
+          models={voiceModels}
+          conversationPermissionMode={permissionMode}
+          onMessagesUpdated={handleVoiceMessagesUpdated}
+          onStateChange={handleVoiceStateChange}
+        />
+      ) : null}
       <ChatThread
         currentUserName={currentUserName}
         onStarter={starterPrompt}

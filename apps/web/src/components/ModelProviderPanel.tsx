@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Cpu,
+  Phone,
   Plus,
   Share2,
   Trash2,
@@ -39,8 +40,12 @@ import {
   cn,
 } from "./ui";
 
-function CapabilityIcon({ capability: _capability }: { capability: ModelCapability }) {
-  return <Cpu className="h-4 w-4" />;
+function CapabilityIcon({ capability }: { capability: ModelCapability }) {
+  return capability === "voice_realtime" ? (
+    <Phone className="h-4 w-4" />
+  ) : (
+    <Cpu className="h-4 w-4" />
+  );
 }
 
 export function ModelProviderPanel({
@@ -83,8 +88,21 @@ export function ModelProviderPanel({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [shareCred, setShareCred] = useState<ProviderCredential | null>(null);
 
-  const preset = findProviderPreset(presetId);
-  const isCustom = Boolean(preset.isCustom);
+  const isVoice = capability === "voice_realtime";
+  const availablePresets = useMemo(
+    () =>
+      isVoice
+        ? PROVIDER_PRESETS.filter(
+            (option) => option.provider === "openai" || option.provider === "google",
+          )
+        : PROVIDER_PRESETS,
+    [isVoice],
+  );
+  const preset =
+    availablePresets.find((option) => option.id === presetId) ??
+    availablePresets[0] ??
+    findProviderPreset(presetId);
+  const isCustom = !isVoice && Boolean(preset.isCustom);
 
   const grouped = useMemo(() => {
     const map = new Map<string, ProviderCredential[]>();
@@ -98,10 +116,14 @@ export function ModelProviderPanel({
   }, [credentials]);
 
   const refresh = async () => {
-    await Promise.all([
+    const tasks = [
       queryClient.invalidateQueries({ queryKey: ["credentials"] }),
       queryClient.invalidateQueries({ queryKey: ["catalog", capability] }),
-    ]);
+    ];
+    if (isVoice) {
+      tasks.push(queryClient.invalidateQueries({ queryKey: ["voice-models"] }));
+    }
+    await Promise.all(tasks);
   };
 
   const resetForm = () => {
@@ -228,6 +250,7 @@ export function ModelProviderPanel({
       description={t(capabilityDescKey(capability))}
     >
       <div className="space-y-4">
+        {isVoice ? <InlineAlert tone="info">{t("settings.voiceProvidersNote")}</InlineAlert> : null}
         {topContent}
         {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
         {formError && !showForm ? <InlineAlert tone="error">{formError}</InlineAlert> : null}
@@ -361,7 +384,7 @@ export function ModelProviderPanel({
                   setFormError(null);
                 }}
               >
-                {PROVIDER_PRESETS.map((option) => (
+                {availablePresets.map((option) => (
                   <option key={option.id} value={option.id}>
                     {option.isCustom ? t("settings.openaiCompatible") : option.label}
                   </option>
@@ -472,7 +495,11 @@ export function ModelProviderPanel({
                         <Textarea
                           value={modelIdsRaw}
                           onChange={(event) => setModelIdsRaw(event.target.value)}
-                          placeholder={preset.modelPlaceholder}
+                          placeholder={
+                            isVoice
+                              ? t("settings.voiceModelIdsPlaceholder")
+                              : preset.modelPlaceholder
+                          }
                           className="min-h-[64px] font-mono text-xs"
                         />
                       </Field>

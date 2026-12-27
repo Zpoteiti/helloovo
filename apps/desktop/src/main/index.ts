@@ -1740,10 +1740,71 @@ if (!gotSingleInstanceLock) {
     if (activeValidation.ok) activeServerUrl = activeValidation.normalizedUrl;
 
     try {
-      session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) =>
-        callback(false),
+      const isAllowedMainWindowAudioRequest = (
+        wc: Electron.WebContents | null,
+        permission: string,
+        rawUrl: string | undefined,
+        audioOnly: boolean,
+        isMainFrame?: boolean,
+      ): boolean => {
+        if (!mainWindow || mainWindow.isDestroyed() || showingOfflineScreen) return false;
+        if (!wc || wc !== mainWindow.webContents) return false;
+        if (isMainFrame === false) return false;
+        if (permission !== "media" || !audioOnly) return false;
+        if (!rawUrl) return false;
+        try {
+          const expectedOrigin = new URL(shellUrl()).origin;
+          const actualOrigin = new URL(rawUrl).origin;
+          return actualOrigin === expectedOrigin;
+        } catch {
+          return false;
+        }
+      };
+
+      session.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => {
+        if (permission !== "media") {
+          callback(false);
+          return;
+        }
+        const mediaDetails = details as Electron.MediaAccessPermissionRequest;
+        const mediaTypes = mediaDetails.mediaTypes;
+        const audioOnly =
+          !mediaTypes || (mediaTypes.length > 0 && mediaTypes.every((type) => type === "audio"));
+        const rawUrl = mediaDetails.securityOrigin || mediaDetails.requestingUrl;
+        callback(
+          isAllowedMainWindowAudioRequest(
+            wc,
+            permission,
+            rawUrl,
+            audioOnly,
+            mediaDetails.isMainFrame,
+          ),
+        );
+      });
+
+      session.defaultSession.setPermissionCheckHandler(
+        (wc, permission, requestingOrigin, details) => {
+          if (permission !== "media") return false;
+          const audioOnly = !details.mediaType || details.mediaType === "audio";
+          if (details.embeddingOrigin) {
+            try {
+              if (new URL(details.embeddingOrigin).origin !== new URL(shellUrl()).origin) {
+                return false;
+              }
+            } catch {
+              return false;
+            }
+          }
+          const rawUrl = details.securityOrigin || requestingOrigin || details.requestingUrl;
+          return isAllowedMainWindowAudioRequest(
+            wc,
+            permission,
+            rawUrl,
+            audioOnly,
+            details.isMainFrame,
+          );
+        },
       );
-      session.defaultSession.setPermissionCheckHandler(() => false);
     } catch {
       // best effort
     }

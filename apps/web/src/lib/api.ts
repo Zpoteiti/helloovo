@@ -43,9 +43,15 @@ import type {
   SavedApproval,
   SendMessageInput,
   Skill,
+  StartVoiceCallInput,
+  StartVoiceCallResponse,
   TestConnectionInput,
   TestConnectionResult,
   UsageResponse,
+  VoiceActiveTask,
+  VoiceCallRecord,
+  VoiceModelOption,
+  VoiceTaskNotice,
   WebhookTask,
   Workspace,
 } from "./types";
@@ -804,6 +810,55 @@ export const api = {
       platformUserId: string;
       linkedUserId: string;
     }>("/api/channels/bind", { method: "POST", body: { token } }),
+
+  // Realtime Voice
+  getVoiceModels: async (): Promise<{ models: VoiceModelOption[] }> => {
+    const raw = await request<{ models?: VoiceModelOption[] }>("/api/voice/models");
+    return { models: asArray<VoiceModelOption>(raw.models) };
+  },
+  startVoiceCall: (input: StartVoiceCallInput) =>
+    request<StartVoiceCallResponse>("/api/voice/calls", {
+      method: "POST",
+      body: input,
+    }),
+  appendVoiceTurns: (
+    callId: string,
+    turns: Array<{ role: "user" | "assistant"; text: string }>,
+  ) =>
+    request<{ saved: number; messageIds: string[] }>(
+      `/api/voice/calls/${encodeURIComponent(callId)}/turns`,
+      { method: "POST", body: { turns } },
+    ),
+  executeVoiceToolCall: (
+    callId: string,
+    input: {
+      toolCallId: string;
+      toolName: string;
+      args: Record<string, unknown>;
+      spokenText?: string;
+    },
+  ) =>
+    request<{ ok: boolean; result: unknown; endCall?: boolean }>(
+      `/api/voice/calls/${encodeURIComponent(callId)}/tool-call`,
+      { method: "POST", body: input },
+    ),
+  getVoiceCallNotices: async (
+    callId: string,
+  ): Promise<{ notices: VoiceTaskNotice[]; activeTasks: VoiceActiveTask[] }> => {
+    const raw = await request<{
+      notices?: VoiceTaskNotice[];
+      activeTasks?: VoiceActiveTask[];
+    }>(`/api/voice/calls/${encodeURIComponent(callId)}/notices`);
+    return {
+      notices: asArray<VoiceTaskNotice>(raw.notices),
+      activeTasks: asArray<VoiceActiveTask>(raw.activeTasks),
+    };
+  },
+  endVoiceCall: (callId: string, status?: "ended" | "failed") =>
+    request<{ call: VoiceCallRecord }>(
+      `/api/voice/calls/${encodeURIComponent(callId)}/end`,
+      { method: "POST", body: status ? { status } : {} },
+    ),
 
   // PWA Web Push notifications
   getPushConfig: () =>

@@ -1,4 +1,4 @@
-import { AlertCircle, CreditCard } from "lucide-react";
+import { AlertCircle, CreditCard, Phone } from "lucide-react";
 import { formatTime } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import type { MessageError, ToolCallRecord } from "../../lib/types";
@@ -86,6 +86,7 @@ export interface ChatMessageViewProps {
   thinkingActive?: boolean;
   timestamp?: string | null;
   timezone?: string | null;
+  source?: "voice";
 }
 
 export function ChatMessageView({
@@ -100,6 +101,7 @@ export function ChatMessageView({
   thinkingActive,
   timestamp,
   timezone,
+  source,
 }: ChatMessageViewProps) {
   const { t, lang } = useI18n();
 
@@ -120,6 +122,15 @@ export function ChatMessageView({
         <div className="flex items-center gap-2 pr-1 text-[11px] text-faint">
           <span className="font-medium text-muted">{userName}</span>
           {timestamp ? <span>{formatTime(timestamp, timezone, lang)}</span> : null}
+          {source === "voice" ? (
+            <span
+              className="inline-flex items-center text-accent/80"
+              title={t("chat.voiceSourceBadge")}
+              aria-label={t("chat.voiceSourceBadge")}
+            >
+              <Phone className="h-3 w-3" />
+            </span>
+          ) : null}
         </div>
         <div className="max-w-[88%] rounded-2xl rounded-br-md border border-border bg-surface2 px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap text-text">
           {content}
@@ -146,6 +157,15 @@ export function ChatMessageView({
         <div className="mb-1.5 flex items-center gap-2 text-[11px] text-faint">
           <span className="font-medium text-muted">{t("chat.assistantName")}</span>
           {timestamp ? <span>{formatTime(timestamp, timezone, lang)}</span> : null}
+          {source === "voice" ? (
+            <span
+              className="inline-flex items-center text-accent/80"
+              title={t("chat.voiceSourceBadge")}
+              aria-label={t("chat.voiceSourceBadge")}
+            >
+              <Phone className="h-3 w-3" />
+            </span>
+          ) : null}
           {streaming ? (
             <span className="inline-flex items-center gap-1 text-accent">
               <span className="h-1.5 w-1.5 animate-pulse-dot rounded-full bg-accent" />

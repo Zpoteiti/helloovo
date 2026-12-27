@@ -10,7 +10,7 @@ import type { TranslationKey } from "./i18n-en";
 export { PROVIDER_PRESETS, findProviderPreset, findProviderPresetForCredential };
 export type { ProviderPreset };
 
-export const CAPABILITIES: ModelCapability[] = ["chat"];
+export const CAPABILITIES: ModelCapability[] = ["chat", "voice_realtime"];
 
 export function providerLabel(
   provider: string | null | undefined,
@@ -33,14 +33,16 @@ export function providerModelPlaceholder(presetOrProvider: string | null | undef
   return findProviderPreset(presetOrProvider).modelPlaceholder;
 }
 
-export function capabilityTitleKey(_capability: ModelCapability): TranslationKey {
-  return "settings.chatModels";
+export function capabilityTitleKey(capability: ModelCapability): TranslationKey {
+  return capability === "voice_realtime" ? "settings.voiceModels" : "settings.chatModels";
 }
 
-export function capabilityDescKey(_capability: ModelCapability): TranslationKey {
-  return "settings.chatModelsDesc";
+export function capabilityDescKey(capability: ModelCapability): TranslationKey {
+  return capability === "voice_realtime"
+    ? "settings.voiceModelsDesc"
+    : "settings.chatModelsDesc";
 }
 
-export function shortCapabilityLabel(_capability: ModelCapability): string {
-  return "Chat";
+export function shortCapabilityLabel(capability: ModelCapability): string {
+  return capability === "voice_realtime" ? "Voice" : "Chat";
 }

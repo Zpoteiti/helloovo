@@ -283,6 +283,24 @@ export function normalizeMessage(raw: unknown): ChatMessage {
   const toolCalls = Array.isArray(toolCallsRaw)
     ? (toolCallsRaw as ChatMessage["toolCalls"])
     : extracted.toolCalls;
+  let source: ChatMessage["source"] = obj.source === "voice" ? "voice" : undefined;
+  let voiceCallId: string | null | undefined =
+    typeof obj.voiceCallId === "string"
+      ? obj.voiceCallId
+      : typeof obj.voice_call_id === "string"
+        ? obj.voice_call_id
+        : undefined;
+  if (Array.isArray(rawParts)) {
+    for (const part of rawParts) {
+      if (!part || typeof part !== "object") continue;
+      const item = part as Record<string, unknown>;
+      if (item.type === "voice-meta") {
+        source = "voice";
+        voiceCallId = typeof item.voiceCallId === "string" ? item.voiceCallId : null;
+        break;
+      }
+    }
+  }
   return {
     id: String(obj.id ?? crypto.randomUUID()),
     role: String(obj.role ?? "assistant"),
@@ -296,5 +314,7 @@ export function normalizeMessage(raw: unknown): ChatMessage {
     runId: (obj.runId ?? obj.run_id ?? null) as string | null,
     status: (obj.status ?? null) as string | null,
     model: (obj.model ?? null) as string | null,
+    ...(source ? { source } : {}),
+    ...(voiceCallId !== undefined ? { voiceCallId } : source ? { voiceCallId: null } : {}),
   };
 }

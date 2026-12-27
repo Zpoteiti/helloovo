@@ -116,6 +116,8 @@ export interface ChatMessage {
   runId?: string | null;
   status?: string | null;
   model?: string | null;
+  source?: "voice";
+  voiceCallId?: string | null;
 }
 
 export interface PendingApproval {
@@ -587,4 +589,81 @@ export interface BackgroundTask {
   toolCallCount?: number;
   startedAt: string;
   finishedAt?: string | null;
+}
+
+export type VoiceProtocol = "openai_webrtc" | "gemini_live_ws";
+
+export interface VoiceModelOption {
+  credentialId: string;
+  label: string;
+  provider: "openai" | "google";
+  protocol: VoiceProtocol;
+  modelId: string;
+  scope: "personal" | "org" | "shared";
+  orgId: string | null;
+  orgName: string | null;
+  defaultVoice: string | null;
+  voices: string[];
+}
+
+export interface VoiceCallRecord {
+  id: string;
+  conversationId: string;
+  provider: "openai" | "google" | string;
+  modelId: string;
+  protocol: VoiceProtocol;
+  voice: string | null;
+  permissionMode: PermissionMode;
+  status: "active" | "ended" | "failed";
+  startedAt: string;
+  endedAt?: string | null;
+  durationSeconds?: number | null;
+}
+
+export interface VoiceSessionBootstrap {
+  protocol: VoiceProtocol;
+  provider: "openai" | "google";
+  modelId: string;
+  voice: string | null;
+  ephemeralToken: string;
+  expiresAt: string | null;
+  endpointUrl: string;
+}
+
+export interface VoiceToolSpec {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface StartVoiceCallInput {
+  conversationId: string;
+  credentialId: string;
+  modelId: string;
+  voice?: string;
+  permissionMode: PermissionMode;
+}
+
+export interface StartVoiceCallResponse {
+  call: VoiceCallRecord;
+  session: VoiceSessionBootstrap;
+  instructions: string;
+  tools: VoiceToolSpec[];
+}
+
+export interface VoiceTaskNotice {
+  taskId: string;
+  role: string;
+  status: string;
+  summary: string;
+  needsApproval: boolean;
+}
+
+export interface VoiceActiveTask {
+  id: string;
+  role: string;
+  label: string;
+  modelId: string | null;
+  status: string;
+  startedAt: string;
 }
