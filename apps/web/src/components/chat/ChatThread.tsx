@@ -5,6 +5,7 @@ import type {
   ChatMessage,
   MessageError,
   PendingApproval,
+  ToolCallRecord,
 } from "../../lib/types";
 import { Button, InlineAlert, Spinner } from "../ui";
 import { ChatMessageView } from "./ChatMessage";
@@ -18,6 +19,132 @@ function authorLabel(raw: string | null | undefined, fallback: string): string {
   const trimmed = raw.trim();
   if (!trimmed || /^(owner|主人)$/i.test(trimmed)) return fallback;
   return trimmed;
+}
+
+function mergeToolCalls(
+  base: ToolCallRecord[],
+  incoming: ToolCallRecord[],
+): ToolCallRecord[] {
+  if (incoming.length === 0) return base;
+  const out = [...base];
+  const indexById = new Map<string, number>();
+  for (let i = 0; i < out.length; i += 1) {
+    indexById.set(out[i]!.toolCallId, i);
+  }
+  for (const call of incoming) {
+    const existingIdx = indexById.get(call.toolCallId);
+    if (existingIdx === undefined) {
+      indexById.set(call.toolCallId, out.length);
+      out.push(call);
+    } else {
+      const prev = out[existingIdx]!;
+      out[existingIdx] = {
+        ...prev,
+        ...call,
+        summary: call.summary ?? prev.summary,
+        images: call.images?.length ? call.images : prev.images,
+        todos: call.todos ?? prev.todos,
+      };
+    }
+  }
+  return out;
+}
+
+function joinNonEmpty(a: string, b: string): string {
+  const left = a.trim();
+  const right = b.trim();
+  if (!left) return right;
+  if (!right) return left;
+  return `${left}\n\n${right}`;
+}
+
+interface DisplayMessage {
+  key: string;
+  role: string;
+  authorName?: string | null;
+  content: string;
+  thinking: string;
+  toolCalls: ToolCallRecord[];
+  error: MessageError | string | null;
+  failed: boolean;
+  streaming: boolean;
+  thinkingActive: boolean;
+  timestamp?: string | null;
+  source?: "voice";
+}
+
+function groupDisplayMessages(
+  persisted: ChatMessage[],
+  live: LiveRun | null,
+  opts: { canMergeLive: boolean; streaming: boolean },
+): { items: DisplayMessage[]; liveMerged: boolean } {
+  const items: DisplayMessage[] = [];
+  for (const message of persisted) {
+    const content = message.content ?? message.text ?? "";
+    const thinking = message.thinking ?? "";
+    const toolCalls = message.toolCalls ?? [];
+    if (message.role === "tool" && !content.trim()) {
+      // Invisible tool-result rows must not split adjacent assistant steps.
+      continue;
+    }
+    if (message.role === "assistant") {
+      const prev = items[items.length - 1];
+      if (prev && prev.role === "assistant") {
+        prev.content = joinNonEmpty(prev.content, content);
+        prev.thinking = joinNonEmpty(prev.thinking, thinking);
+        prev.toolCalls = mergeToolCalls(prev.toolCalls, toolCalls);
+        if (message.error) prev.error = message.error;
+        if (message.status === "failed") prev.failed = true;
+        if (message.source === "voice") prev.source = "voice";
+        continue;
+      }
+      items.push({
+        key: message.id,
+        role: "assistant",
+        authorName: message.authorName,
+        content,
+        thinking,
+        toolCalls: [...toolCalls],
+        error: message.error ?? null,
+        failed: message.status === "failed",
+        streaming: false,
+        thinkingActive: false,
+        timestamp: message.createdAt,
+        source: message.source,
+      });
+      continue;
+    }
+    items.push({
+      key: message.id,
+      role: message.role,
+      authorName: message.authorName,
+      content,
+      thinking,
+      toolCalls: [...toolCalls],
+      error: message.error ?? null,
+      failed: message.status === "failed",
+      streaming: false,
+      thinkingActive: false,
+      timestamp: message.createdAt,
+      source: message.source,
+    });
+  }
+
+  let liveMerged = false;
+  if (opts.canMergeLive && live) {
+    const last = items[items.length - 1];
+    if (last && last.role === "assistant") {
+      last.content = joinNonEmpty(last.content, live.content);
+      last.thinking = joinNonEmpty(last.thinking, live.thinking);
+      last.toolCalls = mergeToolCalls(last.toolCalls, live.toolCalls);
+      if (live.error) last.error = live.error as MessageError;
+      if (live.failed) last.failed = true;
+      last.streaming = opts.streaming;
+      last.thinkingActive = Boolean(live.thinkingActive);
+      liveMerged = true;
+    }
+  }
+  return { items, liveMerged };
 }
 
 export function ChatThread({
@@ -111,19 +238,28 @@ export function ChatThread({
               </Button>
             </div>
           </div>
-        ) : (
+        ) : (() => {
+          const canMergeLive =
+            optimistic.length === 0 && !typingDots && !showSoulCard && !showStarterChips;
+          const { items: displayItems, liveMerged } = groupDisplayMessages(persisted, live, {
+            canMergeLive,
+            streaming,
+          });
+          return (
           <div className="space-y-7">
-            {persisted.map((message) => (
+            {displayItems.map((message) => (
               <ChatMessageView
-                key={message.id}
+                key={message.key}
                 role={message.role}
                 userName={authorLabel(message.authorName, currentUserName)}
-                content={message.content ?? message.text ?? ""}
-                thinking={message.thinking ?? undefined}
+                content={message.content}
+                thinking={message.thinking || undefined}
                 toolCalls={message.toolCalls}
                 error={message.error}
-                failed={message.status === "failed"}
-                timestamp={message.createdAt}
+                failed={message.failed}
+                streaming={message.streaming}
+                thinkingActive={message.thinkingActive}
+                timestamp={message.timestamp}
                 timezone={timezone}
                 source={message.source}
               />
@@ -166,7 +302,7 @@ export function ChatThread({
                 timezone={timezone}
               />
             ))}
-            {live ? (
+            {live && !liveMerged ? (
               <ChatMessageView
                 role="assistant"
                 userName={currentUserName}
@@ -193,7 +329,8 @@ export function ChatThread({
             ) : null}
             {sendError ? <InlineAlert tone="error">{sendError}</InlineAlert> : null}
           </div>
-        )}
+          );
+        })()}
       </div>
     </div>
   );
