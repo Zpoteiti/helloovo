@@ -17,6 +17,36 @@ import type {
 const NOTICE_POLL_INTERVAL_MS = 3_000;
 const END_CALL_GOODBYE_DELAY_MS = 2_500;
 
+function sendKeepaliveJson(url: string, body: Record<string, unknown>): void {
+  try {
+    void fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      keepalive: true,
+      credentials: "include",
+    }).catch(() => {});
+  } catch {
+    // Best-effort unload flush.
+  }
+}
+
+function sendEndCallKeepalive(callId: string): void {
+  sendKeepaliveJson(`/api/voice/calls/${encodeURIComponent(callId)}/end`, {
+    status: "ended",
+  });
+}
+
+function sendTurnsKeepalive(
+  callId: string,
+  turns: Array<{ role: "user" | "assistant"; text: string }>,
+): void {
+  if (turns.length === 0) return;
+  sendKeepaliveJson(`/api/voice/calls/${encodeURIComponent(callId)}/turns`, {
+    turns,
+  });
+}
+
 function mergeTaskEntries(
   activeTasks: VoiceActiveTask[],
   completedNotices: VoiceTaskNotice[],
@@ -79,6 +109,8 @@ export function useVoiceCall({
   const pollingRef = useRef(false);
   const startedAtMsRef = useRef<number | null>(null);
   const endingRef = useRef(false);
+  const sessionSeqRef = useRef(0);
+  const unmountedRef = useRef(false);
 
   onMessagesUpdatedRef.current = onMessagesUpdated;
 
@@ -132,6 +164,7 @@ export function useVoiceCall({
     async (endStatus: "ended" | "failed", nextStatus?: VoiceCallStatus, nextError?: string | null) => {
       if (endingRef.current) return;
       endingRef.current = true;
+      sessionSeqRef.current += 1;
       clearTimers();
 
       const remainingAssistant = pendingAssistantTextRef.current.trim();
@@ -149,24 +182,30 @@ export function useVoiceCall({
       const call = activeCallRef.current;
       activeCallRef.current = null;
       startedAtMsRef.current = null;
-      setUserCaption("");
-      setAssistantCaption("");
-      setMuted(false);
+      if (!unmountedRef.current) {
+        setUserCaption("");
+        setAssistantCaption("");
+        setMuted(false);
+      }
 
       if (call) {
         try {
           const { call: updated } = await api.endVoiceCall(call.id, endStatus);
-          setActiveCall(updated);
+          if (!unmountedRef.current) {
+            setActiveCall(updated);
+          }
         } catch {
           // Best-effort server call closure.
         }
         onMessagesUpdatedRef.current?.();
       }
 
-      if (nextError !== undefined) {
-        setError(nextError);
+      if (!unmountedRef.current) {
+        if (nextError !== undefined) {
+          setError(nextError);
+        }
+        updateStatus(nextStatus ?? (endStatus === "failed" ? "error" : "idle"));
       }
-      updateStatus(nextStatus ?? (endStatus === "failed" ? "error" : "idle"));
       endingRef.current = false;
     },
     [clearTimers, enqueueTurns, updateStatus],
@@ -215,6 +254,7 @@ export function useVoiceCall({
         return;
       }
 
+      const mySeq = ++sessionSeqRef.current;
       endingRef.current = false;
       clearTimers();
       pendingUserTurnsRef.current = [];
@@ -228,6 +268,7 @@ export function useVoiceCall({
       setMuted(false);
       updateStatus("connecting");
 
+      let createdCallId: string | null = null;
       try {
         const started = await api.startVoiceCall({
           conversationId,
@@ -236,22 +277,31 @@ export function useVoiceCall({
           voice: params.voice,
           permissionMode: params.permissionMode,
         });
+        createdCallId = started.call.id;
+        if (unmountedRef.current || sessionSeqRef.current !== mySeq) {
+          void api.endVoiceCall(started.call.id, "ended").catch(() => {});
+          return;
+        }
         activeCallRef.current = started.call;
         setActiveCall(started.call);
 
         const callbacks = {
           onUserTranscriptDelta: (text: string) => {
+            if (unmountedRef.current || sessionSeqRef.current !== mySeq) return;
             setUserCaption(text);
           },
           onUserTranscriptDone: (text: string) => {
+            if (unmountedRef.current || sessionSeqRef.current !== mySeq) return;
             setUserCaption(text);
             void enqueueTurns([{ role: "user", text }]);
           },
           onAssistantTranscriptDelta: (delta: string) => {
+            if (unmountedRef.current || sessionSeqRef.current !== mySeq) return;
             pendingAssistantTextRef.current += delta;
             setAssistantCaption(pendingAssistantTextRef.current);
           },
           onAssistantTranscriptDone: (text: string) => {
+            if (unmountedRef.current || sessionSeqRef.current !== mySeq) return;
             pendingAssistantTextRef.current = "";
             setAssistantCaption(text);
             void enqueueTurns([{ role: "assistant", text }]);
@@ -266,16 +316,17 @@ export function useVoiceCall({
             args: Record<string, unknown>;
           }) => {
             const call = activeCallRef.current;
-            if (!call) {
+            if (!call || unmountedRef.current || sessionSeqRef.current !== mySeq) {
               return { ok: false, result: { error: "No active voice call" } };
             }
+            const callId = call.id;
             const spokenText = pendingAssistantTextRef.current.trim() || undefined;
             pendingAssistantTextRef.current = "";
             setAssistantCaption("");
             // Flush prior user transcript turns before writing assistant tool-call + tool-result.
             await flushChainRef.current;
 
-            const result = await api.executeVoiceToolCall(call.id, {
+            const result = await api.executeVoiceToolCall(callId, {
               toolCallId,
               toolName,
               args,
@@ -283,18 +334,32 @@ export function useVoiceCall({
             });
             onMessagesUpdatedRef.current?.();
 
-            if (result.endCall && !endCallTimeoutRef.current) {
+            if (
+              result.endCall &&
+              !endCallTimeoutRef.current &&
+              !unmountedRef.current &&
+              sessionSeqRef.current === mySeq &&
+              activeCallRef.current?.id === callId
+            ) {
               endCallTimeoutRef.current = setTimeout(() => {
                 endCallTimeoutRef.current = null;
-                void stop();
+                if (
+                  !unmountedRef.current &&
+                  sessionSeqRef.current === mySeq &&
+                  activeCallRef.current?.id === callId
+                ) {
+                  void stop();
+                }
               }, END_CALL_GOODBYE_DELAY_MS);
             }
             return result;
           },
           onError: (message: string) => {
+            if (unmountedRef.current || sessionSeqRef.current !== mySeq) return;
             setError(message);
           },
           onClosed: () => {
+            if (sessionSeqRef.current !== mySeq) return;
             if (statusRef.current === "active" || statusRef.current === "connecting") {
               void finalizeCall("ended", "idle");
             }
@@ -316,6 +381,15 @@ export function useVoiceCall({
                 callbacks,
               });
 
+        if (unmountedRef.current || sessionSeqRef.current !== mySeq) {
+          transport.close();
+          if (activeCallRef.current?.id === createdCallId) {
+            activeCallRef.current = null;
+            void api.endVoiceCall(createdCallId, "ended").catch(() => {});
+          }
+          return;
+        }
+
         transportRef.current = transport;
         startedAtMsRef.current = Date.now();
         updateStatus("active");
@@ -331,6 +405,13 @@ export function useVoiceCall({
         }, NOTICE_POLL_INTERVAL_MS);
         void pollNotices();
       } catch (err) {
+        if (unmountedRef.current || sessionSeqRef.current !== mySeq) {
+          if (createdCallId && activeCallRef.current?.id === createdCallId) {
+            activeCallRef.current = null;
+            void api.endVoiceCall(createdCallId, "failed").catch(() => {});
+          }
+          return;
+        }
         const message = errorText(err, "Failed to start voice call");
         await finalizeCall("failed", "error", message);
       }
@@ -347,16 +428,42 @@ export function useVoiceCall({
   }, []);
 
   useEffect(() => {
-    return () => {
-      clearTimers();
+    unmountedRef.current = false;
+
+    const flushAndEndWithKeepalive = () => {
+      const call = activeCallRef.current;
+      if (!call) return;
+      const pending = pendingUserTurnsRef.current.splice(0);
+      const remainingAssistant = pendingAssistantTextRef.current.trim();
+      pendingAssistantTextRef.current = "";
+      if (remainingAssistant) {
+        pending.push({ role: "assistant", text: remainingAssistant });
+      }
+      sendTurnsKeepalive(call.id, pending);
+      sendEndCallKeepalive(call.id);
+    };
+
+    const handlePageHide = () => {
+      if (!activeCallRef.current) return;
+      sessionSeqRef.current += 1;
+      flushAndEndWithKeepalive();
+      activeCallRef.current = null;
       const transport = transportRef.current;
       transportRef.current = null;
       transport?.close();
-      const call = activeCallRef.current;
+    };
+
+    window.addEventListener("pagehide", handlePageHide);
+    return () => {
+      window.removeEventListener("pagehide", handlePageHide);
+      unmountedRef.current = true;
+      sessionSeqRef.current += 1;
+      clearTimers();
+      flushAndEndWithKeepalive();
       activeCallRef.current = null;
-      if (call) {
-        void api.endVoiceCall(call.id, "ended").catch(() => {});
-      }
+      const transport = transportRef.current;
+      transportRef.current = null;
+      transport?.close();
     };
   }, [clearTimers]);
 

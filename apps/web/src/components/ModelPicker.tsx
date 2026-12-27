@@ -366,7 +366,7 @@ export function ModelPicker({
                       : "border-border bg-surface2 text-muted hover:text-text",
                   )}
                 >
-                  {t("chat.capChat")}
+                  {cap === "voice_realtime" ? t("settings.voiceModels") : t("chat.capChat")}
                 </button>
               ))}
               <span className="ml-auto hidden text-[10px] text-faint sm:inline">

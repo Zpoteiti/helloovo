@@ -138,6 +138,7 @@ export function ResourceShareDialog({
       await queryClient.invalidateQueries({ queryKey: ["devices"] });
       await queryClient.invalidateQueries({ queryKey: ["workspaces"] });
       await queryClient.invalidateQueries({ queryKey: ["credentials"] });
+      await queryClient.invalidateQueries({ queryKey: ["voice-models"] });
       onSaved?.();
       onClose();
     } catch (err) {

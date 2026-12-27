@@ -1,19 +1,7 @@
 const INPUT_TARGET_SAMPLE_RATE = 16_000;
 const OUTPUT_SAMPLE_RATE = 24_000;
 const WORKLET_CHUNK_SAMPLES = 1024; // ~64ms at 16 kHz
-
-const WORKLET_SOURCE = `
-class PcmCaptureProcessor extends AudioWorkletProcessor {
-  process(inputs) {
-    const channel = inputs[0]?.[0];
-    if (channel && channel.length > 0) {
-      this.port.postMessage(channel.slice(0));
-    }
-    return true;
-  }
-}
-registerProcessor("helloovo-pcm-capture", PcmCaptureProcessor);
-`;
+const WORKLET_MODULE_URL = "/pcm-capture-processor.js";
 
 function bytesToBase64(bytes: Uint8Array): string {
   const chunkSize = 0x8000;
@@ -78,7 +66,6 @@ export class PcmMicRecorder {
   private workletNode: AudioWorkletNode | null = null;
   private scriptNode: ScriptProcessorNode | null = null;
   private sinkGain: GainNode | null = null;
-  private workletUrl: string | null = null;
   private pending = new Float32Array(0);
   private muted = false;
   private stopped = false;
@@ -122,10 +109,7 @@ export class PcmMicRecorder {
 
     if (typeof context.audioWorklet !== "undefined") {
       try {
-        const blob = new Blob([WORKLET_SOURCE], { type: "application/javascript" });
-        const url = URL.createObjectURL(blob);
-        this.workletUrl = url;
-        await context.audioWorklet.addModule(url);
+        await context.audioWorklet.addModule(WORKLET_MODULE_URL);
         if (this.stopped) {
           this.stop();
           return;
@@ -140,10 +124,7 @@ export class PcmMicRecorder {
         sinkGain.connect(context.destination);
         return;
       } catch {
-        if (this.workletUrl) {
-          URL.revokeObjectURL(this.workletUrl);
-          this.workletUrl = null;
-        }
+        // Fall back to ScriptProcessorNode if static worklet cannot load.
       }
     }
 
@@ -212,10 +193,6 @@ export class PcmMicRecorder {
     if (this.sinkGain) {
       this.sinkGain.disconnect();
       this.sinkGain = null;
-    }
-    if (this.workletUrl) {
-      URL.revokeObjectURL(this.workletUrl);
-      this.workletUrl = null;
     }
     if (this.stream) {
       this.stream.getTracks().forEach((track) => track.stop());

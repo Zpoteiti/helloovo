@@ -31,6 +31,11 @@ export async function connectOpenAiWebRtc(
   let muted = false;
   let assistantBuffer = "";
   let userBuffer = "";
+  let hasActiveResponse = false;
+  let responseRequested = false;
+  let pendingToolCalls = 0;
+  let needsResponseAfterTools = false;
+  const pendingNotices: string[] = [];
   let localStream: MediaStream | null = null;
   let dataChannel: RTCDataChannel | null = null;
 
@@ -59,6 +64,42 @@ export async function connectOpenAiWebRtc(
   const sendEvent = (payload: Record<string, unknown>) => {
     if (closed || !dataChannel || dataChannel.readyState !== "open") return;
     dataChannel.send(JSON.stringify(payload));
+  };
+
+  const flushAssistantBuffer = () => {
+    const text = assistantBuffer.trim();
+    assistantBuffer = "";
+    if (text) {
+      callbacks.onAssistantTranscriptDone(text);
+    }
+  };
+
+  const maybeDispatchNextResponse = () => {
+    if (closed || hasActiveResponse || responseRequested || pendingToolCalls > 0) {
+      return;
+    }
+    if (pendingNotices.length > 0) {
+      const combined = pendingNotices.splice(0).join("\n");
+      sendEvent({
+        type: "conversation.item.create",
+        item: {
+          type: "message",
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: `[Background task update] ${combined}\nPlease briefly tell the user in 1-2 short spoken sentences.`,
+            },
+          ],
+        },
+      });
+      needsResponseAfterTools = true;
+    }
+    if (needsResponseAfterTools) {
+      needsResponseAfterTools = false;
+      responseRequested = true;
+      sendEvent({ type: "response.create" });
+    }
   };
 
   try {
@@ -140,6 +181,21 @@ export async function connectOpenAiWebRtc(
 
       const type = typeof msg.type === "string" ? msg.type : "";
 
+      if (type === "response.created") {
+        hasActiveResponse = true;
+        responseRequested = false;
+        assistantBuffer = "";
+        return;
+      }
+
+      if (type === "response.done" || type === "response.cancelled") {
+        hasActiveResponse = false;
+        responseRequested = false;
+        flushAssistantBuffer();
+        maybeDispatchNextResponse();
+        return;
+      }
+
       if (type === "conversation.item.input_audio_transcription.delta") {
         const delta = typeof msg.delta === "string" ? msg.delta : "";
         if (delta) {
@@ -184,6 +240,7 @@ export async function connectOpenAiWebRtc(
         const args = safeParseArgs(msg.arguments);
         if (!callId || !toolName) return;
 
+        pendingToolCalls += 1;
         void callbacks
           .onToolCall({ toolCallId: callId, toolName, args })
           .then((toolResult) => {
@@ -197,7 +254,7 @@ export async function connectOpenAiWebRtc(
               },
             });
             if (!toolResult.endCall) {
-              sendEvent({ type: "response.create" });
+              needsResponseAfterTools = true;
             }
           })
           .catch((error: unknown) => {
@@ -211,12 +268,17 @@ export async function connectOpenAiWebRtc(
                 output: JSON.stringify({ error: message }),
               },
             });
-            sendEvent({ type: "response.create" });
+            needsResponseAfterTools = true;
+          })
+          .finally(() => {
+            pendingToolCalls = Math.max(0, pendingToolCalls - 1);
+            maybeDispatchNextResponse();
           });
         return;
       }
 
       if (type === "error") {
+        responseRequested = false;
         const errObj = msg.error as Record<string, unknown> | undefined;
         const message =
           typeof errObj?.message === "string"
@@ -266,20 +328,9 @@ export async function connectOpenAiWebRtc(
 
     return {
       injectNotice(text: string) {
-        sendEvent({
-          type: "conversation.item.create",
-          item: {
-            type: "message",
-            role: "user",
-            content: [
-              {
-                type: "input_text",
-                text: `[Background task update] ${text}\nPlease briefly tell the user in 1-2 short spoken sentences.`,
-              },
-            ],
-          },
-        });
-        sendEvent({ type: "response.create" });
+        if (closed) return;
+        pendingNotices.push(text);
+        maybeDispatchNextResponse();
       },
       setMuted(nextMuted: boolean) {
         muted = nextMuted;

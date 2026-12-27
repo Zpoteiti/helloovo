@@ -73,14 +73,40 @@ export async function connectGeminiLiveWs(
   let closed = false;
   let setupComplete = false;
   let muted = false;
+  let turnInProgress = false;
   let userBuffer = "";
   let assistantBuffer = "";
+  const cancelledToolCallIds = new Set<string>();
+  const pendingNotices: string[] = [];
   let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   let ws: WebSocket | null = null;
 
   const sendJson = (payload: Record<string, unknown>) => {
     if (closed || !ws || ws.readyState !== WebSocket.OPEN) return;
     ws.send(JSON.stringify(payload));
+  };
+
+  const flushPendingNotices = () => {
+    if (!setupComplete || closed || turnInProgress || pendingNotices.length === 0) {
+      return;
+    }
+    const combined = pendingNotices.splice(0).join("\n");
+    turnInProgress = true;
+    sendJson({
+      clientContent: {
+        turns: [
+          {
+            role: "user",
+            parts: [
+              {
+                text: `[Background task update] ${combined}\nPlease briefly tell the user in 1-2 short spoken sentences.`,
+              },
+            ],
+          },
+        ],
+        turnComplete: true,
+      },
+    });
   };
 
   const recorder = new PcmMicRecorder((base64Pcm16) => {
@@ -138,6 +164,7 @@ export async function connectGeminiLiveWs(
       ws = socket;
       const textDecoder = new TextDecoder();
       let messageChain = Promise.resolve();
+      let pendingQueuedFrames = 0;
 
       socket.onopen = () => {
         if (closed) {
@@ -200,7 +227,7 @@ export async function connectGeminiLiveWs(
         for (const fc of functionCalls) {
           const callId = typeof fc.id === "string" && fc.id ? fc.id : crypto.randomUUID();
           const toolName = typeof fc.name === "string" ? fc.name : "";
-          if (!toolName) continue;
+          if (!toolName || cancelledToolCallIds.delete(callId)) continue;
           const args =
             typeof fc.args === "object" && fc.args !== null && !Array.isArray(fc.args)
               ? fc.args
@@ -211,6 +238,7 @@ export async function connectGeminiLiveWs(
               toolName,
               args,
             });
+            if (cancelledToolCallIds.delete(callId)) continue;
             functionResponses.push({
               id: callId,
               name: toolName,
@@ -219,6 +247,7 @@ export async function connectGeminiLiveWs(
               ),
             });
           } catch (error) {
+            if (cancelledToolCallIds.delete(callId)) continue;
             const message = error instanceof Error ? error.message : String(error);
             functionResponses.push({
               id: callId,
@@ -254,11 +283,24 @@ export async function connectGeminiLiveWs(
           return;
         }
 
+        const toolCallCancellation = msg.toolCallCancellation as
+          | { ids?: unknown[] }
+          | undefined;
+        if (Array.isArray(toolCallCancellation?.ids)) {
+          for (const id of toolCallCancellation.ids) {
+            if (typeof id === "string" && id) {
+              cancelledToolCallIds.add(id);
+            }
+          }
+        }
+
         const serverContent = msg.serverContent as Record<string, unknown> | undefined;
         if (serverContent) {
           if (serverContent.interrupted === true) {
+            turnInProgress = false;
             player.clear();
             flushAssistantBuffer();
+            flushPendingNotices();
           }
 
           const inputTx = serverContent.inputTranscription as
@@ -273,6 +315,7 @@ export async function connectGeminiLiveWs(
             | { text?: string }
             | undefined;
           if (typeof outputTx?.text === "string" && outputTx.text.length > 0) {
+            turnInProgress = true;
             if (userBuffer.trim()) {
               flushUserBuffer();
             }
@@ -284,6 +327,7 @@ export async function connectGeminiLiveWs(
             | { parts?: Array<{ inlineData?: { mimeType?: string; data?: string } }> }
             | undefined;
           if (Array.isArray(modelTurn?.parts)) {
+            turnInProgress = true;
             for (const part of modelTurn.parts) {
               const mime = part.inlineData?.mimeType ?? "";
               const data = part.inlineData?.data;
@@ -294,8 +338,10 @@ export async function connectGeminiLiveWs(
           }
 
           if (serverContent.turnComplete === true) {
+            turnInProgress = false;
             flushUserBuffer();
             flushAssistantBuffer();
+            flushPendingNotices();
           }
         }
 
@@ -309,6 +355,7 @@ export async function connectGeminiLiveWs(
             }
           | undefined;
         if (Array.isArray(toolCall?.functionCalls) && toolCall.functionCalls.length > 0) {
+          turnInProgress = true;
           flushUserBuffer();
           void handleToolCalls(toolCall.functionCalls);
         }
@@ -321,17 +368,26 @@ export async function connectGeminiLiveWs(
       socket.onmessage = (event) => {
         if (closed) return;
         const data: unknown = event.data;
-        if (typeof data === "string") {
-          messageChain = messageChain.then(() => processMessage(data)).catch(() => {});
-        } else if (data instanceof ArrayBuffer) {
-          const decoded = textDecoder.decode(data);
-          messageChain = messageChain.then(() => processMessage(decoded)).catch(() => {});
-        } else {
-          messageChain = messageChain
-            .then(() => decodeWsMessage(data))
-            .then((raw) => processMessage(raw))
-            .catch(() => {});
+        if (pendingQueuedFrames === 0 && typeof data === "string") {
+          processMessage(data);
+          return;
         }
+        if (pendingQueuedFrames === 0 && data instanceof ArrayBuffer) {
+          processMessage(textDecoder.decode(data));
+          return;
+        }
+        pendingQueuedFrames += 1;
+        messageChain = messageChain
+          .then(async () => {
+            if (typeof data === "string") return data;
+            if (data instanceof ArrayBuffer) return textDecoder.decode(data);
+            return decodeWsMessage(data);
+          })
+          .then((raw) => processMessage(raw))
+          .catch(() => {})
+          .finally(() => {
+            pendingQueuedFrames = Math.max(0, pendingQueuedFrames - 1);
+          });
       };
 
       socket.onerror = () => {
@@ -355,11 +411,18 @@ export async function connectGeminiLiveWs(
           );
           return;
         }
-        if (!closed) {
-          flushUserBuffer();
-          flushAssistantBuffer();
-          cleanup();
-          callbacks.onClosed?.();
+        const finalizeClose = () => {
+          if (!closed) {
+            flushUserBuffer();
+            flushAssistantBuffer();
+            cleanup();
+            callbacks.onClosed?.();
+          }
+        };
+        if (pendingQueuedFrames > 0) {
+          void messageChain.finally(finalizeClose);
+        } else {
+          finalizeClose();
         }
       };
     });
@@ -381,21 +444,8 @@ export async function connectGeminiLiveWs(
     return {
       injectNotice(text: string) {
         if (!setupComplete || closed) return;
-        sendJson({
-          clientContent: {
-            turns: [
-              {
-                role: "user",
-                parts: [
-                  {
-                    text: `[Background task update] ${text}\nPlease briefly tell the user in 1-2 short spoken sentences.`,
-                  },
-                ],
-              },
-            ],
-            turnComplete: true,
-          },
-        });
+        pendingNotices.push(text);
+        flushPendingNotices();
       },
       setMuted(nextMuted: boolean) {
         muted = nextMuted;

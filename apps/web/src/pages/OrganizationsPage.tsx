@@ -95,6 +95,7 @@ export function OrganizationsPage() {
     else if (fresh[0]) setSelectedOrgId((prev) => (prev && fresh.some((o) => o.id === prev) ? prev : fresh[0]!.id));
     void queryClient.invalidateQueries({ queryKey: ["me"] });
     void queryClient.invalidateQueries({ queryKey: ["credentials"] });
+    void queryClient.invalidateQueries({ queryKey: ["voice-models"] });
   };
 
   const handleCreate = async () => {
@@ -141,6 +142,7 @@ export function OrganizationsPage() {
       setNotice(t("orgs.joinSuccess"));
       void queryClient.invalidateQueries({ queryKey: ["me"] });
       void queryClient.invalidateQueries({ queryKey: ["credentials"] });
+      void queryClient.invalidateQueries({ queryKey: ["voice-models"] });
     } catch (err) {
       setModalError(errorText(err, t("common.error")));
     } finally {
@@ -182,6 +184,7 @@ export function OrganizationsPage() {
       setNotice(t("common.success"));
       void queryClient.invalidateQueries({ queryKey: ["me"] });
       void queryClient.invalidateQueries({ queryKey: ["credentials"] });
+      void queryClient.invalidateQueries({ queryKey: ["voice-models"] });
     } catch (err) {
       setModalError(errorText(err, t("common.error")));
     } finally {

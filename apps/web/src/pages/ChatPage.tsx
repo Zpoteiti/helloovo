@@ -140,10 +140,12 @@ export function ChatPage() {
   const [voiceState, setVoiceState] = useState<VoiceCallDrawerState>({
     status: "idle",
     durationSeconds: 0,
+    hasError: false,
   });
   const resumedRef = useRef<string | null>(null);
   const seedStartedRef = useRef<string | null>(null);
   const revealTimersRef = useRef<number[]>([]);
+  const refreshSeqRef = useRef(0);
 
   const currentUserName = me?.user?.name || me?.user?.email || t("common.you");
 
@@ -153,9 +155,15 @@ export function ChatPage() {
   const refreshMessages = useCallback(async (): Promise<ChatMessage[]> => {
     const requestedId = conversationId;
     if (!requestedId) return [];
+    const seq = ++refreshSeqRef.current;
     try {
       const res = await api.getMessages(requestedId);
-      if (conversationIdRef.current !== requestedId) return [];
+      if (
+        conversationIdRef.current !== requestedId ||
+        refreshSeqRef.current !== seq
+      ) {
+        return [];
+      }
       queryClient.setQueryData(["messages", requestedId], res);
       if (res.pendingApprovals) setApprovals(res.pendingApprovals);
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
@@ -266,7 +274,8 @@ export function ChatPage() {
     setTypingDots(false);
     setSoulDone(false);
     setVoiceOpen(false);
-    setVoiceState({ status: "idle", durationSeconds: 0 });
+    setVoiceState({ status: "idle", durationSeconds: 0, hasError: false });
+    refreshSeqRef.current += 1;
     resumedRef.current = null;
     seedStartedRef.current = null;
   }, [conversationId, clear]);
@@ -566,7 +575,9 @@ export function ChatPage() {
 
   const handleVoiceStateChange = useCallback((next: VoiceCallDrawerState) => {
     setVoiceState((prev) =>
-      prev.status === next.status && prev.durationSeconds === next.durationSeconds
+      prev.status === next.status &&
+      prev.durationSeconds === next.durationSeconds &&
+      prev.hasError === next.hasError
         ? prev
         : next,
     );
@@ -611,7 +622,7 @@ export function ChatPage() {
         onKillTask={handleKillTask}
         voiceModels={voiceModels}
         voiceOpen={voiceOpen}
-        voiceStatus={voiceState.status}
+        voiceStatus={voiceState.hasError ? "error" : voiceState.status}
         voiceDurationSeconds={voiceState.durationSeconds}
         onToggleVoice={() => setVoiceOpen((prev) => !prev)}
       />

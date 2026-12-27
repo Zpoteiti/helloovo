@@ -1769,7 +1769,9 @@ if (!gotSingleInstanceLock) {
         const mediaDetails = details as Electron.MediaAccessPermissionRequest;
         const mediaTypes = mediaDetails.mediaTypes;
         const audioOnly =
-          !mediaTypes || (mediaTypes.length > 0 && mediaTypes.every((type) => type === "audio"));
+          Array.isArray(mediaTypes) &&
+          mediaTypes.length > 0 &&
+          mediaTypes.every((type) => type === "audio");
         const rawUrl = mediaDetails.securityOrigin || mediaDetails.requestingUrl;
         callback(
           isAllowedMainWindowAudioRequest(
@@ -1785,7 +1787,7 @@ if (!gotSingleInstanceLock) {
       session.defaultSession.setPermissionCheckHandler(
         (wc, permission, requestingOrigin, details) => {
           if (permission !== "media") return false;
-          const audioOnly = !details.mediaType || details.mediaType === "audio";
+          const audioOnly = details.mediaType === "audio";
           if (details.embeddingOrigin) {
             try {
               if (new URL(details.embeddingOrigin).origin !== new URL(shellUrl()).origin) {

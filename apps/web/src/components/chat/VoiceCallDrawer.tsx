@@ -40,6 +40,7 @@ function formatDuration(seconds: number): string {
 export interface VoiceCallDrawerState {
   status: VoiceButtonStatus;
   durationSeconds: number;
+  hasError: boolean;
 }
 
 export function VoiceCallDrawer({
@@ -89,8 +90,8 @@ export function VoiceCallDrawer({
   );
 
   useEffect(() => {
-    onStateChange?.({ status, durationSeconds });
-  }, [status, durationSeconds, onStateChange]);
+    onStateChange?.({ status, durationSeconds, hasError: Boolean(error) });
+  }, [status, durationSeconds, error, onStateChange]);
 
   const selectedModel = useMemo(() => {
     if (models.length === 0) return null;
@@ -139,6 +140,15 @@ export function VoiceCallDrawer({
     protocol === "gemini_live_ws"
       ? t("chat.voiceProtocolGemini")
       : t("chat.voiceProtocolWebrtc");
+
+  const taskStatusLabel = (taskStatus: string): string => {
+    if (taskStatus === "running") return t("chat.voiceTaskRunning");
+    if (taskStatus === "completed") return t("chat.voiceTaskCompleted");
+    if (taskStatus === "failed") return t("chat.voiceTaskFailed");
+    if (taskStatus === "cancelled") return t("chat.voiceTaskCancelled");
+    if (taskStatus === "interrupted") return t("chat.voiceTaskInterrupted");
+    return taskStatus;
+  };
 
   const statusText = (() => {
     if (status === "connecting") return t("chat.voiceStatusConnecting");
@@ -372,7 +382,7 @@ export function VoiceCallDrawer({
                             </Badge>
                           ) : (
                             <span className="ml-auto shrink-0 text-[10px] text-faint">
-                              {task.status}
+                              {taskStatusLabel(task.status)}
                             </span>
                           )}
                         </div>
