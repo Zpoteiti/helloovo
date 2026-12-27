@@ -33,6 +33,7 @@ import {
 } from "../db/schema.js";
 import {
   appendMessage,
+  appendMessagesAtomic,
   findActiveRun,
   findConversationById,
   listMessages,
@@ -146,6 +147,55 @@ const REPLICA_ID = `replica_${crypto.randomUUID()}`;
 const LEASE_DURATION_MS = 60_000;
 const LEASE_HEARTBEAT_MS = 20_000;
 const APPROVAL_TIMEOUT_MS = 10 * 60_000;
+
+function serializeToolOutputForPersistence(
+  output: unknown,
+  images?: ToolResultImage[],
+): unknown {
+  const shot = extractCobrowserScreenshot(output);
+  if (shot) {
+    return {
+      type: "json",
+      value: {
+        ok: true,
+        result: { ...shot.metadata, dataOmitted: true },
+        ...(images && images.length > 0 ? { images } : {}),
+      },
+    };
+  }
+  const readImg = extractReadImage(output);
+  if (readImg) {
+    return {
+      type: "json",
+      value: {
+        ok: true,
+        type: "image",
+        path: readImg.path,
+        mime: readImg.mime,
+        sizeBytes: readImg.sizeBytes,
+        dataOmitted: true,
+      },
+    };
+  }
+  const readPdf = extractReadPdf(output);
+  if (readPdf) {
+    return {
+      type: "json",
+      value: {
+        ok: true,
+        type: "pdf",
+        path: readPdf.path,
+        mime: readPdf.mime,
+        sizeBytes: readPdf.sizeBytes,
+        dataOmitted: true,
+      },
+    };
+  }
+  if (output && typeof output === "object" && "type" in (output as object)) {
+    return output;
+  }
+  return { type: "json", value: output ?? null };
+}
 
 function emit(runId: string, payload: RunEventInput): RunStreamEvent {
   return eventBus.append(runId, payload);
@@ -1187,7 +1237,21 @@ async function executeRun(runId: string): Promise<void> {
     const tools = createFrozenTools(ctx);
     const reasoningOption = resolveReasoningOption(effectiveReasoning);
     let totalSteps = 0;
-    const injectedWakeups: ModelMessage[] = [];
+    let persistedSteps = 0;
+    let persistChain: Promise<void> = Promise.resolve();
+    const persistStepItems = (
+      items: Array<{
+        role: "assistant" | "tool" | "system_divider";
+        partsJson: unknown[];
+        userId?: string | null;
+      }>,
+    ): Promise<void> => {
+      if (items.length === 0) return persistChain;
+      persistChain = persistChain.then(async () => {
+        await appendMessagesAtomic(run.conversationId, items);
+      });
+      return persistChain;
+    };
     const seenWakeupIds = new Set<string>();
 
     const agent = new ToolLoopAgent({
@@ -1266,6 +1330,72 @@ async function executeRun(runId: string): Promise<void> {
           costUsd,
           contextLimit: catalogEntry?.contextWindow ?? null,
         });
+        // Persist each completed step atomically so restarts/approvals never lose prior tool steps.
+        const stepAssistantParts: unknown[] = [];
+        if (step.text?.trim()) {
+          stepAssistantParts.push({ type: "text", text: step.text });
+        }
+        const stepToolCalls = step.toolCalls ?? [];
+        const stepToolResults = step.toolResults ?? [];
+        for (const tc of stepToolCalls) {
+          const meta = (tc as { providerMetadata?: Record<string, unknown> }).providerMetadata;
+          stepAssistantParts.push({
+            type: "tool-call",
+            toolCallId: tc.toolCallId,
+            toolName: tc.toolName,
+            input: tc.input ?? {},
+            ...(meta ? { providerOptions: meta } : {}),
+          });
+        }
+        const stepResultIds = new Set<string>();
+        const stepToolParts: unknown[] = [];
+        for (const tr of stepToolResults) {
+          stepResultIds.add(tr.toolCallId);
+          stepToolParts.push({
+            type: "tool-result",
+            toolCallId: tr.toolCallId,
+            toolName: tr.toolName,
+            output: serializeToolOutputForPersistence(
+              tr.output,
+              toolImagesByCallId.get(tr.toolCallId),
+            ),
+          });
+        }
+        for (const tc of stepToolCalls) {
+          if (stepResultIds.has(tc.toolCallId)) continue;
+          stepToolParts.push({
+            type: "tool-result",
+            toolCallId: tc.toolCallId,
+            toolName: tc.toolName,
+            output: {
+              type: "error-text",
+              value: "Tool execution did not produce a result.",
+            },
+          });
+        }
+        const batch: Array<{
+          role: "assistant" | "tool";
+          partsJson: unknown[];
+          userId?: string | null;
+        }> = [];
+        if (stepAssistantParts.length > 0) {
+          batch.push({
+            role: "assistant",
+            partsJson: stepAssistantParts,
+            userId: run.userId,
+          });
+        }
+        if (stepToolParts.length > 0) {
+          batch.push({
+            role: "tool",
+            partsJson: stepToolParts,
+            userId: run.userId,
+          });
+        }
+        if (batch.length > 0) {
+          await persistStepItems(batch);
+          persistedSteps += 1;
+        }
       },
       prepareStep: async ({ messages: stepMessages }) => {
         const memNotices = drainRunWakeups(runId);
@@ -1306,31 +1436,33 @@ async function executeRun(runId: string): Promise<void> {
             errorMessage: row.errorMessage,
           });
         }
+        const freshWakeups: ModelMessage[] = [];
         if (fresh.length > 0) {
           const text = fresh.map(formatBackgroundTaskNotice).join("\n\n");
-          injectedWakeups.push({ role: "user", content: text });
-          await appendMessage({
-            conversationId: run.conversationId,
-            role: "system_divider",
-            partsJson: fresh.map((item) => ({
-              type: "background-task-notice",
-              taskId: item.taskId,
-              kind: item.kind,
-              role: item.role,
-              modelId: item.modelId ?? null,
-              status: item.status,
-              steps: item.steps,
-              toolCallCount: item.toolCallCount,
-              summary: item.summary.slice(0, 300),
-              errorMessage: item.errorMessage ?? null,
-              text: formatBackgroundTaskNotice(item),
-            })),
-            userId: run.userId,
-          }).catch(() => undefined);
+          freshWakeups.push({ role: "user", content: text });
+          await persistStepItems([
+            {
+              role: "system_divider",
+              partsJson: fresh.map((item) => ({
+                type: "background-task-notice",
+                taskId: item.taskId,
+                kind: item.kind,
+                role: item.role,
+                modelId: item.modelId ?? null,
+                status: item.status,
+                steps: item.steps,
+                toolCallCount: item.toolCallCount,
+                summary: item.summary.slice(0, 300),
+                errorMessage: item.errorMessage ?? null,
+                text: formatBackgroundTaskNotice(item),
+              })),
+              userId: run.userId,
+            },
+          ]).catch(() => undefined);
         }
         const combinedMessages =
-          injectedWakeups.length > 0
-            ? [...stepMessages, ...injectedWakeups]
+          freshWakeups.length > 0
+            ? [...stepMessages, ...freshWakeups]
             : stepMessages;
         return {
           messages: normalizeMessagesForProvider(combinedMessages, {
@@ -1419,48 +1551,11 @@ async function executeRun(runId: string): Promise<void> {
                 toolName: string;
                 output?: unknown;
               };
-              const shot = extractCobrowserScreenshot(toolResult.output);
-              const readImg = shot ? null : extractReadImage(toolResult.output);
-              const readPdf = shot || readImg ? null : extractReadPdf(toolResult.output);
               const images = toolImagesByCallId.get(toolResult.toolCallId);
-              const persistedOutput = shot
-                ? {
-                    type: "json",
-                    value: {
-                      ok: true,
-                      result: { ...shot.metadata, dataOmitted: true },
-                      ...(images && images.length > 0 ? { images } : {}),
-                    },
-                  }
-                : readImg
-                  ? {
-                      type: "json",
-                      value: {
-                        ok: true,
-                        type: "image",
-                        path: readImg.path,
-                        mime: readImg.mime,
-                        sizeBytes: readImg.sizeBytes,
-                        dataOmitted: true,
-                      },
-                    }
-                  : readPdf
-                    ? {
-                        type: "json",
-                        value: {
-                          ok: true,
-                          type: "pdf",
-                          path: readPdf.path,
-                          mime: readPdf.mime,
-                          sizeBytes: readPdf.sizeBytes,
-                          dataOmitted: true,
-                        },
-                      }
-                    : toolResult.output &&
-                        typeof toolResult.output === "object" &&
-                        "type" in (toolResult.output as object)
-                      ? toolResult.output
-                      : { type: "json", value: toolResult.output ?? null };
+              const persistedOutput = serializeToolOutputForPersistence(
+                toolResult.output,
+                images,
+              );
               toolResultParts.push({
                 type: "tool-result",
                 toolCallId: toolResult.toolCallId,
@@ -1502,26 +1597,45 @@ async function executeRun(runId: string): Promise<void> {
       },
     );
 
-    if (result.assistantText.trim() || result.assistantParts.length > 0) {
+    await persistChain;
+    if (persistedSteps === 0 && (result.assistantText.trim() || result.assistantParts.length > 0)) {
       const parts: unknown[] = [];
       if (result.assistantText.trim()) {
         parts.push({ type: "text", text: result.assistantText });
       }
       parts.push(...result.assistantParts);
-      await appendMessage({
-        conversationId: run.conversationId,
-        role: "assistant",
-        partsJson: parts,
-        userId: run.userId,
-      });
-    }
-    if (result.toolResultParts.length > 0) {
-      await appendMessage({
-        conversationId: run.conversationId,
-        role: "tool",
-        partsJson: result.toolResultParts,
-        userId: run.userId,
-      });
+      const fallbackItems: Array<{
+        role: "assistant" | "tool";
+        partsJson: unknown[];
+        userId?: string | null;
+      }> = [{ role: "assistant", partsJson: parts, userId: run.userId }];
+      const resultIds = new Set(
+        result.toolResultParts
+          .map((item) => (item as { toolCallId?: unknown }).toolCallId)
+          .filter((id): id is string => typeof id === "string"),
+      );
+      const synthesizedMissing = result.assistantParts
+        .filter((item) => (item as { type?: unknown }).type === "tool-call")
+        .map((item) => item as { toolCallId: string; toolName: string })
+        .filter((call) => !resultIds.has(call.toolCallId))
+        .map((call) => ({
+          type: "tool-result",
+          toolCallId: call.toolCallId,
+          toolName: call.toolName,
+          output: {
+            type: "error-text",
+            value: "Tool execution did not produce a result.",
+          },
+        }));
+      const allToolResults = [...result.toolResultParts, ...synthesizedMissing];
+      if (allToolResults.length > 0) {
+        fallbackItems.push({
+          role: "tool",
+          partsJson: allToolResults,
+          userId: run.userId,
+        });
+      }
+      await appendMessagesAtomic(run.conversationId, fallbackItems);
     }
 
     if (run.cancelRequested || abort.signal.aborted) {
