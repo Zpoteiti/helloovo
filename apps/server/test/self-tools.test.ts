@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   SELF_CONFIG_TOOLS,
+  callSelfConfigTool,
+  canManageChannelConnection,
   getSelfConfigSecretFields,
   isSelfConfigTool,
   searchSelfConfigTools,
@@ -47,6 +49,15 @@ describe("self-config deferred toolset", () => {
     expect(searchSelfConfigTools("dream").map((t) => t.name)).toContain("ovo_dream_set");
     expect(searchSelfConfigTools("heartbeat").map((t) => t.name)).toContain("ovo_heartbeat_set");
     expect(searchSelfConfigTools("group").map((t) => t.name)).toContain("ovo_org_group_create");
+    const channelToolNames = searchSelfConfigTools("channel").map((t) => t.name);
+    expect(channelToolNames).toEqual(
+      expect.arrayContaining([
+        "ovo_channel_list",
+        "ovo_channel_add",
+        "ovo_channel_toggle",
+        "ovo_channel_delete",
+      ]),
+    );
 
     const baseSkills = BUILTIN_SKILLS.map((b) => ({
       id: b.id,
@@ -81,6 +92,9 @@ describe("self-config deferred toolset", () => {
       "ovo_dream_set",
       "ovo_org_create",
       "ovo_org_group_create",
+      "ovo_channel_add",
+      "ovo_channel_toggle",
+      "ovo_channel_delete",
     ]) {
       expect(engine.evaluate({ mode: "ask", toolName }).verdict).toBe("ask");
       expect(engine.evaluate({ mode: "read_only", toolName }).verdict).toBe("deny");
@@ -144,6 +158,99 @@ describe("self-config deferred toolset", () => {
         arguments: { label: "Google", provider: "google" },
       },
       "call-secret-2",
+    );
+    expect(unattendedRes).toMatchObject({ ok: false, error: { code: "forbidden" } });
+  });
+
+  it("returns HITL secret fields only for allowed org channel kinds and enforces strict scope separation", async () => {
+    expect(getSelfConfigSecretFields("ovo_channel_add", { kind: "telegram" })).toEqual(["bot_token"]);
+    expect(getSelfConfigSecretFields("ovo_channel_add", { kind: "discord" })).toEqual(["bot_token"]);
+    expect(getSelfConfigSecretFields("ovo_channel_add", { kind: "slack" })).toEqual(["bot_token", "app_token"]);
+    expect(getSelfConfigSecretFields("ovo_channel_add", { kind: "wecom" })).toEqual(["bot_id", "secret"]);
+    expect(getSelfConfigSecretFields("ovo_channel_add", { kind: "wechat_ilink" })).toEqual([]);
+    expect(getSelfConfigSecretFields("ovo_channel_add", { kind: "whatsapp" })).toEqual([]);
+    expect(getSelfConfigSecretFields("ovo_channel_add", {})).toEqual([]);
+
+    // Org channels require owner or admin role (deny member / non-member)
+    const orgRow = { orgId: "org-1", userId: null };
+    expect(canManageChannelConnection(orgRow, "user-1", "owner")).toBe(true);
+    expect(canManageChannelConnection(orgRow, "user-1", "admin")).toBe(true);
+    expect(canManageChannelConnection(orgRow, "user-1", "member")).toBe(false);
+    expect(canManageChannelConnection(orgRow, "user-1", null)).toBe(false);
+
+    // Personal channels allow only their owner (deny other users even with org admin/owner role)
+    const personalRow = { orgId: null, userId: "user-owner" };
+    expect(canManageChannelConnection(personalRow, "user-owner", null)).toBe(true);
+    expect(canManageChannelConnection(personalRow, "user-other", null)).toBe(false);
+    expect(canManageChannelConnection(personalRow, "user-admin", "owner")).toBe(false);
+    expect(canManageChannelConnection(personalRow, "user-admin", "admin")).toBe(false);
+    expect(canManageChannelConnection({ orgId: null, userId: null }, "user-owner", "owner")).toBe(false);
+
+    // Personal/QR kinds and missing orgId are rejected cleanly before hitting DB
+    const rejectedPersonal = await callSelfConfigTool("user-1", "ovo_channel_add", {
+      orgId: "org-1",
+      kind: "wechat_ilink",
+      name: "My WeChat",
+    });
+    expect(rejectedPersonal).toMatchObject({ ok: false, error: { code: "validation_error" } });
+
+    const rejectedMissingOrg = await callSelfConfigTool("user-1", "ovo_channel_add", {
+      orgId: "",
+      kind: "telegram",
+      name: "Org Bot",
+    });
+    expect(rejectedMissingOrg).toMatchObject({ ok: false, error: { code: "validation_error" } });
+
+    // Slack org channel triggers HITL secret modal for bot_token + app_token even in turbo mode
+    const botToken = "xoxb-super-secret";
+    const appToken = "xapp-super-secret";
+    const requestApproval = vi.fn(async () => ({
+      approved: true,
+      secretValues: { bot_token: botToken, app_token: appToken },
+    }));
+    const mcpCallTool = vi.fn(async () => ({ ok: true, connection: { id: "chan-1" } }));
+    const emit = vi.fn((payload) => payload as never);
+
+    const res = await executeFrozenTool(
+      baseCtx({ permissionMode: "turbo", requestApproval, mcpCallTool, emit }),
+      "call_tool",
+      {
+        tool_name: "ovo_channel_add",
+        arguments: { orgId: "org-1", kind: "slack", name: "Ops Slack" },
+      },
+      "call-channel-secret-1",
+    );
+    expect(requestApproval).toHaveBeenCalledWith(
+      expect.objectContaining({
+        toolName: "ovo_channel_add",
+        requiresSecret: true,
+        secretFields: ["bot_token", "app_token"],
+      }),
+    );
+    expect(mcpCallTool).toHaveBeenCalledWith(
+      "ovo_channel_add",
+      { orgId: "org-1", kind: "slack", name: "Ops Slack" },
+      undefined,
+      { bot_token: botToken, app_token: appToken },
+    );
+    expect(JSON.stringify(res)).not.toContain(botToken);
+    expect(JSON.stringify(res)).not.toContain(appToken);
+    expect(JSON.stringify(emit.mock.calls)).not.toContain(botToken);
+    expect(JSON.stringify(emit.mock.calls)).not.toContain(appToken);
+
+    const unattendedRes = await executeFrozenTool(
+      baseCtx({
+        permissionMode: "turbo",
+        unattended: true,
+        requestApproval: vi.fn(async () => ({ approved: true })),
+        mcpCallTool: vi.fn(async () => ({ ok: true })),
+      }),
+      "call_tool",
+      {
+        tool_name: "ovo_channel_add",
+        arguments: { orgId: "org-1", kind: "telegram", name: "Ops TG" },
+      },
+      "call-channel-secret-2",
     );
     expect(unattendedRes).toMatchObject({ ok: false, error: { code: "forbidden" } });
   });

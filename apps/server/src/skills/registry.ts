@@ -78,7 +78,9 @@ You can directly inspect and configure almost everything a user can control in h
 - **Skills (Workspace-backed)**: Skills live in your Default Workspace under \`skills/<dir>/SKILL.md\` (with optional \`scripts/\` / \`references/\`). Read any skill directly with \`read_file({ path: "skills/<dir>/SKILL.md" })\`.
 - **Automations**: \`ovo_automation_list\`, \`ovo_heartbeat_set\`, \`ovo_dream_set\`, \`ovo_cron_create\`, \`ovo_cron_delete\`
 - **Organizations & Groups**: \`ovo_org_list\`, \`ovo_org_create\`, \`ovo_org_invite_create\`, \`ovo_org_group_create\`, \`ovo_org_group_delete\`
-- **Channels & Devices**: \`ovo_channel_list\`, \`ovo_device_list\`, \`ovo_device_rename\`
+- **Channels & Devices**: \`ovo_channel_list\`, \`ovo_channel_add\`, \`ovo_channel_toggle\`, \`ovo_channel_delete\`, \`ovo_device_list\`, \`ovo_device_rename\`
+  - Org channels (\`telegram\`/\`discord\`/\`slack\`/\`wecom\`) can be added/toggled/deleted with \`ovo_channel_add\`/\`toggle\`/\`delete\` (tokens collected via the HITL password modal, never in chat; requires org \`owner\` or \`admin\`).
+  - Personal channels (\`wechat_ilink\`, future \`whatsapp\`) require Web UI QR login and can only be toggled/deleted by their owner.
 
 ## Installing third-party Skill repositories (Cloud Sandbox)
 
@@ -98,7 +100,7 @@ If a skill script needs local software (like Blender on the user's computer):
 ## Security rules
 
 - **NEVER ask the user to paste API keys, OAuth tokens, or bearer secrets in plain chat.**
-- For \`ovo_model_add_credential\`, cloud \`ovo_mcp_add\` (\`authType: "bearer"\`), or device-local \`ovo_mcp_add\`/\`ovo_mcp_update\` (\`secretKeys: ["API_KEY"]\`), call the tool with metadata only — the server opens a secure HITL password modal for the user.
+- For \`ovo_model_add_credential\`, \`ovo_channel_add\`, cloud \`ovo_mcp_add\` (\`authType: "bearer"\`), or device-local \`ovo_mcp_add\`/\`ovo_mcp_update\` (\`secretKeys: ["API_KEY"]\`), call the tool with metadata only — the server opens a secure HITL password modal for the user.
 - Read tools (\`*_list\`, \`ovo_profile_get\`) run automatically. Mutating tools require human approval in \`ask\` mode and are blocked in \`read_only\` / unattended runs.
 - For org-scoped mutations (\`orgId\`), verify the user has \`owner\` or \`admin\` role first using \`ovo_org_list\`.`,
   },

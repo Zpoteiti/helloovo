@@ -27,6 +27,8 @@ import {
 } from "../db/schema.js";
 import { encryptAtRest, generateOpaqueCode } from "../lib/crypto.js";
 import { assertSafeHttpsCredentialUrl } from "../lib/safe-fetch.js";
+import { wechatQrManager } from "../channels/adapters/wechat-ilink.js";
+import { requiredCredentialsForKind } from "../channels/types.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
 import {
   callDeviceTool,
@@ -46,7 +48,11 @@ import {
   syncHeartbeatSchedule,
   unscheduleCron,
 } from "../scheduler/boss.js";
-import { getOrgRole, listAccessibleDeviceIds } from "../security/access.js";
+import {
+  getOrgRole,
+  listAccessibleDeviceIds,
+  requireOrgAdminRole,
+} from "../security/access.js";
 import {
   SKILLS_DIR,
   invalidateSkillsIndex,
@@ -437,8 +443,56 @@ export const SELF_CONFIG_TOOLS: readonly SelfConfigToolDef[] = [
   },
   {
     name: "ovo_channel_list",
-    description: "List connected Personal and Organization IM channels (no tokens returned).",
+    description:
+      "List connected Personal and Organization IM channels with ownership scope (org or personal) and enabled state (no tokens returned).",
     inputSchema: EMPTY_OBJ,
+  },
+  {
+    name: "ovo_channel_add",
+    description:
+      "Add an Organization IM channel connection (telegram, discord, slack, wecom). Requires orgId where the user is owner or admin. NEVER pass bot tokens or secrets in arguments — calling this tool automatically opens a secure HITL password modal. Personal channels (wechat_ilink, future whatsapp) require Web UI QR login and cannot be added here.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        orgId: { type: "string", description: "Organization ID (owner/admin required)." },
+        kind: {
+          type: "string",
+          enum: ["telegram", "discord", "slack", "wecom"],
+          description: "Organization channel kind (personal QR channels like wechat_ilink are rejected).",
+        },
+        name: { type: "string", description: "Display name for the channel connection." },
+        enabled: { type: "boolean", description: "Whether to start the channel immediately (default true)." },
+      },
+      required: ["orgId", "kind", "name"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_channel_toggle",
+    description:
+      "Enable or disable an existing IM channel connection. Org channels require org owner/admin role; personal channels (e.g. wechat_ilink) can only be toggled by their owner.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        connectionId: { type: "string" },
+        enabled: { type: "boolean" },
+      },
+      required: ["connectionId", "enabled"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ovo_channel_delete",
+    description:
+      "Stop and delete an existing IM channel connection. Org channels require org owner/admin role; personal channels (e.g. wechat_ilink) can only be deleted by their owner.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        connectionId: { type: "string" },
+      },
+      required: ["connectionId"],
+      additionalProperties: false,
+    },
   },
   {
     name: "ovo_device_list",
@@ -478,6 +532,30 @@ export function searchSelfConfigTools(query: string): SelfConfigToolDef[] {
     .map((entry) => entry.tool);
 }
 
+const ORG_MANAGEABLE_CHANNEL_KINDS = ["telegram", "discord", "slack", "wecom"] as const;
+type OrgManageableChannelKind = (typeof ORG_MANAGEABLE_CHANNEL_KINDS)[number];
+const OrgManageableChannelKindSchema = z.enum(ORG_MANAGEABLE_CHANNEL_KINDS);
+
+function isOrgManageableChannelKind(kind: string): kind is OrgManageableChannelKind {
+  return (ORG_MANAGEABLE_CHANNEL_KINDS as readonly string[]).includes(kind);
+}
+
+/**
+ * Strict scope separation for channel mutations (toggle/delete):
+ * - Org channels (`orgId !== null`) require org `owner` or `admin`.
+ * - Personal channels (`orgId === null`, e.g. `wechat_ilink`) allow only `row.userId === userId`.
+ */
+export function canManageChannelConnection(
+  row: { orgId: string | null; userId: string | null },
+  userId: string,
+  orgRole: string | null,
+): boolean {
+  if (row.orgId !== null) {
+    return orgRole === "owner" || orgRole === "admin";
+  }
+  return Boolean(row.userId && row.userId === userId);
+}
+
 /**
  * Determine which secret fields must be collected via the HITL password modal
  * before executing a self-config tool. Secrets are NEVER passed in tool args.
@@ -488,6 +566,11 @@ export function getSelfConfigSecretFields(
 ): string[] {
   if (toolName === "ovo_model_add_credential") {
     return ["apiKey"];
+  }
+  if (toolName === "ovo_channel_add") {
+    const kind = String(args.kind ?? "").trim().toLowerCase();
+    if (!isOrgManageableChannelKind(kind)) return [];
+    return [...requiredCredentialsForKind(kind)];
   }
   if (toolName === "ovo_mcp_add" || toolName === "ovo_mcp_update") {
     if (typeof args.targetDevice === "string" && args.targetDevice.trim()) {
@@ -545,6 +628,11 @@ async function listUserOrgIds(userId: string): Promise<string[]> {
 
 function fail(code: string, message: string) {
   return { ok: false, error: { code, message } };
+}
+
+async function loadChannelManager() {
+  // Lazy import breaks the circular module graph: ingress -> runtime -> self-tools -> manager.
+  return (await import("../channels/manager.js")).channelManager;
 }
 
 export async function callSelfConfigTool(
@@ -1470,6 +1558,7 @@ export async function callSelfConfigTool(
             name: channelConnections.name,
             status: channelConnections.status,
             orgId: channelConnections.orgId,
+            configJson: channelConnections.configJson,
           })
           .from(channelConnections)
           .where(or(...cond));
@@ -1488,7 +1577,201 @@ export async function callSelfConfigTool(
               .from(channelConversationBindings)
               .where(bindingCond)
           : [];
-        return { ok: true, connections: conns, orgBindings };
+        return {
+          ok: true,
+          connections: conns.map((row) => ({
+            id: row.id,
+            channelType: row.channelType,
+            name: row.name,
+            status: row.status,
+            orgId: row.orgId,
+            scope: row.orgId ? "org" : "personal",
+            enabled: row.configJson?.enabled !== false,
+          })),
+          orgBindings,
+        };
+      }
+
+      case "ovo_channel_add": {
+        const body = z
+          .object({
+            orgId: z.string().trim().min(1),
+            kind: OrgManageableChannelKindSchema,
+            name: z.string().trim().min(1).max(120),
+            enabled: z.boolean().default(true),
+          })
+          .parse(rawArgs);
+        if (!(await requireOrgAdminRole(userId, body.orgId))) {
+          return fail("forbidden", "Organization owner/admin role required");
+        }
+        const requiredFields = requiredCredentialsForKind(body.kind);
+        const credentials: Record<string, string> = {};
+        const missing: string[] = [];
+        for (const field of requiredFields) {
+          const val = secretValues?.[field]?.trim();
+          if (!val) {
+            missing.push(field);
+          } else {
+            credentials[field] = val;
+          }
+        }
+        if (missing.length > 0) {
+          return fail(
+            "secret_required",
+            `Missing required channel credential(s) from the secure HITL modal: ${missing.join(", ")}`,
+          );
+        }
+        const [created] = await db
+          .insert(channelConnections)
+          .values({
+            userId: null,
+            orgId: body.orgId,
+            channelType: body.kind,
+            name: body.name,
+            status: "disconnected",
+            configJson: {
+              groupPolicy: "mention_only",
+              bindHintCooldownSeconds: 300,
+              enabled: body.enabled,
+            },
+            encryptedCredentials: encryptAtRest(JSON.stringify(credentials)),
+          })
+          .returning({
+            id: channelConnections.id,
+            orgId: channelConnections.orgId,
+            channelType: channelConnections.channelType,
+            name: channelConnections.name,
+            status: channelConnections.status,
+          });
+        if (!created) {
+          return fail("self_config_error", "Failed to create channel connection");
+        }
+        if (body.enabled) {
+          void loadChannelManager()
+            .then((manager) => manager.refreshConnection(created.id))
+            .catch(() => undefined);
+        }
+        return {
+          ok: true,
+          connection: {
+            id: created.id,
+            orgId: created.orgId,
+            channelType: created.channelType,
+            name: created.name,
+            status: created.status,
+            scope: "org" as const,
+            enabled: body.enabled,
+            hasCredentials: true,
+          },
+        };
+      }
+
+      case "ovo_channel_toggle": {
+        const body = z
+          .object({
+            connectionId: z.string().trim().min(1),
+            enabled: z.boolean(),
+          })
+          .parse(rawArgs);
+        const [row] = await db
+          .select()
+          .from(channelConnections)
+          .where(eq(channelConnections.id, body.connectionId))
+          .limit(1);
+        if (!row) {
+          return fail("not_found", "Channel connection not found");
+        }
+        const orgRole = row.orgId ? await getOrgRole(userId, row.orgId) : null;
+        if (!canManageChannelConnection(row, userId, orgRole)) {
+          return fail(
+            "forbidden",
+            row.orgId !== null
+              ? "Organization owner/admin role required"
+              : "Only the owner of this personal channel may manage it",
+          );
+        }
+        const nextConfig = { ...(row.configJson ?? {}), enabled: body.enabled };
+        const [updated] = await db
+          .update(channelConnections)
+          .set({
+            configJson: nextConfig,
+            ...(body.enabled ? {} : { status: "disconnected" }),
+            updatedAt: new Date(),
+          })
+          .where(eq(channelConnections.id, row.id))
+          .returning({
+            id: channelConnections.id,
+            orgId: channelConnections.orgId,
+            channelType: channelConnections.channelType,
+            name: channelConnections.name,
+            status: channelConnections.status,
+            encryptedCredentials: channelConnections.encryptedCredentials,
+          });
+        if (!updated) {
+          return fail("not_found", "Channel connection not found");
+        }
+        if (body.enabled) {
+          void loadChannelManager()
+            .then((manager) => manager.refreshConnection(row.id))
+            .catch(() => undefined);
+        } else {
+          const manager = await loadChannelManager();
+          await manager.stopConnection(row.id);
+        }
+        return {
+          ok: true,
+          connection: {
+            id: updated.id,
+            orgId: updated.orgId,
+            channelType: updated.channelType,
+            name: updated.name,
+            status: updated.status,
+            scope: updated.orgId ? ("org" as const) : ("personal" as const),
+            enabled: body.enabled,
+            hasCredentials: Boolean(updated.encryptedCredentials),
+          },
+        };
+      }
+
+      case "ovo_channel_delete": {
+        const body = z
+          .object({
+            connectionId: z.string().trim().min(1),
+          })
+          .parse(rawArgs);
+        const [row] = await db
+          .select({
+            id: channelConnections.id,
+            orgId: channelConnections.orgId,
+            userId: channelConnections.userId,
+            channelType: channelConnections.channelType,
+          })
+          .from(channelConnections)
+          .where(eq(channelConnections.id, body.connectionId))
+          .limit(1);
+        if (!row) {
+          return fail("not_found", "Channel connection not found");
+        }
+        const orgRole = row.orgId ? await getOrgRole(userId, row.orgId) : null;
+        if (!canManageChannelConnection(row, userId, orgRole)) {
+          return fail(
+            "forbidden",
+            row.orgId !== null
+              ? "Organization owner/admin role required"
+              : "Only the owner of this personal channel may manage it",
+          );
+        }
+        const manager = await loadChannelManager();
+        await manager.stopConnection(row.id);
+        if (row.orgId === null && row.channelType === "wechat_ilink") {
+          wechatQrManager.clearSessionsForUser(userId);
+        }
+        await db.delete(channelConnections).where(eq(channelConnections.id, row.id));
+        return {
+          ok: true,
+          deletedId: row.id,
+          scope: row.orgId ? ("org" as const) : ("personal" as const),
+        };
       }
 
       case "ovo_device_list": {

@@ -119,6 +119,7 @@ export class ChannelManager {
       const rows = await db.select().from(channelConnections);
       for (const row of rows) {
         if (!row.encryptedCredentials) continue;
+        if (row.configJson?.enabled === false) continue;
         const channelType = row.channelType;
         if (!isChannelKind(channelType)) continue;
         const credentials = decryptConnectionCredentials(row.encryptedCredentials);
@@ -232,6 +233,7 @@ export class ChannelManager {
         .where(eq(channelConnections.id, connectionId))
         .limit(1);
       if (!row || !row.encryptedCredentials) return;
+      if (row.configJson?.enabled === false) return;
       const channelType = row.channelType;
       if (!isChannelKind(channelType)) return;
       const credentials = decryptConnectionCredentials(row.encryptedCredentials);
