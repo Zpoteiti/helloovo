@@ -705,7 +705,7 @@ channelRoutes.post("/api/channels/bind", async (c) => {
         ),
       )
       .limit(1);
-    if (existing && existing.userId !== user.id) {
+    if (existing && existing.userId && existing.userId !== user.id) {
       throw new ApiHttpError(
         409,
         ErrorCodes.CONFLICT,
@@ -720,7 +720,7 @@ channelRoutes.post("/api/channels/bind", async (c) => {
       );
     }
     if (existing) {
-      await db
+      const [updated] = await db
         .update(channelIdentities)
         .set({
           userId: user.id,
@@ -733,7 +733,23 @@ channelRoutes.post("/api/channels/bind", async (c) => {
           },
           updatedAt: new Date(),
         })
-        .where(eq(channelIdentities.id, existing.id));
+        .where(
+          and(
+            eq(channelIdentities.id, existing.id),
+            or(
+              isNull(channelIdentities.userId),
+              eq(channelIdentities.userId, user.id),
+            ),
+          ),
+        )
+        .returning({ id: channelIdentities.id });
+      if (!updated) {
+        throw new ApiHttpError(
+          409,
+          ErrorCodes.CONFLICT,
+          "This platform identity is already linked to another user",
+        );
+      }
     } else {
       await db.insert(channelIdentities).values({
         channelConnectionId: connection.id,
