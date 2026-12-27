@@ -35,6 +35,7 @@ export const enCore = {
   "nav.platform": "Platform & Links",
   "nav.devices": "Devices",
   "nav.workspace": "Workspace",
+  "nav.browser": "Browser",
   "nav.automations": "Automations",
   "nav.mcp": "MCP & Skills",
   "nav.organizations": "Organizations",

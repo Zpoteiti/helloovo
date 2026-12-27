@@ -16,8 +16,10 @@ import {
   type IpcMainInvokeEvent,
   Menu,
   nativeImage,
+  nativeTheme,
   net,
   safeStorage,
+  screen,
   session,
   shell,
   Tray,
@@ -95,6 +97,7 @@ import {
   LaunchAtLoginPayloadSchema,
   McpAuthPayloadSchema,
   ServerUrlPayloadSchema,
+  ThemePayloadSchema,
   type AppState,
   type CoBrowserBounds,
   type CoBrowserState,
@@ -597,6 +600,56 @@ function pushDeviceStatus(detail?: string): void {
 
 let lastTrayMenuKey = "";
 
+function buildTrayMenuTemplate(): Electron.MenuItemConstructorOptions[] {
+  const profile = getProfile(store, activeServerUrl);
+  const paired = Boolean(profile?.deviceToken);
+  const statusLabel = trayTooltip(deviceStatus, profile?.deviceName);
+  const cobrowserVisible = cobrowser?.isVisible() ?? false;
+  return [
+    {
+      label: statusLabel,
+      enabled: false,
+    },
+    { type: "separator" },
+    {
+      label: "Open helloovo",
+      click: () => {
+        showMainWindow();
+      },
+    },
+    {
+      label: "Change server address…",
+      click: () => {
+        void openServerAddressFlow();
+      },
+    },
+    {
+      label: cobrowserVisible ? "Hide Co-Browser" : "Show Co-Browser",
+      click: () => {
+        toggleCobrowserFromShell();
+      },
+    },
+    ...(paired
+      ? [
+          { type: "separator" as const },
+          {
+            label: "Unpair this device",
+            click: () => {
+              void unpairFromTray();
+            },
+          },
+        ]
+      : []),
+    { type: "separator" },
+    {
+      label: "Quit helloovo",
+      click: () => {
+        app.quit();
+      },
+    },
+  ];
+}
+
 function rebuildTrayMenu(force = false): void {
   if (!tray) return;
   const profile = getProfile(store, activeServerUrl);
@@ -606,48 +659,41 @@ function rebuildTrayMenu(force = false): void {
   const key = `${statusLabel}|${paired ? "1" : "0"}|${cobrowserVisible ? "1" : "0"}`;
   if (!force && key === lastTrayMenuKey) return;
   lastTrayMenuKey = key;
-  tray.setContextMenu(
-    Menu.buildFromTemplate([
-      {
-        label: statusLabel,
-        enabled: false,
-      },
-      { type: "separator" },
-      {
-        label: "Open helloovo",
-        click: () => {
-          showMainWindow();
-        },
-      },
-      {
-        label: "Change server address…",
-        click: () => {
-          void openServerAddressFlow();
-        },
-      },
-      {
-        label: cobrowserVisible ? "Hide Co-Browser" : "Show Co-Browser",
-        click: () => {
-          toggleCobrowserFromShell();
-        },
-      },
-      { type: "separator" },
-      {
-        label: "Unpair this device",
-        enabled: paired,
-        click: () => {
-          void unpairFromTray();
-        },
-      },
-      { type: "separator" },
-      {
-        label: "Quit helloovo",
-        click: () => {
-          app.quit();
-        },
-      },
-    ]),
+  // On Windows 11, let our right-click handler clamp popup position inside the
+  // display workArea so the bottom item isn't clipped behind the taskbar.
+  if (process.platform === "win32") {
+    tray.setContextMenu(null);
+    return;
+  }
+  tray.setContextMenu(Menu.buildFromTemplate(buildTrayMenuTemplate()));
+}
+
+function showWindowsTrayMenu(): void {
+  if (!tray) return;
+  const template = buildTrayMenuTemplate();
+  const menu = Menu.buildFromTemplate(template);
+  const cursor = screen.getCursorScreenPoint();
+  const trayBounds = tray.getBounds();
+  const display = screen.getDisplayNearestPoint(cursor);
+  const area = display.workArea;
+  const itemCount = template.filter((item) => item.type !== "separator").length;
+  const sepCount = template.filter((item) => item.type === "separator").length;
+  const estimatedHeight = itemCount * 36 + sepCount * 12 + 24;
+  const estimatedWidth = 280;
+  const anchorX =
+    trayBounds.width > 0 ? trayBounds.x : cursor.x;
+  const x = Math.max(
+    area.x + 8,
+    Math.min(anchorX, area.x + area.width - estimatedWidth - 8),
   );
+  const y = Math.max(
+    area.y + 8,
+    Math.min(
+      trayBounds.height > 0 ? trayBounds.y - estimatedHeight : cursor.y - estimatedHeight,
+      area.y + area.height - estimatedHeight - 8,
+    ),
+  );
+  tray.popUpContextMenu(menu, { x: Math.round(x), y: Math.round(y) });
 }
 
 function applyDeviceStatus(status: DeviceConnectionStatus, detail?: string): void {
@@ -697,6 +743,11 @@ function createTray(): void {
   tray.on("click", () => {
     showMainWindow();
   });
+  if (process.platform === "win32") {
+    tray.on("right-click", () => {
+      showWindowsTrayMenu();
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1359,6 +1410,16 @@ function registerIpc(): void {
     const { enabled } = LaunchAtLoginPayloadSchema.parse(payload);
     app.setLoginItemSettings({ openAtLogin: enabled });
     return { enabled };
+  });
+
+  ipcMain.handle(IPC_CHANNELS.appSetTheme, (event, payload: unknown) => {
+    assertTrustedMainSender(event);
+    const { theme } = ThemePayloadSchema.parse(payload);
+    nativeTheme.themeSource = theme;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setBackgroundColor(theme === "light" ? "#f6f8fa" : "#0b0f12");
+    }
+    return { ok: true };
   });
 
   ipcMain.handle(IPC_CHANNELS.appStartBrowserSignIn, async (event) => {

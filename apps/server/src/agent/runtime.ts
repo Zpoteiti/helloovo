@@ -494,7 +494,7 @@ async function executeRun(runId: string): Promise<void> {
       supportsVision,
       catalogSupportsPdf: catalogEntry?.supportsPdf,
     });
-    const override = await fetchPricingOverride(modelId);
+    const override = await fetchPricingOverride(modelId, run.userId);
 
     const defaultWs = await getOrCreateDefaultWorkspace(run.userId);
     const workspacePrefix = defaultWs.storagePrefix;
@@ -901,7 +901,7 @@ async function executeRun(runId: string): Promise<void> {
           supportsVision: subSupportsVision,
           catalogSupportsPdf: subCatalog?.supportsPdf,
         });
-        const subOverride = await fetchPricingOverride(subModelId);
+        const subOverride = await fetchPricingOverride(subModelId, run.userId);
         const subLanguageModel = createLanguageModel(
           {
             id: subCred.id,

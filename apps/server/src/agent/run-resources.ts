@@ -182,11 +182,13 @@ export async function resolveChatCredential(
   });
 }
 
-export async function fetchPricingOverride(modelId: string) {
+export async function fetchPricingOverride(modelId: string, userId?: string) {
+  const conditions = [eq(modelPricingOverrides.modelId, modelId)];
+  if (userId) conditions.push(eq(modelPricingOverrides.userId, userId));
   const [row] = await db
     .select()
     .from(modelPricingOverrides)
-    .where(eq(modelPricingOverrides.modelId, modelId))
+    .where(and(...conditions))
     .limit(1);
   return row ?? null;
 }

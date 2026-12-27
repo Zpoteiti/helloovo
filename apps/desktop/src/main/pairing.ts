@@ -72,7 +72,7 @@ export function buildServerAddressDialogHtml(input: ServerAddressDialogInput = {
     <p>Switch to a self-hosted, dev, or local helloovo server URL. The login screen will reload from that server.</p>
     ${error ? `<div class="error" role="alert">${error}</div>` : ""}
     <label>Server URL
-      <input id="server" type="url" autocomplete="off" spellcheck="false" value="${defaultServer}" placeholder="https://app.helloovo.com" />
+      <input id="server" type="text" inputmode="url" autocomplete="off" spellcheck="false" value="${defaultServer}" placeholder="dev.helloovo.com or https://app.helloovo.com" />
     </label>
     <div class="chips">${renderPresetChips(DEFAULT_SERVER_PRESETS)}</div>
     <div class="footer">
@@ -93,6 +93,11 @@ export function buildServerAddressDialogHtml(input: ServerAddressDialogInput = {
       });
     });
     function submit() {
+      if (next) {
+        next.disabled = true;
+        next.textContent = "Checking…";
+        next.style.opacity = "0.7";
+      }
       var params = new URLSearchParams();
       params.set("server", server ? String(server.value || "") : "");
       location.href = submitBase + "?" + params.toString();
@@ -265,7 +270,7 @@ export function buildOfflineConnectHtml(input: OfflineConnectInput = {}): string
     </div>
     ${error ? `<div class="error" role="alert">${error}</div>` : ""}
     <label>Server URL
-      <input id="server" type="url" autocomplete="off" spellcheck="false" value="${serverUrl}" placeholder="https://app.helloovo.com" />
+      <input id="server" type="text" inputmode="url" autocomplete="off" spellcheck="false" value="${serverUrl}" placeholder="dev.helloovo.com or https://app.helloovo.com" />
     </label>
     <div class="chips">${presetButtons}</div>
     <div class="actions">
@@ -286,12 +291,26 @@ export function buildOfflineConnectHtml(input: OfflineConnectInput = {}): string
       });
     });
     function submit() {
+      if (connect) {
+        connect.disabled = true;
+        connect.textContent = "Connecting…";
+        connect.style.opacity = "0.7";
+      }
+      if (retry) retry.disabled = true;
       var params = new URLSearchParams();
       params.set("server", server ? String(server.value || "").trim() : "");
       location.href = connectBase + "?" + params.toString();
     }
     if (connect) connect.addEventListener("click", submit);
-    if (retry) retry.addEventListener("click", function () { location.href = retryUrl; });
+    if (retry) {
+      retry.addEventListener("click", function () {
+        retry.disabled = true;
+        retry.textContent = "Retrying…";
+        retry.style.opacity = "0.7";
+        if (connect) connect.disabled = true;
+        location.href = retryUrl;
+      });
+    }
     if (server) {
       server.addEventListener("keydown", function (event) {
         if (event.key === "Enter") submit();

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, ExternalLink, KeyRound, Mail, ShieldCheck } from "lucide-react";
+import { ArrowLeft, ExternalLink, Eye, EyeOff, KeyRound, Mail, ShieldCheck } from "lucide-react";
 import { api, errorText } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useI18n } from "../lib/i18n";
@@ -44,6 +44,7 @@ export function AuthPage() {
   const [password, setPassword] = useState("");
   const [inviteCode, setInviteCode] = useState("");
   const [otp, setOtp] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -256,21 +257,38 @@ export function AuthPage() {
                     type="email"
                     autoComplete="email"
                     value={email}
-                    onChange={(event) => setEmail(event.target.value)}
+                    onChange={(event) => {
+                      setEmail(event.target.value);
+                      if (error) setError(null);
+                    }}
                     placeholder={t("auth.emailPlaceholder")}
                   />
                 </Field>
                 <Field label={t("auth.password")}>
-                  <Input
-                    type="password"
-                    autoComplete="current-password"
-                    value={password}
-                    onChange={(event) => setPassword(event.target.value)}
-                    placeholder={t("auth.passwordPlaceholder")}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") void handleLogin();
-                    }}
-                  />
+                  <div className="relative">
+                    <Input
+                      type={showPassword ? "text" : "password"}
+                      autoComplete="current-password"
+                      value={password}
+                      onChange={(event) => {
+                        setPassword(event.target.value);
+                        if (error) setError(null);
+                      }}
+                      placeholder={t("auth.passwordPlaceholder")}
+                      className="pr-9"
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") void handleLogin();
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      aria-label={showPassword ? "Hide password" : "Show password"}
+                      className="absolute top-1/2 right-2.5 -translate-y-1/2 cursor-pointer text-faint hover:text-text"
+                    >
+                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
                 </Field>
                 <div className="flex justify-end">
                   <button
@@ -309,18 +327,35 @@ export function AuthPage() {
                     type="email"
                     autoComplete="email"
                     value={email}
-                    onChange={(event) => setEmail(event.target.value)}
+                    onChange={(event) => {
+                      setEmail(event.target.value);
+                      if (error) setError(null);
+                    }}
                     placeholder={t("auth.emailPlaceholder")}
                   />
                 </Field>
                 <Field label={t("auth.password")} hint={t("auth.passwordPlaceholder")}>
-                  <Input
-                    type="password"
-                    autoComplete="new-password"
-                    value={password}
-                    onChange={(event) => setPassword(event.target.value)}
-                    placeholder={t("auth.passwordPlaceholder")}
-                  />
+                  <div className="relative">
+                    <Input
+                      type={showPassword ? "text" : "password"}
+                      autoComplete="new-password"
+                      value={password}
+                      onChange={(event) => {
+                        setPassword(event.target.value);
+                        if (error) setError(null);
+                      }}
+                      placeholder={t("auth.passwordPlaceholder")}
+                      className="pr-9"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      aria-label={showPassword ? "Hide password" : "Show password"}
+                      className="absolute top-1/2 right-2.5 -translate-y-1/2 cursor-pointer text-faint hover:text-text"
+                    >
+                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
                 </Field>
                 {inviteRequired ? (
                   <Field label={t("auth.inviteCode")} hint={t("auth.inviteRequiredHint")}>

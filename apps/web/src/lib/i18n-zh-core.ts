@@ -35,6 +35,7 @@ export const zhCore = {
   "nav.platform": "平台与链接",
   "nav.devices": "设备",
   "nav.workspace": "工作区",
+  "nav.browser": "浏览器",
   "nav.automations": "自动化",
   "nav.mcp": "MCP 与技能",
   "nav.organizations": "组织",
@@ -150,7 +151,7 @@ export const zhCore = {
 
   // Auth
   "auth.title": "欢迎来到 helloovo",
-  "auth.subtitle": "一个安静可靠的大脑，照看你的文件、设备和自动化。",
+  "auth.subtitle": "安静可靠，替你照看文件、设备与自动化任务。",
   "auth.login": "登录",
   "auth.signup": "注册",
   "auth.emailPlaceholder": "you@example.com",

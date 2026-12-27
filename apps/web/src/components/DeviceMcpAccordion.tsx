@@ -112,7 +112,7 @@ export function DeviceMcpAccordion() {
               : "No online paired devices have local MCP servers configured yet."}
           </span>
           <Link to="/devices" className="font-medium text-accent hover:underline">
-            {zh ? "前往 Devices 配置" : "Manage on Devices"}
+            {zh ? "前往「设备」页配置" : "Manage on Devices"}
           </Link>
         </div>
       ) : (

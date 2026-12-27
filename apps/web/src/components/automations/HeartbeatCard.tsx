@@ -158,7 +158,7 @@ export function HeartbeatCard({ config }: { config?: HeartbeatConfig | null }) {
           </div>
           {permissionMode === "ask" ? (
             <p className="w-full text-[11px] text-faint">
-              In unattended runs, Build only auto-allows cloud workspace file edits, web access, and messaging; any action requiring confirmation is automatically denied.
+              {t("automations.heartbeatAskUnattendedHint")}
             </p>
           ) : null}
         </div>

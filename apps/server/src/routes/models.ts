@@ -350,18 +350,17 @@ modelRoutes.delete("/api/models/credentials/:id", async (c) => {
 });
 
 /*
- * model_pricing_overrides is a global catalog-pricing table (unique on
- * model_id + provider, no user/org scope) so every user's usage ledger is
- * priced consistently. Reads are available to any authenticated user. Writes
- * and deletes are restricted to the user who last updated the row
- * (updated_by_user_id); legacy unowned rows may be claimed on update.
+ * model_pricing_overrides is strictly scoped per user (user_id, model_id,
+ * provider) so one user's custom pricing can never override or lock another
+ * user's cost calculation.
  */
 modelRoutes.get("/api/models/pricing-overrides", async (c) => {
   try {
-    await requireUser(c);
+    const user = await requireUser(c);
     const rows = await db
       .select()
       .from(modelPricingOverrides)
+      .where(eq(modelPricingOverrides.userId, user.id))
       .orderBy(modelPricingOverrides.modelId);
     return c.json({ overrides: rows.map(sanitizePricingOverride) });
   } catch (error) {
@@ -379,6 +378,7 @@ modelRoutes.put("/api/models/pricing-overrides", async (c) => {
       .from(modelPricingOverrides)
       .where(
         and(
+          eq(modelPricingOverrides.userId, user.id),
           eq(modelPricingOverrides.modelId, body.modelId),
           provider
             ? eq(modelPricingOverrides.provider, provider)
@@ -386,18 +386,8 @@ modelRoutes.put("/api/models/pricing-overrides", async (c) => {
         ),
       )
       .limit(1);
-    if (existing?.updatedByUserId && existing.updatedByUserId !== user.id) {
-      return c.json(
-        {
-          error: {
-            code: ErrorCodes.FORBIDDEN,
-            message: "Only the user who last updated this pricing override may change it",
-          },
-        },
-        403,
-      );
-    }
     const values = {
+      userId: user.id,
       modelId: body.modelId,
       provider,
       inputCostPerMillion: body.inputCostPerMillion ?? null,
@@ -412,7 +402,7 @@ modelRoutes.put("/api/models/pricing-overrides", async (c) => {
       ? await db
           .update(modelPricingOverrides)
           .set(values)
-          .where(eq(modelPricingOverrides.id, existing.id))
+          .where(and(eq(modelPricingOverrides.id, existing.id), eq(modelPricingOverrides.userId, user.id)))
           .returning()
       : await db
           .insert(modelPricingOverrides)
@@ -431,23 +421,14 @@ modelRoutes.delete("/api/models/pricing-overrides/:id", async (c) => {
     const [row] = await db
       .select()
       .from(modelPricingOverrides)
-      .where(eq(modelPricingOverrides.id, id))
+      .where(and(eq(modelPricingOverrides.id, id), eq(modelPricingOverrides.userId, user.id)))
       .limit(1);
     if (!row) {
       return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Pricing override not found" } }, 404);
     }
-    if (row.updatedByUserId !== user.id) {
-      return c.json(
-        {
-          error: {
-            code: ErrorCodes.FORBIDDEN,
-            message: "Only the user who last updated this pricing override may delete it",
-          },
-        },
-        403,
-      );
-    }
-    await db.delete(modelPricingOverrides).where(eq(modelPricingOverrides.id, id));
+    await db
+      .delete(modelPricingOverrides)
+      .where(and(eq(modelPricingOverrides.id, id), eq(modelPricingOverrides.userId, user.id)));
     return c.json({ ok: true });
   } catch (error) {
     return handleRouteError(c, error);

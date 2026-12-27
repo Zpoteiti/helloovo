@@ -10,6 +10,7 @@ export const IPC_CHANNELS = {
   appGetInfo: "ovo:app:get-info",
   appGetLaunchAtLogin: "ovo:app:get-launch-at-login",
   appSetLaunchAtLogin: "ovo:app:set-launch-at-login",
+  appSetTheme: "ovo:app:set-theme",
   appStartBrowserSignIn: "ovo:app:start-browser-signin",
   pairingShowServerAddress: "ovo:pairing:show-server-address",
   deviceGetState: "ovo:device:get-state",
@@ -75,6 +76,9 @@ export type DeviceAutoPairPayload = z.input<typeof DeviceAutoPairPayloadSchema>;
 
 export const LaunchAtLoginPayloadSchema = z.object({ enabled: z.boolean() });
 export type LaunchAtLoginState = { enabled: boolean };
+
+export const ThemePayloadSchema = z.object({ theme: z.enum(["dark", "light"]) });
+export type ThemePayload = z.infer<typeof ThemePayloadSchema>;
 
 export const CoBrowserSetVisiblePayloadSchema = z.object({ visible: z.boolean() });
 export type CoBrowserSetVisiblePayload = z.infer<typeof CoBrowserSetVisiblePayloadSchema>;

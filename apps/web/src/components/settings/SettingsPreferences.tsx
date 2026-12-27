@@ -128,22 +128,35 @@ export function SettingsPreferences() {
                 </div>
                 {savingTz ? <Spinner className="h-4 w-4 text-muted" /> : null}
               </div>
-              <div className="mt-3 max-w-sm">
-                <Field
-                  hint={`${t("settings.timezoneAuto")}: ${detected}`}
-                >
-                  <Select
-                    value={timezone}
-                    onChange={(event) => void handleTimezone(event.target.value)}
-                    disabled={savingTz}
+              <div className="mt-3 flex flex-wrap items-start gap-2">
+                <div className="w-full max-w-sm">
+                  <Field
+                    hint={`${t("settings.timezoneAuto")}: ${detected}`}
                   >
-                    {timezoneOptions.map((zone) => (
-                      <option key={zone} value={zone}>
-                        {zone}
-                      </option>
-                    ))}
-                  </Select>
-                </Field>
+                    <Select
+                      value={timezone}
+                      onChange={(event) => void handleTimezone(event.target.value)}
+                      disabled={savingTz}
+                    >
+                      {timezoneOptions.map((zone) => (
+                        <option key={zone} value={zone}>
+                          {zone}
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
+                </div>
+                {timezone !== detected ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void handleTimezone(detected)}
+                    disabled={savingTz}
+                    className="h-9"
+                  >
+                    {t("settings.useDetectedTimezone")}
+                  </Button>
+                ) : null}
               </div>
             </div>
           </div>

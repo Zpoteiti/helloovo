@@ -27,11 +27,21 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
+    document.documentElement.style.colorScheme = theme;
     try {
       localStorage.setItem(STORAGE_KEY, theme);
     } catch {
       // Ignore storage failures.
     }
+    const desktop =
+      typeof window !== "undefined"
+        ? (
+            window as unknown as {
+              ovoDesktop?: { setTheme?: (next: Theme) => Promise<unknown> };
+            }
+          ).ovoDesktop
+        : undefined;
+    void desktop?.setTheme?.(theme)?.catch(() => undefined);
   }, [theme]);
 
   const value = useMemo<ThemeContextValue>(

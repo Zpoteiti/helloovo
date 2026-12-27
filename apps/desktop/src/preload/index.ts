@@ -21,6 +21,7 @@ import {
   LaunchAtLoginPayloadSchema,
   McpAuthPayloadSchema,
   ServerUrlPayloadSchema,
+  ThemePayloadSchema,
   type AppState,
   type CoBrowserBounds,
   type CoBrowserContextPayload,
@@ -50,6 +51,9 @@ const api = {
       IPC_CHANNELS.appSetLaunchAtLogin,
       LaunchAtLoginPayloadSchema.parse({ enabled }),
     ),
+
+  setTheme: (theme: "dark" | "light"): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke(IPC_CHANNELS.appSetTheme, ThemePayloadSchema.parse({ theme })),
 
   startBrowserSignIn: (): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke(IPC_CHANNELS.appStartBrowserSignIn),

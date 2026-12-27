@@ -624,6 +624,9 @@ export const modelPricingOverrides = pgTable(
   "model_pricing_overrides",
   {
     id: id(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
     modelId: text("model_id").notNull(),
     provider: text("provider"),
     inputCostPerMillion: numeric("input_cost_per_million", { mode: "number" }),
@@ -641,7 +644,8 @@ export const modelPricingOverrides = pgTable(
     ...timestamps(),
   },
   (table) => [
-    uniqueIndex("model_pricing_overrides_model_provider_uidx").on(
+    uniqueIndex("model_pricing_overrides_user_model_provider_uidx").on(
+      table.userId,
       table.modelId,
       table.provider,
     ),

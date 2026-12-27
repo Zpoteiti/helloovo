@@ -37,6 +37,24 @@ describe("server URL validation (anti-phishing)", () => {
       normalizedUrl: "http://localhost:8090/path",
       isLoopback: true,
     });
+    expect(validateServerUrl("dev.helloovo.com")).toMatchObject({
+      ok: true,
+      normalizedUrl: "https://dev.helloovo.com",
+      host: "dev.helloovo.com",
+      isLoopback: false,
+    });
+    expect(validateServerUrl("localhost:8080")).toMatchObject({
+      ok: true,
+      normalizedUrl: "http://localhost:8080",
+      host: "localhost:8080",
+      isLoopback: true,
+    });
+    expect(validateServerUrl("127.0.0.1:8080")).toMatchObject({
+      ok: true,
+      normalizedUrl: "http://127.0.0.1:8080",
+      host: "127.0.0.1:8080",
+      isLoopback: true,
+    });
   });
 
   it("rejects insecure, credentialed, and malformed URLs", () => {

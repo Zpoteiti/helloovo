@@ -584,11 +584,18 @@ export class CobrowserManager {
       if (!existing || typeof existing.cobrowserSetVisible !== "function") return false;
       const id = ${JSON.stringify(LAUNCHER_ID)};
       const observerKey = "__ovoCobrowserLauncherObserver";
+      const applyTheme = (el) => {
+        const isLight = document.documentElement.dataset.theme === "light";
+        el.style.background = isLight ? "#ffffff" : "#0e1113";
+        el.style.color = isLight ? "#0f172a" : "#f8fafc";
+        el.style.boxShadow = isLight ? "0 6px 18px rgba(15,23,42,.12)" : "0 8px 24px rgba(0,0,0,.35)";
+      };
       const syncVisibility = () => {
         const el = document.getElementById(id);
         if (!el) return;
         const hasInline = Boolean(document.querySelector('[data-ovo-cobrowser-trigger="1"]'));
         el.style.display = hasInline ? "none" : "flex";
+        applyTheme(el);
       };
       let btn = document.getElementById(id);
       if (!btn) {
@@ -597,7 +604,8 @@ export class CobrowserManager {
         btn.type = "button";
         btn.textContent = "🌐 Browser";
         btn.title = "Open helloovo Co-Browser";
-        btn.style.cssText = "position:fixed;right:12px;top:62px;z-index:9998;display:flex;align-items:center;gap:6px;padding:6px 11px;border-radius:8px;border:1px solid #14b8a6;background:#0e1113;color:#f8fafc;font:600 12px -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.35);cursor:pointer;";
+        btn.style.cssText = "position:fixed;right:12px;top:62px;z-index:9998;display:flex;align-items:center;gap:6px;padding:6px 11px;border-radius:8px;border:1px solid #14b8a6;font:600 12px -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;cursor:pointer;";
+        applyTheme(btn);
         btn.addEventListener("click", () => { window.ovoDesktop.cobrowserSetVisible(true); });
         document.body.appendChild(btn);
       }

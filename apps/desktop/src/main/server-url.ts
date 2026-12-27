@@ -37,27 +37,41 @@ export function isLoopbackHostname(hostname: string): boolean {
 
 export function validateServerUrl(raw: string): ServerUrlValidation {
   const trimmed = typeof raw === "string" ? raw.trim() : "";
-  if (!trimmed) return { ok: false, error: "invalid_server_url: server URL is required" };
+  if (!trimmed) {
+    return { ok: false, error: "Please enter a server address (e.g. https://app.helloovo.com)." };
+  }
   if (/\s/.test(trimmed)) {
-    return { ok: false, error: "invalid_server_url: server URL must not contain whitespace" };
+    return { ok: false, error: "Server address cannot contain spaces." };
+  }
+  let candidate = trimmed;
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed);
+  const looksLikeNonHttpScheme =
+    !hasScheme && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !/^[a-zA-Z][a-zA-Z0-9+.-]*:\d+(?:[/?#]|$)/.test(trimmed);
+  if (!hasScheme && !looksLikeNonHttpScheme) {
+    // Allow bare hostnames like `dev.helloovo.com` or `localhost:8080` matching the preset chips.
+    const hostPart = trimmed.split(/[/?#]/, 1)[0] ?? trimmed;
+    const hostnameOnly = hostPart.startsWith("[")
+      ? hostPart.slice(0, hostPart.indexOf("]") + 1)
+      : hostPart.replace(/:\d+$/, "");
+    candidate = `${isLoopbackHostname(hostnameOnly) ? "http://" : "https://"}${trimmed}`;
   }
   let url: URL;
   try {
-    url = new URL(trimmed);
+    url = new URL(candidate);
   } catch {
-    return { ok: false, error: "invalid_server_url: could not parse server URL" };
+    return { ok: false, error: "Could not parse that server address. Try https://app.helloovo.com." };
   }
   if (url.username || url.password) {
-    return { ok: false, error: "invalid_server_url: credentials are not allowed in the URL" };
+    return { ok: false, error: "Credentials are not allowed in the server URL." };
   }
   if (url.search || url.hash) {
-    return { ok: false, error: "invalid_server_url: query strings and hashes are not allowed" };
+    return { ok: false, error: "Query strings and hashes are not allowed in the server URL." };
   }
   const isLoopback = isLoopbackHostname(url.hostname);
   const protocol = url.protocol.toLowerCase();
   if (protocol === "ws:") {
     if (!isLoopback) {
-      return { ok: false, error: "insecure_server_url: ws:// is only allowed on loopback hosts" };
+      return { ok: false, error: "Only https:// (or http:// on localhost) addresses are allowed." };
     }
     url.protocol = "http:";
   } else if (protocol === "wss:") {
@@ -66,14 +80,14 @@ export function validateServerUrl(raw: string): ServerUrlValidation {
     if (!isLoopback) {
       return {
         ok: false,
-        error: "insecure_server_url: only https:// (or loopback http://) URLs are allowed",
+        error: "Only https:// (or http:// on localhost) addresses are allowed.",
       };
     }
   } else if (protocol !== "https:") {
-    return { ok: false, error: `invalid_server_url: unsupported protocol ${url.protocol}` };
+    return { ok: false, error: `Unsupported protocol "${url.protocol}". Use https://.` };
   }
   if (!url.hostname) {
-    return { ok: false, error: "invalid_server_url: server host is missing" };
+    return { ok: false, error: "Server host is missing. Try https://app.helloovo.com." };
   }
   const pathname = url.pathname.replace(/\/+$/, "");
   const normalizedUrl = `${url.origin}${pathname === "/" ? "" : pathname}`;
