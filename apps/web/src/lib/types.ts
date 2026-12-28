@@ -166,6 +166,14 @@ export interface MessagesResponse {
 
 export type Attachment = SendMessageInput["attachments"][number];
 
+export interface PendingMessageItem {
+  id: string;
+  content: string;
+  attachments: Attachment[];
+  steer: boolean;
+  createdAt: string;
+}
+
 export interface ProviderCredentialEndpoint {
   modelId: string;
   supportsVision: boolean;

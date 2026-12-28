@@ -201,6 +201,9 @@ export function ChatPage() {
             new Date(message.createdAt).getTime() >= startedMs,
         );
         void queryClient.invalidateQueries({ queryKey: ["tasks", doneConversationId] });
+        void queryClient.invalidateQueries({
+          queryKey: ["pending-messages", doneConversationId],
+        });
         if (hasRun || hasAssistant) clear();
       })();
     },
@@ -450,6 +453,72 @@ export function ChatPage() {
     }
   };
 
+  const pendingMessagesQuery = useQuery({
+    queryKey: ["pending-messages", conversationId],
+    queryFn: () => api.getPendingMessages(conversationId as string),
+    enabled: Boolean(conversationId) && !isChannelMirror,
+    staleTime: 1_000,
+    retry: false,
+    refetchInterval: streaming ? 1_500 : false,
+  });
+  const queuedMessages = pendingMessagesQuery.data ?? [];
+  const prevQueuedCountRef = useRef(0);
+  useEffect(() => {
+    if (
+      streaming &&
+      prevQueuedCountRef.current > 0 &&
+      queuedMessages.length < prevQueuedCountRef.current
+    ) {
+      void refreshMessages();
+    }
+    prevQueuedCountRef.current = queuedMessages.length;
+  }, [queuedMessages.length, streaming, refreshMessages]);
+
+  const handleSteerQueued = useCallback(
+    async (pendingId: string) => {
+      if (!conversationId) return;
+      try {
+        await api.updatePendingMessage(conversationId, pendingId, { steer: true });
+        await queryClient.invalidateQueries({
+          queryKey: ["pending-messages", conversationId],
+        });
+      } catch (error) {
+        setSendError(errorText(error, t("common.error")));
+      }
+    },
+    [conversationId, queryClient, t],
+  );
+
+  const handleEditQueued = useCallback(
+    async (pendingId: string, content: string) => {
+      if (!conversationId) return;
+      try {
+        await api.updatePendingMessage(conversationId, pendingId, { content });
+        await queryClient.invalidateQueries({
+          queryKey: ["pending-messages", conversationId],
+        });
+      } catch (error) {
+        setSendError(errorText(error, t("common.error")));
+      }
+    },
+    [conversationId, queryClient, t],
+  );
+
+  const handleDeleteQueued = useCallback(
+    async (pendingId: string) => {
+      if (!conversationId) return;
+      try {
+        await api.deletePendingMessage(conversationId, pendingId);
+        await queryClient.invalidateQueries({
+          queryKey: ["pending-messages", conversationId],
+        });
+      } catch (error) {
+        setSendError(errorText(error, t("common.error")));
+      }
+    },
+    [conversationId, queryClient, t],
+  );
+
   const handleSend = async (
     content: string,
     attachments: Attachment[],
@@ -459,20 +528,23 @@ export function ChatPage() {
     if (!conversationId) return false;
     setSendError(null);
     setNotice(null);
-    clear();
     setPermissionMode(mode);
+    const wasStreaming = streaming;
     const now = new Date().toISOString();
     const optimisticId = `optimistic-${Date.now()}`;
-    setOptimistic((prev) => [
-      ...prev,
-      {
-        id: optimisticId,
-        role: "user",
-        content,
-        createdAt: now,
-        authorName: currentUserName,
-      },
-    ]);
+    if (!wasStreaming) {
+      clear();
+      setOptimistic((prev) => [
+        ...prev,
+        {
+          id: optimisticId,
+          role: "user",
+          content,
+          createdAt: now,
+          authorName: currentUserName,
+        },
+      ]);
+    }
     try {
       const res = await api.sendMessage(conversationId, {
         content,
@@ -482,6 +554,13 @@ export function ChatPage() {
         steer: false,
         interrupt: false,
       });
+      if (res.queued) {
+        setOptimistic((prev) => prev.filter((item) => item.id !== optimisticId));
+        await queryClient.invalidateQueries({
+          queryKey: ["pending-messages", conversationId],
+        });
+        return true;
+      }
       if (res.runId) {
         setActiveRunId(res.runId);
         resumedRef.current = res.runId;
@@ -704,6 +783,10 @@ export function ChatPage() {
         onAttach={handleAttach}
         initialText={composerInitial}
         onInitialTextConsumed={() => setComposerInitial("")}
+        queuedMessages={queuedMessages}
+        onSteerQueued={handleSteerQueued}
+        onEditQueued={handleEditQueued}
+        onDeleteQueued={handleDeleteQueued}
       />
     </div>
   );

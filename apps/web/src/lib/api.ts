@@ -37,6 +37,7 @@ import type {
   WeChatQrPollResponse,
   WeChatQrStartResponse,
   PendingApproval,
+  PendingMessageItem,
   PermissionMode,
   PricingOverride,
   ProviderCredential,
@@ -187,9 +188,29 @@ export const api = {
       body: patch,
     }),
   sendMessage: (conversationId: string, input: SendMessageInput) =>
-    request<{ runId: string; messageId?: string }>(
+    request<{ runId: string; messageId?: string; queued?: boolean }>(
       `/api/conversations/${encodeURIComponent(conversationId)}/messages`,
       { method: "POST", body: input },
+    ),
+  getPendingMessages: async (conversationId: string): Promise<PendingMessageItem[]> => {
+    const raw = await request<{ items?: PendingMessageItem[] }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/pending-messages`,
+    );
+    return asArray<PendingMessageItem>(raw.items);
+  },
+  updatePendingMessage: (
+    conversationId: string,
+    pendingId: string,
+    patch: { content?: string; steer?: boolean },
+  ) =>
+    request<{ item: PendingMessageItem }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/pending-messages/${encodeURIComponent(pendingId)}`,
+      { method: "PATCH", body: patch },
+    ),
+  deletePendingMessage: (conversationId: string, pendingId: string) =>
+    request<{ ok: boolean }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/pending-messages/${encodeURIComponent(pendingId)}`,
+      { method: "DELETE" },
     ),
   sendCommand: (
     conversationId: string,
