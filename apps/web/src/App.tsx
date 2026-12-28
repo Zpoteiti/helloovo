@@ -23,7 +23,7 @@ import { PrivacyPage, TermsPage } from "./pages/LegalPages";
 function FullScreenLoading() {
   const { t } = useI18n();
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-bg text-muted">
+    <div className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-bg text-muted">
       <OvOLogo size={48} />
       <span className="flex items-center gap-2 text-xs">
         <Spinner className="h-3.5 w-3.5" />
@@ -48,7 +48,7 @@ function AuthGate({ children }: { children: ReactNode }) {
   }
   if (!me) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-bg px-4">
+      <div className="flex min-h-dvh items-center justify-center bg-bg px-4">
         <div className="w-full max-w-sm rounded-2xl border border-border bg-surface p-6 text-center shadow-xl">
           <OvOLogo size={44} className="mx-auto" />
           <p className="mt-4 text-sm font-medium text-text">{t("common.error")}</p>

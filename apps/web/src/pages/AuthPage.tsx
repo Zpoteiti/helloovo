@@ -252,7 +252,7 @@ export function AuthPage() {
   };
 
   return (
-    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-bg px-4 py-10 text-text">
+    <div className="relative flex min-h-dvh items-center justify-center overflow-hidden bg-bg px-4 py-10 text-text">
       <div className="pointer-events-none absolute -top-40 left-1/2 h-[420px] w-[680px] -translate-x-1/2 rounded-full bg-accent/10 blur-[110px]" />
       <div className="pointer-events-none absolute -bottom-48 right-[-80px] h-[360px] w-[360px] rounded-full bg-accent-strong/10 blur-[100px]" />
 

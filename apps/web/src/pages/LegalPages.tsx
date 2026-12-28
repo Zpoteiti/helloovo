@@ -15,7 +15,7 @@ function LegalShell({
 }) {
   const { t } = useI18n();
   return (
-    <div className="min-h-screen bg-bg text-text">
+    <div className="min-h-dvh bg-bg text-text">
       <header className="border-b border-border bg-surface/70 backdrop-blur">
         <div className="mx-auto flex h-14 max-w-3xl items-center justify-between px-4 sm:px-6">
           <Link to="/" className="flex items-center gap-2.5">

@@ -25,7 +25,7 @@ export function DesktopAuthorizePage() {
 
   if (isLoading) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-bg text-muted">
+      <div className="flex min-h-dvh items-center justify-center bg-bg text-muted">
         <Spinner className="h-5 w-5" />
       </div>
     );
@@ -68,7 +68,7 @@ export function DesktopAuthorizePage() {
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-bg px-4">
+    <div className="flex min-h-dvh items-center justify-center bg-bg px-4">
       <div className="w-full max-w-md rounded-2xl border border-border bg-surface p-7 shadow-2xl shadow-black/40">
         <div className="flex items-center gap-3">
           <OvOLogo size={40} />

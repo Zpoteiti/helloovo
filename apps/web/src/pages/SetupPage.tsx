@@ -150,7 +150,7 @@ export function SetupPage() {
   );
 
   return (
-    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-bg px-4 py-10 text-text">
+    <div className="relative flex min-h-dvh items-center justify-center overflow-hidden bg-bg px-4 py-10 text-text">
       <div className="pointer-events-none absolute -top-40 left-1/2 h-[400px] w-[640px] -translate-x-1/2 rounded-full bg-accent/10 blur-[110px]" />
       <div className="relative w-full max-w-2xl">
         <div className="mb-6 flex flex-col items-center text-center">

@@ -373,7 +373,7 @@ function createWindow(): void {
     minWidth: 900,
     minHeight: 600,
     title: "helloovo",
-    backgroundColor: "#0b0f12",
+    backgroundColor: "#0f1115",
     icon: resolveAsset("ovo-logo.png") || undefined,
     autoHideMenuBar: true,
     webPreferences: {

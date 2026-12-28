@@ -21,8 +21,9 @@ export function buildEnsureLauncherScript(): string {
     const syncVisibility = () => {
       const el = document.getElementById(id);
       if (!el) return;
+      const onAuthOrSetup = /^\/(auth|setup|desktop-auth)(\/|$)/.test(location.pathname);
       const hasInline = Boolean(document.querySelector('[data-ovo-cobrowser-trigger="1"]'));
-      el.style.display = hasInline ? "none" : "flex";
+      el.style.display = onAuthOrSetup || hasInline ? "none" : "flex";
       applyTheme(el);
     };
     let btn = document.getElementById(id);
