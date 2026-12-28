@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
+  Brain,
+  Building2,
   Check,
   ChevronDown,
   Cpu,
@@ -11,33 +13,43 @@ import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useClickOutside } from "../lib/hooks";
 import { useI18n } from "../lib/i18n";
-import { CAPABILITIES, providerLabel } from "../lib/models";
+import {
+  CAPABILITIES,
+  REASONING_TIERS,
+  providerLabel,
+  reasoningTierLabelKey,
+  resolveReasoningTiersForModel,
+} from "../lib/models";
 import { mergeCatalogModels, readFavorites, writeFavorites } from "../lib/modelPicker";
 import type { ModelOption, Source } from "../lib/modelPicker";
 import type {
   ModelCapability,
   ModelRef,
   ProviderCredential,
+  ReasoningTier,
 } from "../lib/types";
 import { cn } from "./ui";
 
 function SelectTriggerContent({
   value,
-  credential,
+  isOrg,
+  reasoningChip,
 }: {
   value?: ModelRef | null;
-  credential?: ProviderCredential;
+  isOrg: boolean;
+  reasoningChip: string | null;
 }) {
   const { t } = useI18n();
+  const Icon = isOrg ? Building2 : Cpu;
   return (
     <>
-      <Cpu className="h-3.5 w-3.5 shrink-0 text-accent" />
+      <Icon className="h-3.5 w-3.5 shrink-0 text-accent" />
       <span className="min-w-0 flex-1 truncate text-left text-xs font-medium">
         {value?.modelId || t("chat.selectModel")}
       </span>
-      {credential ? (
-        <span className="hidden max-w-[90px] shrink-0 truncate text-[10px] text-faint sm:inline">
-          {credential.label}
+      {reasoningChip ? (
+        <span className="shrink-0 rounded bg-accent/12 px-1.5 py-0.5 text-[10px] font-medium leading-none text-accent">
+          {reasoningChip}
         </span>
       ) : null}
       <ChevronDown className="h-3.5 w-3.5 shrink-0 text-faint" />
@@ -53,6 +65,7 @@ export function ModelPicker({
   placement = "bottom",
   align = "left",
   showCapabilityFilter = true,
+  showReasoning = false,
   className,
   buttonClassName,
 }: {
@@ -63,6 +76,7 @@ export function ModelPicker({
   placement?: "top" | "bottom";
   align?: "left" | "right";
   showCapabilityFilter?: boolean;
+  showReasoning?: boolean;
   className?: string;
   buttonClassName?: string;
 }) {
@@ -78,10 +92,18 @@ export function ModelPicker({
     me?.favoriteModels?.length ? new Set(me.favoriteModels) : readFavorites(),
   );
   const [customModel, setCustomModel] = useState("");
+  const [reasoningTarget, setReasoningTarget] = useState<{
+    credential: ProviderCredential;
+    modelId: string;
+  } | null>(null);
   const wrapperRef = useClickOutside<HTMLDivElement>(() => setOpen(false), open);
+  const reasoningPanelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setReasoningTarget(null);
+      return;
+    }
     setFilterCapability(capability);
     setQuery("");
     setFavOnly(false);
@@ -102,7 +124,7 @@ export function ModelPicker({
     queryKey: ["credentials"],
     queryFn: api.getCredentials,
     staleTime: 60_000,
-    enabled: open,
+    enabled: open || Boolean(value),
     retry: false,
   });
 
@@ -110,7 +132,7 @@ export function ModelPicker({
     queryKey: ["catalog", filterCapability],
     queryFn: () => api.getCatalog(filterCapability),
     staleTime: 10 * 60_000,
-    enabled: open,
+    enabled: open || (showReasoning && Boolean(value)),
     retry: false,
   });
 
@@ -187,6 +209,79 @@ export function ModelPicker({
     ? allCredentials.find((cred) => cred.id === value.credentialId)
     : undefined;
 
+  const sourceNameForValue = useMemo(() => {
+    const data = credentialsQuery.data;
+    if (!data || !selectedCredentialForValue) return null;
+    if (selectedCredentialForValue.orgId) {
+      return (
+        data.orgs.find((org) => org.orgId === selectedCredentialForValue.orgId)?.orgName ??
+        null
+      );
+    }
+    return t("chat.modelPickerPersonal");
+  }, [credentialsQuery.data, selectedCredentialForValue, t]);
+
+  const tiersForValue = useMemo(() => {
+    if (!showReasoning || !value) return [];
+    const allowed = new Set(
+      resolveReasoningTiersForModel(
+        value.modelId,
+        selectedCredentialForValue,
+        catalog,
+      ),
+    );
+    return REASONING_TIERS.filter((item) => allowed.has(item.value));
+  }, [showReasoning, value, selectedCredentialForValue, catalog]);
+
+  const currentReasoning: ReasoningTier = value?.reasoning ?? "provider-default";
+  const safeReasoning: ReasoningTier = tiersForValue.some(
+    (item) => item.value === currentReasoning,
+  )
+    ? currentReasoning
+    : "provider-default";
+
+  const activeReasoningTarget = useMemo(() => {
+    if (!showReasoning) return null;
+    if (reasoningTarget) return reasoningTarget;
+    if (value && selectedCredentialForValue) {
+      return { credential: selectedCredentialForValue, modelId: value.modelId };
+    }
+    return null;
+  }, [showReasoning, reasoningTarget, value, selectedCredentialForValue]);
+
+  const activeReasoningTiers = useMemo(() => {
+    if (!activeReasoningTarget) return [];
+    const allowed = new Set(
+      resolveReasoningTiersForModel(
+        activeReasoningTarget.modelId,
+        activeReasoningTarget.credential,
+        catalog,
+      ),
+    );
+    return REASONING_TIERS.filter((item) => allowed.has(item.value));
+  }, [activeReasoningTarget, catalog]);
+
+  const showReasoningColumn =
+    Boolean(showReasoning && activeReasoningTarget && activeReasoningTiers.length > 1);
+
+  const reasoningChip =
+    showReasoning && tiersForValue.length > 1 && safeReasoning !== "provider-default"
+      ? t(reasoningTierLabelKey(safeReasoning))
+      : null;
+
+  const triggerTooltip = value
+    ? [
+        sourceNameForValue,
+        selectedCredentialForValue?.label,
+        value.modelId,
+        showReasoning && tiersForValue.length > 1
+          ? `${t("chat.reasoningLabel")}: ${t(reasoningTierLabelKey(safeReasoning))}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : t("chat.selectModel");
+
   const toggleFavorite = (key: string) => {
     const next = new Set(favorites);
     if (next.has(key)) next.delete(key);
@@ -198,11 +293,37 @@ export function ModelPicker({
   };
 
   const selectModel = (credential: ProviderCredential, modelId: string) => {
-    if (!modelId.trim()) return;
+    const trimmed = modelId.trim();
+    if (!trimmed) return;
+    const allowed = resolveReasoningTiersForModel(trimmed, credential, catalog);
+    const nextReasoning: ReasoningTier =
+      value?.reasoning && allowed.includes(value.reasoning)
+        ? value.reasoning
+        : "provider-default";
     onChange({
       credentialId: credential.id,
-      modelId: modelId.trim(),
-      reasoning: value?.reasoning ?? "provider-default",
+      modelId: trimmed,
+      reasoning: nextReasoning,
+    });
+    if (showReasoning && allowed.length > 1) {
+      setReasoningTarget({ credential, modelId: trimmed });
+      requestAnimationFrame(() => {
+        reasoningPanelRef.current?.scrollIntoView({
+          behavior: "smooth",
+          block: "nearest",
+        });
+      });
+      return;
+    }
+    setOpen(false);
+  };
+
+  const selectReasoning = (tier: ReasoningTier) => {
+    if (!activeReasoningTarget) return;
+    onChange({
+      credentialId: activeReasoningTarget.credential.id,
+      modelId: activeReasoningTarget.modelId,
+      reasoning: tier,
     });
     setOpen(false);
   };
@@ -232,7 +353,7 @@ export function ModelPicker({
   const isSearching = query.trim().length > 0 || favOnly;
 
   const modelRow = (
-    source: Source,
+    _source: Source,
     credential: ProviderCredential,
     model: ModelOption,
     showContext: boolean,
@@ -282,23 +403,77 @@ export function ModelPicker({
     );
   };
 
+  const reasoningColumn =
+    showReasoningColumn && activeReasoningTarget ? (
+      <div
+        ref={reasoningPanelRef}
+        className="border-t border-border/70 p-2 sm:overflow-y-auto sm:border-t-0 sm:border-l sm:p-1.5"
+      >
+        <div className="mb-1.5 flex items-center gap-1 px-1.5 sm:mb-1 sm:py-1">
+          <Brain className="h-3 w-3 shrink-0 text-accent" />
+          <p className="truncate text-[10px] font-semibold tracking-wider text-faint uppercase">
+            {t("chat.reasoningLabel")}
+          </p>
+        </div>
+        <p className="mb-1.5 truncate px-1.5 font-mono text-[10px] text-faint">
+          {activeReasoningTarget.modelId}
+        </p>
+        <div className="flex flex-wrap gap-1 sm:flex-col sm:gap-0.5">
+          {activeReasoningTiers.map((item) => {
+            const activeTargetMatchesValue =
+              value?.credentialId === activeReasoningTarget.credential.id &&
+              value?.modelId === activeReasoningTarget.modelId;
+            const currentTier: ReasoningTier = activeTargetMatchesValue
+              ? activeReasoningTiers.some((tier) => tier.value === (value?.reasoning ?? "provider-default"))
+                ? (value?.reasoning ?? "provider-default")
+                : "provider-default"
+              : "provider-default";
+            const active = item.value === currentTier;
+            return (
+              <button
+                key={item.value}
+                type="button"
+                onClick={() => selectReasoning(item.value)}
+                className={cn(
+                  "flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors sm:w-full",
+                  active
+                    ? "bg-accent/10 font-medium text-accent"
+                    : "bg-surface2 text-text hover:bg-surface3 sm:bg-transparent sm:hover:bg-surface2",
+                )}
+              >
+                <span className="whitespace-nowrap">{t(item.labelKey)}</span>
+                {active ? <Check className="hidden h-3 w-3 shrink-0 text-accent sm:inline" /> : null}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    ) : null;
+
+  const popoverMaxWidth = showReasoningColumn
+    ? isSearching
+      ? "min(680px, calc(100vw - 2rem))"
+      : "min(760px, calc(100vw - 2rem))"
+    : "min(700px, calc(100vw - 2rem))";
+
   return (
     <div ref={wrapperRef} className={cn("relative inline-flex min-w-0", className)}>
       <div className="inline-flex min-w-0 items-center">
         <button
           type="button"
           onClick={() => setOpen((prev) => !prev)}
-          title={
-            value
-              ? `${selectedCredentialForValue?.label ?? ""} · ${value.modelId}`.trim()
-              : t("chat.selectModel")
-          }
+          title={triggerTooltip}
+          aria-label={triggerTooltip}
           className={cn(
-            "inline-flex h-8 max-w-[210px] min-w-0 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-surface2 px-2.5 text-xs text-text transition-colors hover:border-border-strong hover:bg-surface3",
+            "inline-flex h-8 max-w-[240px] min-w-0 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-surface2 px-2.5 text-xs text-text transition-colors hover:border-border-strong hover:bg-surface3 sm:max-w-[320px]",
             buttonClassName,
           )}
         >
-          <SelectTriggerContent value={value} credential={selectedCredentialForValue} />
+          <SelectTriggerContent
+            value={value}
+            isOrg={Boolean(selectedCredentialForValue?.orgId)}
+            reasoningChip={reasoningChip}
+          />
         </button>
         {allowClear && value ? (
           <button
@@ -319,7 +494,7 @@ export function ModelPicker({
             placement === "top" ? "bottom-full mb-2" : "top-full mt-2",
             align === "right" ? "right-0" : "left-0",
           )}
-          style={{ width: "min(720px, calc(100vw - 2rem))" }}
+          style={{ width: popoverMaxWidth }}
         >
           <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2.5">
             <div className="relative min-w-[160px] flex-1">
@@ -358,6 +533,7 @@ export function ModelPicker({
                     setFilterCapability(cap);
                     setSourceId(null);
                     setCredentialId(null);
+                    setReasoningTarget(null);
                   }}
                   className={cn(
                     "cursor-pointer rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors",
@@ -382,19 +558,34 @@ export function ModelPicker({
               {t("chat.modelPickerEmpty")}
             </div>
           ) : isSearching ? (
-            <div className="max-h-[340px] overflow-y-auto p-1.5">
-              {filteredFlat.length === 0 ? (
-                <p className="px-3 py-6 text-center text-xs text-muted">
-                  {t("chat.modelPickerEmpty")}
-                </p>
-              ) : (
-                filteredFlat.map(({ source, credential, model }) =>
-                  modelRow(source, credential, model, true),
-                )
+            <div
+              className={cn(
+                "max-h-[340px] overflow-y-auto",
+                showReasoningColumn && "grid grid-cols-1 sm:grid-cols-[1fr_156px] sm:overflow-hidden",
               )}
+            >
+              <div className="max-h-[340px] overflow-y-auto p-1.5">
+                {filteredFlat.length === 0 ? (
+                  <p className="px-3 py-6 text-center text-xs text-muted">
+                    {t("chat.modelPickerEmpty")}
+                  </p>
+                ) : (
+                  filteredFlat.map(({ source, credential, model }) =>
+                    modelRow(source, credential, model, true),
+                  )
+                )}
+              </div>
+              {reasoningColumn}
             </div>
           ) : (
-            <div className="grid max-h-[360px] grid-cols-1 overflow-y-auto sm:grid-cols-[140px_170px_1fr] sm:overflow-hidden">
+            <div
+              className={cn(
+                "grid max-h-[360px] grid-cols-1 overflow-y-auto sm:overflow-hidden",
+                showReasoningColumn
+                  ? "sm:grid-cols-[118px_144px_minmax(0,1fr)_136px]"
+                  : "sm:grid-cols-[132px_164px_1fr]",
+              )}
+            >
               <div className="border-b border-border/70 p-1.5 sm:overflow-y-auto sm:border-r sm:border-b-0">
                 <p className="px-2 py-1 text-[10px] font-semibold tracking-wider text-faint uppercase">
                   {t("chat.modelPickerSource")}
@@ -497,6 +688,8 @@ export function ModelPicker({
                   </div>
                 ) : null}
               </div>
+
+              {reasoningColumn}
             </div>
           )}
         </div>
