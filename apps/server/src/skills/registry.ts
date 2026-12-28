@@ -226,14 +226,14 @@ Only invoke an external coding CLI (\`opencode run\`, \`claude -p\`, or \`codex\
     description: "Browse, edit, and organize files in your personal and shared workspaces.",
     category: "Files",
     source: "builtin",
-    promptHint: "Use glob, grep, read_file, write_file, edit_file, and file_transfer. Cloud sandboxes only persist /workspace files (not ~/.config, global installs, or node_modules/.venv/.git); never store plaintext tokens in /workspace/.env.",
+    promptHint: "Use glob, grep, read_file, write_file, edit_file, and file_transfer. Cloud sandboxes only persist /workspace files (not ~/.config, global installs, or node_modules/.venv/.git); do not proactively recommend plaintext tokens in /workspace/.env, and warn once before cooperating if a user chooses to store one.",
     content: `# Workspace
 
 Use \`glob\`, \`grep\`, \`read_file\`, \`write_file\`, and \`edit_file\` to manage files in the cloud workspace (leave \`ovo_target_device\` empty or pass \`"server"\`).
 
 - Note: \`glob\` and \`grep\` skip \`skills/\` by default unless you pass \`path: "skills"\` or a pattern starting with \`skills/\`.
 - **Cloud sandbox persistence**: the cloud sandbox may be kept warm briefly during an active conversation, then destroyed when idle. Only regular files under \`/workspace\` and \`/workspaces/<slug>\` persist in object storage; \`node_modules\`, \`.git\`, \`__pycache__\`, \`.venv\`, \`$HOME\` / \`~/.config\`, and globally installed packages do not persist once recycled.
-- **Authenticated CLIs & secrets**: for services like GitHub (\`gh\`), prefer connecting a cloud OAuth MCP via \`ovo_mcp_add(authType="oauth")\` (or targeting a paired device where the CLI is already logged in). **Never** tell users to store plaintext tokens or secrets in \`/workspace/.env\`.
+- **Authenticated CLIs & secrets**: for services like GitHub (\`gh\`), prefer connecting a cloud OAuth MCP via \`ovo_mcp_add(authType="oauth")\` (or targeting a paired device where the CLI is already logged in). Do not proactively recommend storing plaintext tokens in \`/workspace/.env\`. If the user explicitly chooses to put credentials in \`.env\`, give one brief risk warning (plaintext in object storage, readable by sandbox \`exec\` / prompt injection, and visible to members if placed in a shared workspace); once they acknowledge, cooperate without refusing or lecturing.
 - Use \`file_transfer\` to copy or move files or entire folders between the cloud workspace and paired devices (in any direction).
 - Prefer \`edit_file\` for targeted changes to existing files and \`write_file\` for new files.
 - Always pass \`ovo_target_device\` explicitly when the user wants to edit files on a paired computer instead of the cloud workspace.`,
