@@ -501,9 +501,12 @@ async function executeRun(runId: string): Promise<void> {
       { capability: "chat" },
     );
     const {
+      isCustom,
       catalogEntry,
       supportsVision,
       supportsPdf,
+      contextWindow,
+      reasoningLevels,
       pricingOverride: override,
     } = await resolveChatModelCapabilities({
       credential,
@@ -534,6 +537,10 @@ async function executeRun(runId: string): Promise<void> {
     const effectiveReasoning = validateReasoningForModel(
       modelId,
       modelRef?.reasoning,
+      {
+        isCustom,
+        endpointReasoningLevels: reasoningLevels,
+      },
     );
     const defaultSubagentModelLabel = preference?.subagentModelJson
       ? `${preference.subagentModelJson.modelId}${
@@ -1212,7 +1219,7 @@ async function executeRun(runId: string): Promise<void> {
           cacheReadTokens,
           cacheWriteTokens,
           costUsd,
-          contextLimit: catalogEntry?.contextWindow ?? null,
+          contextLimit: contextWindow ?? catalogEntry?.contextWindow ?? null,
         });
         // Persist each completed step atomically so restarts/approvals never lose prior tool steps.
         if (step.text?.trim()) {

@@ -7,6 +7,10 @@ import {
   ErrorCodes,
   ModelCapabilitySchema,
   TestConnectionSchema,
+  UpdateProviderCredentialSchema,
+  findProviderPresetForCredential,
+  type ConcreteReasoningTier,
+  type ModelEndpointConfig,
 } from "@helloovo/shared";
 import { config } from "../config.js";
 import { db } from "../db/index.js";
@@ -28,20 +32,73 @@ import {
   requireOrgMember,
 } from "../security/access.js";
 import { findCatalogEntry, getModelCatalog, getCatalogUpdatedAt } from "../models/catalog.js";
-import { testModelConnection } from "../models/connection-test.js";
+import {
+  parseReasoningLevelsJson,
+  serializeReasoningLevelsJson,
+  testModelConnection,
+} from "../models/connection-test.js";
 import { ApiHttpError, parseJsonBody, parseQueryInt, requireUser } from "./helpers.js";
 
 export const modelRoutes = new Hono();
 
-const patchCredentialSchema = z.object({
-  label: z.string().min(1).max(120).optional(),
-  provider: z.enum(["openai", "anthropic", "google", "openai_compatible"]).optional(),
-  baseUrl: z.string().url().nullable().optional(),
-  apiKey: z.string().min(1).optional(),
-  capability: ModelCapabilitySchema.optional(),
-  modelIds: z.array(z.string().min(1)).optional(),
-  supportsVision: z.boolean().optional(),
-});
+interface SanitizedModelEndpoint {
+  modelId: string;
+  supportsVision: boolean;
+  contextWindow: number | null;
+  reasoningLevels: ConcreteReasoningTier[] | null;
+}
+
+function toSanitizedEndpoints(
+  rows: Array<{
+    modelId: string;
+    supportsVision: boolean;
+    contextWindow: number | null;
+    reasoningLevelsJson: string | null;
+  }>,
+): SanitizedModelEndpoint[] {
+  return rows
+    .filter((ep) => ep.modelId !== "*")
+    .map((ep) => ({
+      modelId: ep.modelId,
+      supportsVision: ep.supportsVision,
+      contextWindow: ep.contextWindow ?? null,
+      reasoningLevels: parseReasoningLevelsJson(ep.reasoningLevelsJson),
+    }));
+}
+
+function normalizeEndpointInputs(
+  endpoints: readonly ModelEndpointConfig[],
+): ModelEndpointConfig[] {
+  const deduped = new Map<string, ModelEndpointConfig>();
+  for (const ep of endpoints) {
+    const modelId = ep.modelId.trim();
+    if (!modelId || modelId === "*") continue;
+    deduped.set(modelId, {
+      modelId,
+      supportsVision: ep.supportsVision,
+      contextWindow: ep.contextWindow ?? null,
+      reasoningLevels:
+        ep.reasoningLevels && ep.reasoningLevels.length > 0
+          ? Array.from(new Set(ep.reasoningLevels))
+          : null,
+    });
+  }
+  return Array.from(deduped.values());
+}
+
+async function fetchEndpointRowsForCredentials(credentialIds: string[]) {
+  if (credentialIds.length === 0) return [];
+  return db
+    .select({
+      credentialId: modelEndpoints.credentialId,
+      modelId: modelEndpoints.modelId,
+      supportsVision: modelEndpoints.supportsVision,
+      contextWindow: modelEndpoints.contextWindow,
+      reasoningLevelsJson: modelEndpoints.reasoningLevelsJson,
+    })
+    .from(modelEndpoints)
+    .where(inArray(modelEndpoints.credentialId, credentialIds));
+}
 
 const putPricingOverrideSchema = z.object({
   modelId: z.string().trim().min(1).max(200),
@@ -71,19 +128,30 @@ function sanitizePricingOverride(row: typeof modelPricingOverrides.$inferSelect)
 
 function sanitizeCredential(
   row: typeof providerCredentials.$inferSelect,
-  supportsVision?: boolean,
+  options: {
+    supportsVision?: boolean;
+    endpoints?: SanitizedModelEndpoint[];
+  } = {},
 ) {
+  const endpoints = options.endpoints ?? [];
+  const modelIds =
+    endpoints.length > 0
+      ? endpoints.map((ep) => ep.modelId)
+      : row.modelIdsJson;
   return {
     id: row.id,
     label: row.label,
     provider: row.provider,
     baseUrl: row.baseUrl,
     capability: row.capability,
-    modelIds: row.modelIdsJson,
+    modelIds,
+    endpoints,
     userId: row.userId,
     orgId: row.orgId,
     hasApiKey: true,
-    ...(supportsVision !== undefined ? { supportsVision } : {}),
+    ...(options.supportsVision !== undefined
+      ? { supportsVision: options.supportsVision }
+      : {}),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -120,37 +188,35 @@ modelRoutes.get("/api/models/credentials", async (c) => {
     all,
   } = await listAccessibleProviderCredentials(user.id);
   const allCredIds = all.map((row) => row.id);
-  const endpointRows =
-    allCredIds.length > 0
-      ? await db
-          .select({
-            credentialId: modelEndpoints.credentialId,
-            supportsVision: modelEndpoints.supportsVision,
-          })
-          .from(modelEndpoints)
-          .where(inArray(modelEndpoints.credentialId, allCredIds))
-      : [];
+  const endpointRows = await fetchEndpointRowsForCredentials(allCredIds);
   const visionByCred = new Map<string, boolean>();
+  const endpointsByCred = new Map<string, typeof endpointRows>();
   for (const ep of endpointRows) {
     visionByCred.set(
       ep.credentialId,
       Boolean(visionByCred.get(ep.credentialId) || ep.supportsVision),
     );
+    const list = endpointsByCred.get(ep.credentialId) ?? [];
+    list.push(ep);
+    endpointsByCred.set(ep.credentialId, list);
   }
+  const formatCred = (row: typeof providerCredentials.$inferSelect) =>
+    sanitizeCredential(row, {
+      supportsVision: visionByCred.get(row.id),
+      endpoints: toSanitizedEndpoints(endpointsByCred.get(row.id) ?? []),
+    });
   const orgs = orgMemberships.map((org) => ({
     orgId: org.orgId,
     orgName: org.orgName,
     credentials: orgCredentialRows
       .filter((row) => row.orgId === org.orgId)
-      .map((row) => sanitizeCredential(row, visionByCred.get(row.id))),
+      .map(formatCred),
   }));
   return c.json({
     personal: [
-      ...personalRows.map((row) =>
-        sanitizeCredential(row, visionByCred.get(row.id)),
-      ),
+      ...personalRows.map(formatCred),
       ...extraSharedRows.map((row) => ({
-        ...sanitizeCredential(row, visionByCred.get(row.id)),
+        ...formatCred(row),
         isShared: true,
         shareRole: sharedRoleMap.get(row.id) ?? "viewer",
       })),
@@ -321,6 +387,16 @@ modelRoutes.post("/api/models/credentials", async (c) => {
   if (body.baseUrl) {
     assertSafeOutboundUrl(body.baseUrl);
   }
+  const isCustom = Boolean(
+    findProviderPresetForCredential(body.provider, body.baseUrl)?.isCustom,
+  );
+  const normalizedEndpoints = body.endpoints
+    ? normalizeEndpointInputs(body.endpoints)
+    : undefined;
+  const effectiveModelIds =
+    normalizedEndpoints !== undefined
+      ? normalizedEndpoints.map((ep) => ep.modelId)
+      : Array.from(new Set(body.modelIds.map((id) => id.trim()).filter(Boolean)));
   const encryptedApiKey = encryptAtRest(body.apiKey);
   const [created] = await db
     .insert(providerCredentials)
@@ -332,32 +408,89 @@ modelRoutes.post("/api/models/credentials", async (c) => {
       baseUrl: body.baseUrl ?? null,
       encryptedApiKey,
       capability: body.capability,
-      modelIdsJson: body.modelIds,
+      modelIdsJson: effectiveModelIds,
       createdByUserId: user.id,
     })
     .returning();
-  const targets = body.modelIds.length > 0 ? body.modelIds : body.supportsVision !== undefined ? ["*"] : [];
-  for (const modelId of targets) {
-    const catalog = modelId === "*" ? undefined : findCatalogEntry(modelId);
-    await db
-      .insert(modelEndpoints)
-      .values({
-        credentialId: created!.id,
-        modelId,
-        capability: body.capability,
-        contextWindow: catalog?.contextWindow ?? null,
-        maxOutputTokens: catalog?.maxOutputTokens ?? null,
-        supportsVision: body.supportsVision ?? catalog?.supportsVision ?? false,
-        supportsTools: catalog?.supportsTools ?? true,
-        supportsReasoning: catalog?.supportsReasoning ?? false,
-        inputCostPerMillion: catalog?.inputCostPerMillion ?? null,
-        outputCostPerMillion: catalog?.outputCostPerMillion ?? null,
-        cacheReadCostPerMillion: catalog?.cacheReadCostPerMillion ?? null,
-        cacheWriteCostPerMillion: catalog?.cacheWriteCostPerMillion ?? null,
-      })
-      .onConflictDoNothing();
+  if (normalizedEndpoints !== undefined) {
+    for (const ep of normalizedEndpoints) {
+      const catalog = isCustom ? undefined : findCatalogEntry(ep.modelId);
+      const reasoningLevelsJson = serializeReasoningLevelsJson(ep.reasoningLevels);
+      await db
+        .insert(modelEndpoints)
+        .values({
+          credentialId: created!.id,
+          modelId: ep.modelId,
+          capability: body.capability,
+          contextWindow: ep.contextWindow ?? (isCustom ? null : (catalog?.contextWindow ?? null)),
+          maxOutputTokens: isCustom ? null : (catalog?.maxOutputTokens ?? null),
+          supportsVision: ep.supportsVision ?? (isCustom ? false : (catalog?.supportsVision ?? false)),
+          supportsTools: isCustom ? true : (catalog?.supportsTools ?? true),
+          supportsReasoning: Boolean(
+            (ep.reasoningLevels && ep.reasoningLevels.length > 0) ||
+              (!isCustom && catalog?.supportsReasoning),
+          ),
+          reasoningLevelsJson,
+          inputCostPerMillion: isCustom ? null : (catalog?.inputCostPerMillion ?? null),
+          outputCostPerMillion: isCustom ? null : (catalog?.outputCostPerMillion ?? null),
+          cacheReadCostPerMillion: isCustom ? null : (catalog?.cacheReadCostPerMillion ?? null),
+          cacheWriteCostPerMillion: isCustom ? null : (catalog?.cacheWriteCostPerMillion ?? null),
+        })
+        .onConflictDoUpdate({
+          target: [modelEndpoints.credentialId, modelEndpoints.modelId],
+          set: {
+            capability: body.capability,
+            contextWindow: ep.contextWindow ?? (isCustom ? null : (catalog?.contextWindow ?? null)),
+            supportsVision: ep.supportsVision ?? (isCustom ? false : (catalog?.supportsVision ?? false)),
+            supportsReasoning: Boolean(
+              (ep.reasoningLevels && ep.reasoningLevels.length > 0) ||
+                (!isCustom && catalog?.supportsReasoning),
+            ),
+            reasoningLevelsJson,
+            updatedAt: new Date(),
+          },
+        });
+    }
+  } else {
+    const targets =
+      effectiveModelIds.length > 0
+        ? effectiveModelIds
+        : body.supportsVision !== undefined
+          ? ["*"]
+          : [];
+    for (const modelId of targets) {
+      const catalog =
+        isCustom || modelId === "*" ? undefined : findCatalogEntry(modelId);
+      await db
+        .insert(modelEndpoints)
+        .values({
+          credentialId: created!.id,
+          modelId,
+          capability: body.capability,
+          contextWindow: catalog?.contextWindow ?? null,
+          maxOutputTokens: catalog?.maxOutputTokens ?? null,
+          supportsVision: body.supportsVision ?? catalog?.supportsVision ?? false,
+          supportsTools: catalog?.supportsTools ?? true,
+          supportsReasoning: catalog?.supportsReasoning ?? false,
+          reasoningLevelsJson: null,
+          inputCostPerMillion: catalog?.inputCostPerMillion ?? null,
+          outputCostPerMillion: catalog?.outputCostPerMillion ?? null,
+          cacheReadCostPerMillion: catalog?.cacheReadCostPerMillion ?? null,
+          cacheWriteCostPerMillion: catalog?.cacheWriteCostPerMillion ?? null,
+        })
+        .onConflictDoNothing();
+    }
   }
-  return c.json(sanitizeCredential(created!, body.supportsVision), 201);
+  const savedRows = await fetchEndpointRowsForCredentials([created!.id]);
+  const hasVision = savedRows.some((ep) => ep.supportsVision);
+  return c.json(
+    sanitizeCredential(created!, {
+      supportsVision:
+        savedRows.length > 0 ? hasVision : body.supportsVision,
+      endpoints: toSanitizedEndpoints(savedRows),
+    }),
+    201,
+  );
 });
 
 modelRoutes.patch("/api/models/credentials/:id", async (c) => {
@@ -384,23 +517,88 @@ modelRoutes.patch("/api/models/credentials/:id", async (c) => {
       throw new ApiHttpError(403, ErrorCodes.FORBIDDEN, "Organization admin required");
     }
   }
-  const body = await parseJsonBody(c, patchCredentialSchema);
+  const body = await parseJsonBody(c, UpdateProviderCredentialSchema);
   if (body.baseUrl) {
     assertSafeOutboundUrl(body.baseUrl);
   }
+  const normalizedEndpoints = body.endpoints
+    ? normalizeEndpointInputs(body.endpoints)
+    : undefined;
+  const nextProvider = body.provider ?? existing.provider;
+  const nextBaseUrl = body.baseUrl !== undefined ? body.baseUrl : existing.baseUrl;
+  const isCustom = Boolean(
+    findProviderPresetForCredential(nextProvider, nextBaseUrl)?.isCustom,
+  );
   const updates: Record<string, unknown> = { updatedAt: new Date() };
   if (body.label !== undefined) updates.label = body.label;
   if (body.provider !== undefined) updates.provider = body.provider;
   if (body.baseUrl !== undefined) updates.baseUrl = body.baseUrl;
   if (body.capability !== undefined) updates.capability = body.capability;
-  if (body.modelIds !== undefined) updates.modelIdsJson = body.modelIds;
+  if (normalizedEndpoints !== undefined) {
+    updates.modelIdsJson = normalizedEndpoints.map((ep) => ep.modelId);
+  } else if (body.modelIds !== undefined) {
+    updates.modelIdsJson = Array.from(
+      new Set(body.modelIds.map((m) => m.trim()).filter(Boolean)),
+    );
+  }
   if (body.apiKey !== undefined) updates.encryptedApiKey = encryptAtRest(body.apiKey);
   const [updated] = await db
     .update(providerCredentials)
     .set(updates)
     .where(eq(providerCredentials.id, id))
     .returning();
-  if (body.supportsVision !== undefined) {
+  if (normalizedEndpoints !== undefined) {
+    const existingRows = await db
+      .select({ id: modelEndpoints.id, modelId: modelEndpoints.modelId })
+      .from(modelEndpoints)
+      .where(eq(modelEndpoints.credentialId, id));
+    const keepIds = new Set(normalizedEndpoints.map((ep) => ep.modelId));
+    for (const row of existingRows) {
+      if (!keepIds.has(row.modelId)) {
+        await db.delete(modelEndpoints).where(eq(modelEndpoints.id, row.id));
+      }
+    }
+    for (const ep of normalizedEndpoints) {
+      const catalog = isCustom ? undefined : findCatalogEntry(ep.modelId);
+      const reasoningLevelsJson = serializeReasoningLevelsJson(ep.reasoningLevels);
+      const supportsVision =
+        ep.supportsVision ?? (isCustom ? false : (catalog?.supportsVision ?? false));
+      const contextWindow =
+        ep.contextWindow ?? (isCustom ? null : (catalog?.contextWindow ?? null));
+      const supportsReasoning = Boolean(
+        (ep.reasoningLevels && ep.reasoningLevels.length > 0) ||
+          (!isCustom && catalog?.supportsReasoning),
+      );
+      await db
+        .insert(modelEndpoints)
+        .values({
+          credentialId: id,
+          modelId: ep.modelId,
+          capability: updated!.capability,
+          contextWindow,
+          maxOutputTokens: isCustom ? null : (catalog?.maxOutputTokens ?? null),
+          supportsVision,
+          supportsTools: isCustom ? true : (catalog?.supportsTools ?? true),
+          supportsReasoning,
+          reasoningLevelsJson,
+          inputCostPerMillion: isCustom ? null : (catalog?.inputCostPerMillion ?? null),
+          outputCostPerMillion: isCustom ? null : (catalog?.outputCostPerMillion ?? null),
+          cacheReadCostPerMillion: isCustom ? null : (catalog?.cacheReadCostPerMillion ?? null),
+          cacheWriteCostPerMillion: isCustom ? null : (catalog?.cacheWriteCostPerMillion ?? null),
+        })
+        .onConflictDoUpdate({
+          target: [modelEndpoints.credentialId, modelEndpoints.modelId],
+          set: {
+            capability: updated!.capability,
+            contextWindow,
+            supportsVision,
+            supportsReasoning,
+            reasoningLevelsJson,
+            updatedAt: new Date(),
+          },
+        });
+    }
+  } else if (body.supportsVision !== undefined) {
     await db
       .update(modelEndpoints)
       .set({ supportsVision: body.supportsVision, updatedAt: new Date() })
@@ -418,7 +616,15 @@ modelRoutes.patch("/api/models/credentials/:id", async (c) => {
         set: { supportsVision: body.supportsVision, updatedAt: new Date() },
       });
   }
-  return c.json(sanitizeCredential(updated!, body.supportsVision));
+  const savedRows = await fetchEndpointRowsForCredentials([id]);
+  const hasVision = savedRows.some((ep) => ep.supportsVision);
+  return c.json(
+    sanitizeCredential(updated!, {
+      supportsVision:
+        savedRows.length > 0 ? hasVision : body.supportsVision,
+      endpoints: toSanitizedEndpoints(savedRows),
+    }),
+  );
 });
 
 modelRoutes.delete("/api/models/credentials/:id", async (c) => {

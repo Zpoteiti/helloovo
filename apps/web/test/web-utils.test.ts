@@ -6,7 +6,9 @@ import { Markdown } from "../src/components/Markdown";
 import { formatDuration } from "../src/lib/format";
 import { approvalArgsOf } from "../src/components/chat/ApprovalCard";
 import { groupDisplayMessages } from "../src/components/chat/ChatThread";
-import type { ChatMessage } from "../src/lib/types";
+import { resolveReasoningTiersForModel } from "../src/lib/models";
+import { mergeCatalogModels } from "../src/lib/modelPicker";
+import type { CatalogEntry, ChatMessage, ProviderCredential } from "../src/lib/types";
 import type { LiveRun } from "../src/components/chat/useRunStream";
 
 describe("api-core", () => {
@@ -255,5 +257,83 @@ describe("Markdown", () => {
     expect(html).toContain("<strong>各目录下的 <code>SKILL.md</code></strong>");
     expect(html).toContain("<table>");
     expect(html).not.toContain("javascript:");
+  });
+});
+
+describe("custom provider metadata isolation", () => {
+  const litellmCatalog: CatalogEntry[] = [
+    {
+      provider: "openai",
+      litellmProvider: "openai",
+      modelId: "gpt-4.1",
+      displayName: "GPT-4.1",
+      contextWindow: 1_047_576,
+      supportsReasoning: true,
+      reasoningLevels: ["provider-default", "low", "medium", "high", "xhigh"],
+    },
+  ];
+
+  it("never falls back to LiteLLM catalog for custom providers", () => {
+    const customUnset: ProviderCredential = {
+      id: "cred-custom-1",
+      label: "Relay",
+      provider: "openai_compatible",
+      baseUrl: "https://relay.example/v1",
+      capability: "chat",
+      modelIds: ["gpt-4.1"],
+      endpoints: [
+        {
+          modelId: "gpt-4.1",
+          supportsVision: false,
+          contextWindow: null,
+          reasoningLevels: null,
+        },
+      ],
+    };
+
+    expect(
+      resolveReasoningTiersForModel("gpt-4.1", customUnset, litellmCatalog),
+    ).toEqual(["provider-default"]);
+    expect(mergeCatalogModels(customUnset, litellmCatalog)).toEqual([
+      { modelId: "gpt-4.1", name: "gpt-4.1" },
+    ]);
+
+    const customExplicit: ProviderCredential = {
+      ...customUnset,
+      endpoints: [
+        {
+          modelId: "gpt-4.1",
+          supportsVision: true,
+          contextWindow: 64_000,
+          reasoningLevels: ["low", "high", "max"],
+        },
+      ],
+    };
+
+    expect(
+      resolveReasoningTiersForModel("gpt-4.1", customExplicit, litellmCatalog),
+    ).toEqual(["provider-default", "low", "high", "max"]);
+    expect(mergeCatalogModels(customExplicit, litellmCatalog)).toEqual([
+      { modelId: "gpt-4.1", name: "gpt-4.1", contextWindow: 64_000 },
+    ]);
+  });
+
+  it("keeps LiteLLM catalog metadata for built-in official presets", () => {
+    const official: ProviderCredential = {
+      id: "cred-openai",
+      label: "OpenAI",
+      provider: "openai",
+      baseUrl: null,
+      capability: "chat",
+      modelIds: ["gpt-4.1"],
+      endpoints: [],
+    };
+
+    expect(
+      resolveReasoningTiersForModel("gpt-4.1", official, litellmCatalog),
+    ).toEqual(["provider-default", "low", "medium", "high", "xhigh"]);
+    expect(mergeCatalogModels(official, litellmCatalog)).toEqual([
+      { modelId: "gpt-4.1", name: "GPT-4.1", contextWindow: 1_047_576 },
+    ]);
   });
 });

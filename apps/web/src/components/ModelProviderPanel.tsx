@@ -5,27 +5,36 @@ import {
   CheckCircle2,
   ChevronDown,
   Cpu,
+  Pencil,
   Phone,
   Plus,
   Share2,
   Trash2,
   TriangleAlert,
+  X,
 } from "lucide-react";
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { ResourceShareDialog } from "./ResourceShareDialog";
 import { parseModelIds } from "../lib/format";
 import {
+  CONCRETE_REASONING_TIERS,
   PROVIDER_PRESETS,
   capabilityDescKey,
   capabilityTitleKey,
   findProviderPreset,
+  findProviderPresetForCredential,
+  isCustomProviderCredential,
   providerLabel,
 } from "../lib/models";
 import type {
+  ConcreteReasoningTier,
   CreateProviderCredentialInput,
+  DiscoveredModel,
   ModelCapability,
+  ModelEndpointConfig,
   ProviderCredential,
+  UpdateProviderCredentialInput,
 } from "../lib/types";
 import {
   Badge,
@@ -40,12 +49,90 @@ import {
   cn,
 } from "./ui";
 
+interface CustomEndpointDraft {
+  modelId: string;
+  supportsVision: boolean;
+  contextWindowRaw: string;
+  reasoningLevels: ConcreteReasoningTier[];
+  fromModelsEndpoint: boolean;
+}
+
 function CapabilityIcon({ capability }: { capability: ModelCapability }) {
   return capability === "voice_realtime" ? (
     <Phone className="h-4 w-4" />
   ) : (
     <Cpu className="h-4 w-4" />
   );
+}
+
+function discoveredToDraft(model: DiscoveredModel): CustomEndpointDraft {
+  const levels = Array.isArray(model.reasoningLevels)
+    ? model.reasoningLevels.filter((tier) =>
+        (CONCRETE_REASONING_TIERS as readonly string[]).includes(tier),
+      )
+    : [];
+  const hasMetadata =
+    model.supportsVision !== undefined ||
+    (model.contextWindow != null && model.contextWindow > 0) ||
+    levels.length > 0;
+  return {
+    modelId: model.id,
+    supportsVision: model.supportsVision === true,
+    contextWindowRaw:
+      model.contextWindow != null && model.contextWindow > 0
+        ? String(model.contextWindow)
+        : "",
+    reasoningLevels: Array.from(new Set(levels)),
+    fromModelsEndpoint: hasMetadata,
+  };
+}
+
+function credentialToDrafts(cred: ProviderCredential): CustomEndpointDraft[] {
+  if (cred.endpoints && cred.endpoints.length > 0) {
+    return cred.endpoints.map((ep) => ({
+      modelId: ep.modelId,
+      supportsVision: Boolean(ep.supportsVision),
+      contextWindowRaw:
+        ep.contextWindow != null && ep.contextWindow > 0
+          ? String(ep.contextWindow)
+          : "",
+      reasoningLevels: ep.reasoningLevels ? [...ep.reasoningLevels] : [],
+      fromModelsEndpoint: false,
+    }));
+  }
+  return (cred.modelIds ?? []).filter(Boolean).map((modelId) => ({
+    modelId,
+    supportsVision: Boolean(cred.supportsVision),
+    contextWindowRaw: "",
+    reasoningLevels: [],
+    fromModelsEndpoint: false,
+  }));
+}
+
+function draftsToEndpoints(drafts: CustomEndpointDraft[]): ModelEndpointConfig[] {
+  const result: ModelEndpointConfig[] = [];
+  for (const draft of drafts) {
+    const modelId = draft.modelId.trim();
+    if (!modelId) continue;
+    const parsedCtx = draft.contextWindowRaw.trim()
+      ? Number.parseInt(draft.contextWindowRaw.trim(), 10)
+      : NaN;
+    const contextWindow =
+      Number.isFinite(parsedCtx) && parsedCtx > 0
+        ? Math.min(10_000_000, parsedCtx)
+        : null;
+    const reasoningLevels =
+      draft.reasoningLevels.length > 0
+        ? Array.from(new Set(draft.reasoningLevels))
+        : null;
+    result.push({
+      modelId,
+      supportsVision: draft.supportsVision,
+      contextWindow,
+      reasoningLevels,
+    });
+  }
+  return result;
 }
 
 export function ModelProviderPanel({
@@ -70,13 +157,16 @@ export function ModelProviderPanel({
   const { t } = useI18n();
   const queryClient = useQueryClient();
   const [showForm, setShowForm] = useState(startWithFormOpen);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [presetId, setPresetId] = useState<string>("openai");
   const [apiKey, setApiKey] = useState("");
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [label, setLabel] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [modelIdsRaw, setModelIdsRaw] = useState("");
-  const [supportsVision, setSupportsVision] = useState(false);
+  const [customEndpoints, setCustomEndpoints] = useState<CustomEndpointDraft[]>([]);
+  const [newModelId, setNewModelId] = useState("");
+  const [discoveredModels, setDiscoveredModels] = useState<DiscoveredModel[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
@@ -106,6 +196,7 @@ export function ModelProviderPanel({
     availablePresets[0] ??
     findProviderPreset(presetId);
   const isCustom = !isVoice && Boolean(preset.isCustom);
+  const isEditing = editingId !== null;
 
   const grouped = useMemo(() => {
     const map = new Map<string, ProviderCredential[]>();
@@ -130,21 +221,98 @@ export function ModelProviderPanel({
   };
 
   const resetForm = () => {
+    setEditingId(null);
     setPresetId("openai");
     setApiKey("");
     setShowAdvanced(false);
     setLabel("");
     setBaseUrl("");
     setModelIdsRaw("");
-    setSupportsVision(false);
+    setCustomEndpoints([]);
+    setNewModelId("");
+    setDiscoveredModels([]);
     setTestResult(null);
     setFormError(null);
+  };
+
+  const startEdit = (cred: ProviderCredential) => {
+    const custom = !isVoice && isCustomProviderCredential(cred);
+    const matchedPreset = findProviderPresetForCredential(cred.provider, cred.baseUrl);
+    setEditingId(cred.id);
+    setPresetId(custom ? "openai_compatible" : (matchedPreset?.id ?? cred.provider));
+    setLabel(cred.label);
+    setBaseUrl(cred.baseUrl ?? "");
+    setApiKey("");
+    setModelIdsRaw((cred.modelIds ?? []).join(", "));
+    setCustomEndpoints(custom ? credentialToDrafts(cred) : []);
+    setNewModelId("");
+    setDiscoveredModels([]);
+    setShowAdvanced(!custom);
+    setTestResult(null);
+    setFormError(null);
+    setNotice(null);
+    setShowForm(true);
   };
 
   const effectiveBaseUrl = () => {
     const trimmed = baseUrl.trim();
     if (trimmed) return trimmed;
     return preset.baseUrl;
+  };
+
+  const addCustomModel = (modelIdRaw: string, discovered?: DiscoveredModel) => {
+    const modelId = modelIdRaw.trim();
+    if (!modelId) return;
+    setCustomEndpoints((prev) => {
+      if (prev.some((item) => item.modelId.toLowerCase() === modelId.toLowerCase())) {
+        return prev;
+      }
+      if (discovered) {
+        return [...prev, discoveredToDraft({ ...discovered, id: modelId })];
+      }
+      return [
+        ...prev,
+        {
+          modelId,
+          supportsVision: false,
+          contextWindowRaw: "",
+          reasoningLevels: [],
+          fromModelsEndpoint: false,
+        },
+      ];
+    });
+  };
+
+  const handleAddAllDiscovered = () => {
+    setCustomEndpoints((prev) => {
+      const existing = new Set(prev.map((item) => item.modelId.toLowerCase()));
+      const additions = discoveredModels
+        .filter((item) => !existing.has(item.id.toLowerCase()))
+        .map((item) => discoveredToDraft(item));
+      return additions.length > 0 ? [...prev, ...additions] : prev;
+    });
+  };
+
+  const updateCustomEndpoint = (
+    index: number,
+    updater: (current: CustomEndpointDraft) => CustomEndpointDraft,
+  ) => {
+    setCustomEndpoints((prev) =>
+      prev.map((item, idx) => (idx === index ? updater(item) : item)),
+    );
+  };
+
+  const toggleReasoningTier = (index: number, tier: ConcreteReasoningTier) => {
+    updateCustomEndpoint(index, (current) => {
+      const has = current.reasoningLevels.includes(tier);
+      const next = has
+        ? current.reasoningLevels.filter((item) => item !== tier)
+        : [...current.reasoningLevels, tier];
+      return {
+        ...current,
+        reasoningLevels: CONCRETE_REASONING_TIERS.filter((item) => next.includes(item)),
+      };
+    });
   };
 
   const handleTest = async () => {
@@ -161,8 +329,11 @@ export function ModelProviderPanel({
     }
     setTesting(true);
     setTestResult(null);
+    setDiscoveredModels([]);
     try {
-      const modelIds = parseModelIds(modelIdsRaw);
+      const modelIds = isCustom
+        ? customEndpoints.map((ep) => ep.modelId.trim()).filter(Boolean)
+        : parseModelIds(modelIdsRaw);
       const result = await api.testConnection({
         provider: preset.provider,
         baseUrl: targetBaseUrl,
@@ -175,6 +346,9 @@ export function ModelProviderPanel({
         message: result.message || (result.ok ? "OK" : "Failed"),
         latencyMs: result.latencyMs,
       });
+      if (isCustom && result.ok && Array.isArray(result.models)) {
+        setDiscoveredModels(result.models);
+      }
     } catch (error) {
       setTestResult({
         ok: false,
@@ -188,7 +362,7 @@ export function ModelProviderPanel({
   const handleSave = async () => {
     setFormError(null);
     setNotice(null);
-    if (!apiKey.trim()) {
+    if (!isEditing && !apiKey.trim()) {
       setFormError(t("settings.modelsApiKeyRequired"));
       return;
     }
@@ -198,24 +372,43 @@ export function ModelProviderPanel({
       return;
     }
     const resolvedLabel = label.trim() || preset.label;
+    const endpoints = isCustom ? draftsToEndpoints(customEndpoints) : undefined;
+    const modelIds = isCustom
+      ? (endpoints ?? []).map((ep) => ep.modelId)
+      : parseModelIds(modelIdsRaw);
+
     setSaving(true);
     try {
-      const input: CreateProviderCredentialInput = {
-        label: resolvedLabel,
-        orgId: orgId ?? null,
-        provider: preset.provider,
-        baseUrl: targetBaseUrl,
-        apiKey: apiKey.trim(),
-        capability,
-        modelIds: parseModelIds(modelIdsRaw),
-        ...(isCustom ? { supportsVision } : {}),
-      };
-      const created = await api.createCredential(input);
+      let saved: ProviderCredential;
+      if (editingId) {
+        const patch: UpdateProviderCredentialInput = {
+          label: resolvedLabel,
+          provider: preset.provider,
+          baseUrl: targetBaseUrl,
+          ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+          capability,
+          modelIds,
+          ...(isCustom ? { endpoints: endpoints ?? [] } : {}),
+        };
+        saved = await api.updateCredential(editingId, patch);
+      } else {
+        const input: CreateProviderCredentialInput = {
+          label: resolvedLabel,
+          orgId: orgId ?? null,
+          provider: preset.provider,
+          baseUrl: targetBaseUrl,
+          apiKey: apiKey.trim(),
+          capability,
+          modelIds,
+          ...(isCustom ? { endpoints: endpoints ?? [] } : {}),
+        };
+        saved = await api.createCredential(input);
+      }
       resetForm();
       setShowForm(false);
       setNotice(t("settings.providerSaved"));
       await refresh();
-      onSaved?.(created);
+      onSaved?.(saved);
     } catch (error) {
       setFormError(error instanceof Error ? error.message : t("common.error"));
     } finally {
@@ -245,6 +438,10 @@ export function ModelProviderPanel({
     setNotice(null);
     try {
       await api.deleteCredential(id);
+      if (editingId === id) {
+        resetForm();
+        setShowForm(false);
+      }
       setConfirmDeleteId(null);
       setNotice(t("settings.providerDeleted"));
       await refresh();
@@ -254,6 +451,11 @@ export function ModelProviderPanel({
       setDeletingId(null);
     }
   };
+
+  const addedModelIds = useMemo(
+    () => new Set(customEndpoints.map((ep) => ep.modelId.toLowerCase())),
+    [customEndpoints],
+  );
 
   return (
     <CollapsibleSection
@@ -294,112 +496,165 @@ export function ModelProviderPanel({
                     })}
                   </span>
                 </div>
-                {items.map((cred) => (
-                  <div
-                    key={cred.id}
-                    className="rounded-lg border border-border bg-surface2/50 p-3"
-                  >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0 flex-1 space-y-1.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-sm font-medium text-text">{cred.label}</span>
-                          <Badge tone="default">{providerLabel(cred.provider, cred.baseUrl)}</Badge>
-                          {cred.baseUrl ? (
-                            <span className="max-w-[260px] truncate font-mono text-[11px] text-faint">
-                              {cred.baseUrl}
-                            </span>
-                          ) : null}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {(cred.modelIds ?? []).length > 0 ? (
-                            (cred.modelIds ?? []).map((modelId) => (
-                              <span
-                                key={modelId}
-                                className="rounded-md border border-border bg-surface px-1.5 py-0.5 font-mono text-[11px] text-muted"
-                              >
-                                {modelId}
+                {items.map((cred) => {
+                  const credIsCustom = !isVoice && isCustomProviderCredential(cred);
+                  const epById = new Map(
+                    (cred.endpoints ?? []).map((ep) => [ep.modelId, ep]),
+                  );
+                  return (
+                    <div
+                      key={cred.id}
+                      className="rounded-lg border border-border bg-surface2/50 p-3"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-medium text-text">{cred.label}</span>
+                            <Badge tone="default">
+                              {providerLabel(cred.provider, cred.baseUrl)}
+                            </Badge>
+                            {cred.baseUrl ? (
+                              <span className="max-w-[260px] truncate font-mono text-[11px] text-faint">
+                                {cred.baseUrl}
                               </span>
-                            ))
-                          ) : (
-                            <span className="text-[11px] text-faint">
-                              {t("settings.catalogAutoHint")}
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-3 text-[11px] text-faint">
-                          <span>{cred.apiKeyMasked || t("settings.apiKeyMasked")}</span>
-                          {cred.isShared ? (
-                            <span className="rounded bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                              {cred.shareRole ?? "shared"}
-                            </span>
-                          ) : null}
-                        </div>
-                      </div>
-                      {cred.isShared ? null : confirmDeleteId === cred.id ? (
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          <Button
-                            size="sm"
-                            variant="danger"
-                            onClick={() => handleDelete(cred.id)}
-                            disabled={deletingId === cred.id}
-                          >
-                            {deletingId === cred.id ? (
-                              <Spinner className="h-3.5 w-3.5" />
+                            ) : null}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {(cred.modelIds ?? []).length > 0 ? (
+                              (cred.modelIds ?? []).map((modelId) => {
+                                const ep = epById.get(modelId);
+                                return (
+                                  <span
+                                    key={modelId}
+                                    className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-1.5 py-0.5 font-mono text-[11px] text-muted"
+                                  >
+                                    <span>{modelId}</span>
+                                    {credIsCustom && ep?.supportsVision ? (
+                                      <span className="rounded bg-accent/12 px-1 text-[9px] font-sans text-accent">
+                                        {t("settings.customVisionLabel")}
+                                      </span>
+                                    ) : null}
+                                    {credIsCustom && ep?.contextWindow ? (
+                                      <span className="text-[10px] text-faint">
+                                        · {Math.round(ep.contextWindow / 1000)}K
+                                      </span>
+                                    ) : null}
+                                  </span>
+                                );
+                              })
                             ) : (
-                              <Trash2 className="h-3.5 w-3.5" />
+                              <span className="text-[11px] text-faint">
+                                {credIsCustom
+                                  ? t("settings.customModelsEmpty")
+                                  : t("settings.catalogAutoHint")}
+                              </span>
                             )}
-                            {t("common.confirm")}
-                          </Button>
-                          <Button size="sm" variant="ghost" onClick={() => setConfirmDeleteId(null)}>
-                            {t("common.cancel")}
-                          </Button>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-3 text-[11px] text-faint">
+                            <span>{cred.apiKeyMasked || t("settings.apiKeyMasked")}</span>
+                            {cred.isShared ? (
+                              <span className="rounded bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                                {cred.shareRole ?? "shared"}
+                              </span>
+                            ) : null}
+                          </div>
                         </div>
-                      ) : (
-                        <div className="flex shrink-0 items-center gap-1">
-                          {!orgId ? (
+                        {cred.isShared ? null : confirmDeleteId === cred.id ? (
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              onClick={() => handleDelete(cred.id)}
+                              disabled={deletingId === cred.id}
+                            >
+                              {deletingId === cred.id ? (
+                                <Spinner className="h-3.5 w-3.5" />
+                              ) : (
+                                <Trash2 className="h-3.5 w-3.5" />
+                              )}
+                              {t("common.confirm")}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => setConfirmDeleteId(null)}
+                            >
+                              {t("common.cancel")}
+                            </Button>
+                          </div>
+                        ) : (
+                          <div className="flex shrink-0 items-center gap-1">
                             <Button
                               size="iconSm"
                               variant="ghost"
-                              onClick={() => setShareCred(cred)}
-                              title="Share"
-                              aria-label="Share"
+                              onClick={() => startEdit(cred)}
+                              title={t("settings.editProvider")}
+                              aria-label={t("settings.editProvider")}
                             >
-                              <Share2 className="h-3.5 w-3.5" />
+                              <Pencil className="h-3.5 w-3.5" />
                             </Button>
-                          ) : null}
-                          <Button
-                            size="iconSm"
-                            variant="ghost"
-                            onClick={() => setConfirmDeleteId(cred.id)}
-                            title={t("settings.deleteProvider")}
-                            aria-label={t("settings.deleteProvider")}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
-                        </div>
-                      )}
+                            {!orgId ? (
+                              <Button
+                                size="iconSm"
+                                variant="ghost"
+                                onClick={() => setShareCred(cred)}
+                                title="Share"
+                                aria-label="Share"
+                              >
+                                <Share2 className="h-3.5 w-3.5" />
+                              </Button>
+                            ) : null}
+                            <Button
+                              size="iconSm"
+                              variant="ghost"
+                              onClick={() => setConfirmDeleteId(cred.id)}
+                              title={t("settings.deleteProvider")}
+                              aria-label={t("settings.deleteProvider")}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             ))}
           </div>
         )}
 
         {!showForm ? (
-          <Button variant="secondary" size="sm" onClick={() => setShowForm(true)}>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              resetForm();
+              setShowForm(true);
+            }}
+          >
             <Plus className="h-3.5 w-3.5" />
             {t("settings.addProvider")}
           </Button>
         ) : (
           <div className="space-y-3 rounded-xl border border-border bg-surface2/40 p-3.5">
+            {isEditing ? (
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-text">
+                  {t("settings.editProvider")}
+                </span>
+              </div>
+            ) : null}
+
             <Field label={t("settings.provider")}>
               <Select
                 value={presetId}
+                disabled={isEditing}
                 onChange={(event) => {
                   const nextId = event.target.value;
                   setPresetId(nextId);
                   setBaseUrl("");
+                  setDiscoveredModels([]);
                   setTestResult(null);
                   setFormError(null);
                 }}
@@ -431,7 +686,7 @@ export function ModelProviderPanel({
               </>
             ) : null}
 
-            {!isVoice && preset.id === "openrouter" && oauthReturnTo ? (
+            {!isEditing && !isVoice && preset.id === "openrouter" && oauthReturnTo ? (
               <div className="space-y-2.5 rounded-lg border border-accent/25 bg-accent/[0.04] p-3">
                 <Button
                   variant="primary"
@@ -455,97 +710,267 @@ export function ModelProviderPanel({
                 autoComplete="off"
                 value={apiKey}
                 onChange={(event) => setApiKey(event.target.value)}
-                placeholder={t("settings.apiKeyPlaceholder")}
+                placeholder={
+                  isEditing
+                    ? t("settings.apiKeyKeepPlaceholder")
+                    : t("settings.apiKeyPlaceholder")
+                }
               />
             </Field>
 
             {isCustom ? (
-              <>
-                <Field
-                  label={`${t("settings.modelIds")} (${t("common.optional")})`}
-                  hint={t("settings.modelIdsHint")}
-                >
-                  <Textarea
-                    value={modelIdsRaw}
-                    onChange={(event) => setModelIdsRaw(event.target.value)}
-                    placeholder={preset.modelPlaceholder}
-                    className="min-h-[64px] font-mono text-xs"
-                  />
-                </Field>
-                <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border/70 bg-bg/30 px-3 py-2.5">
-                  <input
-                    type="checkbox"
-                    checked={supportsVision}
-                    onChange={(event) => setSupportsVision(event.target.checked)}
-                    className="mt-0.5 h-4 w-4 accent-[#2DD4BF]"
-                  />
-                  <span className="min-w-0">
-                    <span className="block text-xs font-medium text-text">
-                      {t("settings.customSupportsVision")}
+              <div className="space-y-3 rounded-lg border border-border/70 bg-bg/30 p-3">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-text">
+                      {t("settings.customModelsTitle")}
                     </span>
-                    <span className="mt-0.5 block text-[11px] leading-relaxed text-faint">
-                      {t("settings.customSupportsVisionHint")}
+                    <span className="text-[11px] text-faint">
+                      {customEndpoints.length}
                     </span>
-                  </span>
-                </label>
-              </>
-            ) : null}
-
-            <div className="pt-0.5">
-              <button
-                type="button"
-                onClick={() => setShowAdvanced((prev) => !prev)}
-                className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-muted transition-colors hover:text-text"
-              >
-                <ChevronDown
-                  className={cn(
-                    "h-3.5 w-3.5 transition-transform",
-                    showAdvanced && "rotate-180",
-                  )}
-                />
-                {t("settings.advancedOptions")}
-              </button>
-              {showAdvanced ? (
-                <div className="mt-3 space-y-3 rounded-lg border border-border/70 bg-bg/30 p-3">
-                  {!isCustom ? (
-                    <>
-                      <Field label={`${t("settings.providerLabel")} (${t("common.optional")})`}>
-                        <Input
-                          value={label}
-                          onChange={(event) => setLabel(event.target.value)}
-                          placeholder={preset.label}
-                        />
-                      </Field>
-                      <Field
-                        label={`${t("settings.baseUrl")} (${t("common.optional")})`}
-                        hint={preset.displayBaseUrl}
-                      >
-                        <Input
-                          value={baseUrl}
-                          onChange={(event) => setBaseUrl(event.target.value)}
-                          placeholder={preset.displayBaseUrl}
-                        />
-                      </Field>
-                      <Field
-                        label={`${t("settings.modelIds")} (${t("common.optional")})`}
-                        hint={t("settings.modelIdsHint")}
-                      >
-                        <Textarea
-                          value={modelIdsRaw}
-                          onChange={(event) => setModelIdsRaw(event.target.value)}
-                          placeholder={
-                            isVoice
-                              ? t("settings.voiceModelIdsPlaceholder")
-                              : preset.modelPlaceholder
-                          }
-                          className="min-h-[64px] font-mono text-xs"
-                        />
-                      </Field>
-                    </>
-                  ) : null}
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-faint">
+                    {t("settings.customModelsHint")}
+                  </p>
                 </div>
-              ) : null}
-            </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <Input
+                    value={newModelId}
+                    onChange={(event) => setNewModelId(event.target.value)}
+                    placeholder={t("settings.customAddModelPlaceholder")}
+                    className="min-w-[180px] flex-1 font-mono text-xs"
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        addCustomModel(newModelId);
+                        setNewModelId("");
+                      }
+                    }}
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={!newModelId.trim()}
+                    onClick={() => {
+                      addCustomModel(newModelId);
+                      setNewModelId("");
+                    }}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    {t("settings.customAddModelBtn")}
+                  </Button>
+                </div>
+
+                {discoveredModels.length > 0 ? (
+                  <div className="space-y-2 rounded-lg border border-accent/25 bg-accent/[0.04] p-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-accent">
+                        {t("settings.customDiscoveredTitle")} ({discoveredModels.length})
+                      </span>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-2 text-[11px] text-accent"
+                        onClick={handleAddAllDiscovered}
+                      >
+                        <Plus className="h-3 w-3" />
+                        {t("settings.customAddAllDiscovered")}
+                      </Button>
+                    </div>
+                    <div className="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto">
+                      {discoveredModels.map((model) => {
+                        const added = addedModelIds.has(model.id.toLowerCase());
+                        return (
+                          <button
+                            key={model.id}
+                            type="button"
+                            disabled={added}
+                            onClick={() => addCustomModel(model.id, model)}
+                            className={cn(
+                              "inline-flex items-center gap-1 rounded-md border px-2 py-1 font-mono text-[11px] transition-colors",
+                              added
+                                ? "cursor-default border-border/60 bg-surface/40 text-faint"
+                                : "cursor-pointer border-accent/30 bg-surface text-text hover:border-accent/60 hover:bg-accent/10",
+                            )}
+                          >
+                            {!added ? <Plus className="h-3 w-3 text-accent" /> : null}
+                            <span>{model.id}</span>
+                            {model.contextWindow ? (
+                              <span className="text-[10px] text-faint">
+                                {Math.round(model.contextWindow / 1000)}K
+                              </span>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+
+                {customEndpoints.length === 0 ? (
+                  <p className="rounded-md border border-dashed border-border px-3 py-3 text-center text-[11px] text-faint">
+                    {t("settings.customModelsEmpty")}
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {customEndpoints.map((ep, index) => (
+                      <div
+                        key={`${ep.modelId}-${index}`}
+                        className="space-y-2.5 rounded-lg border border-border bg-surface p-3"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                            <span className="truncate font-mono text-xs font-medium text-text">
+                              {ep.modelId}
+                            </span>
+                            {ep.fromModelsEndpoint ? (
+                              <Badge tone="accent" className="px-1.5 py-0 text-[10px]">
+                                {t("settings.customFromModelsBadge")}
+                              </Badge>
+                            ) : null}
+                          </div>
+                          <Button
+                            size="iconSm"
+                            variant="ghost"
+                            aria-label={t("settings.customRemoveModel")}
+                            title={t("settings.customRemoveModel")}
+                            onClick={() =>
+                              setCustomEndpoints((prev) =>
+                                prev.filter((_, idx) => idx !== index),
+                              )
+                            }
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                          <label className="flex cursor-pointer items-center gap-2 rounded-md border border-border/70 bg-surface2/40 px-2.5 py-2">
+                            <input
+                              type="checkbox"
+                              checked={ep.supportsVision}
+                              onChange={(event) =>
+                                updateCustomEndpoint(index, (current) => ({
+                                  ...current,
+                                  supportsVision: event.target.checked,
+                                }))
+                              }
+                              className="h-4 w-4 accent-[#2DD4BF]"
+                            />
+                            <span className="text-xs text-text">
+                              {t("settings.customSupportsVision")}
+                            </span>
+                          </label>
+                          <div className="flex items-center gap-2 rounded-md border border-border/70 bg-surface2/40 px-2.5 py-1.5">
+                            <span className="shrink-0 text-[11px] text-muted">
+                              {t("settings.customContextWindow")}
+                            </span>
+                            <Input
+                              type="number"
+                              min={1}
+                              max={10000000}
+                              value={ep.contextWindowRaw}
+                              onChange={(event) =>
+                                updateCustomEndpoint(index, (current) => ({
+                                  ...current,
+                                  contextWindowRaw: event.target.value,
+                                }))
+                              }
+                              placeholder={t("settings.customContextWindowPlaceholder")}
+                              className="h-7 min-w-0 flex-1 bg-surface font-mono text-xs"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] text-muted">
+                              {t("settings.customReasoningLevels")}
+                            </span>
+                            <span className="text-[10px] text-faint">
+                              {t("settings.customReasoningDefaultOnly")}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {CONCRETE_REASONING_TIERS.map((tier) => {
+                              const active = ep.reasoningLevels.includes(tier);
+                              return (
+                                <button
+                                  key={tier}
+                                  type="button"
+                                  onClick={() => toggleReasoningTier(index, tier)}
+                                  className={cn(
+                                    "cursor-pointer rounded-md border px-2 py-1 font-mono text-[11px] transition-colors",
+                                    active
+                                      ? "border-accent/50 bg-accent/15 font-medium text-accent"
+                                      : "border-border bg-surface2/50 text-muted hover:text-text",
+                                  )}
+                                >
+                                  {tier}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setShowAdvanced((prev) => !prev)}
+                  className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-muted transition-colors hover:text-text"
+                >
+                  <ChevronDown
+                    className={cn(
+                      "h-3.5 w-3.5 transition-transform",
+                      showAdvanced && "rotate-180",
+                    )}
+                  />
+                  {t("settings.advancedOptions")}
+                </button>
+                {showAdvanced ? (
+                  <div className="mt-3 space-y-3 rounded-lg border border-border/70 bg-bg/30 p-3">
+                    <Field label={`${t("settings.providerLabel")} (${t("common.optional")})`}>
+                      <Input
+                        value={label}
+                        onChange={(event) => setLabel(event.target.value)}
+                        placeholder={preset.label}
+                      />
+                    </Field>
+                    <Field
+                      label={`${t("settings.baseUrl")} (${t("common.optional")})`}
+                      hint={preset.displayBaseUrl}
+                    >
+                      <Input
+                        value={baseUrl}
+                        onChange={(event) => setBaseUrl(event.target.value)}
+                        placeholder={preset.displayBaseUrl}
+                      />
+                    </Field>
+                    <Field
+                      label={`${t("settings.modelIds")} (${t("common.optional")})`}
+                      hint={t("settings.modelIdsHint")}
+                    >
+                      <Textarea
+                        value={modelIdsRaw}
+                        onChange={(event) => setModelIdsRaw(event.target.value)}
+                        placeholder={
+                          isVoice
+                            ? t("settings.voiceModelIdsPlaceholder")
+                            : preset.modelPlaceholder
+                        }
+                        className="min-h-[64px] font-mono text-xs"
+                      />
+                    </Field>
+                  </div>
+                ) : null}
+              </div>
+            )}
 
             {formError ? <InlineAlert tone="error">{formError}</InlineAlert> : null}
             {testResult ? (
@@ -587,7 +1012,7 @@ export function ModelProviderPanel({
                 disabled={saving || testing}
               >
                 {saving ? <Spinner className="h-3.5 w-3.5" /> : null}
-                {t("settings.saveProvider")}
+                {isEditing ? t("settings.updateProvider") : t("settings.saveProvider")}
               </Button>
               <Button
                 variant="ghost"

@@ -47,6 +47,7 @@ import type {
   StartVoiceCallResponse,
   TestConnectionInput,
   TestConnectionResult,
+  UpdateProviderCredentialInput,
   UsageResponse,
   VoiceActiveTask,
   VoiceCallRecord,
@@ -299,10 +300,7 @@ export const api = {
       method: "POST",
       body: input,
     }),
-  updateCredential: (
-    id: string,
-    patch: Partial<CreateProviderCredentialInput> & { apiKey?: string },
-  ) =>
+  updateCredential: (id: string, patch: UpdateProviderCredentialInput) =>
     request<ProviderCredential>(`/api/models/credentials/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: patch,

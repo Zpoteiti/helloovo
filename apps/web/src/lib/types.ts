@@ -1,9 +1,12 @@
 import type {
+  ConcreteReasoningTier,
   CreateProviderCredentialInput,
+  DiscoveredModel,
   DreamConfig,
   HeartbeatConfig,
   HeartbeatInterval,
   ModelCapability,
+  ModelEndpointConfig,
   ModelRef,
   PermissionMode,
   ProviderKind,
@@ -15,16 +18,20 @@ import type {
   TestConnectionInput,
   TodoItem,
   ToolResultImage,
+  UpdateProviderCredentialInput,
   VoiceCallStatus,
   VoiceProtocol,
 } from "@helloovo/shared";
 
 export type {
+  ConcreteReasoningTier,
   CreateProviderCredentialInput,
+  DiscoveredModel,
   DreamConfig,
   HeartbeatConfig,
   HeartbeatInterval,
   ModelCapability,
+  ModelEndpointConfig,
   ModelRef,
   PermissionMode,
   ProviderKind,
@@ -36,6 +43,7 @@ export type {
   TestConnectionInput,
   TodoItem,
   ToolResultImage,
+  UpdateProviderCredentialInput,
   VoiceCallStatus,
   VoiceProtocol,
 };
@@ -158,6 +166,13 @@ export interface MessagesResponse {
 
 export type Attachment = SendMessageInput["attachments"][number];
 
+export interface ProviderCredentialEndpoint {
+  modelId: string;
+  supportsVision: boolean;
+  contextWindow: number | null;
+  reasoningLevels: ConcreteReasoningTier[] | null;
+}
+
 export interface ProviderCredential {
   id: string;
   label: string;
@@ -167,6 +182,8 @@ export interface ProviderCredential {
   baseUrl?: string | null;
   capability: ModelCapability;
   modelIds?: string[];
+  supportsVision?: boolean;
+  endpoints?: ProviderCredentialEndpoint[];
   apiKeyMasked?: string | null;
   isShared?: boolean;
   shareRole?: string;
@@ -201,6 +218,7 @@ export interface TestConnectionResult {
   ok: boolean;
   latencyMs: number;
   message: string;
+  models?: DiscoveredModel[];
 }
 
 export interface PricingOverride {

@@ -11,10 +11,12 @@ import {
 import {
   findProviderPresetForCredential,
   stripLitellmProviderPrefix,
+  type ConcreteReasoningTier,
   type ModelRef,
   type ReasoningTier,
 } from "@helloovo/shared";
 import { findCatalogEntry, getModelCatalog } from "../models/catalog.js";
+import { parseReasoningLevelsJson } from "../models/connection-test.js";
 import { CapabilityMismatchError } from "../models/registry.js";
 import { decryptAtRest } from "../lib/crypto.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
@@ -203,13 +205,51 @@ export async function fetchPricingOverride(modelId: string, userId?: string) {
 export function validateReasoningForModel(
   modelId: string,
   candidate?: string | null,
+  options?: {
+    isCustom?: boolean;
+    endpointReasoningLevels?: readonly ConcreteReasoningTier[] | null;
+  },
 ): Exclude<ReasoningTier, "provider-default"> | undefined {
   if (!candidate || candidate === "provider-default") return undefined;
+  if (options?.endpointReasoningLevels && options.endpointReasoningLevels.length > 0) {
+    return options.endpointReasoningLevels.includes(
+      candidate as ConcreteReasoningTier,
+    )
+      ? (candidate as Exclude<ReasoningTier, "provider-default">)
+      : undefined;
+  }
+  if (options?.isCustom) {
+    return undefined;
+  }
   const allowed = findCatalogEntry(modelId)?.reasoningLevels ?? [];
   if (allowed.length === 0 || allowed.includes(candidate as ReasoningTier)) {
     return candidate as Exclude<ReasoningTier, "provider-default">;
   }
   return undefined;
+}
+
+async function resolveReasoningOptionsForCredential(
+  credential: Pick<typeof providerCredentials.$inferSelect, "id" | "provider" | "baseUrl">,
+  modelId: string,
+) {
+  const isCustom = Boolean(
+    findProviderPresetForCredential(credential.provider, credential.baseUrl)
+      ?.isCustom,
+  );
+  const [ep] = await db
+    .select({ reasoningLevelsJson: modelEndpoints.reasoningLevelsJson })
+    .from(modelEndpoints)
+    .where(
+      and(
+        eq(modelEndpoints.credentialId, credential.id),
+        eq(modelEndpoints.modelId, modelId),
+      ),
+    )
+    .limit(1);
+  return {
+    isCustom,
+    endpointReasoningLevels: parseReasoningLevelsJson(ep?.reasoningLevelsJson),
+  };
 }
 
 export interface SubagentCredentialLike {
@@ -372,6 +412,10 @@ export async function resolveSubagentModel(input: {
       reasoning: validateReasoningForModel(
         matched.modelId,
         input.requestedReasoning ?? undefined,
+        await resolveReasoningOptionsForCredential(
+          matched.credential,
+          matched.modelId,
+        ),
       ),
       source: "override",
     };
@@ -388,6 +432,10 @@ export async function resolveSubagentModel(input: {
         reasoning: validateReasoningForModel(
           resolved.modelId,
           input.requestedReasoning ?? input.userDefault.reasoning,
+          await resolveReasoningOptionsForCredential(
+            resolved.credential,
+            resolved.modelId,
+          ),
         ),
         source: "user_default",
       };
@@ -403,6 +451,10 @@ export async function resolveSubagentModel(input: {
       reasoning: validateReasoningForModel(
         input.parent.modelId,
         input.requestedReasoning ?? input.parent.reasoning,
+        await resolveReasoningOptionsForCredential(
+          input.parent.credential,
+          input.parent.modelId,
+        ),
       ),
       source: "parent",
     };
@@ -419,6 +471,10 @@ export async function resolveSubagentModel(input: {
     reasoning: validateReasoningForModel(
       fallback.modelId,
       input.requestedReasoning ?? input.fallbackModelRef?.reasoning,
+      await resolveReasoningOptionsForCredential(
+        fallback.credential,
+        fallback.modelId,
+      ),
     ),
     source: "fallback",
   };
