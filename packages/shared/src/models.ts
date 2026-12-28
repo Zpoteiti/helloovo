@@ -40,7 +40,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     baseUrl: null,
     displayBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
     litellmProviders: ["gemini", "google", "google_ai_studio"],
-    modelPlaceholder: "gemini-2.5-pro, gemini-2.5-flash",
+    modelPlaceholder: "gemini-3.5-flash-lite, gemini-3.5-flash",
   },
   {
     id: "deepseek",

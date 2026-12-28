@@ -1,11 +1,13 @@
 import { useState } from "react";
 import { useNavigate } from "react-router";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ArrowRight, Building2, Check, Cpu, Sparkles } from "lucide-react";
 import { api, errorText } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useI18n } from "../lib/i18n";
+import type { ModelRef } from "../lib/types";
 import { OvOLogo } from "../components/Logo";
+import { ModelPicker } from "../components/ModelPicker";
 import { ModelProviderPanel } from "../components/ModelProviderPanel";
 import { Button, Card, Field, InlineAlert, Input, Spinner, cn } from "../components/ui";
 
@@ -19,6 +21,22 @@ export function SetupPage() {
   const [joining, setJoining] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [joinedName, setJoinedName] = useState<string | null>(null);
+  const [defaultModel, setDefaultModel] = useState<ModelRef | null>(
+    () => me?.lastUsedModel ?? null,
+  );
+  const [finishing, setFinishing] = useState(false);
+
+  const credentialsQuery = useQuery({
+    queryKey: ["credentials"],
+    queryFn: api.getCredentials,
+    enabled: step === 2,
+    staleTime: 15_000,
+    retry: false,
+  });
+  const chatCredentials = [
+    ...(credentialsQuery.data?.personal ?? []),
+    ...(credentialsQuery.data?.orgs ?? []).flatMap((org) => org.credentials),
+  ].filter((cred) => cred.capability === "chat");
 
   const handleJoin = async () => {
     setError(null);
@@ -40,13 +58,25 @@ export function SetupPage() {
   };
 
   const handleProviderSaved = async () => {
-    await refetch();
-    navigate("/", { replace: true });
+    await Promise.all([
+      refetch(),
+      queryClient.invalidateQueries({ queryKey: ["credentials"] }),
+    ]);
   };
 
   const handleFinish = async () => {
-    await queryClient.invalidateQueries({ queryKey: ["me"] });
-    navigate("/", { replace: true });
+    setFinishing(true);
+    try {
+      if (defaultModel) {
+        await api.patchMe({ lastUsedModel: defaultModel });
+      }
+      await queryClient.invalidateQueries({ queryKey: ["me"] });
+      navigate("/", { replace: true });
+    } catch (err) {
+      setError(errorText(err, t("common.error")));
+    } finally {
+      setFinishing(false);
+    }
   };
 
   return (
@@ -61,7 +91,7 @@ export function SetupPage() {
           <p className="mt-1.5 text-sm text-muted">{t("setup.subtitle")}</p>
         </div>
 
-        <Card className="overflow-hidden shadow-2xl shadow-black/30">
+        <Card className="shadow-2xl shadow-black/30">
           <div className="flex items-center justify-between gap-4 border-b border-border px-5 py-4">
             <div className="flex items-center gap-3">
               {[1, 2].map((number, index) => (
@@ -161,15 +191,33 @@ export function SetupPage() {
                     {t("setup.joinedOrg", { name: joinedName })}
                   </InlineAlert>
                 ) : null}
+                {error ? <InlineAlert tone="error">{error}</InlineAlert> : null}
 
                 <ModelProviderPanel
                   capability="chat"
                   orgId={null}
-                  credentials={[]}
+                  credentials={chatCredentials}
                   defaultOpen
-                  startWithFormOpen
+                  startWithFormOpen={chatCredentials.length === 0}
                   onSaved={() => void handleProviderSaved()}
                 />
+
+                {chatCredentials.length > 0 ? (
+                  <div className="space-y-2 rounded-xl border border-accent/30 bg-accent/[0.04] p-3.5">
+                    <p className="text-xs font-semibold text-text">
+                      {t("setup.defaultModelLabel")}
+                    </p>
+                    <p className="text-[11px] leading-relaxed text-muted">
+                      {t("setup.defaultModelHint")}
+                    </p>
+                    <ModelPicker
+                      capability="chat"
+                      value={defaultModel}
+                      onChange={setDefaultModel}
+                      showCapabilityFilter={false}
+                    />
+                  </div>
+                ) : null}
 
                 <p className="flex items-start gap-2 rounded-lg border border-border bg-surface2/40 px-3 py-2 text-xs leading-relaxed text-muted">
                   <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" />
@@ -182,10 +230,11 @@ export function SetupPage() {
                     {t("setup.back")}
                   </Button>
                   <div className="flex items-center gap-2">
-                    <Button variant="secondary" size="sm" onClick={() => void handleFinish()}>
+                    <Button variant="secondary" size="sm" onClick={() => void handleFinish()} disabled={finishing}>
                       {t("setup.skipToChat")}
                     </Button>
-                    <Button variant="primary" size="sm" onClick={() => void handleFinish()}>
+                    <Button variant="primary" size="sm" onClick={() => void handleFinish()} disabled={finishing}>
+                      {finishing ? <Spinner className="h-3.5 w-3.5" /> : null}
                       {t("setup.finish")}
                       <ArrowRight className="h-3.5 w-3.5" />
                     </Button>

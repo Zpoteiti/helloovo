@@ -515,7 +515,10 @@ conversationRoutes.get("/api/runs/:runId/stream", async (c) => {
     throw new ApiHttpError(404, "not_found", "Run not found");
   }
   const afterSeq = Math.max(0, parseQueryInt(c.req.query("after_seq"), 0));
+  c.header("Cache-Control", "no-cache, no-transform");
+  c.header("X-Accel-Buffering", "no");
   return streamSSE(c, async (stream) => {
+    await stream.write(": connected\n\n");
     let lastSeq = afterSeq;
     const writeEvents = async (events: RunStreamEvent[]) => {
       for (const event of events) {
@@ -558,7 +561,7 @@ conversationRoutes.get("/api/runs/:runId/stream", async (c) => {
       const batch = await eventBus.waitForEvents(
         runId,
         lastSeq,
-        15_000,
+        5_000,
         c.req.raw.signal,
       );
       if (stream.aborted) break;

@@ -243,6 +243,8 @@ export const enCore = {
   "setup.step2Title": "Connect your first model",
   "setup.step2Desc": "Choose a provider and paste your API key. You can add more or tweak advanced options anytime in Settings → Models.",
   "setup.addModelDesc": "Your key is stored encrypted and never sent to sandboxes.",
+  "setup.defaultModelLabel": "Default chat model",
+  "setup.defaultModelHint": "Pick which model OvO should use first (you can switch anytime in the chat composer).",
   "setup.skipToChat": "Skip to chat",
   "setup.joinedOrg": "Joined {name}",
   "setup.finish": "Finish setup",

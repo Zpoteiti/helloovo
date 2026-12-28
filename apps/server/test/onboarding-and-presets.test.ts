@@ -80,7 +80,7 @@ describe("provider presets & litellm catalog metadata", () => {
   it("picks provider-appropriate default models and never falls back to gpt-4o-mini for Google", () => {
     expect(
       pickDefaultModelIdForCredential({ provider: "google", modelIdsJson: [] }),
-    ).toBe("gemini-2.5-flash");
+    ).toBe("gemini-3.5-flash-lite");
     expect(
       pickDefaultModelIdForCredential({ provider: "anthropic", modelIdsJson: [] }),
     ).toBe("claude-sonnet-4-5");

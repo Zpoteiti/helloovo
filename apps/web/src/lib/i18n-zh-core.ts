@@ -243,6 +243,8 @@ export const zhCore = {
   "setup.step2Title": "连接第一个模型",
   "setup.step2Desc": "选择一个服务商并填入 API Key。之后随时可以在 设置 → 模型 里添加更多或展开高级选项。",
   "setup.addModelDesc": "密钥会加密保存，绝不会发送到沙盒。",
+  "setup.defaultModelLabel": "默认对话模型",
+  "setup.defaultModelHint": "先选好 OvO 默认使用的模型（进聊天后也可随时切换）。",
   "setup.skipToChat": "跳过，直接聊天",
   "setup.joinedOrg": "已加入 {name}",
   "setup.finish": "完成设置",

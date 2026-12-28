@@ -38,7 +38,13 @@ export function resolveModelRef(input: {
 const PREFERRED_DEFAULT_MODELS: Record<string, readonly string[]> = {
   openai: ["gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini", "gpt-4o"],
   anthropic: ["claude-sonnet-4-5", "claude-haiku-4-5", "claude-3-5-sonnet-latest"],
-  google: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+  google: [
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-flash-lite-latest",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+  ],
   deepseek: ["deepseek-chat", "deepseek-reasoner"],
   xai: ["grok-3-mini", "grok-3"],
   groq: ["llama-3.3-70b-versatile"],

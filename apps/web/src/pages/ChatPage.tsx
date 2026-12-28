@@ -191,7 +191,7 @@ export function ChatPage() {
       void (async () => {
         const persisted = await refreshMessages();
         if (conversationIdRef.current !== doneConversationId) return;
-        setOptimistic([]);
+        if (persisted.length > 0) setOptimistic([]);
         const hasRun = persisted.some((message) => message.runId === runId);
         const startedMs = new Date(finalLive.startedAt).getTime() - 1200;
         const hasAssistant = persisted.some(
@@ -202,6 +202,22 @@ export function ChatPage() {
         );
         void queryClient.invalidateQueries({ queryKey: ["tasks", doneConversationId] });
         if (hasRun || hasAssistant) clear();
+      })();
+    },
+    onDisconnect: () => {
+      const disconnectConversationId = conversationIdRef.current;
+      void (async () => {
+        const res = disconnectConversationId
+          ? await api.getMessages(disconnectConversationId).catch(() => null)
+          : null;
+        if (!res || conversationIdRef.current !== disconnectConversationId) return;
+        queryClient.setQueryData(["messages", disconnectConversationId], res);
+        if (res.pendingApprovals) setApprovals(res.pendingApprovals);
+        if (!res.activeRunId) {
+          setActiveRunId(null);
+          setOptimistic([]);
+          clear();
+        }
       })();
     },
   });
@@ -447,7 +463,8 @@ export function ChatPage() {
     setPermissionMode(mode);
     const now = new Date().toISOString();
     const optimisticId = `optimistic-${Date.now()}`;
-    setOptimistic([
+    setOptimistic((prev) => [
+      ...prev,
       {
         id: optimisticId,
         role: "user",
@@ -469,12 +486,20 @@ export function ChatPage() {
         setActiveRunId(res.runId);
         resumedRef.current = res.runId;
         start(res.runId, 0);
+        // Move the persisted user prompt into query cache promptly so a failed
+        // or dropped SSE stream never hides it when the next message is sent.
+        void refreshMessages().then((rows) => {
+          if (rows.length > 0) {
+            setOptimistic((prev) => prev.filter((item) => item.id !== optimisticId));
+          }
+        });
       } else {
         await refreshMessages();
+        setOptimistic((prev) => prev.filter((item) => item.id !== optimisticId));
       }
       return true;
     } catch (error) {
-      setOptimistic([]);
+      setOptimistic((prev) => prev.filter((item) => item.id !== optimisticId));
       setSendError(errorText(error, t("common.error")));
       return false;
     }
