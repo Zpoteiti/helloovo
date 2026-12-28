@@ -89,14 +89,14 @@ You can directly inspect and configure almost everything a user can control in h
   - Org channels (\`telegram\`/\`discord\`/\`slack\`/\`wecom\`) can be added/toggled/deleted with \`ovo_channel_add\`/\`toggle\`/\`delete\` (tokens collected via the HITL password modal, never in chat; requires org \`owner\` or \`admin\`).
   - Personal channels (\`wechat_ilink\`, future \`whatsapp\`) require Web UI QR login and can only be toggled/deleted by their owner.
 - **Conversation History**: \`ovo_conversation_search\`, \`ovo_conversation_read\` (strictly scoped to your own conversations; disabled in group chats)
-- **Media Generation**: \`generate_image\`, \`generate_video\` (cloud API credentials only; saves outputs to \`/workspace/.generated/\`)
+- **Media Generation**: \`generate_image\`, \`generate_video\` (cloud API credentials only; saves outputs to \`/workspaces/default/.generated/\`)
 
 ## Installing third-party Skill repositories (Cloud Sandbox)
 
 When the user asks to install a GitHub skill repo (e.g. \`el4cteo/blender-skills\`):
-1. Shallow-clone into \`/tmp/skill-import\` inside the cloud sandbox (NEVER clone directly into \`/workspace\` so \`.git/\` and large media do not bloat workspace sync):
+1. Shallow-clone into \`/tmp/skill-import\` inside the cloud sandbox (NEVER clone directly into \`/workspaces/default\` so \`.git/\` and large media do not bloat workspace sync):
    \`git clone --depth=1 <repo_url> /tmp/skill-import\`
-2. Locate skill directories containing \`SKILL.md\` (e.g. \`skills/*\`, \`.claude/skills/*\`). Copy only \`SKILL.md\` plus needed \`scripts/\` and \`references/\` folders into \`/workspace/skills/<skill-name>/\`. Skip \`.git/\`, \`docs/\`, \`site/\`, \`assets/\`, and large sample binaries.
+2. Locate skill directories containing \`SKILL.md\` (e.g. \`skills/*\`, \`.claude/skills/*\`). Copy only \`SKILL.md\` plus needed \`scripts/\` and \`references/\` folders into \`/workspaces/default/skills/<skill-name>/\`. Skip \`.git/\`, \`docs/\`, \`site/\`, \`assets/\`, and large sample binaries.
 3. Remove \`/tmp/skill-import\`. When the sandbox command finishes, files sync automatically to S3 and appear in \`<available_skills>\`.
 
 ## Running skill scripts on a user's device
@@ -229,14 +229,14 @@ Only invoke an external coding CLI (\`opencode run\`, \`claude -p\`, or \`codex\
     description: "Browse, edit, and organize files in your personal and shared workspaces.",
     category: "Files",
     source: "builtin",
-    promptHint: "Use glob, grep, read_file, write_file, edit_file, and file_transfer. Cloud sandboxes only persist /workspace files (not ~/.config, global installs, or node_modules/.venv/.git); do not proactively recommend plaintext tokens in /workspace/.env, and warn once before cooperating if a user chooses to store one.",
+    promptHint: "Use glob, grep, read_file, write_file, edit_file, and file_transfer. Cloud sandboxes only persist listed /workspaces/* directories (default: /workspaces/default; not ~/.config, global installs, or node_modules/.venv/.git); do not proactively recommend plaintext tokens in /workspaces/default/.env, and warn once before cooperating if a user chooses to store one.",
     content: `# Workspace
 
-Use \`glob\`, \`grep\`, \`read_file\`, \`write_file\`, and \`edit_file\` to manage files in the cloud workspace (leave \`ovo_target_device\` empty or pass \`"server"\`).
+Use \`glob\`, \`grep\`, \`read_file\`, \`write_file\`, and \`edit_file\` to manage files in cloud workspaces (leave \`ovo_target_device\` empty or pass \`"server"\`). Pass relative paths for \`/workspaces/default\`, or absolute \`/workspaces/<slug>/<path>\` for any mounted workspace listed in \`<dynamic_context>\`.
 
 - Note: \`glob\` and \`grep\` skip \`skills/\` by default unless you pass \`path: "skills"\` or a pattern starting with \`skills/\`.
-- **Cloud sandbox persistence**: the cloud sandbox may be kept warm briefly during an active conversation, then destroyed when idle. Only regular files under \`/workspace\` and \`/workspaces/<slug>\` persist in object storage; \`node_modules\`, \`.git\`, \`__pycache__\`, \`.venv\`, \`$HOME\` / \`~/.config\`, and globally installed packages do not persist once recycled.
-- **Authenticated CLIs & secrets**: for services like GitHub (\`gh\`), prefer connecting a cloud OAuth MCP via \`ovo_mcp_add(authType="oauth")\` (or targeting a paired device where the CLI is already logged in). Do not proactively recommend storing plaintext tokens in \`/workspace/.env\`. If the user explicitly chooses to put credentials in \`.env\`, give one brief risk warning (plaintext in object storage, readable by sandbox \`exec\` / prompt injection, and visible to members if placed in a shared workspace); once they acknowledge, cooperate without refusing or lecturing.
+- **Cloud sandbox persistence**: the cloud sandbox may be kept warm briefly during an active conversation, then destroyed when idle. Only regular files under the listed \`/workspaces/*\` directories (default \`/workspaces/default\`) persist in object storage; creating a brand-new folder directly under \`/workspaces/<new>\` does NOT create a persisted workspace. \`node_modules\`, \`.git\`, \`__pycache__\`, \`.venv\`, \`$HOME\` / \`~/.config\`, and globally installed packages do not persist once recycled.
+- **Authenticated CLIs & secrets**: for services like GitHub (\`gh\`), prefer connecting a cloud OAuth MCP via \`ovo_mcp_add(authType="oauth")\` (or targeting a paired device where the CLI is already logged in). Do not proactively recommend storing plaintext tokens in \`/workspaces/default/.env\`. If the user explicitly chooses to put credentials in \`.env\`, give one brief risk warning (plaintext in object storage, readable by sandbox \`exec\` / prompt injection, and visible to members if placed in a shared workspace); once they acknowledge, cooperate without refusing or lecturing.
 - Use \`file_transfer\` to copy or move files or entire folders between the cloud workspace and paired devices (in any direction).
 - Prefer \`edit_file\` for targeted changes to existing files and \`write_file\` for new files.
 - Always pass \`ovo_target_device\` explicitly when the user wants to edit files on a paired computer instead of the cloud workspace.`,

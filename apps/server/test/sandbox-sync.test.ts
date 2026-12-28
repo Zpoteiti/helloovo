@@ -135,11 +135,64 @@ describe("sandbox workspace sync", () => {
     ];
     const plans = resolveSandboxMountPlans(workspaces);
     expect(plans.map((p) => p.mountPath)).toEqual([
-      "/workspace",
+      "/workspaces/default",
       "/workspaces/docs-aaaaaa",
       "/workspaces/docs-bbbbbb",
     ]);
     expect(plans[2]!.writable).toBe(false);
+
+    // Org/owner names disambiguate colliding slugs and reserved `"default"` before falling back to short id.
+    const namedPlans = resolveSandboxMountPlans([
+      {
+        id: "def111",
+        name: "Default",
+        storagePrefix: "users/u1/workspace",
+        ownerUserId: "u1",
+        orgId: null,
+        role: "admin",
+        writable: true,
+        isDefault: true,
+      },
+      {
+        id: "x11111",
+        name: "Docs",
+        storagePrefix: "workspaces/x1",
+        ownerUserId: null,
+        orgId: "o1",
+        orgName: "Acme Org",
+        role: "editor",
+        writable: true,
+        isDefault: false,
+      },
+      {
+        id: "x22222",
+        name: "Docs",
+        storagePrefix: "workspaces/x2",
+        ownerUserId: "u2",
+        ownerName: "Alice",
+        orgId: null,
+        role: "viewer",
+        writable: false,
+        isDefault: false,
+      },
+      {
+        id: "x33333",
+        name: "default",
+        storagePrefix: "workspaces/x3",
+        ownerUserId: "u3",
+        ownerName: "Bob",
+        orgId: null,
+        role: "editor",
+        writable: true,
+        isDefault: false,
+      },
+    ]);
+    expect(namedPlans.map((p) => p.mountPath)).toEqual([
+      "/workspaces/default",
+      "/workspaces/docs-acme-org",
+      "/workspaces/docs-alice",
+      "/workspaces/default-bob",
+    ]);
   });
 
   it("pulls default + shared workspaces, skips .offload, chmods read-only mounts, and pushes only writable deltas", async () => {
@@ -187,19 +240,19 @@ describe("sandbox workspace sync", () => {
     const session = new SandboxSyncSession(sandbox, storage, plans);
     const pulled = await session.pullAll();
     expect(pulled.pulledFiles).toBe(4);
-    expect(fs.has("/workspace/.offload/big.txt")).toBe(false);
-    expect(fs.get("/workspace/helloworld.ts")?.toString()).toContain("hi");
+    expect(fs.has("/workspaces/default/.offload/big.txt")).toBe(false);
+    expect(fs.get("/workspaces/default/helloworld.ts")?.toString()).toContain("hi");
     expect(fs.get("/workspaces/team-rw/shared.md")?.toString()).toBe("rw initial");
     expect(fs.get("/workspaces/team-ro/spec.md")?.toString()).toBe("ro initial");
     expect(commands.some((c) => c.includes("chmod -R a-w '/workspaces/team-ro'"))).toBe(true);
 
     // Simulate edits inside sandbox: create, modify, delete, and unauthorized edit in ro mount.
-    fs.set("/workspace/out.txt", Buffer.from("generated"));
-    fs.set("/workspace/helloworld.ts", Buffer.from("console.log('updated');\n"));
-    fs.delete("/workspace/old.txt");
+    fs.set("/workspaces/default/out.txt", Buffer.from("generated"));
+    fs.set("/workspaces/default/helloworld.ts", Buffer.from("console.log('updated');\n"));
+    fs.delete("/workspaces/default/old.txt");
     fs.set("/workspaces/team-rw/shared.md", Buffer.from("rw edited"));
     fs.set("/workspaces/team-ro/spec.md", Buffer.from("should NOT push"));
-    fs.set("/workspace/node_modules/pkg/index.js", Buffer.from("ignore"));
+    fs.set("/workspaces/default/node_modules/pkg/index.js", Buffer.from("ignore"));
 
     const pushed = await session.pushAll();
     expect(pushed.pushedFiles).toBe(3);
@@ -230,7 +283,7 @@ describe("sandbox workspace sync", () => {
     const session = new SandboxSyncSession(sandbox, storage, plans);
     await session.pullAll();
     await session.mirrorWrite("users/u1/workspace", "src/new.ts", "export const x = 1;\n");
-    expect(fs.get("/workspace/src/new.ts")?.toString()).toBe("export const x = 1;\n");
+    expect(fs.get("/workspaces/default/src/new.ts")?.toString()).toBe("export const x = 1;\n");
   });
 
   it("parses NUL-delimited scans safely and refuses symlinks, oversized reads, and shared conflicts", async () => {
@@ -349,7 +402,7 @@ describe("sandbox workspace sync", () => {
     expect(session.isDirectTransferEnabled).toBe(false);
 
     for (let i = 0; i < 12; i += 1) {
-      fs.set(`/workspace/skills/s${i}/SKILL.md`, Buffer.from(`skill-${i}`, "utf8"));
+      fs.set(`/workspaces/default/skills/s${i}/SKILL.md`, Buffer.from(`skill-${i}`, "utf8"));
     }
     const pushRes = await session.pushAll();
     expect(pushRes.pushedFiles).toBe(12);

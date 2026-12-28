@@ -251,7 +251,7 @@ describe("message normalizer", () => {
     });
     const content = normalized[0]!.content as Array<{ type: string; text?: string }>;
     expect(content.some((part) => part.type === "file")).toBe(false);
-    expect(content.some((part) => part.text?.includes("/workspace/attachments/pic.jpg"))).toBe(true);
+    expect(content.some((part) => part.text?.includes("/workspaces/default/attachments/pic.jpg"))).toBe(true);
   });
 
   it("strips PDF parts non-destructively when supportsPdf is false and lifts tool-result PDFs when true", () => {

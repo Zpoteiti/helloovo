@@ -20,7 +20,11 @@ import {
 } from "../db/conversation-repo.js";
 import { decryptAtRest, verifyApprovalSignature } from "../lib/crypto.js";
 import { listDeviceTools } from "../mcp/device-gateway.js";
-import { listAccessibleDeviceIds } from "../security/access.js";
+import {
+  listAccessibleDeviceIds,
+  listAccessibleWorkspacesForUser,
+} from "../security/access.js";
+import { resolveSandboxMountPlans } from "./sandbox-sync.js";
 import { workspaceStorage } from "../storage/index.js";
 import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
 import { approvalSignaturePayload } from "./approvals.js";
@@ -211,6 +215,8 @@ async function executeApprovedTool(
     },
   });
 
+  const accessibleWorkspaces = await listAccessibleWorkspacesForUser(run.userId);
+  const sandboxPlans = resolveSandboxMountPlans(accessibleWorkspaces);
   const ctx: ToolContext = {
     runId: run.id,
     conversationId: approval.conversationId,
@@ -223,9 +229,11 @@ async function executeApprovedTool(
     triggerSource: run.triggerSource,
     workspaceId: defaultWs.id,
     workspacePrefix,
+    mountedWorkspaces: sandboxPlans,
     storage: workspaceStorage,
     sandboxProvider,
     getSandbox: managedSandbox.getSandbox,
+    invalidateSandbox: managedSandbox.invalidateSandbox,
     onCloudFileWrite: managedSandbox.onCloudFileWrite,
     afterSandboxExec: managedSandbox.afterSandboxExec,
     emit: (payload) => eventBus.append(run.id, payload),

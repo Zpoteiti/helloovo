@@ -154,6 +154,15 @@ export interface ToolContext {
   triggerSource: TriggerSource;
   workspaceId?: string;
   workspacePrefix: string;
+  mountedWorkspaces?: Array<{
+    workspaceId: string;
+    name: string;
+    ownerUserId?: string;
+    storagePrefix: string;
+    mountPath: string;
+    writable: boolean;
+    isDefault: boolean;
+  }>;
   storage: WorkspaceStorage;
   sandboxProvider: SandboxProvider;
   getSandbox: () => Promise<SandboxInstance>;
@@ -161,7 +170,11 @@ export interface ToolContext {
   getWarmSandbox?: () => SandboxInstance | null | Promise<SandboxInstance | null>;
   /** Drop a dead/expired sandbox handle so the next `getSandbox()` recreates it. */
   invalidateSandbox?: () => Promise<void>;
-  onCloudFileWrite?: (relPath: string, data: string | Buffer) => Promise<void>;
+  onCloudFileWrite?: (
+    relPath: string,
+    data: string | Buffer,
+    storagePrefix?: string,
+  ) => Promise<void>;
   afterSandboxExec?: () => Promise<void>;
   emit: (payload: RunEventInput) => RunStreamEvent;
   recordToolImages?: (toolCallId: string, images: ToolResultImage[]) => void;
@@ -439,23 +452,125 @@ function summaryOf(result: unknown): string {
 
 export function normalizeCloudWorkspacePath(rawPath: string): string {
   let clean = rawPath.trim().replace(/\\/g, "/");
-  if (/^\/workspace(?:\/|$)/.test(clean)) {
-    clean = clean.slice("/workspace".length);
+  if (/^\/workspaces\/default(?:\/|$)/.test(clean)) {
+    clean = clean.slice("/workspaces/default".length);
   }
   return clean.replace(/^\.?\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
 }
 
-function workspaceKey(ctx: Pick<ToolContext, "workspacePrefix">, path: string): string {
-  const clean = normalizeCloudWorkspacePath(path);
-  if (!clean || clean.includes("..")) {
-    throw Object.assign(new Error("Invalid workspace path"), { code: "invalid_path" });
-  }
-  return `${ctx.workspacePrefix}/${clean}`;
+interface ResolvedCloudWorkspace {
+  workspaceId?: string;
+  storagePrefix: string;
+  mountPath: string;
+  writable: boolean;
+  ownerUserId: string;
+  isDefault: boolean;
+  relPath: string;
+  displayPath: string;
 }
 
-function relativeToPrefix(ctx: Pick<ToolContext, "workspacePrefix">, key: string): string {
-  const prefix = `${ctx.workspacePrefix}/`;
+type CloudWorkspaceResolveResult =
+  | { ok: true; target: ResolvedCloudWorkspace }
+  | { ok: false; code: "invalid_path" | "workspace_not_found"; message: string };
+
+function defaultMountEntry(ctx: Pick<ToolContext, "workspaceId" | "workspacePrefix" | "userId">) {
+  return {
+    workspaceId: ctx.workspaceId,
+    name: "Default",
+    ownerUserId: ctx.userId,
+    storagePrefix: ctx.workspacePrefix,
+    mountPath: "/workspaces/default",
+    writable: true,
+    isDefault: true,
+  };
+}
+
+function resolveCloudWorkspaceTarget(
+  ctx: Pick<ToolContext, "workspaceId" | "workspacePrefix" | "userId" | "mountedWorkspaces">,
+  rawPath: string,
+): CloudWorkspaceResolveResult {
+  const normalizedRaw = rawPath.trim().replace(/\\/g, "/");
+  const list =
+    ctx.mountedWorkspaces && ctx.mountedWorkspaces.length > 0
+      ? ctx.mountedWorkspaces
+      : [defaultMountEntry(ctx)];
+
+  if (normalizedRaw === "/workspaces" || normalizedRaw === "/workspaces/") {
+    return {
+      ok: false,
+      code: "workspace_not_found",
+      message: `Choose a mounted workspace path instead of /workspaces root. Mounted workspaces: ${list.map((w) => `${w.mountPath} (${w.writable ? "rw" : "ro"})`).join(", ")}`,
+    };
+  }
+  if (normalizedRaw.startsWith("/workspaces/")) {
+    const rest = normalizedRaw.slice("/workspaces/".length);
+    const slashIdx = rest.indexOf("/");
+    const slug = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+    const rawRel = slashIdx === -1 ? "" : rest.slice(slashIdx + 1);
+    const mountPath = `/workspaces/${slug}`;
+    const ws = list.find((item) => item.mountPath === mountPath);
+    if (!ws) {
+      return {
+        ok: false,
+        code: "workspace_not_found",
+        message: `Workspace mount "${mountPath}" is not mounted. Creating folders directly under /workspaces/ does not create a persistent workspace. Mounted workspaces: ${list.map((w) => `${w.mountPath} (${w.writable ? "rw" : "ro"})`).join(", ")}`,
+      };
+    }
+    const relPath = rawRel.replace(/^\.?\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
+    if (relPath.split("/").some((seg) => seg === "..")) {
+      return { ok: false, code: "invalid_path", message: "Invalid workspace path" };
+    }
+    return {
+      ok: true,
+      target: {
+        workspaceId: ws.workspaceId,
+        storagePrefix: ws.storagePrefix,
+        mountPath: ws.mountPath,
+        writable: ws.writable,
+        ownerUserId: ws.ownerUserId ?? ctx.userId,
+        isDefault: ws.isDefault,
+        relPath,
+        displayPath: ws.isDefault ? relPath : (relPath ? `${ws.mountPath}/${relPath}` : ws.mountPath),
+      },
+    };
+  }
+
+  const relPath = normalizeCloudWorkspacePath(normalizedRaw);
+  if (relPath.split("/").some((seg) => seg === "..")) {
+    return { ok: false, code: "invalid_path", message: "Invalid workspace path" };
+  }
+  const def = list.find((item) => item.isDefault) ?? defaultMountEntry(ctx);
+  return {
+    ok: true,
+    target: {
+      workspaceId: def.workspaceId,
+      storagePrefix: def.storagePrefix,
+      mountPath: def.mountPath,
+      writable: def.writable,
+      ownerUserId: def.ownerUserId ?? ctx.userId,
+      isDefault: true,
+      relPath,
+      displayPath: relPath,
+    },
+  };
+}
+
+function targetKey(target: ResolvedCloudWorkspace, relPath = target.relPath): string {
+  const clean = relPath.replace(/^\.?\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
+  if (!clean || clean.split("/").some((seg) => seg === "..")) {
+    throw Object.assign(new Error("Invalid workspace path"), { code: "invalid_path" });
+  }
+  return `${target.storagePrefix}/${clean}`;
+}
+
+function relativeToStoragePrefix(storagePrefix: string, key: string): string {
+  const prefix = `${storagePrefix}/`;
   return key.startsWith(prefix) ? key.slice(prefix.length) : key;
+}
+
+function formatTargetPath(target: ResolvedCloudWorkspace, relPath: string): string {
+  if (target.isDefault) return relPath;
+  return relPath ? `${target.mountPath}/${relPath}` : target.mountPath;
 }
 
 type ToolExecute = (
@@ -731,32 +846,34 @@ function createRoutedHandler(
 
 async function afterCloudFileWrite(
   ctx: Pick<ToolContext, "userId" | "storage" | "workspacePrefix" | "onCloudFileWrite">,
+  target: Pick<ResolvedCloudWorkspace, "storagePrefix" | "isDefault">,
   relPath: string,
   content: string,
 ): Promise<void> {
-  await invalidateWorkspaceArchive(ctx.workspacePrefix).catch(() => undefined);
-  if (shouldInvalidateSkillsForPath(relPath)) {
-    await invalidateSkillsIndex(ctx.userId, ctx.storage, ctx.workspacePrefix);
+  await invalidateWorkspaceArchive(target.storagePrefix).catch(() => undefined);
+  if (target.isDefault && shouldInvalidateSkillsForPath(relPath)) {
+    await invalidateSkillsIndex(ctx.userId, ctx.storage, target.storagePrefix);
   }
-  await ctx.onCloudFileWrite?.(relPath, content).catch(() => undefined);
+  await ctx.onCloudFileWrite?.(relPath, content, target.storagePrefix).catch(() => undefined);
 }
 
 export function createFrozenTools(ctx: ToolContext): ToolSet {
   const readFileHandler = createRoutedHandler(ctx, "read_file", async (input) => {
     const args = asRecord(input);
     const rawPath = String(args.path ?? "").trim();
-    const cleanedPath = normalizeCloudWorkspacePath(rawPath);
+    const resolved = resolveCloudWorkspaceTarget(ctx, rawPath);
+    if (!resolved.ok) {
+      return errorResult(resolved.code, resolved.message);
+    }
+    const target = resolved.target;
+    const cleanedPath = target.relPath;
     const offset = typeof args.offset === "number" ? args.offset : undefined;
     const limit = typeof args.limit === "number" ? args.limit : undefined;
 
-    if (cleanedPath.includes("..")) {
-      return errorResult("invalid_path", "Invalid workspace path");
-    }
-
     const listDirEntries = async (dirRel: string) => {
-      const prefix = dirRel ? `${ctx.workspacePrefix}/${dirRel}` : ctx.workspacePrefix;
+      const prefix = dirRel ? `${target.storagePrefix}/${dirRel}` : target.storagePrefix;
       const objects = await ctx.storage.list(prefix, { limit: 2000 });
-      const rootPrefix = `${ctx.workspacePrefix}/`;
+      const rootPrefix = `${target.storagePrefix}/`;
       const folderPrefix = dirRel ? `${dirRel}/` : "";
       const seen = new Map<string, boolean>();
       for (const obj of objects) {
@@ -778,7 +895,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     };
 
     const checkExists = async (rel: string) => {
-      const key = workspaceKey(ctx, rel);
+      const key = targetKey(target, rel);
       if (typeof ctx.storage.exists === "function") {
         return ctx.storage.exists(key);
       }
@@ -792,7 +909,10 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         if (recoveredDir) {
           const recoveredEntries = await listDirEntries(recoveredDir);
           if (recoveredEntries.length > 0) {
-            return formatDirectoryPage(recoveredDir, recoveredEntries, { offset, limit });
+            return formatDirectoryPage(formatTargetPath(target, recoveredDir), recoveredEntries, {
+              offset,
+              limit,
+            });
           }
         }
         const message = await buildReadNotFoundMessage(rawPath, cleanedPath, {
@@ -801,30 +921,41 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         });
         return errorResult("not_found", message);
       }
-      return formatDirectoryPage(cleanedPath || ".", entries, { offset, limit });
+      return formatDirectoryPage(
+        cleanedPath ? formatTargetPath(target, cleanedPath) : (target.isDefault ? "." : target.mountPath),
+        entries,
+        { offset, limit },
+      );
     }
 
     let effectivePath = cleanedPath;
-    let data = await ctx.storage.read(workspaceKey(ctx, cleanedPath));
+    let data = await ctx.storage.read(targetKey(target, cleanedPath));
     if (!data) {
       const dirEntries = await listDirEntries(cleanedPath);
       if (dirEntries.length > 0) {
-        return formatDirectoryPage(cleanedPath, dirEntries, { offset, limit });
+        return formatDirectoryPage(formatTargetPath(target, cleanedPath), dirEntries, {
+          offset,
+          limit,
+        });
       }
       const recovered = await findUniqueLookalikePath(cleanedPath, listDirEntries);
       if (recovered) {
-        const recoveredData = await ctx.storage.read(workspaceKey(ctx, recovered));
+        const recoveredData = await ctx.storage.read(targetKey(target, recovered));
         if (recoveredData) {
           data = recoveredData;
           effectivePath = recovered;
         } else {
           const recoveredDir = await listDirEntries(recovered);
           if (recoveredDir.length > 0) {
-            return formatDirectoryPage(recovered, recoveredDir, { offset, limit });
+            return formatDirectoryPage(formatTargetPath(target, recovered), recoveredDir, {
+              offset,
+              limit,
+            });
           }
         }
       }
     }
+    const displayEffectivePath = formatTargetPath(target, effectivePath);
     if (!data) {
       const message = await buildReadNotFoundMessage(rawPath, cleanedPath, {
         exists: checkExists,
@@ -901,7 +1032,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       return errorResult("binary_file", `Cannot read binary file: ${rawPath}`);
     }
 
-    return formatTextPage(effectivePath, data.toString("utf8"), { offset, limit });
+    return formatTextPage(displayEffectivePath, data.toString("utf8"), { offset, limit });
   });
 
   const readFile = tool({
@@ -1025,7 +1156,21 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       const args = asRecord(input);
       const filePath = String(args.path ?? "");
       const content = String(args.content ?? "");
-      const key = workspaceKey(ctx, filePath);
+      const resolved = resolveCloudWorkspaceTarget(ctx, filePath);
+      if (!resolved.ok) {
+        return errorResult(resolved.code, resolved.message);
+      }
+      const target = resolved.target;
+      if (!target.writable) {
+        return errorResult(
+          "read_only_workspace",
+          `Workspace "${target.mountPath}" is read-only.`,
+        );
+      }
+      if (!target.relPath) {
+        return errorResult("invalid_path", "Invalid workspace path");
+      }
+      const key = targetKey(target);
       return withFileMutationLock(key, async () => {
         const existing = await ctx.storage.read(key);
         let finalContent = content;
@@ -1048,7 +1193,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         const byteLength = Buffer.byteLength(finalContent, "utf8");
         try {
           await assertWorkspaceQuota({
-            ownerUserId: ctx.userId,
+            ownerUserId: target.ownerUserId,
             storage: ctx.storage,
             newBytes: byteLength,
             existingKey: key,
@@ -1060,9 +1205,8 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           throw err;
         }
         await ctx.storage.write(key, finalContent, "text/plain");
-        const cleanPath = normalizeCloudWorkspacePath(filePath);
-        await afterCloudFileWrite(ctx, cleanPath, finalContent);
-        return { ok: true, path: cleanPath, bytes: byteLength };
+        await afterCloudFileWrite(ctx, target, target.relPath, finalContent);
+        return { ok: true, path: target.displayPath, bytes: byteLength };
       });
     }),
   );
@@ -1146,7 +1290,21 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         const oldText = String(args.old_text ?? "");
         const newText = String(args.new_text ?? "");
         const replaceAll = args.replace_all === true;
-        const key = workspaceKey(ctx, filePath);
+        const resolved = resolveCloudWorkspaceTarget(ctx, filePath);
+        if (!resolved.ok) {
+          return errorResult(resolved.code, resolved.message);
+        }
+        const target = resolved.target;
+        if (!target.writable) {
+          return errorResult(
+            "read_only_workspace",
+            `Workspace "${target.mountPath}" is read-only.`,
+          );
+        }
+        if (!target.relPath) {
+          return errorResult("invalid_path", "Invalid workspace path");
+        }
+        const key = targetKey(target);
         return withFileMutationLock(key, async () => {
           const data = await ctx.storage.read(key);
           if (!data) return errorResult("not_found", `File not found: ${filePath}`);
@@ -1163,7 +1321,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           }
           try {
             await assertWorkspaceQuota({
-              ownerUserId: ctx.userId,
+              ownerUserId: target.ownerUserId,
               storage: ctx.storage,
               newBytes: Buffer.byteLength(applied.updated, "utf8"),
               existingKey: key,
@@ -1175,11 +1333,10 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
             throw err;
           }
           await ctx.storage.write(key, applied.updated, "text/plain");
-          const cleanPath = normalizeCloudWorkspacePath(filePath);
-          await afterCloudFileWrite(ctx, cleanPath, applied.updated);
+          await afterCloudFileWrite(ctx, target, target.relPath, applied.updated);
           return replaceAll
-            ? { ok: true, path: cleanPath, replaced: true, replacements: applied.replacements }
-            : { ok: true, path: cleanPath, replaced: true };
+            ? { ok: true, path: target.displayPath, replaced: true, replacements: applied.replacements }
+            : { ok: true, path: target.displayPath, replaced: true };
         });
       },
       (args) => ({
@@ -1219,12 +1376,17 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       async (input) => {
         const args = asRecord(input);
         const pattern = String(args.pattern ?? "**/*");
-        const subPath = normalizeCloudWorkspacePath(String(args.path ?? ""));
+        const resolved = resolveCloudWorkspaceTarget(ctx, String(args.path ?? ""));
+        if (!resolved.ok) {
+          return errorResult(resolved.code, resolved.message);
+        }
+        const target = resolved.target;
+        const subPath = target.relPath;
         const includeHidden = args.hidden === true;
         const limit = clampGlobLimit(args.limit);
         const allowDirs = getRequestedNoiseDirs(subPath, pattern);
         const allowHidden = getRequestedHiddenSegments(pattern);
-        const prefix = subPath ? `${ctx.workspacePrefix}/${subPath}` : ctx.workspacePrefix;
+        const prefix = subPath ? `${target.storagePrefix}/${subPath}` : target.storagePrefix;
         const scanLimit = Math.max(GLOB_S3_SCAN_LIMIT, limit + 1);
         const objects = await ctx.storage.list(prefix, { limit: scanLimit + 1 });
         const scanLimitHit = objects.length > scanLimit;
@@ -1232,7 +1394,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         const matchesGlob = compileGlobMatcher(pattern);
         const candidates: Array<{ path: string; size: number }> = [];
         for (const object of scanSlice) {
-          const relative = relativeToPrefix(ctx, object.key);
+          const relative = relativeToStoragePrefix(target.storagePrefix, object.key);
           if (isNoiseWorkspacePath(relative, allowDirs)) continue;
           const scoped =
             subPath && relative.startsWith(`${subPath}/`)
@@ -1240,7 +1402,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
               : relative;
           if (!includeHidden && isHiddenWorkspacePath(scoped, allowHidden)) continue;
           if (!matchesGlob(scoped) && !matchesGlob(relative)) continue;
-          candidates.push({ path: relative, size: object.size });
+          candidates.push({ path: formatTargetPath(target, relative), size: object.size });
           if (candidates.length > limit) break;
         }
         return formatGlobResult(pattern, candidates, {
@@ -1292,10 +1454,12 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       async (input) => {
         const args = asRecord(input);
         const pattern = String(args.pattern ?? "");
-        const subPath = normalizeCloudWorkspacePath(String(args.path ?? ""));
-        if (subPath.includes("..")) {
-          return errorResult("invalid_path", "Invalid workspace path");
+        const resolved = resolveCloudWorkspaceTarget(ctx, String(args.path ?? ""));
+        if (!resolved.ok) {
+          return errorResult(resolved.code, resolved.message);
         }
+        const target = resolved.target;
+        const subPath = target.relPath;
         const include =
           typeof args.include === "string" && args.include.trim()
             ? args.include.trim()
@@ -1314,6 +1478,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           const warmSandbox = await Promise.resolve(ctx.getWarmSandbox()).catch(() => null);
           const rgResult = await tryGrepViaWarmSandbox(warmSandbox, {
             pattern,
+            workingDirectory: target.mountPath,
             subPath: subPath || undefined,
             include,
             literal: literal || compiled.literalFallback,
@@ -1322,16 +1487,25 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
             allowDirs,
           });
           if (rgResult) {
+            const remapped = target.isDefault
+              ? rgResult
+              : {
+                  ...rgResult,
+                  matches: rgResult.matches.map((m) => ({
+                    ...m,
+                    path: formatTargetPath(target, m.path),
+                  })),
+                };
             return compiled.literalFallback
-              ? { ...rgResult, literalFallback: true }
-              : rgResult;
+              ? { ...remapped, literalFallback: true }
+              : remapped;
           }
         }
 
         const includeMatcher = include
           ? compileGlobMatcher(include, { matchBasename: true })
           : null;
-        const prefix = subPath ? `${ctx.workspacePrefix}/${subPath}` : ctx.workspacePrefix;
+        const prefix = subPath ? `${target.storagePrefix}/${subPath}` : target.storagePrefix;
         const objects = await ctx.storage.list(prefix, { limit: GREP_S3_SCAN_LIMIT + 1 });
         const scanLimitHit = objects.length > GREP_S3_SCAN_LIMIT;
         const scanSlice = scanLimitHit ? objects.slice(0, GREP_S3_SCAN_LIMIT) : objects;
@@ -1339,7 +1513,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         let truncatedByLimit = false;
 
         for (const object of scanSlice) {
-          const rel = relativeToPrefix(ctx, object.key);
+          const rel = relativeToStoragePrefix(target.storagePrefix, object.key);
           if (isNoiseWorkspacePath(rel, allowDirs)) continue;
           if (BINARY_FILE_EXT_RE.test(rel)) continue;
           if (includeMatcher) {
@@ -1355,7 +1529,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           for (let i = 0; i < lines.length; i += 1) {
             if (compiled.regex.test(lines[i]!)) {
               candidates.push({
-                path: rel,
+                path: formatTargetPath(target, rel),
                 line: i + 1,
                 text: lines[i]!.replace(/\r$/, "").slice(0, GREP_MAX_LINE_CHARS),
               });
@@ -1475,7 +1649,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         if (!ctx.runBackgroundExec) {
           const runDirectExec = async (sbx: SandboxInstance) => {
             const result = await sbx.exec(command, {
-              workingDirectory: cwd ?? "/workspace",
+              workingDirectory: cwd ?? "/workspaces/default",
               timeoutSeconds,
             });
             await ctx.afterSandboxExec?.().catch(() => undefined);
@@ -1503,7 +1677,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         const taskAbort = new AbortController();
         const startExec = (sbx: SandboxInstance) =>
           sbx.exec(command, {
-            workingDirectory: cwd ?? "/workspace",
+            workingDirectory: cwd ?? "/workspaces/default",
             timeoutSeconds,
             signal: taskAbort.signal,
           });

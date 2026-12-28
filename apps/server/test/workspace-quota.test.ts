@@ -185,7 +185,7 @@ describe("workspace storage quota", () => {
     // Put a file in sandbox matching remote bytes without changing baseline via pullAll:
     // add remote file after pullAll so baseline does NOT contain it, then place identical bytes in sandbox.
     store.set("users/u1/workspace/already-synced.txt", Buffer.from("identical bytes", "utf8"));
-    fs.set("/workspace/already-synced.txt", Buffer.from("identical bytes", "utf8"));
+    fs.set("/workspaces/default/already-synced.txt", Buffer.from("identical bytes", "utf8"));
 
     const skipPush = await session.pushAll();
     expect(skipPush.pushedFiles).toBe(0);
@@ -201,7 +201,7 @@ describe("workspace storage quota", () => {
       configurable: true,
     });
     try {
-      fs.set("/workspace/too-big.txt", Buffer.from("12345", "utf8")); // 26 + 5 = 31 > 30
+      fs.set("/workspaces/default/too-big.txt", Buffer.from("12345", "utf8")); // 26 + 5 = 31 > 30
       const quotaPush = await session.pushAll();
       expect(quotaPush.pushedFiles).toBe(0);
       expect(quotaPush.skippedFiles).toBe(1);

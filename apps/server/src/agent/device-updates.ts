@@ -121,7 +121,9 @@ export function buildTrailingDynamicContext(input: {
     const rendered = sbxWorkspaces
       .map((ws) => `${ws.mountPath} (${ws.name}, ${ws.writable ? "read-write" : "read-only"})`)
       .join(", ");
-    lines.push(`Synced cloud sandbox workspaces: ${rendered}`);
+    lines.push(
+      `Synced cloud sandbox workspaces (ONLY these /workspaces/* dirs persist to cloud storage; subfolders under /workspaces/default/ stay inside Default, and mkdir /workspaces/<new> does NOT create a new workspace): ${rendered}`,
+    );
   }
   if (input.selfConfigToolCount && input.selfConfigToolCount > 0) {
     lines.push(
