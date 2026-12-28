@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, isNull, lte } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, lte } from "drizzle-orm";
 import { ToolLoopAgent, pruneMessages, stepCountIs, type ModelMessage } from "ai";
 import {
   OVO_TARGET_DEVICE_PARAM,
@@ -21,6 +21,7 @@ import {
   pendingApprovals,
   pendingMessages,
   savedApprovals,
+  usageLedger,
   userPreferences,
   users,
 } from "../db/schema.js";
@@ -145,6 +146,12 @@ import {
 } from "./run-resources.js";
 import { reapStaleRuns } from "./reaper.js";
 import { compactConversation } from "./compaction.js";
+import {
+  degradeOlderInlineImages,
+  estimateLatestUserTurnTokens,
+  estimateMessagesTokens,
+  isContextOverflowError,
+} from "./context-budget.js";
 import { scoreToolSearchMatch } from "./tool-search.js";
 
 const LEASE_DURATION_MS = 60_000;
@@ -538,15 +545,13 @@ async function executeRun(runId: string): Promise<void> {
       })
       .from(savedApprovals)
       .where(eq(savedApprovals.userId, run.userId));
-    const hydratedHistory = await hydrateModelMessages(
-      await listMessages(run.conversationId),
-      {
-        storage: workspaceStorage,
-        supportsVision,
-        canReadKey: (key) =>
-          accessiblePrefixes.some((prefix) => key.startsWith(`${prefix}/`)),
-      },
-    );
+    const initialMessageRows = await listMessages(run.conversationId);
+    const hydratedHistory = await hydrateModelMessages(initialMessageRows, {
+      storage: workspaceStorage,
+      supportsVision,
+      canReadKey: (key) =>
+        accessiblePrefixes.some((prefix) => key.startsWith(`${prefix}/`)),
+    });
     const effectiveReasoning = validateReasoningForModel(
       modelId,
       modelRef?.reasoning,
@@ -563,7 +568,29 @@ async function executeRun(runId: string): Promise<void> {
             : ""
         }`
       : null;
-    const history = await attachDynamicTrailingContext({
+    const effectiveContextWindow = contextWindow ?? catalogEntry?.contextWindow ?? null;
+    let lastStepInputTokens = 0;
+    let autoCompactedInRun = false;
+    const reloadHistoryWithContext = async () => {
+      const reloaded = await hydrateModelMessages(await listMessages(run.conversationId), {
+        storage: workspaceStorage,
+        supportsVision,
+        canReadKey: (key) =>
+          accessiblePrefixes.some((prefix) => key.startsWith(`${prefix}/`)),
+      });
+      return attachDynamicTrailingContext({
+        history: reloaded,
+        conversationId: run.conversationId,
+        userId: run.userId,
+        lastDeviceEventAt: conversation.lastDeviceEventAt,
+        timezone: preference?.timezone ?? "UTC",
+        isGroupChannel,
+        defaultSubagentModel: defaultSubagentModelLabel,
+        sandboxWorkspaces:
+          sandboxProvider.enabled && sandboxPlans.length > 0 ? sandboxPlans : undefined,
+      });
+    };
+    let history = await attachDynamicTrailingContext({
       history: hydratedHistory,
       conversationId: run.conversationId,
       userId: run.userId,
@@ -573,6 +600,58 @@ async function executeRun(runId: string): Promise<void> {
       defaultSubagentModel: defaultSubagentModelLabel,
       sandboxWorkspaces: sandboxProvider.enabled && sandboxPlans.length > 0 ? sandboxPlans : undefined,
     });
+    if (effectiveContextWindow && effectiveContextWindow > 0) {
+      let latestSummaryAt = 0;
+      for (const row of initialMessageRows) {
+        if (row.supersededBySeq === null && row.isCompactedSummary) {
+          latestSummaryAt = Math.max(latestSummaryAt, row.createdAt.getTime());
+        }
+      }
+      const [lastUsage] = await db
+        .select({
+          inputTokens: usageLedger.inputTokens,
+          modelId: usageLedger.modelId,
+          createdAt: usageLedger.createdAt,
+        })
+        .from(usageLedger)
+        .where(eq(usageLedger.conversationId, run.conversationId))
+        .orderBy(desc(usageLedger.createdAt))
+        .limit(1);
+      const hasFreshPriorUsage =
+        lastUsage &&
+        lastUsage.modelId === modelId &&
+        lastUsage.inputTokens > 0 &&
+        lastUsage.createdAt.getTime() >= latestSummaryAt;
+      const projectedInputTokens = hasFreshPriorUsage
+        ? lastUsage.inputTokens + estimateLatestUserTurnTokens(hydratedHistory)
+        : estimateMessagesTokens(hydratedHistory);
+      if (projectedInputTokens >= effectiveContextWindow * 0.85) {
+        try {
+          const compacted = await compactConversation(run.conversationId, run.userId, {
+            languageModel,
+            keepRecentExchanges: 8,
+            source: "auto",
+            abortSignal: abort.signal,
+          });
+          if (compacted.compacted) {
+            autoCompactedInRun = true;
+            history = await reloadHistoryWithContext();
+            console.log(
+              `[runtime] pre-flight auto-compacted conversation=${run.conversationId} projected=${projectedInputTokens} limit=${effectiveContextWindow} summarized=${compacted.summarizedCount ?? 0} kept=${compacted.keptCount ?? 0} llm=${Boolean(compacted.usedLlm)}`,
+            );
+          }
+        } catch (err) {
+          console.warn("[runtime] pre-flight auto-compaction failed", err);
+        }
+        const degraded = degradeOlderInlineImages(history, { keepLastUserImages: 1 });
+        if (degraded.degradedCount > 0) {
+          history = degraded.messages;
+          console.log(
+            `[runtime] pre-flight degraded ${degraded.degradedCount} older inline image(s) conversation=${run.conversationId}`,
+          );
+        }
+      }
+    }
     const toolImagesByCallId = new Map<string, ToolResultImage[]>();
     const sharedCallbacks = createSharedToolCallbacks({
       userId: run.userId,
@@ -1170,9 +1249,6 @@ async function executeRun(runId: string): Promise<void> {
       return persistChain;
     };
     const seenWakeupIds = new Set<string>();
-    const effectiveContextWindow = contextWindow ?? catalogEntry?.contextWindow ?? null;
-    let lastStepInputTokens = 0;
-    let autoCompactedInRun = false;
 
     const agent = new ToolLoopAgent({
       id: `ovo-${run.conversationId}`,
@@ -1387,12 +1463,15 @@ async function executeRun(runId: string): Promise<void> {
           injectedMessages.length > 0
             ? [...stepMessages, ...injectedMessages]
             : stepMessages;
+        const projectedStepTokens =
+          lastStepInputTokens +
+          (steeredModelMessages.length > 0 ? estimateMessagesTokens(steeredModelMessages) : 0);
         if (
           effectiveContextWindow &&
           effectiveContextWindow > 0 &&
-          lastStepInputTokens >= effectiveContextWindow * 0.8
+          projectedStepTokens >= effectiveContextWindow * 0.8
         ) {
-          if (!autoCompactedInRun && lastStepInputTokens >= effectiveContextWindow * 0.85) {
+          if (!autoCompactedInRun && projectedStepTokens >= effectiveContextWindow * 0.85) {
             await persistChain.catch(() => undefined);
             try {
               const compacted = await compactConversation(run.conversationId, run.userId, {
@@ -1404,28 +1483,7 @@ async function executeRun(runId: string): Promise<void> {
               if (compacted.compacted) {
                 autoCompactedInRun = true;
                 lastStepInputTokens = 0;
-                const reloaded = await hydrateModelMessages(
-                  await listMessages(run.conversationId),
-                  {
-                    storage: workspaceStorage,
-                    supportsVision,
-                    canReadKey: (key) =>
-                      accessiblePrefixes.some((prefix) => key.startsWith(`${prefix}/`)),
-                  },
-                );
-                combinedMessages = await attachDynamicTrailingContext({
-                  history: reloaded,
-                  conversationId: run.conversationId,
-                  userId: run.userId,
-                  lastDeviceEventAt: conversation.lastDeviceEventAt,
-                  timezone: preference?.timezone ?? "UTC",
-                  isGroupChannel,
-                  defaultSubagentModel: defaultSubagentModelLabel,
-                  sandboxWorkspaces:
-                    sandboxProvider.enabled && sandboxPlans.length > 0
-                      ? sandboxPlans
-                      : undefined,
-                });
+                combinedMessages = await reloadHistoryWithContext();
                 console.log(
                   `[runtime] auto-compacted conversation=${run.conversationId} summarized=${compacted.summarizedCount ?? 0} kept=${compacted.keptCount ?? 0} llm=${Boolean(compacted.usedLlm)}`,
                 );
@@ -1434,13 +1492,18 @@ async function executeRun(runId: string): Promise<void> {
               console.warn("[runtime] auto-compaction failed", err);
             }
           }
-          if (lastStepInputTokens >= effectiveContextWindow * 0.8) {
-            combinedMessages = pruneMessages({
-              messages: combinedMessages,
-              reasoning: "before-last-message",
-              toolCalls: "before-last-3-messages",
-              emptyMessages: "remove",
-            });
+          if (lastStepInputTokens >= effectiveContextWindow * 0.8 || projectedStepTokens >= effectiveContextWindow * 0.8) {
+            if (!autoCompactedInRun || lastStepInputTokens > 0) {
+              const degraded = degradeOlderInlineImages(combinedMessages, {
+                keepLastUserImages: 1,
+              });
+              combinedMessages = pruneMessages({
+                messages: degraded.messages,
+                reasoning: "before-last-message",
+                toolCalls: "before-last-3-messages",
+                emptyMessages: "remove",
+              });
+            }
           }
         }
         return {
@@ -1466,100 +1529,159 @@ async function executeRun(runId: string): Promise<void> {
         optIn: Boolean(preference?.telemetryOptIn),
       },
       async () => {
-        const stream = await agent.stream({
-          messages: history,
-          abortSignal: abort.signal,
-        });
-        let stepIndex = 0;
-        const fallbackCalls: PersistedStepToolCall[] = [];
-        const fallbackResults: PersistedStepToolResult[] = [];
-        let assistantText = "";
-        let fallbackReasoning = "";
-        let streamError: { code: string; message: string } | null = null;
+        const runStreamAttempt = async (
+          attemptMessages: ModelMessage[],
+          allowOverflowRetry: boolean,
+        ) => {
+          const stream = await agent.stream({
+            messages: attemptMessages,
+            abortSignal: abort.signal,
+          });
+          let stepIndex = 0;
+          const fallbackCalls: PersistedStepToolCall[] = [];
+          const fallbackResults: PersistedStepToolResult[] = [];
+          let assistantText = "";
+          let fallbackReasoning = "";
+          let streamError: { code: string; message: string } | null = null;
+          let overflowRawError: unknown = null;
 
-        for await (const part of stream.fullStream) {
-          switch (part.type) {
-            case "start-step":
-              emit(runId, { type: "step_start", stepIndex });
-              stepIndex += 1;
-              break;
-            case "text-delta":
-              assistantText += part.text;
-              emit(runId, { type: "text_delta", text: part.text });
-              break;
-            case "reasoning-delta":
-              if (persistedSteps === 0) fallbackReasoning += part.text;
-              emit(runId, { type: "reasoning_delta", text: part.text });
-              break;
-            case "tool-call": {
-              const toolCall = part as unknown as PersistedStepToolCall;
-              const targetDevice =
-                toolCall.input &&
-                typeof toolCall.input === "object" &&
-                OVO_TARGET_DEVICE_PARAM in toolCall.input &&
-                typeof (toolCall.input as Record<string, unknown>)[
-                  OVO_TARGET_DEVICE_PARAM
-                ] === "string"
-                  ? (toolCall.input as Record<string, string>)[
-                      OVO_TARGET_DEVICE_PARAM
-                    ]!.trim() || null
-                  : null;
-              if (persistedSteps === 0) fallbackCalls.push(toolCall);
-              emit(runId, {
-                type: "tool_call",
-                toolCallId: toolCall.toolCallId,
-                toolName: toolCall.toolName,
-                targetDevice,
-                args: toolCall.input ?? {},
-              });
-              break;
-            }
-            case "tool-result": {
-              if (persistedSteps === 0) {
-                const toolResult = part as unknown as PersistedStepToolResult;
-                fallbackResults.push(toolResult);
-              }
-              break;
-            }
-            case "tool-error": {
-              if (persistedSteps === 0) {
-                const toolError = part as unknown as {
-                  toolCallId: string;
-                  toolName: string;
-                  error?: unknown;
-                };
-                fallbackResults.push({
-                  toolCallId: toolError.toolCallId,
-                  toolName: toolError.toolName,
-                  output: {
-                    type: "error-text",
-                    value:
-                      toolError.error instanceof Error
-                        ? toolError.error.message
-                        : String(toolError.error),
-                  },
+          for await (const part of stream.fullStream) {
+            switch (part.type) {
+              case "start-step":
+                emit(runId, { type: "step_start", stepIndex });
+                stepIndex += 1;
+                break;
+              case "text-delta":
+                assistantText += part.text;
+                emit(runId, { type: "text_delta", text: part.text });
+                break;
+              case "reasoning-delta":
+                if (persistedSteps === 0) fallbackReasoning += part.text;
+                emit(runId, { type: "reasoning_delta", text: part.text });
+                break;
+              case "tool-call": {
+                const toolCall = part as unknown as PersistedStepToolCall;
+                const targetDevice =
+                  toolCall.input &&
+                  typeof toolCall.input === "object" &&
+                  OVO_TARGET_DEVICE_PARAM in toolCall.input &&
+                  typeof (toolCall.input as Record<string, unknown>)[
+                    OVO_TARGET_DEVICE_PARAM
+                  ] === "string"
+                    ? (toolCall.input as Record<string, string>)[
+                        OVO_TARGET_DEVICE_PARAM
+                      ]!.trim() || null
+                    : null;
+                if (persistedSteps === 0) fallbackCalls.push(toolCall);
+                emit(runId, {
+                  type: "tool_call",
+                  toolCallId: toolCall.toolCallId,
+                  toolName: toolCall.toolName,
+                  targetDevice,
+                  args: toolCall.input ?? {},
                 });
+                break;
               }
-              break;
+              case "tool-result": {
+                if (persistedSteps === 0) {
+                  const toolResult = part as unknown as PersistedStepToolResult;
+                  fallbackResults.push(toolResult);
+                }
+                break;
+              }
+              case "tool-error": {
+                if (persistedSteps === 0) {
+                  const toolError = part as unknown as {
+                    toolCallId: string;
+                    toolName: string;
+                    error?: unknown;
+                  };
+                  fallbackResults.push({
+                    toolCallId: toolError.toolCallId,
+                    toolName: toolError.toolName,
+                    output: {
+                      type: "error-text",
+                      value:
+                        toolError.error instanceof Error
+                          ? toolError.error.message
+                          : String(toolError.error),
+                    },
+                  });
+                }
+                break;
+              }
+              case "error": {
+                if (
+                  allowOverflowRetry &&
+                  !assistantText.trim() &&
+                  isContextOverflowError(part.error)
+                ) {
+                  overflowRawError = part.error;
+                  break;
+                }
+                const message =
+                  part.error instanceof Error ? part.error.message : String(part.error);
+                streamError = { code: "model_error", message };
+                emit(runId, { type: "error", code: "model_error", message });
+                break;
+              }
+              default:
+                break;
             }
-            case "error": {
-              const message =
-                part.error instanceof Error ? part.error.message : String(part.error);
-              streamError = { code: "model_error", message };
-              emit(runId, { type: "error", code: "model_error", message });
-              break;
-            }
-            default:
-              break;
+            if (overflowRawError) break;
           }
+          await Promise.resolve(stream.text).catch(() => assistantText);
+          return {
+            assistantText,
+            fallbackReasoning,
+            fallbackCalls,
+            fallbackResults,
+            streamError,
+            overflowRawError,
+          };
+        };
+
+        let attempt = await runStreamAttempt(history, true);
+        if (attempt.overflowRawError && !abort.signal.aborted) {
+          console.warn(
+            `[runtime] context overflow detected conversation=${run.conversationId}; compacting and retrying once`,
+          );
+          await persistChain.catch(() => undefined);
+          let didCompact = false;
+          if (!autoCompactedInRun) {
+            try {
+              const compacted = await compactConversation(run.conversationId, run.userId, {
+                languageModel,
+                keepRecentExchanges: 8,
+                source: "auto",
+                abortSignal: abort.signal,
+              });
+              didCompact = compacted.compacted;
+              if (didCompact) autoCompactedInRun = true;
+            } catch (err) {
+              console.warn("[runtime] overflow retry compaction failed", err);
+            }
+          }
+          let retryMessages = didCompact ? await reloadHistoryWithContext() : history;
+          let degraded = degradeOlderInlineImages(retryMessages, { keepLastUserImages: 1 });
+          if (!didCompact && degraded.degradedCount === 0) {
+            degraded = degradeOlderInlineImages(retryMessages, { keepLastUserImages: 0 });
+          }
+          retryMessages = pruneMessages({
+            messages: degraded.messages,
+            reasoning: "all",
+            toolCalls: "before-last-message",
+            emptyMessages: "remove",
+          });
+          lastStepInputTokens = 0;
+          attempt = await runStreamAttempt(retryMessages, false);
         }
-        await Promise.resolve(stream.text).catch(() => assistantText);
         return {
-          assistantText,
-          fallbackReasoning,
-          fallbackCalls,
-          fallbackResults,
-          streamError,
+          assistantText: attempt.assistantText,
+          fallbackReasoning: attempt.fallbackReasoning,
+          fallbackCalls: attempt.fallbackCalls,
+          fallbackResults: attempt.fallbackResults,
+          streamError: attempt.streamError,
         };
       },
     );
