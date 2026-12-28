@@ -580,11 +580,11 @@ export class SandboxSyncSession {
       ).join("\nnext\n");
       const cmd = [
         buildCurlConfigWriteSnippet("cfg", cfgLines),
-        `curl ${buildCurlCommonFlags(CURL_FILE_MAX_TIME_SECONDS).join(" ")} -K "$cfg"`,
+        `curl --parallel --parallel-max ${PULL_CONCURRENCY} ${buildCurlCommonFlags(CURL_FILE_MAX_TIME_SECONDS).join(" ")} -K "$cfg"`,
       ].join("\n");
       const res = await this.sandbox.exec(cmd, {
         workingDirectory: "/",
-        timeoutSeconds: CURL_FILE_MAX_TIME_SECONDS + 30,
+        timeoutSeconds: PRESIGN_TTL_SECONDS + 15,
       });
       if (res.exitCode !== 0) {
         if (isCurlNetworkFailure(res.exitCode)) {
@@ -596,6 +596,9 @@ export class SandboxSyncSession {
         );
         return "fallback";
       }
+      console.info(
+        `[sandbox-sync] pulled ${i + batch.length}/${items.length} files for ${mountPath}`,
+      );
     }
     return "ok";
   }
