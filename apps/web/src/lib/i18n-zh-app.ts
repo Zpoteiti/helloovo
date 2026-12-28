@@ -361,6 +361,7 @@ export const zhApp = {
   "settings.apiKeyKeepPlaceholder": "留空以保留现有 API Key",
   "settings.customVisionLabel": "视觉（识图）",
   "settings.customRemoveModel": "移除模型",
+  "settings.customPricingOptional": "自定义价格（可选，美元 / 百万 token）",
   "settings.connectionHint": "测试连接只检查连通性 —— 绝不会保存或清空表单。",
   "settings.openaiCompatible": "兼容 OpenAI",
 

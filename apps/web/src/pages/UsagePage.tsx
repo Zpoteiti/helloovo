@@ -23,7 +23,6 @@ import {
   cn,
 } from "../components/ui";
 import { UsageHeatmap } from "../components/usage/UsageHeatmap";
-import { PricingOverridesCard } from "../components/usage/PricingOverridesCard";
 
 const RANGES = [7, 30, 90] as const;
 const BUCKETS = ["day", "week", "month"] as const;
@@ -179,8 +178,6 @@ export function UsagePage() {
                 </Card>
               ))}
             </div>
-
-            <PricingOverridesCard />
 
             <Card className="p-5">
               <div className="mb-4 flex flex-wrap items-start justify-between gap-2">

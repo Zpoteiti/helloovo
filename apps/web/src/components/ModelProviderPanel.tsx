@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import type { ReactNode } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
   ChevronDown,
@@ -55,6 +55,22 @@ interface CustomEndpointDraft {
   contextWindowRaw: string;
   reasoningLevels: ConcreteReasoningTier[];
   fromModelsEndpoint: boolean;
+  inputCostRaw: string;
+  outputCostRaw: string;
+  cacheReadRaw: string;
+  cacheWriteRaw: string;
+  pricingOverrideId?: string;
+}
+
+function priceOrNull(value: string): number | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function formatPriceRaw(value: number | null | undefined): string {
+  return value != null && Number.isFinite(value) ? String(value) : "";
 }
 
 function CapabilityIcon({ capability }: { capability: ModelCapability }) {
@@ -84,29 +100,60 @@ function discoveredToDraft(model: DiscoveredModel): CustomEndpointDraft {
         : "",
     reasoningLevels: Array.from(new Set(levels)),
     fromModelsEndpoint: hasMetadata,
+    inputCostRaw: "",
+    outputCostRaw: "",
+    cacheReadRaw: "",
+    cacheWriteRaw: "",
   };
 }
 
-function credentialToDrafts(cred: ProviderCredential): CustomEndpointDraft[] {
+function credentialToDrafts(
+  cred: ProviderCredential,
+  overrideByModelId?: Map<
+    string,
+    {
+      id: string;
+      inputCostPerMillion?: number | null;
+      outputCostPerMillion?: number | null;
+      cacheReadCostPerMillion?: number | null;
+      cacheWriteCostPerMillion?: number | null;
+    }
+  >,
+): CustomEndpointDraft[] {
+  const withOverride = (base: Omit<CustomEndpointDraft, "inputCostRaw" | "outputCostRaw" | "cacheReadRaw" | "cacheWriteRaw" | "pricingOverrideId">): CustomEndpointDraft => {
+    const ov = overrideByModelId?.get(base.modelId.toLowerCase());
+    return {
+      ...base,
+      inputCostRaw: formatPriceRaw(ov?.inputCostPerMillion),
+      outputCostRaw: formatPriceRaw(ov?.outputCostPerMillion),
+      cacheReadRaw: formatPriceRaw(ov?.cacheReadCostPerMillion),
+      cacheWriteRaw: formatPriceRaw(ov?.cacheWriteCostPerMillion),
+      pricingOverrideId: ov?.id,
+    };
+  };
   if (cred.endpoints && cred.endpoints.length > 0) {
-    return cred.endpoints.map((ep) => ({
-      modelId: ep.modelId,
-      supportsVision: Boolean(ep.supportsVision),
-      contextWindowRaw:
-        ep.contextWindow != null && ep.contextWindow > 0
-          ? String(ep.contextWindow)
-          : "",
-      reasoningLevels: ep.reasoningLevels ? [...ep.reasoningLevels] : [],
-      fromModelsEndpoint: false,
-    }));
+    return cred.endpoints.map((ep) =>
+      withOverride({
+        modelId: ep.modelId,
+        supportsVision: Boolean(ep.supportsVision),
+        contextWindowRaw:
+          ep.contextWindow != null && ep.contextWindow > 0
+            ? String(ep.contextWindow)
+            : "",
+        reasoningLevels: ep.reasoningLevels ? [...ep.reasoningLevels] : [],
+        fromModelsEndpoint: false,
+      }),
+    );
   }
-  return (cred.modelIds ?? []).filter(Boolean).map((modelId) => ({
-    modelId,
-    supportsVision: Boolean(cred.supportsVision),
-    contextWindowRaw: "",
-    reasoningLevels: [],
-    fromModelsEndpoint: false,
-  }));
+  return (cred.modelIds ?? []).filter(Boolean).map((modelId) =>
+    withOverride({
+      modelId,
+      supportsVision: Boolean(cred.supportsVision),
+      contextWindowRaw: "",
+      reasoningLevels: [],
+      fromModelsEndpoint: false,
+    }),
+  );
 }
 
 function draftsToEndpoints(drafts: CustomEndpointDraft[]): ModelEndpointConfig[] {
@@ -198,6 +245,21 @@ export function ModelProviderPanel({
   const isCustom = !isVoice && Boolean(preset.isCustom);
   const isEditing = editingId !== null;
 
+  const overridesQuery = useQuery({
+    queryKey: ["pricing-overrides"],
+    queryFn: api.getPricingOverrides,
+    enabled: !isVoice,
+    staleTime: 30_000,
+    retry: false,
+  });
+  const overrideByModelId = useMemo(() => {
+    const map = new Map<string, (NonNullable<typeof overridesQuery.data>)[number]>();
+    for (const row of overridesQuery.data ?? []) {
+      map.set(row.modelId.toLowerCase(), row);
+    }
+    return map;
+  }, [overridesQuery.data]);
+
   const grouped = useMemo(() => {
     const map = new Map<string, ProviderCredential[]>();
     for (const cred of credentials) {
@@ -244,7 +306,7 @@ export function ModelProviderPanel({
     setBaseUrl(cred.baseUrl ?? "");
     setApiKey("");
     setModelIdsRaw((cred.modelIds ?? []).join(", "));
-    setCustomEndpoints(custom ? credentialToDrafts(cred) : []);
+    setCustomEndpoints(custom ? credentialToDrafts(cred, overrideByModelId) : []);
     setNewModelId("");
     setDiscoveredModels([]);
     setShowAdvanced(!custom);
@@ -267,18 +329,32 @@ export function ModelProviderPanel({
       if (prev.some((item) => item.modelId.toLowerCase() === modelId.toLowerCase())) {
         return prev;
       }
-      if (discovered) {
-        return [...prev, discoveredToDraft({ ...discovered, id: modelId })];
-      }
+      const ov = overrideByModelId.get(modelId.toLowerCase());
+      const base = discovered
+        ? discoveredToDraft({ ...discovered, id: modelId })
+        : {
+            modelId,
+            supportsVision: false,
+            contextWindowRaw: "",
+            reasoningLevels: [],
+            fromModelsEndpoint: false,
+            inputCostRaw: "",
+            outputCostRaw: "",
+            cacheReadRaw: "",
+            cacheWriteRaw: "",
+          };
       return [
         ...prev,
-        {
-          modelId,
-          supportsVision: false,
-          contextWindowRaw: "",
-          reasoningLevels: [],
-          fromModelsEndpoint: false,
-        },
+        ov
+          ? {
+              ...base,
+              inputCostRaw: formatPriceRaw(ov.inputCostPerMillion),
+              outputCostRaw: formatPriceRaw(ov.outputCostPerMillion),
+              cacheReadRaw: formatPriceRaw(ov.cacheReadCostPerMillion),
+              cacheWriteRaw: formatPriceRaw(ov.cacheWriteCostPerMillion),
+              pricingOverrideId: ov.id,
+            }
+          : base,
       ];
     });
   };
@@ -403,6 +479,38 @@ export function ModelProviderPanel({
           ...(isCustom ? { endpoints: endpoints ?? [] } : {}),
         };
         saved = await api.createCredential(input);
+      }
+      if (isCustom && customEndpoints.length > 0) {
+        for (const draft of customEndpoints) {
+          const modelId = draft.modelId.trim();
+          if (!modelId) continue;
+          const inputCost = priceOrNull(draft.inputCostRaw);
+          const outputCost = priceOrNull(draft.outputCostRaw);
+          const cacheRead = priceOrNull(draft.cacheReadRaw);
+          const cacheWrite = priceOrNull(draft.cacheWriteRaw);
+          const hasAnyPrice =
+            inputCost !== null ||
+            outputCost !== null ||
+            cacheRead !== null ||
+            cacheWrite !== null;
+          if (hasAnyPrice) {
+            await api.putPricingOverride({
+              modelId,
+              provider: resolvedLabel,
+              inputCostPerMillion: inputCost,
+              outputCostPerMillion: outputCost,
+              cacheReadCostPerMillion: cacheRead,
+              cacheWriteCostPerMillion: cacheWrite,
+              contextWindow: null,
+            });
+          } else if (draft.pricingOverrideId) {
+            await api.deletePricingOverride(draft.pricingOverrideId).catch(() => undefined);
+          }
+        }
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["pricing-overrides"] }),
+          queryClient.invalidateQueries({ queryKey: ["usage"] }),
+        ]);
       }
       resetForm();
       setShowForm(false);
@@ -913,6 +1021,79 @@ export function ModelProviderPanel({
                             })}
                           </div>
                         </div>
+
+                        <details className="rounded-md border border-border/60 bg-surface2/25 px-2.5 py-1.5">
+                          <summary className="flex cursor-pointer items-center justify-between text-[11px] font-medium text-muted hover:text-text">
+                            <span>{t("settings.customPricingOptional")}</span>
+                            <ChevronDown className="h-3 w-3 shrink-0" />
+                          </summary>
+                          <div className="mt-2 grid grid-cols-2 gap-2 pb-1 sm:grid-cols-4">
+                            <Field label={t("usage.pricingInput")}>
+                              <Input
+                                type="number"
+                                min="0"
+                                step="any"
+                                value={ep.inputCostRaw}
+                                onChange={(event) =>
+                                  updateCustomEndpoint(index, (current) => ({
+                                    ...current,
+                                    inputCostRaw: event.target.value,
+                                  }))
+                                }
+                                placeholder="0"
+                                className="h-7 bg-surface font-mono text-xs"
+                              />
+                            </Field>
+                            <Field label={t("usage.pricingOutput")}>
+                              <Input
+                                type="number"
+                                min="0"
+                                step="any"
+                                value={ep.outputCostRaw}
+                                onChange={(event) =>
+                                  updateCustomEndpoint(index, (current) => ({
+                                    ...current,
+                                    outputCostRaw: event.target.value,
+                                  }))
+                                }
+                                placeholder="0"
+                                className="h-7 bg-surface font-mono text-xs"
+                              />
+                            </Field>
+                            <Field label={t("usage.pricingCacheRead")}>
+                              <Input
+                                type="number"
+                                min="0"
+                                step="any"
+                                value={ep.cacheReadRaw}
+                                onChange={(event) =>
+                                  updateCustomEndpoint(index, (current) => ({
+                                    ...current,
+                                    cacheReadRaw: event.target.value,
+                                  }))
+                                }
+                                placeholder="0"
+                                className="h-7 bg-surface font-mono text-xs"
+                              />
+                            </Field>
+                            <Field label={t("usage.pricingCacheWrite")}>
+                              <Input
+                                type="number"
+                                min="0"
+                                step="any"
+                                value={ep.cacheWriteRaw}
+                                onChange={(event) =>
+                                  updateCustomEndpoint(index, (current) => ({
+                                    ...current,
+                                    cacheWriteRaw: event.target.value,
+                                  }))
+                                }
+                                placeholder="0"
+                                className="h-7 bg-surface font-mono text-xs"
+                              />
+                            </Field>
+                          </div>
+                        </details>
                       </div>
                     ))}
                   </div>
