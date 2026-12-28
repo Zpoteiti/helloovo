@@ -420,4 +420,28 @@ describe("message normalizer", () => {
     );
     expect(anthropicToCompat[0]!.content).toEqual([{ type: "text", text: "ok" }]);
   });
+
+  it("drops assistant messages that become empty after stripping reasoning", () => {
+    const normalized = normalizeMessagesForProvider(
+      [
+        { role: "user", content: "hi" },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "reasoning",
+              text: "aborted before replying",
+              sourceProvider: "openai_compatible",
+            },
+          ] as never,
+        },
+        { role: "user", content: "continue" },
+      ],
+      { targetProvider: "anthropic", reasoning: "high" },
+    );
+    expect(normalized).toEqual([
+      { role: "user", content: "hi" },
+      { role: "user", content: "continue" },
+    ]);
+  });
 });
