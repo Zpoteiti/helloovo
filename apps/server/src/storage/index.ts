@@ -19,6 +19,13 @@ export interface StoredObject {
   contentType?: string;
 }
 
+export interface StoredObjectHead {
+  size: number;
+  etag?: string;
+  lastModified?: Date;
+  contentType?: string;
+}
+
 export interface WorkspaceStorage {
   readonly kind: "s3";
   list(
@@ -33,6 +40,7 @@ export interface WorkspaceStorage {
   ): Promise<void>;
   delete(key: string): Promise<void>;
   exists(key: string): Promise<boolean>;
+  head?(key: string): Promise<StoredObjectHead | null>;
   presignGet?(key: string, expiresInSeconds?: number): Promise<string>;
   presignPut?(
     key: string,
@@ -191,16 +199,26 @@ export class S3WorkspaceStorage implements WorkspaceStorage {
   }
 
   async exists(key: string): Promise<boolean> {
+    return (await this.head(key)) !== null;
+  }
+
+  async head(key: string): Promise<StoredObjectHead | null> {
     const safeKey = sanitizeStorageKey(key);
     try {
-      await this.client.send(
+      const res = await this.client.send(
         new HeadObjectCommand({ Bucket: this.bucket, Key: safeKey }),
       );
-      return true;
+      return {
+        size: res.ContentLength ?? 0,
+        etag: res.ETag?.replace(/^"+|"+$/g, "") || undefined,
+        lastModified: res.LastModified,
+        contentType: res.ContentType,
+      };
     } catch (error) {
       const name = (error as { name?: string }).name;
-      if (name === "NotFound" || name === "NoSuchKey" || name === "403") {
-        return false;
+      const status = (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode;
+      if (name === "NotFound" || name === "NoSuchKey" || name === "403" || status === 404 || status === 403) {
+        return null;
       }
       throw error;
     }

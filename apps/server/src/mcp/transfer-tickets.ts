@@ -11,6 +11,7 @@ import {
   WorkspaceQuotaExceededError,
   assertWorkspaceQuota,
 } from "../storage/quota.js";
+import { invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
 
 export const TRANSFER_TICKET_TTL_MS = 5 * 60 * 1000;
 export const TRANSFER_MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -26,6 +27,8 @@ export interface TransferTicketInput {
   maxBytes?: number;
   /** Persistent destination owner enforced against the user's storage quota on upload. */
   ownerUserId?: string | null;
+  /** Destination workspace prefix to invalidate archive cache on upload. */
+  workspacePrefix?: string | null;
 }
 
 interface TransferTicketRecord {
@@ -35,6 +38,7 @@ interface TransferTicketRecord {
   maxBytes: number;
   expiresAt: number;
   ownerUserId?: string | null;
+  workspacePrefix?: string | null;
 }
 
 const TRANSFER_TICKET_TTL_SECONDS = Math.ceil(TRANSFER_TICKET_TTL_MS / 1000);
@@ -55,6 +59,7 @@ export async function issueTransferTicketAsync(
     maxBytes: input.maxBytes ?? TRANSFER_MAX_FILE_BYTES,
     expiresAt: Date.now() + TRANSFER_TICKET_TTL_MS,
     ...(input.ownerUserId ? { ownerUserId: input.ownerUserId } : {}),
+    ...(input.workspacePrefix ? { workspacePrefix: input.workspacePrefix } : {}),
   };
   await client.set(
     transferTicketKey(ticket),
@@ -179,5 +184,8 @@ deviceTransferRoutes.put("/api/internal/device-transfer/:ticket", async (c) => {
     }
   }
   await workspaceStorage.write(ticket.storageKey, bytes, "application/octet-stream");
+  if (ticket.workspacePrefix) {
+    await invalidateWorkspaceArchive(ticket.workspacePrefix).catch(() => undefined);
+  }
   return c.json({ ok: true, bytes: bytes.byteLength });
 });

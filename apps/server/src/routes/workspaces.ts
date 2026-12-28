@@ -18,6 +18,10 @@ import {
   shouldInvalidateSkillsForPath,
 } from "../skills/registry.js";
 import { evictSandboxesForWorkspace } from "../agent/sandbox-registry.js";
+import {
+  deleteWorkspaceArchiveCache,
+  invalidateWorkspaceArchive,
+} from "../agent/workspace-archive-cache.js";
 import { assertWorkspaceQuota } from "../storage/quota.js";
 import { ApiHttpError, handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
 
@@ -402,6 +406,7 @@ workspaceRoutes.put("/api/workspaces/:id/files/content", async (c) => {
     });
   }
   await workspaceStorage.write(key, buffer, contentType);
+  await invalidateWorkspaceArchive(workspace.storagePrefix).catch(() => undefined);
   if (isDefaultWorkspace(workspace) && shouldInvalidateSkillsForPath(relPath)) {
     await invalidateSkillsIndex(user.id, workspaceStorage, workspace.storagePrefix);
   }
@@ -436,6 +441,7 @@ workspaceRoutes.delete("/api/workspaces/:id", async (c) => {
     }
     if (objects.length < 1000) break;
   }
+  await deleteWorkspaceArchiveCache(workspace.storagePrefix, workspaceStorage).catch(() => undefined);
   await db
     .delete(resourceShares)
     .where(
@@ -463,6 +469,7 @@ workspaceRoutes.delete("/api/workspaces/:id/files", async (c) => {
     throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, "path is required");
   }
   await workspaceStorage.delete(`${workspace.storagePrefix}/${relPath}`);
+  await invalidateWorkspaceArchive(workspace.storagePrefix).catch(() => undefined);
   if (isDefaultWorkspace(workspace) && shouldInvalidateSkillsForPath(relPath)) {
     await invalidateSkillsIndex(user.id, workspaceStorage, workspace.storagePrefix);
   }

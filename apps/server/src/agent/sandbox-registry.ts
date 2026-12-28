@@ -133,6 +133,33 @@ export async function releaseWarmSandboxLock(
   }
 }
 
+/**
+ * Release any warm-sandbox busy lock currently owned by `runId` (using Lua
+ * compare-and-del so locks held by other live runs are never disturbed).
+ */
+export async function releaseWarmSandboxLockByRunId(
+  runId: string,
+): Promise<number> {
+  if (!runId) return 0;
+  try {
+    const client = getRedisClient();
+    const records = await listWarmSandboxRecords();
+    let released = 0;
+    for (const rec of records) {
+      const res = await client.eval(
+        RELEASE_BUSY_LUA,
+        1,
+        warmBusyKey(rec.sandboxId),
+        runId,
+      );
+      if (Number(res) > 0) released += 1;
+    }
+    return released;
+  } catch {
+    return 0;
+  }
+}
+
 export async function registerWarmSandbox(
   record: WarmSandboxRecord,
   runId: string,

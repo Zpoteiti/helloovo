@@ -21,6 +21,7 @@ import {
   countDividerSinceLastUser,
   reapStaleBackgroundTasks,
 } from "./background-tasks.js";
+import { releaseWarmSandboxLockByRunId } from "./sandbox-registry.js";
 import { reapStaleVoiceCalls } from "../voice/registry.js";
 
 const LEASE_DURATION_MS = 60_000;
@@ -124,6 +125,7 @@ export async function reapStaleRuns(): Promise<number> {
       }
       unregisterActiveRun(run.id);
     }
+    await releaseWarmSandboxLockByRunId(run.id).catch(() => 0);
     const approvals = await listPendingApprovalsForConversation(run.conversationId);
     const relevant = approvals.filter((approval) => approval.runId === run.id);
     if (relevant.length > 0) {

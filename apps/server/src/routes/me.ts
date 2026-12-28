@@ -19,6 +19,7 @@ import { evictSandboxesForUser } from "../agent/sandbox-registry.js";
 import { channelManager } from "../channels/manager.js";
 import { closeDeviceConnection } from "../mcp/device-gateway.js";
 import { workspaceStorage } from "../storage/index.js";
+import { deleteWorkspaceArchiveCache } from "../agent/workspace-archive-cache.js";
 import {
   canAccessModelCredential,
   listAccessibleProviderCredentials,
@@ -547,6 +548,9 @@ meRoutes.delete("/api/me", async (c) => {
       .map((ws) => ws.storagePrefix.replace(/\/+$/, "") + "/")
       .filter((p) => p.length > 1),
   ]);
+  for (const ws of personalWorkspaces) {
+    await deleteWorkspaceArchiveCache(ws.storagePrefix, workspaceStorage).catch(() => undefined);
+  }
   for (const prefix of prefixes) {
     try {
       const objects = await workspaceStorage.list(prefix, { limit: 1000 });

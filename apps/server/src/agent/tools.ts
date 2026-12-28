@@ -47,6 +47,7 @@ import {
   invalidateSkillsIndex,
   shouldInvalidateSkillsForPath,
 } from "../skills/registry.js";
+import { invalidateWorkspaceArchive } from "./workspace-archive-cache.js";
 import {
   executeFileTransfer,
   type FileTransferInput,
@@ -664,6 +665,7 @@ async function afterCloudFileWrite(
   relPath: string,
   content: string,
 ): Promise<void> {
+  await invalidateWorkspaceArchive(ctx.workspacePrefix).catch(() => undefined);
   if (shouldInvalidateSkillsForPath(relPath)) {
     await invalidateSkillsIndex(ctx.userId, ctx.storage, ctx.workspacePrefix);
   }

@@ -14,6 +14,7 @@ import {
   slugifySkillId,
 } from "../skills/registry.js";
 import { workspaceStorage } from "../storage/index.js";
+import { invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
 import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
 import { ApiHttpError, parseJsonBody, requireUser } from "./helpers.js";
 
@@ -137,6 +138,7 @@ skillRoutes.post("/api/skills", async (c) => {
     body: body.content,
   });
   await workspaceStorage.write(key, markdown, "text/markdown");
+  await invalidateWorkspaceArchive(defaultWs.storagePrefix).catch(() => undefined);
   await invalidateSkillsIndex(user.id, workspaceStorage, defaultWs.storagePrefix);
   return c.json(
     {
@@ -175,6 +177,7 @@ skillRoutes.patch("/api/skills/:id", async (c) => {
     body: body.content !== undefined ? body.content : current.body,
   });
   await workspaceStorage.write(key, nextMarkdown, "text/markdown");
+  await invalidateWorkspaceArchive(defaultWs.storagePrefix).catch(() => undefined);
   await invalidateSkillsIndex(user.id, workspaceStorage, defaultWs.storagePrefix);
   return c.json({
     id,
@@ -204,6 +207,7 @@ skillRoutes.delete("/api/skills/:id", async (c) => {
     await workspaceStorage.delete(obj.key);
   }
   await markBuiltinSkillDeleted(id, workspaceStorage, defaultWs.storagePrefix);
+  await invalidateWorkspaceArchive(defaultWs.storagePrefix).catch(() => undefined);
   await invalidateSkillsIndex(user.id, workspaceStorage, defaultWs.storagePrefix);
   return c.json({ ok: true });
 });
