@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { and, eq, inArray, or } from "drizzle-orm";
 import { z } from "zod";
 import { ErrorCodes, detectImageMime, isBinaryBuffer } from "@helloovo/shared";
@@ -6,6 +6,7 @@ import { db } from "../db/index.js";
 import { members, resourceShares, workspaces } from "../db/schema.js";
 import {
   assertResourceAccess,
+  listAccessibleWorkspacesForUser,
   loadAccessContext,
 } from "../security/access.js";
 import { sanitizeStorageKey, workspaceStorage } from "../storage/index.js";
@@ -263,6 +264,44 @@ const SAFE_INLINE_MIME: Record<string, string> = {
   pdf: "application/pdf",
 };
 
+function sendWorkspaceRawBody(
+  c: Context,
+  relPath: string,
+  data: Uint8Array,
+) {
+  const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
+  const forceDownload = c.req.query("download") === "1";
+  const inlineMime = SAFE_INLINE_MIME[ext];
+  const mimeType = inlineMime ?? BINARY_MIME_BY_EXT[ext] ?? "application/octet-stream";
+  const filename = (relPath.split("/").pop() ?? "file").replace(/[^A-Za-z0-9._-]/g, "_");
+  c.header("Content-Type", mimeType);
+  c.header("X-Content-Type-Options", "nosniff");
+  c.header("Cache-Control", "private, max-age=86400");
+  if (!inlineMime || forceDownload) {
+    c.header("Content-Disposition", `attachment; filename="${filename}"`);
+  }
+  return c.body(new Uint8Array(data));
+}
+
+workspaceRoutes.get("/api/attachments/raw", async (c) => {
+  const user = await requireUser(c);
+  const key = (c.req.query("key") ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!key || key.includes("..") || key.includes("\0")) {
+    throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, "Invalid attachment key");
+  }
+  const accessible = await listAccessibleWorkspacesForUser(user.id);
+  const matched = accessible.find((ws) => key.startsWith(`${ws.storagePrefix}/`));
+  if (!matched) {
+    throw new ApiHttpError(403, ErrorCodes.FORBIDDEN, "Access denied");
+  }
+  const data = await workspaceStorage.read(key);
+  if (!data) {
+    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "File not found");
+  }
+  const relPath = key.slice(matched.storagePrefix.length + 1);
+  return sendWorkspaceRawBody(c, relPath, data);
+});
+
 workspaceRoutes.get("/api/workspaces/:id/files/raw", async (c) => {
   const user = await requireUser(c);
   const id = c.req.param("id");
@@ -281,18 +320,7 @@ workspaceRoutes.get("/api/workspaces/:id/files/raw", async (c) => {
   if (!data) {
     throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "File not found");
   }
-  const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
-  const forceDownload = c.req.query("download") === "1";
-  const inlineMime = SAFE_INLINE_MIME[ext];
-  const mimeType = inlineMime ?? BINARY_MIME_BY_EXT[ext] ?? "application/octet-stream";
-  const filename = (relPath.split("/").pop() ?? "file").replace(/[^A-Za-z0-9._-]/g, "_");
-  c.header("Content-Type", mimeType);
-  c.header("X-Content-Type-Options", "nosniff");
-  c.header("Cache-Control", "private, max-age=86400");
-  if (!inlineMime || forceDownload) {
-    c.header("Content-Disposition", `attachment; filename="${filename}"`);
-  }
-  return c.body(new Uint8Array(data));
+  return sendWorkspaceRawBody(c, relPath, data);
 });
 
 workspaceRoutes.get("/api/workspaces/:id/files/content", async (c) => {

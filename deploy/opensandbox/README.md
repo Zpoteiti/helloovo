@@ -28,6 +28,7 @@ On the `helloovo` server (`/opt/helloovo/.env`):
 ```env
 OVO_OPENSANDBOX_DOMAIN=https://sandbox.helloovo.com
 OVO_OPENSANDBOX_API_KEY=<same-key>
+OVO_OPENSANDBOX_IMAGE=ghcr.io/zpoteiti/helloovo-sandbox:latest
 OVO_OPENSANDBOX_USE_SERVER_PROXY=true
 OVO_OPENSANDBOX_CPU=1
 OVO_OPENSANDBOX_MEMORY=1Gi

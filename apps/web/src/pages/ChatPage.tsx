@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { useNavigate, useParams, useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
-import { api, errorText } from "../lib/api";
+import { api, attachmentRawUrl, errorText } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useI18n } from "../lib/i18n";
 import { buildBuiltinSkills } from "../lib/skills";
@@ -546,6 +546,14 @@ export function ChatPage() {
           content,
           createdAt: now,
           authorName: currentUserName,
+          attachments: attachments.map((att) => ({
+            kind: att.mimeType.startsWith("image/") ? "image" : "file",
+            url: attachmentRawUrl(att.storageKey),
+            filename: att.filename,
+            mimeType: att.mimeType,
+            sizeBytes: att.sizeBytes,
+            storageKey: att.storageKey,
+          })),
         },
       ]);
     }

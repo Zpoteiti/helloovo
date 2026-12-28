@@ -1,12 +1,19 @@
-import { AlertCircle, CreditCard, Phone } from "lucide-react";
-import { formatTime } from "../../lib/format";
+import { AlertCircle, CreditCard, ExternalLink, FileText, Phone } from "lucide-react";
+import { formatBytes, formatTime } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
-import type { MessageError, ToolCallRecord } from "../../lib/types";
+import type { ChatAttachment, MessageError, ToolCallRecord } from "../../lib/types";
 import { Markdown } from "../Markdown";
 import { WorkTraceCard } from "../WorkTraceCard";
 import { OvOLogo } from "../Logo";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { cn } from "../ui";
+
+function isPdfAttachment(att: ChatAttachment): boolean {
+  return (
+    att.mimeType.toLowerCase() === "application/pdf" ||
+    att.filename.toLowerCase().endsWith(".pdf")
+  );
+}
 
 function errorInfo(error: MessageError | string | null | undefined): MessageError {
   if (!error) return {};
@@ -80,6 +87,7 @@ export interface ChatMessageViewProps {
   content: string;
   thinking?: string;
   toolCalls?: ToolCallRecord[];
+  attachments?: ChatAttachment[];
   error?: MessageError | string | null;
   failed?: boolean;
   streaming?: boolean;
@@ -95,6 +103,7 @@ export function ChatMessageView({
   content,
   thinking,
   toolCalls,
+  attachments,
   error,
   failed,
   streaming,
@@ -117,6 +126,9 @@ export function ChatMessageView({
   }
 
   if (role === "user") {
+    const images = (attachments ?? []).filter((att) => att.kind === "image" && att.url);
+    const files = (attachments ?? []).filter((att) => att.kind === "file" || !att.url);
+    const hasText = content.trim().length > 0;
     return (
       <div className="flex flex-col items-end gap-1.5">
         <div className="flex items-center gap-2 pr-1 text-[11px] text-faint">
@@ -132,9 +144,88 @@ export function ChatMessageView({
             </span>
           ) : null}
         </div>
-        <div className="max-w-[88%] rounded-2xl rounded-br-md border border-border bg-surface2 px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap text-text">
-          {content}
-        </div>
+        {images.length > 0 ? (
+          <div className="flex max-w-[88%] flex-wrap justify-end gap-2">
+            {images.map((img, idx) => (
+              <a
+                key={`${img.storageKey ?? img.url}-${idx}`}
+                href={img.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                title={img.filename}
+                aria-label={`${t("chat.openAttachment")}: ${img.filename}`}
+                className="group block overflow-hidden rounded-xl border border-border bg-surface transition-colors hover:border-accent/60"
+              >
+                <img
+                  src={img.url}
+                  alt={img.filename}
+                  loading="lazy"
+                  className="max-h-60 max-w-[260px] object-cover"
+                />
+              </a>
+            ))}
+          </div>
+        ) : null}
+        {files.length > 0 ? (
+          <div className="flex max-w-[88%] flex-wrap justify-end gap-2">
+            {files.map((file, idx) => {
+              const pdf = isPdfAttachment(file);
+              const cardClass = cn(
+                "flex max-w-full items-center gap-2.5 rounded-xl border border-border bg-surface2 px-3 py-2 text-left text-xs text-text",
+                file.url && "transition-colors hover:border-accent/60 hover:bg-surface3",
+              );
+              const inner = (
+                <>
+                  <span
+                    className={cn(
+                      "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border text-[10px] font-bold",
+                      pdf
+                        ? "border-danger/30 bg-danger/10 text-danger"
+                        : "border-border bg-surface text-accent",
+                    )}
+                  >
+                    {pdf ? "PDF" : <FileText className="h-4 w-4" />}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block max-w-[200px] truncate font-medium text-text">
+                      {file.filename}
+                    </span>
+                    {file.sizeBytes !== undefined ? (
+                      <span className="block text-[11px] text-faint">
+                        {formatBytes(file.sizeBytes)}
+                      </span>
+                    ) : null}
+                  </span>
+                  {file.url ? <ExternalLink className="h-3.5 w-3.5 shrink-0 text-faint" /> : null}
+                </>
+              );
+              if (file.url) {
+                return (
+                  <a
+                    key={`${file.storageKey ?? file.filename}-${idx}`}
+                    href={file.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={`${t("chat.openAttachment")}: ${file.filename}`}
+                    className={cardClass}
+                  >
+                    {inner}
+                  </a>
+                );
+              }
+              return (
+                <div key={`${file.filename}-${idx}`} className={cardClass}>
+                  {inner}
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+        {hasText ? (
+          <div className="max-w-[88%] rounded-2xl rounded-br-md border border-border bg-surface2 px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap text-text">
+            {content}
+          </div>
+        ) : null}
       </div>
     );
   }
