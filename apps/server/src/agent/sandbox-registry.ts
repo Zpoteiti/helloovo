@@ -1,6 +1,7 @@
 import {
   REDIS_CHANNELS,
   REPLICA_ID,
+  getRedisClient,
   publishJson,
   subscribeJson,
 } from "../infra/redis.js";
@@ -12,6 +13,17 @@ export interface ActiveSandboxEntry {
   evict: () => Promise<void>;
 }
 
+export interface WarmSandboxRecord {
+  sandboxId: string;
+  conversationId: string;
+  userId: string;
+  mountedWorkspaceIds: string[];
+  createdAt: number;
+  lastUsedAt: number;
+  /** Ephemeral entries count toward maxActive while locked but never bind a conversation key. */
+  ephemeral?: boolean;
+}
+
 interface EvictSandboxMessage {
   scope: "workspace" | "user";
   workspaceId?: string;
@@ -21,8 +33,226 @@ interface EvictSandboxMessage {
   originReplicaId: string;
 }
 
+const WARM_HASH_KEY = "ovo:sandbox:warm";
+const WARM_BUSY_TTL_SECONDS = 600;
+
+const RELEASE_BUSY_LUA = `
+if redis.call("get", KEYS[1]) == ARGV[1] then
+  return redis.call("del", KEYS[1])
+else
+  return 0
+end
+`;
+
+function warmConvKey(conversationId: string): string {
+  return `ovo:sandbox:conv:${conversationId}`;
+}
+
+function warmBusyKey(sandboxId: string): string {
+  return `ovo:sandbox:busy:${sandboxId}`;
+}
+
 const activeSandboxes = new Map<string, ActiveSandboxEntry>();
 let unsubscribeEvict: (() => void) | null = null;
+let warmSandboxKiller: ((sandboxId: string) => Promise<void>) | null = null;
+
+export function setWarmSandboxKiller(
+  killer: ((sandboxId: string) => Promise<void>) | null,
+): void {
+  warmSandboxKiller = killer;
+}
+
+async function listWarmSandboxRecords(): Promise<WarmSandboxRecord[]> {
+  try {
+    const client = getRedisClient();
+    const raw = await client.hgetall(WARM_HASH_KEY);
+    const out: WarmSandboxRecord[] = [];
+    for (const value of Object.values(raw)) {
+      try {
+        const parsed = JSON.parse(value) as WarmSandboxRecord;
+        if (parsed && typeof parsed.sandboxId === "string") {
+          out.push(parsed);
+        }
+      } catch {
+        // Ignore malformed entries.
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export async function getWarmSandboxForConversation(
+  conversationId: string,
+): Promise<WarmSandboxRecord | null> {
+  try {
+    const client = getRedisClient();
+    const sandboxId = await client.get(warmConvKey(conversationId));
+    if (!sandboxId) return null;
+    const raw = await client.hget(WARM_HASH_KEY, sandboxId);
+    if (!raw) {
+      await client.del(warmConvKey(conversationId));
+      return null;
+    }
+    return JSON.parse(raw) as WarmSandboxRecord;
+  } catch {
+    return null;
+  }
+}
+
+export async function acquireWarmSandboxLock(
+  sandboxId: string,
+  runId: string,
+): Promise<boolean> {
+  try {
+    const client = getRedisClient();
+    const ok = await client.set(
+      warmBusyKey(sandboxId),
+      runId,
+      "NX",
+      "EX",
+      WARM_BUSY_TTL_SECONDS,
+    );
+    return ok === "OK";
+  } catch {
+    return false;
+  }
+}
+
+export async function releaseWarmSandboxLock(
+  sandboxId: string,
+  runId: string,
+): Promise<void> {
+  try {
+    const client = getRedisClient();
+    await client.eval(RELEASE_BUSY_LUA, 1, warmBusyKey(sandboxId), runId);
+  } catch {
+    // Ignore transient Redis errors; lock expires automatically.
+  }
+}
+
+export async function registerWarmSandbox(
+  record: WarmSandboxRecord,
+  runId: string,
+  ttlSeconds: number,
+): Promise<void> {
+  try {
+    const client = getRedisClient();
+    await client.hset(WARM_HASH_KEY, record.sandboxId, JSON.stringify(record));
+    if (!record.ephemeral && record.conversationId) {
+      await client.set(warmConvKey(record.conversationId), record.sandboxId, "EX", ttlSeconds);
+    }
+    await client.set(warmBusyKey(record.sandboxId), runId, "EX", WARM_BUSY_TTL_SECONDS);
+  } catch {
+    // Best-effort; container still works for current run.
+  }
+}
+
+export async function parkWarmSandbox(
+  record: WarmSandboxRecord,
+  runId: string,
+  ttlSeconds: number,
+): Promise<void> {
+  try {
+    const client = getRedisClient();
+    // Do not resurrect a container that was evicted while this run was active.
+    const existing = await client.hget(WARM_HASH_KEY, record.sandboxId);
+    if (!existing) return;
+    const updated: WarmSandboxRecord = { ...record, lastUsedAt: Date.now() };
+    await client.hset(WARM_HASH_KEY, updated.sandboxId, JSON.stringify(updated));
+    await client.set(warmConvKey(updated.conversationId), updated.sandboxId, "EX", ttlSeconds);
+  } catch {
+    // Ignore transient Redis errors.
+  } finally {
+    await releaseWarmSandboxLock(record.sandboxId, runId);
+  }
+}
+
+export async function removeWarmSandbox(
+  sandboxId: string,
+  conversationId?: string,
+): Promise<void> {
+  try {
+    const client = getRedisClient();
+    await client.hdel(WARM_HASH_KEY, sandboxId);
+    if (conversationId) {
+      const current = await client.get(warmConvKey(conversationId));
+      if (current === sandboxId) {
+        await client.del(warmConvKey(conversationId));
+      }
+    }
+    await client.del(warmBusyKey(sandboxId));
+  } catch {
+    // Best-effort cleanup.
+  }
+}
+
+export async function evictLruWarmSandboxIfNeeded(opts: {
+  maxActive: number;
+  warmTtlSeconds: number;
+  killById: (sandboxId: string) => Promise<void>;
+}): Promise<void> {
+  if (opts.maxActive <= 0) return;
+  const now = Date.now();
+  const maxIdleMs = Math.max(opts.warmTtlSeconds, 60) * 1000;
+  const records = await listWarmSandboxRecords();
+  const alive: WarmSandboxRecord[] = [];
+  for (const rec of records) {
+    if (now - rec.lastUsedAt > maxIdleMs) {
+      const probeLock = `exp-${REPLICA_ID}-${crypto.randomUUID()}`;
+      const locked = await acquireWarmSandboxLock(rec.sandboxId, probeLock);
+      if (!locked) {
+        alive.push(rec);
+        continue;
+      }
+      try {
+        await removeWarmSandbox(rec.sandboxId, rec.conversationId);
+        await opts.killById(rec.sandboxId).catch(() => undefined);
+      } finally {
+        await releaseWarmSandboxLock(rec.sandboxId, probeLock);
+      }
+      continue;
+    }
+    alive.push(rec);
+  }
+  if (alive.length < opts.maxActive) return;
+
+  alive.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+  let remaining = alive.length;
+  for (const candidate of alive) {
+    if (remaining < opts.maxActive) return;
+    const probeLock = `lru-${REPLICA_ID}-${crypto.randomUUID()}`;
+    const locked = await acquireWarmSandboxLock(candidate.sandboxId, probeLock);
+    if (!locked) continue;
+    try {
+      await removeWarmSandbox(candidate.sandboxId, candidate.conversationId);
+      await opts.killById(candidate.sandboxId).catch(() => undefined);
+      remaining -= 1;
+    } finally {
+      await releaseWarmSandboxLock(candidate.sandboxId, probeLock);
+    }
+  }
+  if (remaining >= opts.maxActive) {
+    throw new Error("OpenSandbox max active sandboxes reached");
+  }
+}
+
+async function evictIdleWarmSandboxesMatching(
+  predicate: (record: WarmSandboxRecord) => boolean,
+): Promise<number> {
+  const records = await listWarmSandboxRecords();
+  let count = 0;
+  for (const rec of records) {
+    if (!predicate(rec)) continue;
+    await removeWarmSandbox(rec.sandboxId, rec.conversationId);
+    if (warmSandboxKiller) {
+      await warmSandboxKiller(rec.sandboxId).catch(() => undefined);
+    }
+    count += 1;
+  }
+  return count;
+}
 
 async function evictLocalSandboxesForWorkspace(
   workspaceId: string,
@@ -89,6 +319,12 @@ export async function evictSandboxesForWorkspace(
   opts: { excludeUserIds?: ReadonlySet<string>; onlyUserIds?: ReadonlySet<string> } = {},
 ): Promise<number> {
   const localCount = await evictLocalSandboxesForWorkspace(workspaceId, opts);
+  const warmCount = await evictIdleWarmSandboxesMatching((rec) => {
+    if (!rec.mountedWorkspaceIds.includes(workspaceId)) return false;
+    if (opts.excludeUserIds?.has(rec.userId)) return false;
+    if (opts.onlyUserIds && !opts.onlyUserIds.has(rec.userId)) return false;
+    return true;
+  });
   await publishJson(REDIS_CHANNELS.CTRL_EVICT_SANDBOX, {
     scope: "workspace",
     workspaceId,
@@ -96,17 +332,18 @@ export async function evictSandboxesForWorkspace(
     onlyUserIds: opts.onlyUserIds ? [...opts.onlyUserIds] : undefined,
     originReplicaId: REPLICA_ID,
   } satisfies EvictSandboxMessage);
-  return localCount;
+  return localCount + warmCount;
 }
 
 export async function evictSandboxesForUser(userId: string): Promise<number> {
   const localCount = await evictLocalSandboxesForUser(userId);
+  const warmCount = await evictIdleWarmSandboxesMatching((rec) => rec.userId === userId);
   await publishJson(REDIS_CHANNELS.CTRL_EVICT_SANDBOX, {
     scope: "user",
     userId,
     originReplicaId: REPLICA_ID,
   } satisfies EvictSandboxMessage);
-  return localCount;
+  return localCount + warmCount;
 }
 
 export function activeSandboxCount(): number {

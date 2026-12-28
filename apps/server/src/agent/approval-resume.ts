@@ -171,6 +171,11 @@ async function executeApprovedTool(
   const sandboxProvider = createSandboxProvider();
   const managedSandbox = createManagedSandbox({
     userId: run.userId,
+    conversationId: approval.conversationId,
+    warm:
+      run.triggerSource === "web" ||
+      run.triggerSource === "im" ||
+      run.triggerSource === "approval_resume",
     workspaceId: defaultWs.id,
     workspacePrefix,
     storage: workspaceStorage,

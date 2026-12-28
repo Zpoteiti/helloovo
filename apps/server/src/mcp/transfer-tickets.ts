@@ -7,6 +7,10 @@ import { devices } from "../db/schema.js";
 import { sha256Hex } from "../lib/crypto.js";
 import { getRedisClient } from "../infra/redis.js";
 import { workspaceStorage } from "../storage/index.js";
+import {
+  WorkspaceQuotaExceededError,
+  assertWorkspaceQuota,
+} from "../storage/quota.js";
 
 export const TRANSFER_TICKET_TTL_MS = 5 * 60 * 1000;
 export const TRANSFER_MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -20,6 +24,8 @@ export interface TransferTicketInput {
   direction: TransferTicketDirection;
   storageKey: string;
   maxBytes?: number;
+  /** Persistent destination owner enforced against the user's storage quota on upload. */
+  ownerUserId?: string | null;
 }
 
 interface TransferTicketRecord {
@@ -28,6 +34,7 @@ interface TransferTicketRecord {
   storageKey: string;
   maxBytes: number;
   expiresAt: number;
+  ownerUserId?: string | null;
 }
 
 const TRANSFER_TICKET_TTL_SECONDS = Math.ceil(TRANSFER_TICKET_TTL_MS / 1000);
@@ -47,6 +54,7 @@ export async function issueTransferTicketAsync(
     storageKey: input.storageKey,
     maxBytes: input.maxBytes ?? TRANSFER_MAX_FILE_BYTES,
     expiresAt: Date.now() + TRANSFER_TICKET_TTL_MS,
+    ...(input.ownerUserId ? { ownerUserId: input.ownerUserId } : {}),
   };
   await client.set(
     transferTicketKey(ticket),
@@ -154,6 +162,21 @@ deviceTransferRoutes.put("/api/internal/device-transfer/:ticket", async (c) => {
   const bytes = await readBoundedStream(c.req.raw, ticket.maxBytes);
   if (!bytes) {
     return c.json({ error: { code: ErrorCodes.VALIDATION_ERROR, message: `Upload exceeds ${ticket.maxBytes} bytes limit` } }, 413);
+  }
+  if (ticket.ownerUserId) {
+    try {
+      await assertWorkspaceQuota({
+        ownerUserId: ticket.ownerUserId,
+        storage: workspaceStorage,
+        existingKey: ticket.storageKey,
+        newBytes: bytes.byteLength,
+      });
+    } catch (error) {
+      if (error instanceof WorkspaceQuotaExceededError) {
+        return c.json({ error: { code: error.code, message: error.message } }, 413);
+      }
+      throw error;
+    }
   }
   await workspaceStorage.write(ticket.storageKey, bytes, "application/octet-stream");
   return c.json({ ok: true, bytes: bytes.byteLength });

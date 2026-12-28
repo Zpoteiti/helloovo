@@ -9,6 +9,7 @@ import { SsrfBlockedError } from "../lib/safe-fetch.js";
 import { StoragePathError } from "../storage/index.js";
 import { CryptoConfigError, DecryptionError } from "../lib/crypto.js";
 import { SandboxDisabledError, SandboxOfflineError } from "../agent/sandbox.js";
+import { WorkspaceQuotaExceededError } from "../storage/quota.js";
 
 export class ApiHttpError extends Error {
   constructor(
@@ -56,6 +57,9 @@ export function handleRouteError(c: Context, error: unknown) {
   }
   if (error instanceof StoragePathError) {
     return errorResponse(c, 400, ErrorCodes.VALIDATION_ERROR, error.message);
+  }
+  if (error instanceof WorkspaceQuotaExceededError) {
+    return errorResponse(c, error.status, error.code, error.message);
   }
   if (error instanceof SandboxDisabledError) {
     return errorResponse(c, 503, ErrorCodes.SANDBOX_DISABLED, error.message);

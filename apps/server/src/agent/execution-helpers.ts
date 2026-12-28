@@ -4,6 +4,7 @@ import {
   type ProviderKind,
   type ToolResultImage,
 } from "@helloovo/shared";
+import { config } from "../config.js";
 import { db } from "../db/index.js";
 import { modelEndpoints, providerCredentials, usageLedger } from "../db/schema.js";
 import { computeUsageCost, findCatalogEntry, resolveUsageRates } from "../models/catalog.js";
@@ -12,7 +13,18 @@ import { invalidateSkillsIndex, shouldInvalidateSkillsForPath } from "../skills/
 import type { WorkspaceStorage } from "../storage/index.js";
 import { fetchPricingOverride } from "./run-resources.js";
 import type { SandboxInstance, SandboxProvider } from "./sandbox.js";
-import { registerActiveSandbox, unregisterActiveSandbox } from "./sandbox-registry.js";
+import {
+  acquireWarmSandboxLock,
+  evictLruWarmSandboxIfNeeded,
+  getWarmSandboxForConversation,
+  parkWarmSandbox,
+  registerActiveSandbox,
+  registerWarmSandbox,
+  releaseWarmSandboxLock,
+  removeWarmSandbox,
+  unregisterActiveSandbox,
+  type WarmSandboxRecord,
+} from "./sandbox-registry.js";
 import { SandboxSyncSession, resolveSandboxMountPlans } from "./sandbox-sync.js";
 import { serializeToolOutputForPersistence } from "./tool-output-persistence.js";
 
@@ -289,6 +301,15 @@ export interface ManagedSandbox {
   onCloudFileWrite: (relPath: string, data: string | Buffer) => Promise<void>;
   afterSandboxExec: () => Promise<void>;
   cleanup: () => Promise<void>;
+  forceKill: () => Promise<void>;
+}
+
+function sameSortedIds(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 /**
@@ -296,9 +317,15 @@ export interface ManagedSandbox {
  * `runtime.ts`, `subagent-runner.ts`, and `approval-resume.ts` so every cloud
  * execution path pulls/mirrors/pushes workspace files and invalidates skills
  * identically without leaking or leaving stale sandboxes behind.
+ *
+ * Interactive top-level runs may opt into `warm: true` so the container stays
+ * alive in Redis for `warmTtlSeconds` while object storage remains the single
+ * source of truth. Subagents and unattended runs stay ephemeral.
  */
 export function createManagedSandbox(input: {
   userId: string;
+  conversationId?: string;
+  warm?: boolean;
   workspaceId: string;
   workspacePrefix: string;
   storage: WorkspaceStorage;
@@ -307,15 +334,74 @@ export function createManagedSandbox(input: {
   logPrefix?: string;
 }): ManagedSandbox {
   const logPrefix = input.logPrefix ?? "[sandbox-sync]";
+  const warmTtlSeconds = input.sandboxProvider.warmTtlSeconds ?? 0;
+  const maxActive = input.sandboxProvider.maxActive ?? 0;
+  const supportsConnect = typeof input.sandboxProvider.connect === "function";
+  const warmEligible = Boolean(
+    input.warm && input.conversationId && warmTtlSeconds > 0 && supportsConnect,
+  );
+  const useGlobalCap = warmTtlSeconds > 0 && maxActive > 0 && supportsConnect;
+  const targetTimeoutSeconds = Math.max(
+    config.openSandbox?.timeoutSeconds ?? 600,
+    warmTtlSeconds,
+  );
+  const lockToken = input.registerRunId ?? crypto.randomUUID();
+
   let sandbox: SandboxInstance | null = null;
+  let warmRecord: WarmSandboxRecord | null = null;
+  let warmForThisRun = warmEligible;
+  let hasWarmLock = false;
   let sandboxEvicted = false;
   let syncSession: SandboxSyncSession | null = null;
   let sandboxPromise: Promise<SandboxInstance> | null = null;
+  let cleanupPromise: Promise<void> | null = null;
 
   const invalidateSkillsIfNeeded = async (skillsChanged: boolean, prefix?: string) => {
     if (!skillsChanged) return;
     const targetPrefix = prefix ?? input.workspacePrefix;
     await invalidateSkillsIndex(input.userId, input.storage, targetPrefix);
+  };
+
+  const killById = async (sandboxId: string) => {
+    if (!input.sandboxProvider.connect) return;
+    const handle = await input.sandboxProvider.connect(sandboxId);
+    try {
+      await handle.kill();
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+  };
+
+  const forceKill = async () => {
+    sandboxEvicted = true;
+    const currentWarm = warmRecord;
+    const currentSandbox = sandbox;
+    const locked = hasWarmLock;
+    warmRecord = null;
+    sandbox = null;
+    hasWarmLock = false;
+    syncSession = null;
+    sandboxPromise = null;
+    if (currentWarm) {
+      await removeWarmSandbox(currentWarm.sandboxId, currentWarm.conversationId);
+      if (locked) {
+        await releaseWarmSandboxLock(currentWarm.sandboxId, lockToken);
+      }
+    }
+    if (currentSandbox) {
+      await currentSandbox.kill().catch(() => undefined);
+      await currentSandbox.close().catch(() => undefined);
+    }
+  };
+
+  const registerLocalEviction = (mountedWorkspaceIds: ReadonlySet<string>) => {
+    if (!input.registerRunId) return;
+    registerActiveSandbox({
+      runId: input.registerRunId,
+      userId: input.userId,
+      mountedWorkspaceIds,
+      evict: forceKill,
+    });
   };
 
   return {
@@ -325,29 +411,111 @@ export function createManagedSandbox(input: {
         sandboxPromise = (async () => {
           const accessibleWorkspaces = await listAccessibleWorkspacesForUser(input.userId);
           const sandboxPlans = resolveSandboxMountPlans(accessibleWorkspaces);
-          const instance = await input.sandboxProvider.create({
-            workspaceId: input.workspaceId,
-            env: { OVO_WORKSPACE: "/workspace" },
-          });
-          sandbox = instance;
-          if (input.registerRunId) {
-            registerActiveSandbox({
-              runId: input.registerRunId,
-              userId: input.userId,
-              mountedWorkspaceIds: new Set(sandboxPlans.map((p) => p.workspaceId)),
-              evict: async () => {
-                sandboxEvicted = true;
-                syncSession = null;
-                sandboxPromise = null;
-                const current = sandbox;
-                sandbox = null;
-                if (current) {
-                  await current.kill().catch(() => undefined);
-                  await current.close().catch(() => undefined);
+          const mountedIds = [...new Set(sandboxPlans.map((p) => p.workspaceId))].sort();
+          let instance: SandboxInstance | null = null;
+
+          if (warmEligible && input.conversationId) {
+            const existing = await getWarmSandboxForConversation(input.conversationId);
+            if (existing) {
+              const matches =
+                existing.userId === input.userId &&
+                sameSortedIds(existing.mountedWorkspaceIds, mountedIds);
+              if (!matches) {
+                const mismatchLocked = await acquireWarmSandboxLock(
+                  existing.sandboxId,
+                  lockToken,
+                );
+                if (mismatchLocked) {
+                  try {
+                    await removeWarmSandbox(existing.sandboxId, existing.conversationId);
+                    await killById(existing.sandboxId).catch(() => undefined);
+                  } finally {
+                    await releaseWarmSandboxLock(existing.sandboxId, lockToken);
+                  }
+                } else {
+                  // Another replica actively holds this mismatched container; run ephemerally.
+                  warmForThisRun = false;
                 }
-              },
-            });
+              } else {
+                const locked = await acquireWarmSandboxLock(existing.sandboxId, lockToken);
+                if (!locked) {
+                  // Another active run holds this conversation's warm sandbox;
+                  // run ephemerally without disturbing its Redis mapping.
+                  warmForThisRun = false;
+                } else {
+                  hasWarmLock = true;
+                  try {
+                    const reconnected = await input.sandboxProvider.connect!(existing.sandboxId);
+                    try {
+                      await reconnected.renew(targetTimeoutSeconds);
+                      instance = reconnected;
+                      warmRecord = existing;
+                    } catch (renewErr) {
+                      await reconnected.kill().catch(() => undefined);
+                      await reconnected.close().catch(() => undefined);
+                      throw renewErr;
+                    }
+                  } catch {
+                    await removeWarmSandbox(existing.sandboxId, existing.conversationId);
+                    await releaseWarmSandboxLock(existing.sandboxId, lockToken);
+                    hasWarmLock = false;
+                    instance = null;
+                  }
+                }
+              }
+            }
           }
+
+          if (!instance) {
+            if (useGlobalCap) {
+              await evictLruWarmSandboxIfNeeded({
+                maxActive,
+                warmTtlSeconds,
+                killById,
+              });
+            }
+            instance = await input.sandboxProvider.create({
+              workspaceId: input.workspaceId,
+              env: { OVO_WORKSPACE: "/workspace" },
+              ...(warmForThisRun ? { timeoutSeconds: targetTimeoutSeconds } : {}),
+              skipLocalLimit: useGlobalCap,
+            });
+            if (useGlobalCap || (warmForThisRun && input.conversationId)) {
+              const now = Date.now();
+              const isEphemeral = !(warmForThisRun && input.conversationId);
+              const rec: WarmSandboxRecord = {
+                sandboxId: instance.id,
+                conversationId: isEphemeral ? "" : input.conversationId!,
+                userId: input.userId,
+                mountedWorkspaceIds: mountedIds,
+                createdAt: now,
+                lastUsedAt: now,
+                ...(isEphemeral ? { ephemeral: true } : {}),
+              };
+              await registerWarmSandbox(rec, lockToken, warmTtlSeconds);
+              warmRecord = rec;
+              hasWarmLock = true;
+            }
+          }
+
+          if (sandboxEvicted) {
+            const currentWarm = warmRecord;
+            const locked = hasWarmLock;
+            warmRecord = null;
+            hasWarmLock = false;
+            if (currentWarm) {
+              await removeWarmSandbox(currentWarm.sandboxId, currentWarm.conversationId);
+              if (locked) {
+                await releaseWarmSandboxLock(currentWarm.sandboxId, lockToken);
+              }
+            }
+            await instance.kill().catch(() => undefined);
+            await instance.close().catch(() => undefined);
+            throw new Error("Sandbox was evicted before initialization completed");
+          }
+
+          sandbox = instance;
+          registerLocalEviction(new Set(mountedIds));
           const session = new SandboxSyncSession(instance, input.storage, sandboxPlans);
           syncSession = session;
           try {
@@ -384,32 +552,65 @@ export function createManagedSandbox(input: {
       }
     },
 
+    forceKill,
+
     cleanup: async () => {
-      if (input.registerRunId) {
-        unregisterActiveSandbox(input.registerRunId);
-      }
-      if (syncSession && !sandboxEvicted) {
-        try {
-          const finalPush = await syncSession.pushAll();
-          const defaultPlan = syncSession.plans.find((p) => p.isDefault);
-          await invalidateSkillsIfNeeded(
-            Boolean(finalPush.skillsChanged),
-            defaultPlan?.storagePrefix,
-          );
-        } catch (err) {
-          console.warn(`${logPrefix} final push failed`, err);
+      if (cleanupPromise) return cleanupPromise;
+      cleanupPromise = (async () => {
+        if (input.registerRunId) {
+          unregisterActiveSandbox(input.registerRunId);
         }
-      }
-      syncSession = null;
-      if (!sandbox) {
+        const currentSync = syncSession;
+        const currentSandbox = sandbox;
+        const currentWarm = warmRecord;
+        const locked = hasWarmLock;
+        syncSession = null;
+        sandbox = null;
+        warmRecord = null;
+        hasWarmLock = false;
         sandboxPromise = null;
-        return;
-      }
-      const current = sandbox;
-      sandbox = null;
-      sandboxPromise = null;
-      await current.kill().catch(() => undefined);
-      await current.close().catch(() => undefined);
+
+        if (currentSync && !sandboxEvicted) {
+          try {
+            const finalPush = await currentSync.pushAll();
+            const defaultPlan = currentSync.plans.find((p) => p.isDefault);
+            await invalidateSkillsIfNeeded(
+              Boolean(finalPush.skillsChanged),
+              defaultPlan?.storagePrefix,
+            );
+          } catch (err) {
+            console.warn(`${logPrefix} final push failed`, err);
+          }
+        }
+        if (!currentSandbox) {
+          if (currentWarm) {
+            await removeWarmSandbox(currentWarm.sandboxId, currentWarm.conversationId);
+            if (locked) {
+              await releaseWarmSandboxLock(currentWarm.sandboxId, lockToken);
+            }
+          }
+          return;
+        }
+        if (warmForThisRun && currentWarm && !sandboxEvicted && warmTtlSeconds > 0) {
+          try {
+            await currentSandbox.renew(targetTimeoutSeconds);
+            await parkWarmSandbox(currentWarm, lockToken, warmTtlSeconds);
+            await currentSandbox.close().catch(() => undefined);
+            return;
+          } catch {
+            // Container likely disappeared remotely; fall through to kill/cleanup.
+          }
+        }
+        if (currentWarm) {
+          await removeWarmSandbox(currentWarm.sandboxId, currentWarm.conversationId);
+          if (locked) {
+            await releaseWarmSandboxLock(currentWarm.sandboxId, lockToken);
+          }
+        }
+        await currentSandbox.kill().catch(() => undefined);
+        await currentSandbox.close().catch(() => undefined);
+      })();
+      return cleanupPromise;
     },
   };
 }

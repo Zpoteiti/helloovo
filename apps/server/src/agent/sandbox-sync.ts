@@ -1,6 +1,8 @@
 import path from "node:path";
+import { config } from "../config.js";
 import { withRedisLock } from "../infra/redis.js";
 import { sha256Hex } from "../lib/crypto.js";
+import { getUserWorkspaceUsage } from "../storage/quota.js";
 import type { AccessibleWorkspaceInfo } from "../security/access.js";
 import type { WorkspaceStorage } from "../storage/index.js";
 import type { SandboxInstance } from "./sandbox.js";
@@ -22,6 +24,7 @@ const SKIP_PUSH_SEGMENTS = new Set([
 export interface SandboxMountPlan {
   workspaceId: string;
   name: string;
+  ownerUserId?: string;
   storagePrefix: string;
   mountPath: string;
   writable: boolean;
@@ -59,6 +62,7 @@ export function resolveSandboxMountPlans(
       plans.push({
         workspaceId: ws.id,
         name: ws.name,
+        ownerUserId: ws.ownerUserId ?? undefined,
         storagePrefix: ws.storagePrefix,
         mountPath: "/workspace",
         writable: true,
@@ -83,6 +87,7 @@ export function resolveSandboxMountPlans(
     plans.push({
       workspaceId: ws.id,
       name: ws.name,
+      ownerUserId: ws.ownerUserId ?? undefined,
       storagePrefix: ws.storagePrefix,
       mountPath,
       writable: ws.writable,
@@ -485,6 +490,19 @@ export class SandboxSyncSession {
         const records = parseNulScanOutput(scan.stdout);
         let truncated = records.length > SANDBOX_MAX_FILES_PER_WORKSPACE;
         const seen = new Set<string>();
+        const quotaByOwner = new Map<string, number>();
+
+        const getOwnerUsedBytes = async (ownerUserId: string): Promise<number> => {
+          const cached = quotaByOwner.get(ownerUserId);
+          if (cached !== undefined) return cached;
+          try {
+            const { usedBytes } = await getUserWorkspaceUsage(ownerUserId, this.storage);
+            quotaByOwner.set(ownerUserId, usedBytes);
+            return usedBytes;
+          } catch {
+            return 0;
+          }
+        };
 
         for (const record of records.slice(0, SANDBOX_MAX_FILES_PER_WORKSPACE)) {
           const { hash, size, relPath } = record;
@@ -539,12 +557,18 @@ export class SandboxSyncSession {
               continue;
             }
             const currentRemote = await this.storage.read(storageKey);
+            let existingSize = 0;
             if (currentRemote) {
+              existingSize = currentRemote.byteLength;
               const remoteHash = sha256Hex(currentRemote);
+              if (remoteHash === hash) {
+                baseline.set(relPath, { hash: remoteHash, size: existingSize });
+                continue;
+              }
               if (!prev || remoteHash !== prev.hash) {
                 baseline.set(relPath, {
                   hash: remoteHash,
-                  size: currentRemote.byteLength,
+                  size: existingSize,
                 });
                 summary.skippedFiles += 1;
                 summary.warnings.push(
@@ -552,6 +576,18 @@ export class SandboxSyncSession {
                 );
                 continue;
               }
+            }
+            if (plan.ownerUserId) {
+              const used = await getOwnerUsedBytes(plan.ownerUserId);
+              const projected = Math.max(0, used - existingSize) + bytes.byteLength;
+              if (projected > config.workspaceQuotaBytes) {
+                summary.skippedFiles += 1;
+                summary.warnings.push(
+                  `${plan.mountPath}/${relPath}: skipped (workspace storage quota exceeded)`,
+                );
+                continue;
+              }
+              quotaByOwner.set(plan.ownerUserId, projected);
             }
             await this.storage.write(storageKey, bytes);
             pushedBytes += bytes.byteLength;

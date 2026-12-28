@@ -226,12 +226,14 @@ Only invoke an external coding CLI (\`opencode run\`, \`claude -p\`, or \`codex\
     description: "Browse, edit, and organize files in your personal and shared workspaces.",
     category: "Files",
     source: "builtin",
-    promptHint: "Use glob, grep, read_file, write_file, edit_file, and file_transfer.",
+    promptHint: "Use glob, grep, read_file, write_file, edit_file, and file_transfer. Cloud sandboxes only persist /workspace files (not ~/.config, global installs, or node_modules/.venv/.git); never store plaintext tokens in /workspace/.env.",
     content: `# Workspace
 
 Use \`glob\`, \`grep\`, \`read_file\`, \`write_file\`, and \`edit_file\` to manage files in the cloud workspace (leave \`ovo_target_device\` empty or pass \`"server"\`).
 
 - Note: \`glob\` and \`grep\` skip \`skills/\` by default unless you pass \`path: "skills"\` or a pattern starting with \`skills/\`.
+- **Cloud sandbox persistence**: the cloud sandbox may be kept warm briefly during an active conversation, then destroyed when idle. Only regular files under \`/workspace\` and \`/workspaces/<slug>\` persist in object storage; \`node_modules\`, \`.git\`, \`__pycache__\`, \`.venv\`, \`$HOME\` / \`~/.config\`, and globally installed packages do not persist once recycled.
+- **Authenticated CLIs & secrets**: for services like GitHub (\`gh\`), prefer connecting a cloud OAuth MCP via \`ovo_mcp_add(authType="oauth")\` (or targeting a paired device where the CLI is already logged in). **Never** tell users to store plaintext tokens or secrets in \`/workspace/.env\`.
 - Use \`file_transfer\` to copy or move files or entire folders between the cloud workspace and paired devices (in any direction).
 - Prefer \`edit_file\` for targeted changes to existing files and \`write_file\` for new files.
 - Always pass \`ovo_target_device\` explicitly when the user wants to edit files on a paired computer instead of the cloud workspace.`,
@@ -290,13 +292,13 @@ To connect external SaaS apps (Gmail, Google Calendar, Notion, Slack, GitHub, et
     id: "configure-models",
     name: "configure-models",
     description:
-      "Help connect Chat, Fast Decision, or Realtime Voice models without leaking API keys into chat.",
+      "Help connect Chat or Realtime Voice models without leaking API keys into chat.",
     category: "Setup",
     source: "builtin",
     promptHint: "Always collect API keys via Settings -> Models or HITL secrets, never in plain chat.",
     content: `# Configure Models
 
-- Direct the user to **Account & settings → Providers / Models** to add provider API keys for Chat, Fast Decision, or Realtime Voice.
+- Direct the user to **Account & settings → Providers / Models** to add provider API keys for Chat or Realtime Voice (OpenRouter also supports one-click OAuth PKCE, and Vercel AI Gateway is available as a preset).
 - Never ask the user to paste API keys or secrets into chat messages.
 - For custom OpenAI-compatible endpoints, remind the user to check the vision toggle if their model accepts images.`,
   },

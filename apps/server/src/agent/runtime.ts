@@ -372,8 +372,14 @@ async function executeRun(runId: string): Promise<void> {
   const sandboxProvider = createSandboxProvider();
   const defaultWs = await getOrCreateDefaultWorkspace(run.userId);
   const workspacePrefix = defaultWs.storagePrefix;
+  const isInteractiveRun =
+    run.triggerSource === "web" ||
+    run.triggerSource === "im" ||
+    run.triggerSource === "approval_resume";
   const managedSandbox = createManagedSandbox({
     userId: run.userId,
+    conversationId: run.conversationId,
+    warm: isInteractiveRun,
     workspaceId: defaultWs.id,
     workspacePrefix,
     storage: workspaceStorage,
@@ -384,7 +390,7 @@ async function executeRun(runId: string): Promise<void> {
   registerActiveRun(runId, {
     abort,
     leaseTimer,
-    killSandbox: managedSandbox.cleanup,
+    killSandbox: managedSandbox.forceKill,
   });
 
   const finish = async (

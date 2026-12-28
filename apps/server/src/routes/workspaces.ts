@@ -18,6 +18,7 @@ import {
   shouldInvalidateSkillsForPath,
 } from "../skills/registry.js";
 import { evictSandboxesForWorkspace } from "../agent/sandbox-registry.js";
+import { assertWorkspaceQuota } from "../storage/quota.js";
 import { ApiHttpError, handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
 
 export const workspaceRoutes = new Hono();
@@ -392,10 +393,19 @@ workspaceRoutes.put("/api/workspaces/:id/files/content", async (c) => {
   const contentType = c.req.header("content-type") ?? "application/octet-stream";
   const buffer = await readBoundedBody(c.req.raw, MAX_UPLOAD_BYTES);
   const key = `${workspace.storagePrefix}/${relPath}`;
+  if (workspace.ownerUserId) {
+    await assertWorkspaceQuota({
+      ownerUserId: workspace.ownerUserId,
+      storage: workspaceStorage,
+      newBytes: buffer.byteLength,
+      existingKey: key,
+    });
+  }
   await workspaceStorage.write(key, buffer, contentType);
   if (isDefaultWorkspace(workspace) && shouldInvalidateSkillsForPath(relPath)) {
     await invalidateSkillsIndex(user.id, workspaceStorage, workspace.storagePrefix);
   }
+  await evictSandboxesForWorkspace(id);
   return c.json({ ok: true, path: relPath, storageKey: key, size: buffer.byteLength });
 });
 
@@ -456,5 +466,6 @@ workspaceRoutes.delete("/api/workspaces/:id/files", async (c) => {
   if (isDefaultWorkspace(workspace) && shouldInvalidateSkillsForPath(relPath)) {
     await invalidateSkillsIndex(user.id, workspaceStorage, workspace.storagePrefix);
   }
+  await evictSandboxesForWorkspace(id);
   return c.json({ ok: true });
 });

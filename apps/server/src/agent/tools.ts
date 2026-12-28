@@ -30,6 +30,10 @@ import {
 } from "@helloovo/shared";
 import { permissionEngine, type PolicyRule, type SavedApproval } from "../security/permission-engine.js";
 import type { WorkspaceStorage } from "../storage/index.js";
+import {
+  WorkspaceQuotaExceededError,
+  assertWorkspaceQuota,
+} from "../storage/quota.js";
 import { fetchWebPage, searxngSearch, type SearchResult } from "./search.js";
 import type { SandboxInstance, SandboxProvider } from "./sandbox.js";
 import type { RunEventInput } from "./event-bus.js";
@@ -922,7 +926,21 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       const args = asRecord(input);
       const path = String(args.path ?? "");
       const content = String(args.content ?? "");
-      await ctx.storage.write(workspaceKey(ctx, path), content, "text/plain");
+      const key = workspaceKey(ctx, path);
+      try {
+        await assertWorkspaceQuota({
+          ownerUserId: ctx.userId,
+          storage: ctx.storage,
+          newBytes: Buffer.byteLength(content, "utf8"),
+          existingKey: key,
+        });
+      } catch (err) {
+        if (err instanceof WorkspaceQuotaExceededError) {
+          return errorResult(err.code, err.message);
+        }
+        throw err;
+      }
+      await ctx.storage.write(key, content, "text/plain");
       await afterCloudFileWrite(ctx, path, content);
       return { ok: true, path, bytes: Buffer.byteLength(content) };
     }),
@@ -1010,6 +1028,19 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           return errorResult("text_not_found", "old_text was not found in file");
         }
         const updated = current.replace(oldText, newText);
+        try {
+          await assertWorkspaceQuota({
+            ownerUserId: ctx.userId,
+            storage: ctx.storage,
+            newBytes: Buffer.byteLength(updated, "utf8"),
+            existingKey: key,
+          });
+        } catch (err) {
+          if (err instanceof WorkspaceQuotaExceededError) {
+            return errorResult(err.code, err.message);
+          }
+          throw err;
+        }
         await ctx.storage.write(key, updated, "text/plain");
         await afterCloudFileWrite(ctx, path, updated);
         return { ok: true, path, replaced: true };

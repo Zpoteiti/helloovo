@@ -72,12 +72,14 @@ const envSchema = z.object({
   OVO_OPENSANDBOX_IMAGE: optionalString,
   OVO_OPENSANDBOX_MAX_ACTIVE: numberFromEnv(1).pipe(z.number().int().min(0)),
   OVO_OPENSANDBOX_TIMEOUT_SECONDS: numberFromEnv(600).pipe(z.number().int().min(30)),
+  OVO_OPENSANDBOX_WARM_TTL_SECONDS: numberFromEnv(900).pipe(z.number().int().min(0)),
   OVO_OPENSANDBOX_USE_SERVER_PROXY: optionalString,
   OVO_OPENSANDBOX_CPU: optionalString,
   OVO_OPENSANDBOX_MEMORY: optionalString,
   OVO_OPENSANDBOX_CF_ACCESS_CLIENT_ID: optionalString,
   OVO_OPENSANDBOX_CF_ACCESS_CLIENT_SECRET: optionalString,
 
+  OVO_WORKSPACE_QUOTA_MB: numberFromEnv(500).pipe(z.number().int().min(1)),
   REDIS_URL: optionalString,
   OVO_DESKTOP_SERVER_URL: optionalString,
 });
@@ -128,12 +130,14 @@ export interface AppConfig {
     image: string;
     maxActive: number;
     timeoutSeconds: number;
+    warmTtlSeconds: number;
     useServerProxy?: boolean;
     cpu: string;
     memory: string;
     cfAccessClientId?: string;
     cfAccessClientSecret?: string;
   };
+  workspaceQuotaBytes: number;
   redisUrl?: string;
   desktopServerUrl: string;
 }
@@ -180,6 +184,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         image: raw.OVO_OPENSANDBOX_IMAGE ?? "ubuntu:24.04",
         maxActive: raw.OVO_OPENSANDBOX_MAX_ACTIVE,
         timeoutSeconds: raw.OVO_OPENSANDBOX_TIMEOUT_SECONDS,
+        warmTtlSeconds: raw.OVO_OPENSANDBOX_WARM_TTL_SECONDS,
         useServerProxy:
           raw.OVO_OPENSANDBOX_USE_SERVER_PROXY !== undefined
             ? ["1", "true", "yes", "on"].includes(
@@ -246,6 +251,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       url: raw.OVO_SEARXNG_URL,
     },
     openSandbox,
+    workspaceQuotaBytes: raw.OVO_WORKSPACE_QUOTA_MB * 1024 * 1024,
     redisUrl: raw.REDIS_URL,
     desktopServerUrl: parseBaseUrl(
       raw.OVO_DESKTOP_SERVER_URL ?? raw.OVO_PUBLIC_BASE_URL,

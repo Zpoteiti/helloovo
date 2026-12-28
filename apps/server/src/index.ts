@@ -11,6 +11,8 @@ import { cloudMcpHub } from "./mcp/cloud-hub.js";
 import { channelManager } from "./channels/manager.js";
 import { reapStaleBackgroundTasks } from "./agent/background-tasks.js";
 import { releaseOwnedRunLeases, reapStaleRuns } from "./agent/runtime.js";
+import { createSandboxProvider } from "./agent/sandbox.js";
+import { setWarmSandboxKiller } from "./agent/sandbox-registry.js";
 import { reapStaleVoiceCalls } from "./voice/registry.js";
 import { S3WorkspaceStorage, workspaceStorage } from "./storage/index.js";
 import {
@@ -32,6 +34,19 @@ try {
 } catch (error) {
   console.error("[redis] initialization failed — refusing to start", error);
   process.exit(1);
+}
+
+const warmSandboxProvider = createSandboxProvider();
+if (warmSandboxProvider.connect) {
+  const connect = warmSandboxProvider.connect.bind(warmSandboxProvider);
+  setWarmSandboxKiller(async (sandboxId) => {
+    const handle = await connect(sandboxId);
+    try {
+      await handle.kill();
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+  });
 }
 
 if (config.databaseUrl) {

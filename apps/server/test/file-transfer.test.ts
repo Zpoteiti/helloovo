@@ -1,4 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
+
+vi.mock("../src/db/index.js", () => ({
+  db: {
+    select: () => ({
+      from: () => ({
+        where: async () => [{ storagePrefix: "users/u1/workspace" }],
+      }),
+    }),
+  },
+}));
+
 import {
   consumeTransferTicketAsync,
   issueTransferTicketAsync,

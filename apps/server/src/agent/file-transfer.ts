@@ -19,6 +19,7 @@ import {
   shouldInvalidateSkillsForPath,
 } from "../skills/registry.js";
 import { sanitizeStorageKey, type WorkspaceStorage } from "../storage/index.js";
+import { assertWorkspaceQuota } from "../storage/quota.js";
 
 export interface FileTransferInput {
   src_device: string;
@@ -198,6 +199,14 @@ export async function executeFileTransfer(
       }
       const data = await ctx.storage.read(file.key);
       if (!data) continue;
+      if (mode !== "move") {
+        await assertWorkspaceQuota({
+          ownerUserId: ctx.userId,
+          storage: ctx.storage as WorkspaceStorage,
+          existingKey: targetKey,
+          newBytes: data.byteLength,
+        });
+      }
       await ctx.storage.write(targetKey, data);
       transferredBytes += data.byteLength;
     }
@@ -304,6 +313,7 @@ export async function executeFileTransfer(
           direction: "upload",
           storageKey: targetKey,
           maxBytes: TRANSFER_MAX_FILE_BYTES,
+          ownerUserId: ctx.userId,
         }),
       });
     }

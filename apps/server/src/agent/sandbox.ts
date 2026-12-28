@@ -38,12 +38,19 @@ export interface SandboxCreateOptions {
   workspaceId: string;
   image?: string;
   env?: Record<string, string>;
+  timeoutSeconds?: number;
+  /** Skip per-replica in-memory maxActive gate when caller enforces a global Redis cap. */
+  skipLocalLimit?: boolean;
 }
 
 export interface SandboxProvider {
   readonly enabled: boolean;
   readonly kind: "opensandbox" | "disabled";
+  readonly maxActive?: number;
+  readonly warmTtlSeconds?: number;
   create(opts: SandboxCreateOptions): Promise<SandboxInstance>;
+  /** Reconnect to an existing warm sandbox container by ID. */
+  connect?: (sandboxId: string) => Promise<SandboxInstance>;
   /** Optional fast reachability probe; throws SandboxOfflineError when unreachable. */
   ensureReachable?: () => Promise<void>;
   readonly createdAt?: number;
@@ -294,6 +301,38 @@ export class OpenSandboxProvider implements SandboxProvider {
     return this.cfg.maxActive <= 0 || this.active < this.cfg.maxActive;
   }
 
+  get maxActive(): number {
+    return this.cfg.maxActive;
+  }
+
+  get warmTtlSeconds(): number {
+    return this.cfg.warmTtlSeconds;
+  }
+
+  private buildConnectionConfig() {
+    const normalizedBase = normalizeSandboxBaseUrl(this.cfg.domain);
+    const parsed = new URL(normalizedBase);
+    const protocol: "http" | "https" = parsed.protocol === "https:" ? "https" : "http";
+    const extraHeaders = buildSandboxHeaders(this.cfg);
+    delete extraHeaders["OPEN-SANDBOX-API-KEY"];
+    return {
+      protocol,
+      domain: `${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname}`,
+      apiKey: this.cfg.apiKey,
+      useServerProxy: this.cfg.useServerProxy ?? protocol === "https",
+      ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
+    };
+  }
+
+  async connect(sandboxId: string): Promise<SandboxInstance> {
+    await this.ensureReachable();
+    const sandbox = await Sandbox.connect({
+      connectionConfig: this.buildConnectionConfig(),
+      sandboxId,
+    });
+    return new OpenSandboxInstanceHandle(sandbox);
+  }
+
   private probeUrl(): string {
     return `${normalizeSandboxBaseUrl(this.cfg.domain)}/health`;
   }
@@ -348,27 +387,15 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   async create(opts: SandboxCreateOptions): Promise<SandboxInstance> {
     await this.ensureReachable();
-    if (!this.canCreate) {
+    if (!opts.skipLocalLimit && !this.canCreate) {
       throw new Error("OpenSandbox max active sandboxes reached");
     }
     this.active += 1;
     try {
-      const normalizedBase = normalizeSandboxBaseUrl(this.cfg.domain);
-      const parsed = new URL(normalizedBase);
-      const protocol = parsed.protocol === "https:" ? "https" : "http";
-      const extraHeaders = buildSandboxHeaders(this.cfg);
-      delete extraHeaders["OPEN-SANDBOX-API-KEY"];
       const sandbox = await Sandbox.create({
-        connectionConfig: {
-          protocol,
-          domain: `${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname}`,
-          apiKey: this.cfg.apiKey,
-          useServerProxy:
-            this.cfg.useServerProxy ?? protocol === "https",
-          ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
-        },
+        connectionConfig: this.buildConnectionConfig(),
         image: opts.image ?? this.cfg.image,
-        timeoutSeconds: this.cfg.timeoutSeconds,
+        timeoutSeconds: opts.timeoutSeconds ?? this.cfg.timeoutSeconds,
         metadata: { workspaceId: sanitizeSandboxMetadataValue(opts.workspaceId) },
         env: opts.env,
         resource: {
@@ -381,15 +408,25 @@ export class OpenSandboxProvider implements SandboxProvider {
       this.lastProbeError = undefined;
       const handle = new OpenSandboxInstanceHandle(sandbox);
       const originalKill = handle.kill.bind(handle);
+      const originalClose = handle.close.bind(handle);
       let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        this.active = Math.max(0, this.active - 1);
+      };
       handle.kill = async () => {
         try {
           await originalKill();
         } finally {
-          if (!released) {
-            released = true;
-            this.active = Math.max(0, this.active - 1);
-          }
+          release();
+        }
+      };
+      handle.close = async () => {
+        try {
+          await originalClose();
+        } finally {
+          release();
         }
       };
       return handle;
