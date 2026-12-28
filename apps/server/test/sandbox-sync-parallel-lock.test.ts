@@ -99,8 +99,8 @@ describe("sandbox-sync parallel curl -K batch pulls", () => {
     vi.restoreAllMocks();
   });
 
-  it("pulls batches with --parallel --parallel-max 16 and logs counts without leaking signed URLs", async () => {
-    const storage = makeDirectBatchStorage(55);
+  it("pulls batches with --parallel --parallel-max 24 and logs counts without leaking signed URLs", async () => {
+    const storage = makeDirectBatchStorage(205);
     const execCalls: Array<{ cmd: string; timeoutSeconds?: number }> = [];
     const infoSpy = vi.spyOn(console, "info").mockImplementation(() => undefined);
 
@@ -129,7 +129,7 @@ describe("sandbox-sync parallel curl -K batch pulls", () => {
     const session = new SandboxSyncSession(sandbox, storage, [plan]);
     const summary = await session.pullAll();
 
-    expect(summary.pulledFiles).toBe(55);
+    expect(summary.pulledFiles).toBe(205);
     const curlCalls = execCalls.filter((c) => c.cmd.includes('curl --parallel'));
     expect(curlCalls).toHaveLength(2);
 
@@ -141,7 +141,7 @@ describe("sandbox-sync parallel curl -K batch pulls", () => {
       expect(shCheck.status).toBe(0);
 
       const curlLine = call.cmd.split("\n").find((line) => line.startsWith("curl ")) ?? "";
-      expect(curlLine).toContain("--parallel --parallel-max 16");
+      expect(curlLine).toContain("--parallel --parallel-max 24");
       expect(curlLine).toContain("-f");
       expect(curlLine).toContain("--connect-timeout 8");
       expect(curlLine).toContain("--speed-limit 10240");
@@ -155,12 +155,12 @@ describe("sandbox-sync parallel curl -K batch pulls", () => {
 
     const batch1NextCount = (curlCalls[0].cmd.match(/^next$/gm) ?? []).length;
     const batch2NextCount = (curlCalls[1].cmd.match(/^next$/gm) ?? []).length;
-    expect(batch1NextCount).toBe(49);
+    expect(batch1NextCount).toBe(199);
     expect(batch2NextCount).toBe(4);
 
     const logged = infoSpy.mock.calls.map((args) => args.join(" "));
-    expect(logged.some((line) => line.includes("pulled 50/55 files"))).toBe(true);
-    expect(logged.some((line) => line.includes("pulled 55/55 files"))).toBe(true);
+    expect(logged.some((line) => line.includes("pulled 200/205 files"))).toBe(true);
+    expect(logged.some((line) => line.includes("pulled 205/205 files"))).toBe(true);
     for (const line of logged) {
       expect(line).not.toContain("https://");
       expect(line).not.toContain("X-Amz-Signature");

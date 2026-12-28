@@ -1,4 +1,4 @@
-import { context } from "@opentelemetry/api";
+import { context, trace } from "@opentelemetry/api";
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/storage/quota.js", () => ({
@@ -12,8 +12,13 @@ import { createFrozenTools } from "../src/agent/tools.js";
 import { SandboxSyncSession } from "../src/agent/sandbox-sync.js";
 import {
   ConsentGatedSpanProcessor,
+  maskLangfuseData,
+  runWithDetachedOtelContext,
+  withLangfuseTrace,
   withTelemetryConsentContext,
+  withTraceModelAliasContext,
 } from "../src/observability/langfuse.js";
+import { llmSafeFetch, safeFetch } from "../src/lib/safe-fetch.js";
 import type { SandboxInstance } from "../src/agent/sandbox.js";
 import type { WorkspaceStorage } from "../src/storage/index.js";
 
@@ -186,5 +191,178 @@ describe("ConsentGatedSpanProcessor", () => {
 
     expect(started).toEqual(["s-parent", "s-child"]);
     expect(ended).toEqual(["s-child", "s-parent"]);
+  });
+
+  it("rewrites upstream model attributes to modelAlias for opted-in spans", async () => {
+    const endedAttrs: Array<Record<string, unknown>> = [];
+    const delegate = {
+      onStart: vi.fn(),
+      onEnd: vi.fn((span: { attributes: Record<string, unknown> }) => {
+        endedAttrs.push({ ...span.attributes });
+      }),
+      forceFlush: vi.fn(async () => {}),
+      shutdown: vi.fn(async () => {}),
+    };
+    const gate = new ConsentGatedSpanProcessor(delegate as never);
+    const makeSpan = (spanId: string, attrs: Record<string, unknown>, parentSpanId?: string) =>
+      ({
+        spanContext: () => ({ spanId }),
+        attributes: attrs,
+        ...(parentSpanId ? { parentSpanContext: { spanId: parentSpanId } } : {}),
+      }) as never;
+
+    const childSpan = makeSpan(
+      "s-gen",
+      {
+        "gen_ai.request.model": "helloovo-qwen4-35b",
+        "gen_ai.response.model": "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+        "langfuse.observation.model.name": "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+      },
+      "s-root",
+    );
+    const rootSpan = makeSpan("s-root", {
+      "gen_ai.response.model": "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+    });
+
+    await withTelemetryConsentContext(true, () =>
+      withTraceModelAliasContext("helloovo-qwen4-35b", async () => {
+        gate.onStart(rootSpan, context.active());
+        gate.onStart(childSpan, context.active());
+        gate.onEnd(childSpan);
+        gate.onEnd(rootSpan);
+      }),
+    );
+    expect(endedAttrs[0]?.["gen_ai.request.model"]).toBe("helloovo-qwen4-35b");
+    expect(endedAttrs[0]?.["gen_ai.response.model"]).toBe("helloovo-qwen4-35b");
+    expect(endedAttrs[0]?.["langfuse.observation.model.name"]).toBe("helloovo-qwen4-35b");
+    expect(endedAttrs[1]?.["gen_ai.response.model"]).toBe("helloovo-qwen4-35b");
+
+    // Non-aliased span preserves upstream model verbatim.
+    const rawSpan = makeSpan("s-raw", { "gen_ai.response.model": "deepseek-v4.1-flash-1214" });
+    await withTelemetryConsentContext(true, async () => {
+      gate.onStart(rawSpan, context.active());
+      gate.onEnd(rawSpan);
+    });
+    expect(endedAttrs[2]?.["gen_ai.response.model"]).toBe("deepseek-v4.1-flash-1214");
+
+    // Verify maskLangfuseData handles strings, URLs, nested keys, and cycles cleanly.
+    const cyclic: Record<string, unknown> = {
+      apiKey: "plain-secret",
+      nested: {
+        authorization: "Bearer eyJhbGciOiJIUzI1NiJ9.abcdef",
+        url: "https://r2.example.invalid/file?X-Amz-Signature=deadbeef&ok=1",
+        text: "keys: sk-lf-1234567890abcdef pk-lf-abcdef1234567890 ovo_1234567890abcdef AIzaSyDummy1234567890",
+      },
+    };
+    cyclic.self = cyclic;
+    const masked = maskLangfuseData(cyclic) as {
+      apiKey: string;
+      nested: { authorization: string; url: string; text: string };
+    };
+    expect(masked.apiKey).toBe("[REDACTED]");
+    expect(masked.nested.authorization).toBe("[REDACTED]");
+    expect(masked.nested.url).toContain("X-Amz-Signature=***");
+    expect(masked.nested.url).toContain("ok=1");
+    expect(masked.nested.text).not.toContain("1234567890abcdef");
+    expect(masked.nested.text).toContain("sk-lf-123456***");
+    expect(masked.nested.text).toContain("pk-lf-abcdef***");
+    expect(masked.nested.text).toContain("ovo_12345678***");
+    expect(masked.nested.text).toContain("AIzaSyDummy1***");
+  });
+
+  it("detaches active parent OTel span context inside runWithDetachedOtelContext and withLangfuseTrace", async () => {
+    const { AsyncLocalStorageContextManager } = await import(
+      "@opentelemetry/context-async-hooks"
+    );
+    const mgr = new AsyncLocalStorageContextManager().enable();
+    context.setGlobalContextManager(mgr);
+    try {
+      const fakeParentSpan = trace.wrapSpanContext({
+        traceId: "11111111111111111111111111111111",
+        spanId: "2222222222222222",
+        traceFlags: 1,
+      });
+      await context.with(trace.setSpan(context.active(), fakeParentSpan), async () => {
+        expect(trace.getActiveSpan()?.spanContext().traceId).toBe(
+          "11111111111111111111111111111111",
+        );
+        runWithDetachedOtelContext(() => {
+          expect(trace.getActiveSpan()).toBeUndefined();
+        });
+        await withLangfuseTrace({ optIn: false }, async () => {
+          expect(trace.getActiveSpan()).toBeUndefined();
+        });
+        await withLangfuseTrace({ optIn: false, detachContext: false }, async () => {
+          expect(trace.getActiveSpan()?.spanContext().traceId).toBe(
+            "11111111111111111111111111111111",
+          );
+        });
+      });
+    } finally {
+      context.disable();
+    }
+    expect(typeof llmSafeFetch).toBe("function");
+    expect(llmSafeFetch).not.toBe(safeFetch);
+  });
+});
+
+describe("cloud exec auto-recovery when warm sandbox disappears", () => {
+  it("invalidates stale sandbox and retries once on Sandbox not found", async () => {
+    const { storage } = makeFakeStorage();
+    let getCalls = 0;
+    let invalidated = 0;
+    const tools = createFrozenTools({
+      runId: "r-recover",
+      conversationId: "c-recover",
+      userId: "u1",
+      permissionMode: "build",
+      unattended: true,
+      triggerSource: "heartbeat",
+      workspacePrefix: "users/u1/ws",
+      storage,
+      sandboxProvider: {
+        enabled: true,
+        kind: "opensandbox",
+        create: async () => {
+          throw new Error("unused");
+        },
+      },
+      getSandbox: async () => {
+        getCalls += 1;
+        const idx = getCalls;
+        return {
+          id: `sb-${idx}`,
+          async exec() {
+            if (idx === 1) {
+              throw new Error("Sandbox sb-1 not found.");
+            }
+            return { exitCode: 0, stdout: "recovered\n", stderr: "" };
+          },
+          async readFile() {
+            return Buffer.alloc(0);
+          },
+          async writeFile() {},
+          async listFiles() {
+            return [];
+          },
+          async renew() {},
+          async kill() {},
+          async close() {},
+        };
+      },
+      invalidateSandbox: async () => {
+        invalidated += 1;
+      },
+      emit: () => ({} as never),
+      requestApproval: async () => ({ approved: false }),
+    });
+
+    const res = await (tools.exec as any).execute(
+      { command: "echo hi" },
+      { toolCallId: "tc-rec", abortSignal: new AbortController().signal },
+    );
+    expect(invalidated).toBe(1);
+    expect(getCalls).toBe(2);
+    expect(res).toMatchObject({ exitCode: 0, stdout: "recovered\n" });
   });
 });

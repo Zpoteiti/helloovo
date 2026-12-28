@@ -19,15 +19,16 @@ export const SANDBOX_MAX_FILES_PER_WORKSPACE = 10_000;
 export const SANDBOX_MAX_FILE_BYTES = 100 * 1024 * 1024;
 export const SANDBOX_FALLBACK_MAX_FILE_BYTES = 25 * 1024 * 1024;
 export const SANDBOX_MAX_TOTAL_SYNC_BYTES = 500 * 1024 * 1024;
-const PULL_CONCURRENCY = 16;
+const PULL_CONCURRENCY = 24;
 const PUSH_CONCURRENCY = 10;
-const PRESIGN_TTL_SECONDS = 120;
-const PRESIGN_BATCH_SIZE = 50;
+const PRESIGN_TTL_SECONDS = 300;
+const PRESIGN_BATCH_SIZE = 200;
 const CURL_CONNECT_TIMEOUT_SECONDS = 8;
 const CURL_SPEED_LIMIT_BPS = 10_240;
 const CURL_SPEED_TIME_SECONDS = 15;
 const CURL_FILE_MAX_TIME_SECONDS = 60;
 const CURL_ARCHIVE_MAX_TIME_SECONDS = 120;
+const DOWNLOAD_BATCH_EXEC_TIMEOUT_SECONDS = 180;
 const ARCHIVE_COMPACT_MIN_DELTA_COUNT = 20;
 const ARCHIVE_COMPACT_MAX_DELTA_RATIO = 0.15;
 const DELTA_EXEC_BATCH_SIZE = 200;
@@ -546,10 +547,17 @@ export class SandboxSyncSession {
       timeoutSeconds: CURL_ARCHIVE_MAX_TIME_SECONDS + 30,
     });
     if (res.exitCode === 0) return "ok";
+    const errPreview = res.stderr.trim().slice(0, 200);
     if (isCurlNetworkFailure(res.exitCode)) {
+      console.warn(
+        `[sandbox-sync] archive download network failure exit=${res.exitCode} mount=${mountPath}: ${errPreview}`,
+      );
       this.disableDirectTransfer(summary, `curl exit ${res.exitCode} downloading archive`);
       return "fallback";
     }
+    console.warn(
+      `[sandbox-sync] archive download failed exit=${res.exitCode} mount=${mountPath}: ${errPreview}`,
+    );
     return "error";
   }
 
@@ -610,10 +618,19 @@ export class SandboxSyncSession {
         buildCurlConfigWriteSnippet("cfg", cfgLines),
         `curl --parallel --parallel-max ${PULL_CONCURRENCY} ${buildCurlCommonFlags(CURL_FILE_MAX_TIME_SECONDS).join(" ")} -K "$cfg"`,
       ].join("\n");
-      const res = await this.sandbox.exec(cmd, {
+      let res = await this.sandbox.exec(cmd, {
         workingDirectory: "/",
-        timeoutSeconds: PRESIGN_TTL_SECONDS + 15,
+        timeoutSeconds: DOWNLOAD_BATCH_EXEC_TIMEOUT_SECONDS,
       });
+      if (res.exitCode === 28) {
+        console.warn(
+          `[sandbox-sync] retrying batch ${i + 1}-${i + batch.length}/${items.length} for ${mountPath} after curl timeout`,
+        );
+        res = await this.sandbox.exec(cmd, {
+          workingDirectory: "/",
+          timeoutSeconds: DOWNLOAD_BATCH_EXEC_TIMEOUT_SECONDS,
+        });
+      }
       if (res.exitCode !== 0) {
         if (isCurlNetworkFailure(res.exitCode)) {
           this.disableDirectTransfer(summary, `curl exit ${res.exitCode} downloading files`);
@@ -636,9 +653,11 @@ export class SandboxSyncSession {
     targetGen: number,
     baseline: Map<string, BaselineEntry>,
     summary: SyncSummary,
+    options?: { mode?: "exact" | "monotonic" },
   ): Promise<boolean> {
     if (!this.isDirectTransferEnabled || !this.storage.presignPut) return false;
     if (baseline.size === 0) return false;
+    const t0 = Date.now();
     const archiveKey = archiveKeyForGen(plan.storagePrefix, targetGen);
     const manifestKey = manifestKeyForGen(plan.storagePrefix, targetGen);
     const uploadUrl = await this.storage.presignPut(
@@ -674,6 +693,9 @@ export class SandboxSyncSession {
       timeoutSeconds: CURL_ARCHIVE_MAX_TIME_SECONDS + 30,
     });
     if (res.exitCode !== 0) {
+      console.warn(
+        `[sandbox-sync] pack archive failed mount=${plan.mountPath} gen=${targetGen} exit=${res.exitCode} stderr=${res.stderr.trim().slice(0, 200)}`,
+      );
       if (isCurlNetworkFailure(res.exitCode)) {
         this.disableDirectTransfer(summary, `curl exit ${res.exitCode} uploading archive`);
       }
@@ -699,14 +721,21 @@ export class SandboxSyncSession {
       { gen: targetGen, archiveKey, manifestKey },
       targetGen,
       this.storage,
+      options,
     );
     if (!swapped) {
+      console.info(
+        `[sandbox-sync] archive pointer swap skipped mount=${plan.mountPath} gen=${targetGen} mode=${options?.mode ?? "exact"}`,
+      );
       await Promise.all([
         this.storage.delete(archiveKey).catch(() => undefined),
         this.storage.delete(manifestKey).catch(() => undefined),
       ]);
       return false;
     }
+    console.info(
+      `[sandbox-sync] packed baseline mount=${plan.mountPath} gen=${targetGen} files=${baseline.size} mode=${options?.mode ?? "exact"} durMs=${Date.now() - t0}`,
+    );
     return true;
   }
 
@@ -1064,6 +1093,7 @@ export class SandboxSyncSession {
     const maxTotalBytes = this.maxTotalBytes();
 
     for (const plan of this.plans) {
+      const planStartMs = Date.now();
       const baseline = new Map<string, BaselineEntry>();
       this.baselines.set(plan.mountPath, baseline);
 
@@ -1083,6 +1113,7 @@ export class SandboxSyncSession {
               summary,
             );
             if (archiveRes === "ok") {
+              let cleanCount = 0;
               for (const [relPath, entry] of Object.entries(manifest.files)) {
                 if (
                   !entry ||
@@ -1100,7 +1131,11 @@ export class SandboxSyncSession {
                 summary.pulledFiles += 1;
                 summary.pulledBytes += entry.size;
                 totalBytesRef.value += entry.size;
+                cleanCount += 1;
               }
+              console.info(
+                `[sandbox-sync] clean tarball pull ${plan.mountPath}: gen=${currentGen} files=${cleanCount} durMs=${Date.now() - planStartMs}`,
+              );
               if (!plan.writable) {
                 await this.sandbox
                   .exec(`chmod -R a-w ${shellQuote(plan.mountPath)}`, {
@@ -1241,8 +1276,23 @@ export class SandboxSyncSession {
           summary,
         );
         if (relayTruncated) truncated = true;
+        console.info(
+          `[sandbox-sync] server-relayed pull ${plan.mountPath}: gen=${currentGen} files=${baseline.size} durMs=${Date.now() - planStartMs}`,
+        );
       } else if (!truncated && baseline.size > 0) {
-        await this.packAndPublishArchive(plan, currentGen, baseline, summary).catch(() => false);
+        console.info(
+          `[sandbox-sync] cold direct pull ${plan.mountPath}: gen=${currentGen} files=${baseline.size} durMs=${Date.now() - planStartMs}`,
+        );
+        // Use monotonic CAS so concurrent writes mid-pull don't discard this fresh baseline tarball.
+        await this.packAndPublishArchive(plan, currentGen, baseline, summary, {
+          mode: "monotonic",
+        }).catch((err) => {
+          console.warn(
+            `[sandbox-sync] cold baseline publish failed mount=${plan.mountPath} gen=${currentGen}:`,
+            err instanceof Error ? err.message : String(err),
+          );
+          return false;
+        });
       }
 
       if (!plan.writable) {
@@ -1668,7 +1718,13 @@ export class SandboxSyncSession {
               nextGen,
               baseline,
               summary,
-            ).catch(() => false);
+            ).catch((err) => {
+              console.warn(
+                `[sandbox-sync] push baseline publish failed mount=${plan.mountPath} gen=${nextGen}:`,
+                err instanceof Error ? err.message : String(err),
+              );
+              return false;
+            });
             if (packed) {
               this.pulledGens.set(plan.storagePrefix, nextGen);
             }

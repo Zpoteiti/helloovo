@@ -16,6 +16,7 @@ import {
   messages,
   pendingApprovals,
   pendingMessages,
+  userPreferences,
 } from "../db/schema.js";
 import {
   appendMessage,
@@ -34,6 +35,7 @@ import {
   listBackgroundTasksForConversation,
 } from "../agent/background-tasks.js";
 import { compactConversation } from "../agent/compaction.js";
+import { withLangfuseOperationSpan } from "../observability/langfuse.js";
 import { eventBus } from "../agent/event-bus.js";
 import { ensureMemoryDocuments, updateMemoryDocument } from "../memory/service.js";
 import {
@@ -396,7 +398,24 @@ conversationRoutes.post("/api/conversations/:id/commands", async (c) => {
   const body = await parseJsonBody(c, commandSchema);
   switch (body.command) {
     case "/compact": {
-      const result = await compactConversation(id, user.id);
+      const [pref] = await db
+        .select({ telemetryOptIn: userPreferences.telemetryOptIn })
+        .from(userPreferences)
+        .where(eq(userPreferences.userId, user.id))
+        .limit(1);
+      const result = await withLangfuseOperationSpan(
+        {
+          userId: user.id,
+          sessionId: id,
+          traceName: `compact:${id}`,
+          tags: ["manual_compact"],
+          detachContext: true,
+          optIn: Boolean(pref?.telemetryOptIn),
+        },
+        "compact_conversation",
+        { "helloovo.compact.source": "manual" },
+        () => compactConversation(id, user.id),
+      );
       return c.json({ ok: true, command: body.command, ...result });
     }
     case "/new": {

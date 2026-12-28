@@ -11,7 +11,11 @@ import { startScheduler, stopScheduler } from "./scheduler/boss.js";
 import { cloudMcpHub } from "./mcp/cloud-hub.js";
 import { channelManager } from "./channels/manager.js";
 import { reapStaleBackgroundTasks } from "./agent/background-tasks.js";
-import { releaseOwnedRunLeases, reapStaleRuns } from "./agent/runtime.js";
+import {
+  interruptActiveRunsForShutdown,
+  releaseOwnedRunLeases,
+  reapStaleRuns,
+} from "./agent/runtime.js";
 import { createSandboxProvider } from "./agent/sandbox.js";
 import { setWarmSandboxKiller } from "./agent/sandbox-registry.js";
 import { reapStaleVoiceCalls } from "./voice/registry.js";
@@ -132,6 +136,7 @@ async function shutdown(signal: string): Promise<void> {
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
     });
+    await interruptActiveRunsForShutdown(2_500).catch(() => undefined);
     await releaseOwnedRunLeases().catch(() => 0);
     await stopScheduler();
     stopCatalogRefreshTimer();

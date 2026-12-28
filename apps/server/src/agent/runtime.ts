@@ -141,10 +141,15 @@ import {
   sendPushToUser,
 } from "../notifications/web-push.js";
 import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
-import { withLangfuseTrace } from "../observability/langfuse.js";
+import {
+  recordLangfuseErrorSpan,
+  runWithDetachedOtelContext,
+  withLangfuseTrace,
+} from "../observability/langfuse.js";
 import {
   getActiveRunHandle,
   hasActiveRunHandle,
+  listActiveRunHandles,
   registerActiveRun,
   unregisterActiveRun,
 } from "./active-runs.js";
@@ -404,6 +409,13 @@ async function attachDynamicTrailingContext(input: {
   }
 }
 
+const SHUTDOWN_ABORT_REASON = Symbol("server_shutdown");
+const inFlightRunPromises = new Map<string, Promise<void>>();
+
+function isShutdownAbort(signal: AbortSignal): boolean {
+  return signal.aborted && signal.reason === SHUTDOWN_ABORT_REASON;
+}
+
 async function executeRun(runId: string): Promise<void> {
   const [run] = await db
     .select()
@@ -418,6 +430,8 @@ async function executeRun(runId: string): Promise<void> {
   const abort = new AbortController();
   let releaseFreeSlot: (() => Promise<void>) | null = null;
   let renewFreeSlot: (() => Promise<void>) | null = null;
+  let telemetryOptInForTrace = false;
+  let enteredLangfuseTrace = false;
   const leaseTimer = setInterval(() => {
     void db
       .update(agentRuns)
@@ -535,6 +549,7 @@ async function executeRun(runId: string): Promise<void> {
       .from(userPreferences)
       .where(eq(userPreferences.userId, run.userId))
       .limit(1);
+    telemetryOptInForTrace = Boolean(preference?.telemetryOptIn);
     const [userRow] = await db
       .select({ name: users.name })
       .from(users)
@@ -739,6 +754,7 @@ async function executeRun(runId: string): Promise<void> {
       })),
       getSandbox: managedSandbox.getSandbox,
       getWarmSandbox: managedSandbox.getWarmSandbox,
+      invalidateSandbox: managedSandbox.invalidateSandbox,
       onCloudFileWrite: managedSandbox.onCloudFileWrite,
       afterSandboxExec: managedSandbox.afterSandboxExec,
       emit: (payload) => emit(runId, payload),
@@ -1692,13 +1708,16 @@ async function executeRun(runId: string): Promise<void> {
       },
     });
 
+    enteredLangfuseTrace = true;
     const result = await withLangfuseTrace(
       {
         userId: run.userId,
         sessionId: run.conversationId,
         traceName: `run:${runId}`,
         tags: [run.triggerSource],
-        optIn: Boolean(preference?.telemetryOptIn),
+        modelAlias: usingFreeModel ? modelId : undefined,
+        detachContext: true,
+        optIn: telemetryOptInForTrace,
       },
       async () => {
         const runStreamAttempt = async (
@@ -1884,6 +1903,11 @@ async function executeRun(runId: string): Promise<void> {
       }
     }
 
+    if (isShutdownAbort(abort.signal)) {
+      unregisterActiveRun(runId);
+      clearRunWakeups(runId);
+      return;
+    }
     if (run.cancelRequested || abort.signal.aborted) {
       await finish("cancelled");
     } else if (result.streamError && !result.assistantText.trim()) {
@@ -1892,6 +1916,13 @@ async function executeRun(runId: string): Promise<void> {
       await finish("completed");
     }
   } catch (error) {
+    if (isShutdownAbort(abort.signal)) {
+      // Leave DB status as `running` with expired lease (released during shutdown)
+      // so the replacement replica's reaper auto-resumes while OTel spans flush cleanly.
+      unregisterActiveRun(runId);
+      clearRunWakeups(runId);
+      return;
+    }
     if (abort.signal.aborted || (error as { name?: string })?.name === "AbortError") {
       await finish("cancelled");
     } else {
@@ -1899,17 +1930,30 @@ async function executeRun(runId: string): Promise<void> {
         error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
           ? (error as { code: string }).code
           : "internal_error";
-      await finish("failed", {
-        code,
-        message: error instanceof Error ? error.message : String(error),
-      });
+      const message = error instanceof Error ? error.message : String(error);
+      if (!enteredLangfuseTrace && telemetryOptInForTrace) {
+        await recordLangfuseErrorSpan(
+          {
+            userId: run.userId,
+            sessionId: run.conversationId,
+            traceName: `run:${runId}`,
+            tags: [run.triggerSource, "pre_loop_error"],
+            detachContext: true,
+            optIn: true,
+          },
+          { code, message },
+        );
+      }
+      await finish("failed", { code, message });
     }
   } finally {
     if (releaseFreeSlot) {
       await releaseFreeSlot().catch(() => undefined);
     }
-    await drainPendingAndContinue(run.conversationId).catch(() => undefined);
-    await triggerBackgroundWakeupRun(run.conversationId).catch(() => undefined);
+    if (!isShutdownAbort(abort.signal)) {
+      await drainPendingAndContinue(run.conversationId).catch(() => undefined);
+      await triggerBackgroundWakeupRun(run.conversationId).catch(() => undefined);
+    }
   }
 }
 
@@ -1923,7 +1967,14 @@ async function enqueueRun(
     ...values,
   });
   setImmediate(() => {
-    void executeRun(runId).catch(() => undefined);
+    runWithDetachedOtelContext(() => {
+      const runPromise = executeRun(runId)
+        .catch(() => undefined)
+        .finally(() => {
+          inFlightRunPromises.delete(runId);
+        });
+      inFlightRunPromises.set(runId, runPromise);
+    });
   });
   return runId;
 }
@@ -2355,6 +2406,25 @@ export async function startChannelRun(input: {
     permissionMode: input.permissionMode ?? conversation.permissionMode,
   });
   return { runId };
+}
+
+export async function interruptActiveRunsForShutdown(
+  timeoutMs = 2_500,
+): Promise<void> {
+  const handles = listActiveRunHandles();
+  for (const [, handle] of handles) {
+    handle.abort.abort(SHUTDOWN_ABORT_REASON);
+  }
+  if (inFlightRunPromises.size === 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    Promise.allSettled([...inFlightRunPromises.values()]),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+      timer.unref?.();
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
 }
 
 export async function releaseOwnedRunLeases(): Promise<number> {
