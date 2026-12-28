@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Camera,
@@ -27,7 +26,6 @@ import { PushNotificationsCard } from "./PushNotificationsCard";
 export function SettingsAccount() {
   const { t } = useI18n();
   const { me, setMe, logout } = useAuth();
-  const navigate = useNavigate();
   const queryClient = useQueryClient();
 
   const [name, setName] = useState(me?.user?.name ?? "");
@@ -117,7 +115,7 @@ export function SettingsAccount() {
     } finally {
       setSigningOut(false);
       setSignOutOpen(false);
-      navigate("/auth", { replace: true });
+      window.location.replace("/auth");
     }
   };
 

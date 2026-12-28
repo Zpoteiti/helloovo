@@ -72,6 +72,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } catch {
       // ignore
     }
+    await queryClient.cancelQueries();
     queryClient.setQueryData(["me"], undefined);
     queryClient.clear();
   }, [queryClient]);
