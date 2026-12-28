@@ -298,4 +298,69 @@ describe("sandbox workspace sync", () => {
     expect(store.has("workspaces/team/evil-link")).toBe(false);
     expect(store.has("workspaces/team/big.bin")).toBe(false);
   });
+
+  it("uploads changed files concurrently and re-probes direct transfer after tools are installed", async () => {
+    const { store, storage } = makeFakeStorage({});
+    let presignAvailable = false;
+    const origWrite = storage.write.bind(storage);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    storage.write = async (key, bytes, contentType) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 15));
+      try {
+        return await origWrite(key, bytes, contentType);
+      } finally {
+        inFlight -= 1;
+      }
+    };
+    (storage as { presignGet?: (k: string) => Promise<string> }).presignGet = async (k) =>
+      `https://r2.example/get/${k}`;
+    (storage as { presignPut?: (k: string) => Promise<string> }).presignPut = async (k) =>
+      `https://r2.example/put/${k}`;
+
+    const { fs, sandbox } = makeFakeSandbox();
+    const execOrig = sandbox.exec.bind(sandbox);
+    let probeCalls = 0;
+    sandbox.exec = async (cmd, opts) => {
+      if (cmd.includes("command -v curl")) {
+        probeCalls += 1;
+        return { exitCode: presignAvailable ? 0 : 127, stdout: "", stderr: "" };
+      }
+      return execOrig(cmd, opts);
+    };
+
+    const plans = resolveSandboxMountPlans([
+      {
+        id: "p1",
+        name: "Default",
+        storagePrefix: "users/u1/workspace",
+        ownerUserId: "u1",
+        orgId: null,
+        role: "owner",
+        writable: true,
+        isDefault: true,
+      },
+    ]);
+    const session = new SandboxSyncSession(sandbox, storage, plans);
+    await session.pullAll();
+    expect(probeCalls).toBe(1);
+    expect(session.isDirectTransferEnabled).toBe(false);
+
+    for (let i = 0; i < 12; i += 1) {
+      fs.set(`/workspace/skills/s${i}/SKILL.md`, Buffer.from(`skill-${i}`, "utf8"));
+    }
+    const pushRes = await session.pushAll();
+    expect(pushRes.pushedFiles).toBe(12);
+    expect(probeCalls).toBe(2);
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(store.size).toBe(12);
+
+    // Once curl is installed, the next pushAll() re-probes and enables direct transfer.
+    presignAvailable = true;
+    await session.pushAll();
+    expect(probeCalls).toBe(3);
+    expect(session.isDirectTransferEnabled).toBe(true);
+  });
 });

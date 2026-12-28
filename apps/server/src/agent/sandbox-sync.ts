@@ -20,6 +20,7 @@ export const SANDBOX_MAX_FILE_BYTES = 100 * 1024 * 1024;
 export const SANDBOX_FALLBACK_MAX_FILE_BYTES = 25 * 1024 * 1024;
 export const SANDBOX_MAX_TOTAL_SYNC_BYTES = 500 * 1024 * 1024;
 const PULL_CONCURRENCY = 16;
+const PUSH_CONCURRENCY = 10;
 const PRESIGN_TTL_SECONDS = 120;
 const PRESIGN_BATCH_SIZE = 50;
 const CURL_CONNECT_TIMEOUT_SECONDS = 8;
@@ -422,6 +423,7 @@ export class SandboxSyncSession {
   private readonly pulledGens = new Map<string, number>();
   private pulled = false;
   private directTransferAvailable: boolean | null = null;
+  private directTransferDisabledReason: "missing_tools" | "network" | "no_presign" | null = null;
   private directFallbackWarned = false;
 
   constructor(
@@ -456,16 +458,30 @@ export class SandboxSyncSession {
 
   private disableDirectTransfer(summary: SyncSummary, reason: string): void {
     this.directTransferAvailable = false;
+    this.directTransferDisabledReason = "network";
     this.warnFallbackOnce(summary, reason);
   }
 
-  private async ensureDirectTransferProbed(summary: SyncSummary): Promise<boolean> {
-    if (this.directTransferAvailable !== null) return this.directTransferAvailable;
+  private async ensureDirectTransferProbed(
+    summary: SyncSummary,
+    options?: { allowRetryMissingTools?: boolean },
+  ): Promise<boolean> {
+    if (this.directTransferAvailable === true) return true;
+    if (
+      this.directTransferAvailable === false &&
+      !(
+        options?.allowRetryMissingTools &&
+        this.directTransferDisabledReason === "missing_tools"
+      )
+    ) {
+      return false;
+    }
     if (
       typeof this.storage.presignGet !== "function" ||
       typeof this.storage.presignPut !== "function"
     ) {
       this.directTransferAvailable = false;
+      this.directTransferDisabledReason = "no_presign";
       return false;
     }
     const probe = await this.sandbox
@@ -476,7 +492,10 @@ export class SandboxSyncSession {
       .catch(() => ({ exitCode: 127, stdout: "", stderr: "" }));
     this.directTransferAvailable = probe.exitCode === 0;
     if (!this.directTransferAvailable) {
+      this.directTransferDisabledReason = "missing_tools";
       this.warnFallbackOnce(summary, "missing curl, tar, gzip, or /etc/ssl/certs");
+    } else {
+      this.directTransferDisabledReason = null;
     }
     return this.directTransferAvailable;
   }
@@ -1040,9 +1059,9 @@ export class SandboxSyncSession {
     };
     if (!this.pulled) return summary;
 
-    await this.ensureDirectTransferProbed(summary);
+    await this.ensureDirectTransferProbed(summary, { allowRetryMissingTools: true });
     const maxTotalBytes = this.maxTotalBytes();
-    let pushedBytes = 0;
+    let reservedBytes = 0;
 
     for (const plan of this.plans) {
       if (!plan.writable) continue;
@@ -1067,22 +1086,11 @@ export class SandboxSyncSession {
         const records = parseBatchedScanOutput(scan.stdout);
         let truncated = records.length > SANDBOX_MAX_FILES_PER_WORKSPACE;
         const seen = new Set<string>();
-        const quotaByOwner = new Map<string, number>();
+        let ownerUsedBytes = 0;
         let hasChanges = false;
         let hasConflict = false;
 
-        const getOwnerUsedBytes = async (ownerUserId: string): Promise<number> => {
-          const cached = quotaByOwner.get(ownerUserId);
-          if (cached !== undefined) return cached;
-          try {
-            const { usedBytes } = await getUserWorkspaceUsage(ownerUserId, this.storage);
-            quotaByOwner.set(ownerUserId, usedBytes);
-            return usedBytes;
-          } catch {
-            return 0;
-          }
-        };
-
+        const candidates: Array<{ hash: string; size: number; relPath: string }> = [];
         for (const record of records.slice(0, SANDBOX_MAX_FILES_PER_WORKSPACE)) {
           const { hash, size, relPath } = record;
           if (isSkippedRelativePath(relPath) || relPath.includes("\n") || relPath.includes("\r")) {
@@ -1100,146 +1108,202 @@ export class SandboxSyncSession {
             truncated = true;
             continue;
           }
-          if (pushedBytes + size > maxTotalBytes) {
-            summary.skippedFiles += 1;
-            truncated = true;
-            summary.warnings.push(
-              `${plan.mountPath}/${relPath}: total sync byte cap (${maxTotalBytes}) reached`,
-            );
-            continue;
-          }
-          const storageKey = `${plan.storagePrefix}/${relPath}`;
+          candidates.push(record);
+        }
+
+        if (plan.ownerUserId && candidates.length > 0) {
           try {
-            const conflictCheck = await this.checkRemoteConflict(storageKey, hash, prev);
-            if (conflictCheck.status === "skip_identical") {
-              baseline.set(relPath, {
-                hash: conflictCheck.hash,
-                size: conflictCheck.existingSize,
-                ...(conflictCheck.etag ? { etag: conflictCheck.etag } : {}),
-              });
+            const { usedBytes } = await getUserWorkspaceUsage(plan.ownerUserId, this.storage);
+            ownerUsedBytes = usedBytes;
+          } catch {
+            ownerUsedBytes = 0;
+          }
+        }
+
+        let cursor = 0;
+        const pushWorker = async () => {
+          for (;;) {
+            const idx = cursor;
+            cursor += 1;
+            const record = candidates[idx];
+            if (!record) return;
+            const { hash, size, relPath } = record;
+            const prev = baseline.get(relPath);
+            if (reservedBytes + size > maxTotalBytes) {
+              summary.skippedFiles += 1;
+              truncated = true;
+              summary.warnings.push(
+                `${plan.mountPath}/${relPath}: total sync byte cap (${maxTotalBytes}) reached`,
+              );
               continue;
             }
-            if (conflictCheck.status === "conflict") {
-              hasConflict = true;
-              if (conflictCheck.hash) {
+            const storageKey = `${plan.storagePrefix}/${relPath}`;
+            let totalReserved = size;
+            let ownerReservedDelta = 0;
+            reservedBytes += totalReserved;
+            try {
+              const conflictCheck = await this.checkRemoteConflict(storageKey, hash, prev);
+              if (conflictCheck.status === "skip_identical") {
+                reservedBytes -= totalReserved;
+                totalReserved = 0;
                 baseline.set(relPath, {
                   hash: conflictCheck.hash,
                   size: conflictCheck.existingSize,
                   ...(conflictCheck.etag ? { etag: conflictCheck.etag } : {}),
                 });
+                continue;
               }
-              summary.skippedFiles += 1;
-              summary.warnings.push(
-                `${plan.mountPath}/${relPath}: conflict detected; kept newer remote copy`,
-              );
-              continue;
-            }
-            const existingSize = conflictCheck.existingSize;
-            if (plan.ownerUserId) {
-              const used = await getOwnerUsedBytes(plan.ownerUserId);
-              const projected = Math.max(0, used - existingSize) + size;
-              if (projected > config.workspaceQuotaBytes) {
+              if (conflictCheck.status === "conflict") {
+                reservedBytes -= totalReserved;
+                totalReserved = 0;
+                hasConflict = true;
+                if (conflictCheck.hash) {
+                  baseline.set(relPath, {
+                    hash: conflictCheck.hash,
+                    size: conflictCheck.existingSize,
+                    ...(conflictCheck.etag ? { etag: conflictCheck.etag } : {}),
+                  });
+                }
                 summary.skippedFiles += 1;
                 summary.warnings.push(
-                  `${plan.mountPath}/${relPath}: skipped (workspace storage quota exceeded)`,
+                  `${plan.mountPath}/${relPath}: conflict detected; kept newer remote copy`,
                 );
                 continue;
               }
-            }
-
-            let uploadedBytes = size;
-            let uploadedDirect = false;
-            if (this.isDirectTransferEnabled) {
-              const directRes = await this.uploadFileDirect(
-                storageKey,
-                plan.mountPath,
-                relPath,
-                summary,
-              );
-              if (directRes === "symlink") {
-                summary.skippedFiles += 1;
-                summary.warnings.push(
-                  `${plan.mountPath}/${relPath}: skipped (symbolic link refused)`,
-                );
-                continue;
-              }
-              if (directRes === "ok") {
-                uploadedDirect = true;
-              }
-            }
-
-            if (!uploadedDirect) {
-              const readRes = await readSandboxFileNoFollow(
-                this.sandbox,
-                plan.mountPath,
-                relPath,
-                SANDBOX_FALLBACK_MAX_FILE_BYTES,
-              );
-              if (!readRes.ok) {
-                summary.skippedFiles += 1;
-                summary.warnings.push(
-                  `${plan.mountPath}/${relPath}: skipped (${readRes.detail})`,
-                );
-                continue;
-              }
-              const bytes = readRes.bytes;
-              if (bytes.byteLength > SANDBOX_FALLBACK_MAX_FILE_BYTES) {
-                summary.skippedFiles += 1;
-                summary.warnings.push(
-                  `${plan.mountPath}/${relPath}: skipped (exceeds ${SANDBOX_FALLBACK_MAX_FILE_BYTES} bytes after read)`,
-                );
-                continue;
-              }
-              if (pushedBytes + bytes.byteLength > maxTotalBytes) {
-                summary.skippedFiles += 1;
-                truncated = true;
-                summary.warnings.push(
-                  `${plan.mountPath}/${relPath}: total sync byte cap (${maxTotalBytes}) reached`,
-                );
-                continue;
-              }
+              const existingSize = conflictCheck.existingSize;
               if (plan.ownerUserId) {
-                const used = await getOwnerUsedBytes(plan.ownerUserId);
-                const projected = Math.max(0, used - existingSize) + bytes.byteLength;
-                if (projected > config.workspaceQuotaBytes) {
+                const delta = size - existingSize;
+                if (ownerUsedBytes + delta > config.workspaceQuotaBytes) {
+                  reservedBytes -= totalReserved;
+                  totalReserved = 0;
                   summary.skippedFiles += 1;
                   summary.warnings.push(
                     `${plan.mountPath}/${relPath}: skipped (workspace storage quota exceeded)`,
                   );
                   continue;
                 }
-                quotaByOwner.set(plan.ownerUserId, projected);
+                ownerReservedDelta = delta;
+                ownerUsedBytes += ownerReservedDelta;
               }
-              await this.storage.write(storageKey, bytes);
-              uploadedBytes = bytes.byteLength;
-            } else if (plan.ownerUserId) {
-              const used = await getOwnerUsedBytes(plan.ownerUserId);
-              quotaByOwner.set(
-                plan.ownerUserId,
-                Math.max(0, used - existingSize) + uploadedBytes,
+
+              let uploadedBytes = size;
+              let uploadedDirect = false;
+              if (this.isDirectTransferEnabled) {
+                const directRes = await this.uploadFileDirect(
+                  storageKey,
+                  plan.mountPath,
+                  relPath,
+                  summary,
+                );
+                if (directRes === "symlink") {
+                  reservedBytes -= totalReserved;
+                  totalReserved = 0;
+                  ownerUsedBytes -= ownerReservedDelta;
+                  ownerReservedDelta = 0;
+                  summary.skippedFiles += 1;
+                  summary.warnings.push(
+                    `${plan.mountPath}/${relPath}: skipped (symbolic link refused)`,
+                  );
+                  continue;
+                }
+                if (directRes === "ok") {
+                  uploadedDirect = true;
+                }
+              }
+
+              if (!uploadedDirect) {
+                const readRes = await readSandboxFileNoFollow(
+                  this.sandbox,
+                  plan.mountPath,
+                  relPath,
+                  SANDBOX_FALLBACK_MAX_FILE_BYTES,
+                );
+                if (!readRes.ok) {
+                  reservedBytes -= totalReserved;
+                  totalReserved = 0;
+                  ownerUsedBytes -= ownerReservedDelta;
+                  ownerReservedDelta = 0;
+                  summary.skippedFiles += 1;
+                  summary.warnings.push(
+                    `${plan.mountPath}/${relPath}: skipped (${readRes.detail})`,
+                  );
+                  continue;
+                }
+                const bytes = readRes.bytes;
+                if (bytes.byteLength > SANDBOX_FALLBACK_MAX_FILE_BYTES) {
+                  reservedBytes -= totalReserved;
+                  totalReserved = 0;
+                  ownerUsedBytes -= ownerReservedDelta;
+                  ownerReservedDelta = 0;
+                  summary.skippedFiles += 1;
+                  summary.warnings.push(
+                    `${plan.mountPath}/${relPath}: skipped (exceeds ${SANDBOX_FALLBACK_MAX_FILE_BYTES} bytes after read)`,
+                  );
+                  continue;
+                }
+                const totalAdjust = bytes.byteLength - totalReserved;
+                if (reservedBytes + totalAdjust > maxTotalBytes) {
+                  reservedBytes -= totalReserved;
+                  totalReserved = 0;
+                  ownerUsedBytes -= ownerReservedDelta;
+                  ownerReservedDelta = 0;
+                  summary.skippedFiles += 1;
+                  truncated = true;
+                  summary.warnings.push(
+                    `${plan.mountPath}/${relPath}: total sync byte cap (${maxTotalBytes}) reached`,
+                  );
+                  continue;
+                }
+                if (plan.ownerUserId) {
+                  const newDelta = bytes.byteLength - existingSize;
+                  const deltaAdjust = newDelta - ownerReservedDelta;
+                  if (ownerUsedBytes + deltaAdjust > config.workspaceQuotaBytes) {
+                    reservedBytes -= totalReserved;
+                    totalReserved = 0;
+                    ownerUsedBytes -= ownerReservedDelta;
+                    ownerReservedDelta = 0;
+                    summary.skippedFiles += 1;
+                    summary.warnings.push(
+                      `${plan.mountPath}/${relPath}: skipped (workspace storage quota exceeded)`,
+                    );
+                    continue;
+                  }
+                  ownerUsedBytes += deltaAdjust;
+                  ownerReservedDelta = newDelta;
+                }
+                reservedBytes += totalAdjust;
+                totalReserved = bytes.byteLength;
+                await this.storage.write(storageKey, bytes);
+                uploadedBytes = bytes.byteLength;
+              }
+
+              const newHead =
+                typeof this.storage.head === "function"
+                  ? await this.storage.head(storageKey).catch(() => null)
+                  : null;
+              baseline.set(relPath, {
+                hash,
+                size: uploadedBytes,
+                ...(newHead?.etag ? { etag: newHead.etag } : {}),
+              });
+              summary.pushedFiles += 1;
+              hasChanges = true;
+              if (plan.isDefault && (relPath === "skills" || relPath.startsWith("skills/"))) {
+                summary.skillsChanged = true;
+              }
+            } catch (error) {
+              reservedBytes -= totalReserved;
+              ownerUsedBytes -= ownerReservedDelta;
+              summary.warnings.push(
+                `${plan.mountPath}/${relPath}: failed to push (${error instanceof Error ? error.message : String(error)})`,
               );
             }
-
-            const newHead =
-              typeof this.storage.head === "function"
-                ? await this.storage.head(storageKey).catch(() => null)
-                : null;
-            pushedBytes += uploadedBytes;
-            baseline.set(relPath, {
-              hash,
-              size: uploadedBytes,
-              ...(newHead?.etag ? { etag: newHead.etag } : {}),
-            });
-            summary.pushedFiles += 1;
-            hasChanges = true;
-            if (plan.isDefault && (relPath === "skills" || relPath.startsWith("skills/"))) {
-              summary.skillsChanged = true;
-            }
-          } catch (error) {
-            summary.warnings.push(
-              `${plan.mountPath}/${relPath}: failed to push (${error instanceof Error ? error.message : String(error)})`,
-            );
           }
+        };
+
+        const workerCount = Math.min(PUSH_CONCURRENCY, candidates.length);
+        if (workerCount > 0) {
+          await Promise.all(Array.from({ length: workerCount }, () => pushWorker()));
         }
 
         // Only propagate deletions for previously synced files when the scan

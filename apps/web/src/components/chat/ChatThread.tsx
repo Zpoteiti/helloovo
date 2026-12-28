@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { RefreshCw } from "lucide-react";
 import { useI18n } from "../../lib/i18n";
 import type {
+  ChatAttachment,
   ChatMessage,
   MessageError,
   PendingApproval,
@@ -65,6 +66,7 @@ interface DisplayMessage {
   content: string;
   thinking: string;
   toolCalls: ToolCallRecord[];
+  attachments?: ChatAttachment[];
   error: MessageError | string | null;
   failed: boolean;
   streaming: boolean;
@@ -106,6 +108,7 @@ export function groupDisplayMessages(
       content,
       thinking,
       toolCalls: [...toolCalls],
+      attachments: message.attachments,
       error: message.error ?? null,
       failed: message.status === "failed",
       streaming: false,
@@ -240,6 +243,7 @@ export function ChatThread({
                 content={message.content}
                 thinking={message.thinking || undefined}
                 toolCalls={message.toolCalls}
+                attachments={message.attachments}
                 error={message.error}
                 failed={message.failed}
                 streaming={message.streaming}
@@ -283,6 +287,7 @@ export function ChatThread({
                 role="user"
                 userName={currentUserName}
                 content={message.content ?? ""}
+                attachments={message.attachments}
                 timestamp={message.createdAt}
                 timezone={timezone}
               />

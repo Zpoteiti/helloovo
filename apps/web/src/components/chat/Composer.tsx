@@ -11,6 +11,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { attachmentRawUrl } from "../../lib/api";
 import { formatBytes } from "../../lib/format";
 import { useClickOutside } from "../../lib/hooks";
 import { useI18n } from "../../lib/i18n";
@@ -350,30 +351,73 @@ export function Composer({
         ) : null}
 
         {attachments.length > 0 ? (
-          <div className="flex flex-wrap gap-1.5 px-3 pt-3">
-            {attachments.map((attachment) => (
-              <span
-                key={attachment.storageKey}
-                className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-border bg-surface2 px-2 py-1 text-[11px] text-text"
-              >
-                <FileText className="h-3.5 w-3.5 shrink-0 text-accent" />
-                <span className="max-w-[180px] truncate">{attachment.filename}</span>
-                <span className="shrink-0 text-faint">{formatBytes(attachment.sizeBytes)}</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setAttachments((prev) =>
-                      prev.filter((item) => item.storageKey !== attachment.storageKey),
-                    )
-                  }
-                  className="ml-0.5 flex h-4 w-4 cursor-pointer items-center justify-center rounded text-faint hover:bg-surface3 hover:text-text"
-                  title={t("chat.removeAttachment")}
-                  aria-label={t("chat.removeAttachment")}
+          <div className="flex flex-wrap gap-2 px-3 pt-3">
+            {attachments.map((attachment) => {
+              const isImg = attachment.mimeType.startsWith("image/");
+              const isPdf =
+                attachment.mimeType.toLowerCase() === "application/pdf" ||
+                attachment.filename.toLowerCase().endsWith(".pdf");
+              const remove = () =>
+                setAttachments((prev) =>
+                  prev.filter((item) => item.storageKey !== attachment.storageKey),
+                );
+              if (isImg) {
+                return (
+                  <div
+                    key={attachment.storageKey}
+                    className="group relative h-16 w-16 shrink-0 overflow-hidden rounded-xl border border-border bg-surface2"
+                    title={attachment.filename}
+                  >
+                    <img
+                      src={attachmentRawUrl(attachment.storageKey)}
+                      alt={attachment.filename}
+                      className="h-full w-full object-cover"
+                    />
+                    <button
+                      type="button"
+                      onClick={remove}
+                      className="absolute top-1 right-1 flex h-5 w-5 cursor-pointer items-center justify-center rounded-full bg-black/70 text-white transition-opacity hover:bg-black/90 sm:opacity-0 sm:group-hover:opacity-100"
+                      title={t("chat.removeAttachment")}
+                      aria-label={t("chat.removeAttachment")}
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              }
+              return (
+                <span
+                  key={attachment.storageKey}
+                  className="inline-flex max-w-full items-center gap-2 rounded-xl border border-border bg-surface2 px-2.5 py-1.5 text-[11px] text-text"
                 >
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
-            ))}
+                  <span
+                    className={cn(
+                      "flex h-6 w-6 shrink-0 items-center justify-center rounded-md border text-[9px] font-bold",
+                      isPdf
+                        ? "border-danger/30 bg-danger/10 text-danger"
+                        : "border-border bg-surface text-accent",
+                    )}
+                  >
+                    {isPdf ? "PDF" : <FileText className="h-3.5 w-3.5" />}
+                  </span>
+                  <span className="max-w-[160px] truncate font-medium">
+                    {attachment.filename}
+                  </span>
+                  <span className="shrink-0 text-faint">
+                    {formatBytes(attachment.sizeBytes)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={remove}
+                    className="ml-0.5 flex h-4 w-4 cursor-pointer items-center justify-center rounded text-faint hover:bg-surface3 hover:text-text"
+                    title={t("chat.removeAttachment")}
+                    aria-label={t("chat.removeAttachment")}
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              );
+            })}
           </div>
         ) : null}
 

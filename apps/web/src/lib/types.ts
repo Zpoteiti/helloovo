@@ -118,6 +118,15 @@ export interface MessageError {
   message?: string;
 }
 
+export interface ChatAttachment {
+  kind: "image" | "file";
+  url: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes?: number;
+  storageKey?: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "tool" | "system_divider" | string;
@@ -129,6 +138,7 @@ export interface ChatMessage {
   thinking?: string | null;
   reasoning?: string | null;
   toolCalls?: ToolCallRecord[];
+  attachments?: ChatAttachment[];
   error?: MessageError | string | null;
   runId?: string | null;
   status?: string | null;

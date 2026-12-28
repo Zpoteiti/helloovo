@@ -337,3 +337,93 @@ describe("custom provider metadata isolation", () => {
     ]);
   });
 });
+
+describe("user attachment extraction and marker stripping", () => {
+  it("strips synthetic image/file lines, builds raw attachment URLs, and handles legacy PDF text", () => {
+    const raw = [
+      {
+        id: "u-img",
+        role: "user",
+        partsJson: [
+          { type: "text", text: "帮我看看这张图" },
+          {
+            type: "text",
+            text: "[Image attachment: /workspace/attachments/image.png (image/png, 131722 bytes) — attached inline when vision is enabled; do not call read_file on it unless you need the file on disk.]",
+          },
+          {
+            type: "image-ref",
+            storageKey: "users/u1/workspace/attachments/1798-image.png",
+            filename: "image.png",
+            mimeType: "image/png",
+            sizeBytes: 131722,
+          },
+        ],
+      },
+      {
+        id: "u-pdf-new",
+        role: "user",
+        partsJson: [
+          { type: "text", text: "[File attachment: /workspace/attachments/report.pdf (application/pdf, 2048 bytes)]" },
+          {
+            type: "file-ref",
+            storageKey: "users/u1/workspace/attachments/1798-report.pdf",
+            filename: "report.pdf",
+            mimeType: "application/pdf",
+            sizeBytes: 2048,
+          },
+        ],
+      },
+      {
+        id: "u-pdf-legacy",
+        role: "user",
+        partsJson: [
+          { type: "text", text: "总结一下" },
+          { type: "text", text: "[File attachment: /workspace/attachments/old.pdf (application/pdf, 4096 bytes)]" },
+        ],
+      },
+      {
+        id: "a-keep",
+        role: "assistant",
+        partsJson: [
+          { type: "text", text: "[Image attachment: /workspace/attachments/example.png (image/png, 10 bytes)]" },
+        ],
+      },
+    ];
+
+    const normalized = normalizeMessagesWithToolResults(raw);
+    expect(normalized[0]!.content).toBe("帮我看看这张图");
+    expect(normalized[0]!.attachments).toEqual([
+      {
+        kind: "image",
+        url: "/api/attachments/raw?key=users%2Fu1%2Fworkspace%2Fattachments%2F1798-image.png",
+        filename: "image.png",
+        mimeType: "image/png",
+        sizeBytes: 131722,
+        storageKey: "users/u1/workspace/attachments/1798-image.png",
+      },
+    ]);
+    expect(normalized[1]!.content).toBe("");
+    expect(normalized[1]!.attachments).toEqual([
+      {
+        kind: "file",
+        url: "/api/attachments/raw?key=users%2Fu1%2Fworkspace%2Fattachments%2F1798-report.pdf",
+        filename: "report.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: 2048,
+        storageKey: "users/u1/workspace/attachments/1798-report.pdf",
+      },
+    ]);
+    expect(normalized[2]!.content).toBe("总结一下");
+    expect(normalized[2]!.attachments).toEqual([
+      {
+        kind: "file",
+        url: "",
+        filename: "old.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: 4096,
+      },
+    ]);
+    // Assistant text must not be stripped.
+    expect(normalized[3]!.content).toContain("[Image attachment:");
+  });
+});

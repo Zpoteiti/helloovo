@@ -1,5 +1,5 @@
 import { and, eq, gt, inArray, isNull, lte } from "drizzle-orm";
-import { ToolLoopAgent, stepCountIs, type ModelMessage } from "ai";
+import { ToolLoopAgent, pruneMessages, stepCountIs, type ModelMessage } from "ai";
 import {
   OVO_TARGET_DEVICE_PARAM,
   isReservedCloudTarget,
@@ -144,6 +144,7 @@ import {
   validateReasoningForModel,
 } from "./run-resources.js";
 import { reapStaleRuns } from "./reaper.js";
+import { compactConversation } from "./compaction.js";
 import { scoreToolSearchMatch } from "./tool-search.js";
 
 const LEASE_DURATION_MS = 60_000;
@@ -1169,6 +1170,9 @@ async function executeRun(runId: string): Promise<void> {
       return persistChain;
     };
     const seenWakeupIds = new Set<string>();
+    const effectiveContextWindow = contextWindow ?? catalogEntry?.contextWindow ?? null;
+    let lastStepInputTokens = 0;
+    let autoCompactedInRun = false;
 
     const agent = new ToolLoopAgent({
       id: `ovo-${run.conversationId}`,
@@ -1201,6 +1205,7 @@ async function executeRun(runId: string): Promise<void> {
           cacheWriteTokens,
         });
         totalSteps += 1;
+        if (inputTokens > 0) lastStepInputTokens = inputTokens;
         if (usingFreeModel) {
           await recordSystemFreeTokenUsage(run.userId, inputTokens + outputTokens);
         }
@@ -1378,10 +1383,66 @@ async function executeRun(runId: string): Promise<void> {
           steeredModelMessages.push(...hydratedSteers);
         }
         const injectedMessages = [...freshWakeups, ...steeredModelMessages];
-        const combinedMessages =
+        let combinedMessages =
           injectedMessages.length > 0
             ? [...stepMessages, ...injectedMessages]
             : stepMessages;
+        if (
+          effectiveContextWindow &&
+          effectiveContextWindow > 0 &&
+          lastStepInputTokens >= effectiveContextWindow * 0.8
+        ) {
+          if (!autoCompactedInRun && lastStepInputTokens >= effectiveContextWindow * 0.85) {
+            await persistChain.catch(() => undefined);
+            try {
+              const compacted = await compactConversation(run.conversationId, run.userId, {
+                languageModel,
+                keepRecentExchanges: 8,
+                source: "auto",
+                abortSignal: abort.signal,
+              });
+              if (compacted.compacted) {
+                autoCompactedInRun = true;
+                lastStepInputTokens = 0;
+                const reloaded = await hydrateModelMessages(
+                  await listMessages(run.conversationId),
+                  {
+                    storage: workspaceStorage,
+                    supportsVision,
+                    canReadKey: (key) =>
+                      accessiblePrefixes.some((prefix) => key.startsWith(`${prefix}/`)),
+                  },
+                );
+                combinedMessages = await attachDynamicTrailingContext({
+                  history: reloaded,
+                  conversationId: run.conversationId,
+                  userId: run.userId,
+                  lastDeviceEventAt: conversation.lastDeviceEventAt,
+                  timezone: preference?.timezone ?? "UTC",
+                  isGroupChannel,
+                  defaultSubagentModel: defaultSubagentModelLabel,
+                  sandboxWorkspaces:
+                    sandboxProvider.enabled && sandboxPlans.length > 0
+                      ? sandboxPlans
+                      : undefined,
+                });
+                console.log(
+                  `[runtime] auto-compacted conversation=${run.conversationId} summarized=${compacted.summarizedCount ?? 0} kept=${compacted.keptCount ?? 0} llm=${Boolean(compacted.usedLlm)}`,
+                );
+              }
+            } catch (err) {
+              console.warn("[runtime] auto-compaction failed", err);
+            }
+          }
+          if (lastStepInputTokens >= effectiveContextWindow * 0.8) {
+            combinedMessages = pruneMessages({
+              messages: combinedMessages,
+              reasoning: "before-last-message",
+              toolCalls: "before-last-3-messages",
+              emptyMessages: "remove",
+            });
+          }
+        }
         return {
           messages: normalizeMessagesForProvider(combinedMessages, {
             targetProvider: credential.provider,
@@ -1724,6 +1785,18 @@ export async function buildUserMessageParts(
         type: "text",
         text: `[File attachment: ${wsPath} (${attachment.mimeType}, ${attachment.sizeBytes} bytes)]`,
       });
+      const keyAllowed = allowedPrefixes.some((prefix) =>
+        attachment.storageKey.startsWith(`${prefix}/`),
+      );
+      if (keyAllowed) {
+        userParts.push({
+          type: "file-ref",
+          storageKey: attachment.storageKey,
+          filename: attachment.filename,
+          mimeType: attachment.mimeType,
+          sizeBytes: attachment.sizeBytes,
+        });
+      }
     }
   }
   return userParts;

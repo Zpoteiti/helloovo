@@ -1,5 +1,77 @@
 import { extractTodosFromPayload } from "@helloovo/shared";
-import type { ChatMessage, ConversationsResponse, TodoItem, ToolResultImage } from "./types";
+import type {
+  ChatAttachment,
+  ChatMessage,
+  ConversationsResponse,
+  TodoItem,
+  ToolResultImage,
+} from "./types";
+
+export function attachmentRawUrl(storageKey: string): string {
+  return `/api/attachments/raw?key=${encodeURIComponent(storageKey)}`;
+}
+
+const IMAGE_ATTACHMENT_LINE_RE =
+  /^\[Image attachment:\s*([^\]\r\n]+?)(?:\s*\(([^,)]+)(?:,\s*(\d+)\s*bytes)?\))?(?:\s*[—-][^\]]*)?\]$/i;
+const FILE_ATTACHMENT_LINE_RE =
+  /^\[File attachment:\s*([^\]\r\n]+?)(?:\s*\(([^,)]+)(?:,\s*(\d+)\s*bytes)?\))?\]$/i;
+
+function basenameOfPath(rawPath: string): string {
+  const normalized = rawPath.replace(/\\/g, "/").trim();
+  const last = normalized.split("/").pop()?.trim();
+  return last || "file";
+}
+
+function stripUserAttachmentMarkers(
+  rawText: string,
+  existingAttachments: ChatAttachment[],
+): { cleaned: string; fallbackFiles: ChatAttachment[] } {
+  const knownNames = new Set(existingAttachments.map((a) => a.filename.toLowerCase()));
+  const keptLines: string[] = [];
+  const fallbackFiles: ChatAttachment[] = [];
+  for (const line of rawText.split("\n")) {
+    const trimmed = line.trim();
+    const imgMatch = IMAGE_ATTACHMENT_LINE_RE.exec(trimmed);
+    if (imgMatch) {
+      const filename = basenameOfPath(imgMatch[1] ?? "image");
+      const hasImage = existingAttachments.some((a) => a.kind === "image");
+      if (!hasImage && !knownNames.has(filename.toLowerCase())) {
+        fallbackFiles.push({
+          kind: "file",
+          url: "",
+          filename,
+          mimeType: imgMatch[2]?.trim() || "image/*",
+          ...(imgMatch[3] ? { sizeBytes: Number(imgMatch[3]) } : {}),
+        });
+        knownNames.add(filename.toLowerCase());
+      }
+      continue;
+    }
+    const fileMatch = FILE_ATTACHMENT_LINE_RE.exec(trimmed);
+    if (fileMatch) {
+      const filename = basenameOfPath(fileMatch[1] ?? "file");
+      const hasMatchingFile = existingAttachments.some(
+        (a) =>
+          a.kind === "file" &&
+          (a.filename.toLowerCase() === filename.toLowerCase() ||
+            (a.storageKey ? basenameOfPath(a.storageKey).toLowerCase() === filename.toLowerCase() : false)),
+      );
+      if (!hasMatchingFile && !knownNames.has(filename.toLowerCase())) {
+        fallbackFiles.push({
+          kind: "file",
+          url: "",
+          filename,
+          mimeType: fileMatch[2]?.trim() || "application/octet-stream",
+          ...(fileMatch[3] ? { sizeBytes: Number(fileMatch[3]) } : {}),
+        });
+        knownNames.add(filename.toLowerCase());
+      }
+      continue;
+    }
+    keptLines.push(line);
+  }
+  return { cleaned: keptLines.join("\n").trim(), fallbackFiles };
+}
 
 export class ApiError extends Error {
   status: number;
@@ -117,24 +189,50 @@ export function normalizeConversation(raw: unknown): ConversationsResponse["main
   return obj as unknown as NonNullable<ConversationsResponse["main"]>;
 }
 
-function extractParts(partsRaw: unknown): {
+function extractParts(
+  partsRaw: unknown,
+  role?: string,
+): {
   text: string;
   thinking: string | null;
   toolCalls: ChatMessage["toolCalls"];
+  attachments: ChatAttachment[] | undefined;
 } {
   if (!Array.isArray(partsRaw)) {
-    return { text: "", thinking: null, toolCalls: undefined };
+    return { text: "", thinking: null, toolCalls: undefined, attachments: undefined };
   }
   const texts: string[] = [];
   const thoughts: string[] = [];
   const calls: NonNullable<ChatMessage["toolCalls"]> = [];
+  const attachments: ChatAttachment[] = [];
   for (const part of partsRaw) {
     if (!part || typeof part !== "object") continue;
     const item = part as Record<string, unknown>;
     if (item.type === "text" && typeof item.text === "string") {
       texts.push(item.text);
+    } else if (item.type === "image-ref" && typeof item.storageKey === "string") {
+      attachments.push({
+        kind: "image",
+        url: attachmentRawUrl(item.storageKey),
+        filename: typeof item.filename === "string" && item.filename ? item.filename : basenameOfPath(item.storageKey),
+        mimeType: typeof item.mimeType === "string" && item.mimeType ? item.mimeType : "image/*",
+        ...(typeof item.sizeBytes === "number" ? { sizeBytes: item.sizeBytes } : {}),
+        storageKey: item.storageKey,
+      });
+    } else if (item.type === "file-ref" && typeof item.storageKey === "string") {
+      attachments.push({
+        kind: "file",
+        url: attachmentRawUrl(item.storageKey),
+        filename: typeof item.filename === "string" && item.filename ? item.filename : basenameOfPath(item.storageKey),
+        mimeType:
+          typeof item.mimeType === "string" && item.mimeType
+            ? item.mimeType
+            : "application/octet-stream",
+        ...(typeof item.sizeBytes === "number" ? { sizeBytes: item.sizeBytes } : {}),
+        storageKey: item.storageKey,
+      });
     } else if (item.type === "background-task-notice") {
-      const role = typeof item.role === "string" ? item.role : "Subagent";
+      const noticeRole = typeof item.role === "string" ? item.role : "Subagent";
       const status = typeof item.status === "string" ? item.status : "completed";
       const model = typeof item.modelId === "string" && item.modelId ? ` · ${item.modelId}` : "";
       const summary =
@@ -143,7 +241,7 @@ function extractParts(partsRaw: unknown): {
           : typeof item.summary === "string"
             ? item.summary.replace(/\s+/g, " ").trim().slice(0, 100)
             : "";
-      texts.push(`${role}${model} · ${status}${summary ? ` — ${summary}` : ""}`);
+      texts.push(`${noticeRole}${model} · ${status}${summary ? ` — ${summary}` : ""}`);
     } else if (item.type === "reasoning" && typeof item.text === "string") {
       thoughts.push(item.text);
     } else if (item.type === "tool-call" && typeof item.toolCallId === "string") {
@@ -163,10 +261,19 @@ function extractParts(partsRaw: unknown): {
       });
     }
   }
+  let joinedText = texts.join("\n");
+  if (role === "user" && joinedText) {
+    const stripped = stripUserAttachmentMarkers(joinedText, attachments);
+    joinedText = stripped.cleaned;
+    if (stripped.fallbackFiles.length > 0) {
+      attachments.push(...stripped.fallbackFiles);
+    }
+  }
   return {
-    text: texts.join("\n"),
+    text: joinedText,
     thinking: thoughts.length > 0 ? thoughts.join("\n") : null,
     toolCalls: calls.length > 0 ? calls : undefined,
+    attachments: attachments.length > 0 ? attachments : undefined,
   };
 }
 
@@ -282,13 +389,22 @@ export function normalizeMessagesWithToolResults(rawMessages: unknown[]): ChatMe
 
 export function normalizeMessage(raw: unknown): ChatMessage {
   const obj = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const role = String(obj.role ?? "assistant");
   const rawParts = obj.partsJson ?? obj.parts_json;
-  const extracted = extractParts(rawParts);
+  const extracted = extractParts(rawParts, role);
   const directContent = obj.content ?? obj.text;
-  const content =
+  let content =
     typeof directContent === "string" && directContent.length > 0
       ? directContent
       : extracted.text;
+  let attachments = extracted.attachments;
+  if (role === "user" && typeof directContent === "string" && directContent.length > 0) {
+    const stripped = stripUserAttachmentMarkers(content, attachments ?? []);
+    content = stripped.cleaned;
+    if (stripped.fallbackFiles.length > 0) {
+      attachments = [...(attachments ?? []), ...stripped.fallbackFiles];
+    }
+  }
   const directThinking = obj.thinking ?? obj.reasoning;
   const thinking =
     typeof directThinking === "string" && directThinking.length > 0
@@ -318,13 +434,14 @@ export function normalizeMessage(raw: unknown): ChatMessage {
   }
   return {
     id: String(obj.id ?? crypto.randomUUID()),
-    role: String(obj.role ?? "assistant"),
+    role,
     content: content ?? "",
     createdAt: (obj.createdAt ?? obj.created_at ?? null) as string | null,
     authorName: (obj.authorName ?? obj.author_name ?? null) as string | null,
     userId: (obj.userId ?? obj.user_id ?? null) as string | null,
     thinking,
     toolCalls,
+    ...(attachments && attachments.length > 0 ? { attachments } : {}),
     error: (obj.error ?? null) as ChatMessage["error"],
     runId: (obj.runId ?? obj.run_id ?? null) as string | null,
     status: (obj.status ?? null) as string | null,
