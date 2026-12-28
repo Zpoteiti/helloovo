@@ -46,6 +46,10 @@ import { findCatalogEntry } from "../models/catalog.js";
 import { parseReasoningLevelsJson } from "../models/connection-test.js";
 import { scoreToolSearchMatch } from "./tool-search.js";
 import {
+  readConversation,
+  searchConversations,
+} from "./conversation-search.js";
+import {
   syncCronSchedule,
   syncDreamSchedule,
   syncHeartbeatSchedule,
@@ -89,6 +93,7 @@ export interface SelfConfigToolDef {
 interface SelfToolContext {
   userId: string;
   secretValues?: Record<string, string>;
+  isGroupChannel?: boolean;
 }
 
 interface SelfToolSpec<TSchema extends z.ZodTypeAny = z.ZodTypeAny> {
@@ -1685,6 +1690,50 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       return { ok: true, device: updated };
     },
   }),
+
+  defineSelfTool({
+    name: "ovo_conversation_search",
+    description:
+      "Search or list the current user's past conversations and subagent sessions (omit query to list newest conversations). Returns compact snippets only; strictly scoped to the caller and disabled in group chats.",
+    schema: z
+      .object({
+        query: z.string().trim().max(300).optional(),
+        conversation_id: z.string().trim().min(1).max(120).optional(),
+        include_subagents: z.boolean().optional(),
+        since: z.string().trim().min(1).max(64).optional(),
+        until: z.string().trim().min(1).max(64).optional(),
+        limit: z.number().int().min(1).max(100).optional(),
+        offset: z.number().int().min(0).max(10_000).optional(),
+      })
+      .strict(),
+    run: async ({ userId, isGroupChannel }, body) =>
+      searchConversations({
+        userId,
+        isGroupChannel,
+        ...body,
+      }),
+  }),
+
+  defineSelfTool({
+    name: "ovo_conversation_read",
+    description:
+      "Read messages from one of the current user's conversations (optionally around/before/after a message_id anchor). Hides bulky tool outputs by default unless full=true; disabled in group chats.",
+    schema: z
+      .object({
+        conversation_id: z.string().trim().min(1).max(120),
+        message_id: z.string().trim().min(1).max(120).optional(),
+        direction: z.enum(["around", "before", "after"]).optional(),
+        limit: z.number().int().min(1).max(50).optional(),
+        full: z.boolean().optional(),
+      })
+      .strict(),
+    run: async ({ userId, isGroupChannel }, body) =>
+      readConversation({
+        userId,
+        isGroupChannel,
+        ...body,
+      }),
+  }),
 ];
 
 export const SELF_CONFIG_TOOLS: readonly SelfConfigToolDef[] = SELF_TOOL_REGISTRY.map(
@@ -1766,6 +1815,7 @@ export async function callSelfConfigTool(
   toolName: string,
   rawArgs: Record<string, unknown>,
   secretValues?: Record<string, string>,
+  options?: { isGroupChannel?: boolean },
 ): Promise<unknown> {
   const spec = SELF_TOOL_MAP.get(toolName);
   if (!spec) {
@@ -1779,7 +1829,10 @@ export async function callSelfConfigTool(
         return fail("forbidden", "Organization owner/admin role required");
       }
     }
-    return await spec.run({ userId, secretValues }, parsed);
+    return await spec.run(
+      { userId, secretValues, isGroupChannel: options?.isGroupChannel },
+      parsed,
+    );
   } catch (error) {
     if (error instanceof z.ZodError) {
       return fail(
