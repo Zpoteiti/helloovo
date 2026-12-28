@@ -9,6 +9,17 @@ export const zhApp = {
   "workspace.miniChatTag": "上下文：{workspace}{file}",
   "workspace.noFile": "工作区根目录",
   "workspace.ovo": "OvO",
+  "workspace.sortBy": "排序",
+  "workspace.sortName": "名称",
+  "workspace.sortModified": "修改时间",
+  "workspace.sortSize": "大小",
+  "workspace.moreActions": "更多操作",
+  "workspace.openFolder": "打开文件夹",
+  "workspace.previewFile": "预览",
+  "workspace.clearFilter": "清空搜索",
+  "workspace.addMenu": "新建或上传",
+  "workspace.deleteFileConfirm": "永久删除「{name}」？此操作不可撤销。",
+  "workspace.shareWorkspace": "共享工作区",
 
   // Automations
   "automations.title": "自动化",

@@ -31,6 +31,7 @@ type EndpointRow = {
 
 const hoisted = vi.hoisted(() => {
   const redisStore = new Map<string, number>();
+  const redisHashes = new Map<string, Map<string, number>>();
   const redisExpiries = new Map<string, number>();
   const creds = new Map<string, CredRow>();
   const endpoints: EndpointRow[] = [];
@@ -78,7 +79,55 @@ const hoisted = vi.hoisted(() => {
       redisExpiries.set(key, ttl);
       return 1;
     },
-    async eval(_script: string, _numKeys: number, key: string) {
+    async eval(script: string, _numKeys: number, key: string, ...args: (string | number)[]) {
+      if (script.includes("HGETALL")) {
+        const slotId = String(args[0]);
+        const nowMs = Number(args[1]);
+        const ttlMs = Number(args[2]);
+        const maxConc = Number(args[3]);
+        const keyTtlSec = Number(args[4]);
+        const hash = redisHashes.get(key) ?? new Map<string, number>();
+        for (const [field, exp] of [...hash.entries()]) {
+          if (exp <= nowMs) hash.delete(field);
+        }
+        if (hash.has(slotId)) {
+          hash.set(slotId, nowMs + ttlMs);
+          redisHashes.set(key, hash);
+          redisExpiries.set(key, keyTtlSec);
+          return 1;
+        }
+        if (hash.size >= maxConc) {
+          if (hash.size === 0) redisHashes.delete(key);
+          else redisHashes.set(key, hash);
+          return 0;
+        }
+        hash.set(slotId, nowMs + ttlMs);
+        redisHashes.set(key, hash);
+        redisExpiries.set(key, keyTtlSec);
+        return 1;
+      }
+      if (script.includes("HEXISTS")) {
+        const slotId = String(args[0]);
+        const nowMs = Number(args[1]);
+        const ttlMs = Number(args[2]);
+        const keyTtlSec = Number(args[3]);
+        const hash = redisHashes.get(key);
+        if (!hash || !hash.has(slotId)) return 0;
+        hash.set(slotId, nowMs + ttlMs);
+        redisExpiries.set(key, keyTtlSec);
+        return 1;
+      }
+      if (script.includes("HDEL")) {
+        const slotId = String(args[0]);
+        const hash = redisHashes.get(key);
+        if (!hash) return 0;
+        hash.delete(slotId);
+        if (hash.size === 0) {
+          redisHashes.delete(key);
+          return 0;
+        }
+        return hash.size;
+      }
       const next = (redisStore.get(key) ?? 0) - 1;
       if (next <= 0) {
         redisStore.delete(key);
@@ -89,7 +138,7 @@ const hoisted = vi.hoisted(() => {
     },
   };
 
-  return { redisStore, redisExpiries, creds, endpoints, insertedUsage, mockConfig, mockRedisClient };
+  return { redisStore, redisHashes, redisExpiries, creds, endpoints, insertedUsage, mockConfig, mockRedisClient };
 });
 
 vi.mock("../src/config.js", () => ({ config: hoisted.mockConfig }));
@@ -308,11 +357,14 @@ vi.mock("../src/db/index.js", async (importOriginal) => {
 
 import {
   SYSTEM_FREE_CREDENTIAL_ID,
+  SYSTEM_FREE_SLOT_TTL_MS,
   acquireSystemFreeRunSlot,
   getGlobalFreeQuotaMetadata,
   getSystemFreeDailyTokensUsed,
   isGlobalProviderCredential,
   recordSystemFreeTokenUsage,
+  releaseSystemFreeRunSlotByRunId,
+  renewSystemFreeRunSlot,
   syncGlobalFreeProviderFromEnv,
   utcDayQuotaWindow,
 } from "../src/models/system-free.js";
@@ -354,6 +406,7 @@ app.route("/", modelRoutes);
 describe("unified global free provider", () => {
   beforeEach(() => {
     hoisted.redisStore.clear();
+    hoisted.redisHashes.clear();
     hoisted.redisExpiries.clear();
     hoisted.creds.clear();
     hoisted.endpoints.length = 0;
@@ -394,14 +447,47 @@ describe("unified global free provider", () => {
     });
 
     enableFreeModel({ dailyTokens: 0, maxConcurrency: 1 });
-    const release = await acquireSystemFreeRunSlot("u1", now);
-    await expect(acquireSystemFreeRunSlot("u1", now)).rejects.toMatchObject({
+    const release = await acquireSystemFreeRunSlot("u1", now, { runId: "run-1" });
+    // Different parallel run is still blocked.
+    await expect(
+      acquireSystemFreeRunSlot("u1", now, { runId: "run-2" }),
+    ).rejects.toMatchObject({
       code: "free_model_busy",
       status: 429,
     });
+    // Same runId is re-entrant and refreshes its lease.
+    await expect(
+      acquireSystemFreeRunSlot("u1", now, { runId: "run-1" }),
+    ).resolves.toBeTypeOf("function");
+    // Renew keeps active run alive while non-owner returns false.
+    const later = new Date(now.getTime() + 60_000);
+    expect(await renewSystemFreeRunSlot("u1", "run-1", later)).toBe(true);
+    expect(await renewSystemFreeRunSlot("u1", "run-other", later)).toBe(false);
+    // Double-release is idempotent and clears hash cleanly.
     await release();
     await release();
-    expect(hoisted.redisStore.has("ovo:free:conc:u1")).toBe(false);
+    expect(hoisted.redisHashes.has("ovo:free:slots:u1")).toBe(false);
+
+    // Dead/reaped run slot expires after SYSTEM_FREE_SLOT_TTL_MS and can be released by runId.
+    await acquireSystemFreeRunSlot("u1", now, { runId: "run-crashed" });
+    await expect(
+      acquireSystemFreeRunSlot("u1", new Date(now.getTime() + SYSTEM_FREE_SLOT_TTL_MS - 1), {
+        runId: "run-next",
+      }),
+    ).rejects.toMatchObject({ code: "free_model_busy", status: 429 });
+    // Instant release on reap/shutdown unblocks follow-up immediately.
+    await releaseSystemFreeRunSlotByRunId("u1", "run-crashed");
+    const releaseNext = await acquireSystemFreeRunSlot("u1", now, { runId: "run-next" });
+    await releaseNext();
+    // Stale un-reaped slot is auto-pruned once expired.
+    await acquireSystemFreeRunSlot("u1", now, { runId: "run-stale" });
+    const releaseAfterExpiry = await acquireSystemFreeRunSlot(
+      "u1",
+      new Date(now.getTime() + SYSTEM_FREE_SLOT_TTL_MS + 1),
+      { runId: "run-fresh" },
+    );
+    await releaseAfterExpiry();
+    expect(hoisted.redisHashes.has("ovo:free:slots:u1")).toBe(false);
   });
 
   it("syncs real global provider_credentials + model_endpoints row on boot and cleans up when disabled", async () => {

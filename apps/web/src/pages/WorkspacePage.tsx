@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { DragEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  ArrowDown,
+  ArrowUp,
   ChevronRight,
   Folder,
   FolderPlus,
@@ -10,17 +12,20 @@ import {
   RefreshCw,
   Search,
   Share2,
+  Sparkles,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import { api, errorText } from "../lib/api";
-import { formatBytes, formatDateTime } from "../lib/format";
+import { useClickOutside } from "../lib/hooks";
 import { useI18n } from "../lib/i18n";
-import type { FileEntry, Workspace } from "../lib/types";
+import type { FileEntry } from "../lib/types";
 import {
   Badge,
   Button,
   EmptyState,
+  Field,
   InlineAlert,
   Input,
   Modal,
@@ -33,11 +38,21 @@ import { WorkspaceMiniChat } from "../components/workspace/WorkspaceMiniChat";
 import { WorkspaceFileList } from "../components/workspace/WorkspaceFileList";
 import { WorkspacePreview } from "../components/workspace/WorkspacePreview";
 import { WorkspaceNewModal } from "../components/workspace/WorkspaceNewModal";
+import {
+  DEFAULT_WORKSPACE_SORT,
+  formatWorkspaceLabel,
+  formatWorkspaceShortLabel,
+  sortWorkspaceEntries,
+  toggleWorkspaceSort,
+  type WorkspaceSortField,
+  type WorkspaceSortState,
+} from "../components/workspace/workspaceHelpers";
 import { ResourceShareDialog } from "../components/ResourceShareDialog";
 
+const SORT_FIELD_ORDER: readonly WorkspaceSortField[] = ["name", "modified", "size"];
 
 export function WorkspacePage() {
-  const { t, lang } = useI18n();
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   const workspacesQuery = useQuery({
     queryKey: ["workspaces"],
@@ -49,12 +64,16 @@ export function WorkspacePage() {
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [path, setPath] = useState("");
   const [filter, setFilter] = useState("");
+  const [sort, setSort] = useState<WorkspaceSortState>(DEFAULT_WORKSPACE_SORT);
+  const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const [selectedFile, setSelectedFile] = useState<FileEntry | null>(null);
   const [miniOpen, setMiniOpen] = useState(false);
+  const [fabOpen, setFabOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [busyPath, setBusyPath] = useState<string | null>(null);
   const [confirmPath, setConfirmPath] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<FileEntry | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [folderOpen, setFolderOpen] = useState(false);
@@ -66,6 +85,11 @@ export function WorkspacePage() {
   const [deletingWs, setDeletingWs] = useState(false);
   const [shareWsOpen, setShareWsOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const fabRef = useClickOutside<HTMLDivElement>(() => setFabOpen(false), fabOpen);
+  const sortMenuRef = useClickOutside<HTMLDivElement>(
+    () => setSortMenuOpen(false),
+    sortMenuOpen,
+  );
 
   useEffect(() => {
     if (workspaces.length === 0) {
@@ -85,7 +109,9 @@ export function WorkspacePage() {
     setFilter("");
     setSelectedFile(null);
     setConfirmPath(null);
+    setDeleteTarget(null);
     setFolderOpen(false);
+    setFabOpen(false);
     setError(null);
     setNotice(null);
   }, [workspaceId]);
@@ -98,22 +124,30 @@ export function WorkspacePage() {
     retry: false,
   });
 
-  const entries = useMemo(() => {
-    const list = (filesQuery.data ?? []).filter((entry) => entry.name !== ".keep");
-    const needle = filter.trim().toLowerCase();
-    const filtered = needle
-      ? list.filter((entry) => entry.name.toLowerCase().includes(needle))
-      : list;
-    return [...filtered].sort((a, b) => {
-      const aFolder = a.type === "folder" ? 0 : 1;
-      const bFolder = b.type === "folder" ? 0 : 1;
-      if (aFolder !== bFolder) return aFolder - bFolder;
-      return a.name.localeCompare(b.name);
-    });
-  }, [filesQuery.data, filter]);
+  const entries = useMemo(
+    () => sortWorkspaceEntries(filesQuery.data ?? [], filter, sort),
+    [filesQuery.data, filter, sort],
+  );
 
   const parts = path.split("/").filter(Boolean);
-  const tz = null;
+  const wsLabels = {
+    defaultLabel: t("workspace.defaultLabel"),
+    privateLabel: t("workspace.privateLabel"),
+    shared: t("workspace.shared"),
+    personal: t("workspace.personal"),
+  };
+
+  const sortLabel = (field: WorkspaceSortField) =>
+    field === "modified"
+      ? t("workspace.sortModified")
+      : field === "size"
+        ? t("workspace.sortSize")
+        : t("workspace.sortName");
+
+  const handleToggleSort = (field: WorkspaceSortField) => {
+    setSort((prev) => toggleWorkspaceSort(prev, field));
+    setSortMenuOpen(false);
+  };
 
   const refreshFiles = () => {
     if (!workspaceId) return;
@@ -191,6 +225,7 @@ export function WorkspacePage() {
       await api.deleteFile(workspaceId, entry.path);
       if (selectedFile?.path === entry.path) setSelectedFile(null);
       setConfirmPath(null);
+      setDeleteTarget(null);
       setNotice(t("workspace.deleteSuccess"));
       refreshFiles();
     } catch (err) {
@@ -211,6 +246,11 @@ export function WorkspacePage() {
     setPath(nextPath);
     setSelectedFile(null);
     setConfirmPath(null);
+  };
+
+  const handleAskAboutFile = (entry: FileEntry) => {
+    setSelectedFile(entry);
+    setMiniOpen(true);
   };
 
   const handleDeleteWorkspace = async () => {
@@ -239,7 +279,20 @@ export function WorkspacePage() {
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
-      <div className="shrink-0 px-4 pt-6 pb-4 sm:px-6">
+      {/* Shared hidden upload input for both desktop button and mobile FAB */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(event) => {
+          if (event.target.files) void uploadFiles(event.target.files);
+          event.target.value = "";
+        }}
+      />
+
+      {/* Desktop page header */}
+      <div className="hidden shrink-0 px-6 pt-6 pb-4 md:block">
         <PageHeader
           title={t("workspace.title")}
           subtitle={t("workspace.subtitle")}
@@ -252,9 +305,9 @@ export function WorkspacePage() {
         />
       </div>
 
-      <div className="flex min-h-0 flex-1 border-t border-border">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden md:border-t md:border-border">
         <div
-          className="relative flex min-w-0 flex-1 flex-col"
+          className="relative flex min-w-0 flex-1 flex-col overflow-hidden"
           onDragOver={(event) => {
             event.preventDefault();
             if (!readOnly) setDragging(true);
@@ -262,7 +315,96 @@ export function WorkspacePage() {
           onDragLeave={() => setDragging(false)}
           onDrop={handleDrop}
         >
-          <div className="flex flex-wrap items-center gap-2 border-b border-border bg-surface/40 px-4 py-2.5">
+          {/* Mobile Drive-style search pill + AI trigger + workspace switcher */}
+          <div className="space-y-2.5 border-b border-border bg-bg px-3 pt-3 pb-2.5 md:hidden">
+            <div className="flex items-center gap-2">
+              <div className="relative min-w-0 flex-1">
+                <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-faint" />
+                <input
+                  type="search"
+                  value={filter}
+                  onChange={(event) => setFilter(event.target.value)}
+                  placeholder={t("workspace.filterPlaceholder")}
+                  aria-label={t("workspace.filterPlaceholder")}
+                  disabled={!workspace}
+                  className="h-11 w-full rounded-full border border-border bg-surface2 pr-9 pl-10 text-base text-text placeholder:text-faint focus:border-accent/60 focus:ring-2 focus:ring-accent/15 focus:outline-none disabled:opacity-50"
+                />
+                {filter ? (
+                  <button
+                    type="button"
+                    onClick={() => setFilter("")}
+                    aria-label={t("workspace.clearFilter")}
+                    className="absolute top-1/2 right-2 flex h-7 w-7 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full text-faint hover:bg-surface3 hover:text-text"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                onClick={() => setMiniOpen(true)}
+                disabled={!workspace}
+                title={t("workspace.askOvo")}
+                aria-label={t("workspace.askOvo")}
+                className="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full border border-accent/25 bg-accent/12 text-accent transition-colors hover:bg-accent/20 focus-visible:ring-2 focus-visible:ring-accent/40 focus-visible:outline-none disabled:opacity-45"
+              >
+                <Sparkles className="h-5 w-5" />
+              </button>
+            </div>
+
+            {workspaces.length > 0 ? (
+              <div className="flex items-center gap-1.5">
+                <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5">
+                  {workspaces.map((item) => {
+                    const active = item.id === workspaceId;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => setWorkspaceId(item.id)}
+                        className={cn(
+                          "inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-xs font-medium whitespace-nowrap transition-colors",
+                          active
+                            ? "border-accent/40 bg-accent/12 text-accent"
+                            : "border-border bg-surface text-muted hover:text-text",
+                        )}
+                      >
+                        {item.isDefault || item.readOnly || item.role === "viewer" ? (
+                          <Lock className="h-3 w-3 shrink-0" />
+                        ) : null}
+                        <span>{formatWorkspaceShortLabel(item, wsLabels)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {workspace && !workspace.isDefault && !readOnly ? (
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    <Button
+                      variant="ghost"
+                      size="iconSm"
+                      onClick={() => setShareWsOpen(true)}
+                      title={t("workspace.shareWorkspace")}
+                      aria-label={t("workspace.shareWorkspace")}
+                    >
+                      <Share2 className="h-4 w-4 text-muted" />
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="iconSm"
+                      onClick={() => setDeleteWsOpen(true)}
+                      title={t("workspace.deleteWorkspace")}
+                      aria-label={t("workspace.deleteWorkspace")}
+                    >
+                      <Trash2 className="h-4 w-4 text-muted" />
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+
+          {/* Desktop toolbar */}
+          <div className="hidden flex-wrap items-center gap-2 border-b border-border bg-surface/40 px-4 py-2.5 md:flex">
             <Select
               value={workspaceId ?? ""}
               onChange={(event) => setWorkspaceId(event.target.value || null)}
@@ -275,11 +417,7 @@ export function WorkspacePage() {
               ) : null}
               {workspaces.map((item) => (
                 <option key={item.id} value={item.id}>
-                  {item.isDefault
-                    ? `${t("workspace.defaultLabel")} · ${t("workspace.privateLabel")}`
-                    : item.orgId
-                      ? `${item.orgName || t("workspace.shared")} · ${item.name}`
-                      : `${t("workspace.personal")} · ${item.name}`}
+                  {formatWorkspaceLabel(item, wsLabels)}
                 </option>
               ))}
             </Select>
@@ -301,8 +439,8 @@ export function WorkspacePage() {
                   variant="ghost"
                   size="iconSm"
                   onClick={() => setShareWsOpen(true)}
-                  title={lang === "zh" ? "共享工作区" : "Share workspace"}
-                  aria-label={lang === "zh" ? "共享工作区" : "Share workspace"}
+                  title={t("workspace.shareWorkspace")}
+                  aria-label={t("workspace.shareWorkspace")}
                 >
                   <Share2 className="h-3.5 w-3.5 text-muted hover:text-text" />
                 </Button>
@@ -342,28 +480,19 @@ export function WorkspacePage() {
                 onClick={refreshFiles}
                 disabled={!workspaceId}
                 title={t("workspace.refreshFiles")}
+                aria-label={t("workspace.refreshFiles")}
               >
                 <RefreshCw className="h-3.5 w-3.5" />
               </Button>
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => setFolderOpen((prev) => !prev)}
+                onClick={() => setFolderOpen(true)}
                 disabled={!workspace || readOnly}
               >
                 <FolderPlus className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">{t("workspace.newFolder")}</span>
+                <span>{t("workspace.newFolder")}</span>
               </Button>
-              <input
-                ref={fileInputRef}
-                type="file"
-                multiple
-                className="hidden"
-                onChange={(event) => {
-                  if (event.target.files) void uploadFiles(event.target.files);
-                  event.target.value = "";
-                }}
-              />
               <Button
                 variant="primary"
                 size="sm"
@@ -376,79 +505,122 @@ export function WorkspacePage() {
             </div>
           </div>
 
-          {folderOpen ? (
-            <div className="flex flex-wrap items-center gap-2 border-b border-border bg-surface2/40 px-4 py-2">
-              <Input
-                value={folderName}
-                onChange={(event) => setFolderName(event.target.value)}
-                placeholder={t("workspace.folderName")}
-                className="h-8 w-56 text-xs"
-                autoFocus
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") void createFolder();
-                  if (event.key === "Escape") setFolderOpen(false);
-                }}
-              />
-              <Button
-                variant="primary"
-                size="sm"
-                onClick={() => void createFolder()}
-                disabled={!folderName.trim()}
-              >
-                {t("workspace.createFolder")}
-              </Button>
-              <Button variant="ghost" size="sm" onClick={() => setFolderOpen(false)}>
-                {t("common.cancel")}
-              </Button>
-            </div>
-          ) : null}
-
-          <div className="flex flex-wrap items-center gap-1 border-b border-border/60 px-4 py-2 text-xs text-muted">
-            <button
-              type="button"
-              onClick={() => jumpTo("")}
-              className={cn(
-                "cursor-pointer rounded-md px-1.5 py-0.5 transition-colors hover:bg-surface2 hover:text-text",
-                parts.length === 0 && "font-medium text-text",
-              )}
+          {/* Breadcrumb + sort toolbar row */}
+          <div className="flex items-center gap-2 border-b border-border/60 px-3 py-2 text-xs text-muted md:px-4">
+            <nav
+              aria-label={t("workspace.title")}
+              className="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
             >
-              {workspace?.name || t("workspace.root")}
-            </button>
-            {parts.map((part, index) => {
-              const nextPath = parts.slice(0, index + 1).join("/");
-              return (
-                <span key={nextPath} className="flex items-center gap-1">
-                  <ChevronRight className="h-3.5 w-3.5 text-faint" />
-                  <button
-                    type="button"
-                    onClick={() => jumpTo(nextPath)}
-                    className={cn(
-                      "cursor-pointer rounded-md px-1.5 py-0.5 transition-colors hover:bg-surface2 hover:text-text",
-                      index === parts.length - 1 && "font-medium text-text",
-                    )}
-                  >
-                    {part}
-                  </button>
-                </span>
-              );
-            })}
-            <span className="ml-auto hidden text-[11px] text-faint md:inline">
+              <button
+                type="button"
+                onClick={() => jumpTo("")}
+                className={cn(
+                  "shrink-0 cursor-pointer rounded-md px-1.5 py-1 transition-colors hover:bg-surface2 hover:text-text",
+                  parts.length === 0 && "font-medium text-text",
+                )}
+              >
+                {workspace?.name || t("workspace.root")}
+              </button>
+              {parts.map((part, index) => {
+                const nextPath = parts.slice(0, index + 1).join("/");
+                return (
+                  <span key={nextPath} className="flex shrink-0 items-center gap-1">
+                    <ChevronRight className="h-3.5 w-3.5 text-faint" />
+                    <button
+                      type="button"
+                      onClick={() => jumpTo(nextPath)}
+                      className={cn(
+                        "cursor-pointer rounded-md px-1.5 py-1 transition-colors hover:bg-surface2 hover:text-text",
+                        index === parts.length - 1 && "font-medium text-text",
+                      )}
+                    >
+                      {part}
+                    </button>
+                  </span>
+                );
+              })}
+            </nav>
+
+            <span className="hidden shrink-0 text-[11px] text-faint lg:inline">
               {t("workspace.uploadHint")}
             </span>
+
+            {/* Mobile sort menu + refresh button */}
+            <div className="flex shrink-0 items-center gap-1 md:hidden">
+              <div ref={sortMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setSortMenuOpen((prev) => !prev)}
+                  aria-haspopup="menu"
+                  aria-expanded={sortMenuOpen}
+                  aria-label={t("workspace.sortBy")}
+                  className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg px-2 text-xs font-medium text-text transition-colors hover:bg-surface2"
+                >
+                  <span>{sortLabel(sort.field)}</span>
+                  {sort.dir === "asc" ? (
+                    <ArrowUp className="h-3.5 w-3.5 text-muted" />
+                  ) : (
+                    <ArrowDown className="h-3.5 w-3.5 text-muted" />
+                  )}
+                </button>
+                {sortMenuOpen ? (
+                  <div
+                    role="menu"
+                    className="animate-fade-up absolute top-full right-0 z-30 mt-1 min-w-[144px] overflow-hidden rounded-xl border border-border bg-surface py-1 shadow-xl shadow-black/30"
+                  >
+                    {SORT_FIELD_ORDER.map((field) => {
+                      const active = sort.field === field;
+                      return (
+                        <button
+                          key={field}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={active}
+                          onClick={() => handleToggleSort(field)}
+                          className={cn(
+                            "flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors hover:bg-surface2",
+                            active ? "font-medium text-accent" : "text-text",
+                          )}
+                        >
+                          <span>{sortLabel(field)}</span>
+                          {active ? (
+                            sort.dir === "asc" ? (
+                              <ArrowUp className="h-3.5 w-3.5" />
+                            ) : (
+                              <ArrowDown className="h-3.5 w-3.5" />
+                            )
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                onClick={refreshFiles}
+                disabled={!workspaceId}
+                title={t("workspace.refreshFiles")}
+                aria-label={t("workspace.refreshFiles")}
+                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-muted transition-colors hover:bg-surface2 hover:text-text disabled:opacity-45"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
 
           {error ? (
-            <div className="px-4 pt-3">
+            <div className="px-3 pt-3 md:px-4">
               <InlineAlert tone="error">{error}</InlineAlert>
             </div>
           ) : null}
           {notice ? (
-            <div className="px-4 pt-3">
+            <div className="px-3 pt-3 md:px-4">
               <InlineAlert tone="success">{notice}</InlineAlert>
             </div>
           ) : null}
 
-          <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3 sm:px-4">
+          <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2 pb-24 md:px-4 md:py-3 md:pb-3">
             {workspacesQuery.isLoading ? (
               <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted">
                 <Spinner className="h-4 w-4" />
@@ -481,6 +653,7 @@ export function WorkspacePage() {
               />
             ) : (
               <WorkspaceFileList
+                workspaceId={workspaceId}
                 entries={entries}
                 selectedPath={selectedFile?.path}
                 onOpenFolder={openFolder}
@@ -488,11 +661,15 @@ export function WorkspacePage() {
                   setSelectedFile(entry);
                   setConfirmPath(null);
                 }}
+                onAskOvo={handleAskAboutFile}
+                onRequestDelete={(entry) => setDeleteTarget(entry)}
                 readOnly={readOnly}
                 confirmPath={confirmPath}
                 setConfirmPath={setConfirmPath}
                 onDelete={(entry) => void deleteEntry(entry)}
                 busyPath={busyPath}
+                sort={sort}
+                onToggleSort={handleToggleSort}
               />
             )}
           </div>
@@ -516,7 +693,9 @@ export function WorkspacePage() {
               setConfirmPath(null);
             }}
             onDelete={(entry) => void deleteEntry(entry)}
+            onAskOvo={handleAskAboutFile}
             deleting={busyPath === selectedFile.path}
+            escapeDisabled={miniOpen || Boolean(deleteTarget) || folderOpen || newWsOpen || shareWsOpen || deleteWsOpen}
           />
         ) : null}
 
@@ -526,7 +705,144 @@ export function WorkspacePage() {
           collapsed={!miniOpen}
           onToggle={() => setMiniOpen((prev) => !prev)}
         />
+
+        {/* Mobile Google Drive-style floating "+" action button */}
+        <div
+          ref={fabRef}
+          className="fixed right-4 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-30 flex flex-col items-end gap-2 md:hidden"
+        >
+          {fabOpen ? (
+            <div
+              role="menu"
+              aria-label={t("workspace.addMenu")}
+              className="animate-fade-up min-w-[180px] overflow-hidden rounded-2xl border border-border bg-surface py-1.5 shadow-2xl shadow-black/35"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!workspace || readOnly || uploading}
+                onClick={() => {
+                  setFabOpen(false);
+                  fileInputRef.current?.click();
+                }}
+                className="flex w-full cursor-pointer items-center gap-3 px-4 py-3 text-left text-sm font-medium text-text transition-colors hover:bg-surface2 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                {uploading ? (
+                  <Spinner className="h-4 w-4 text-accent" />
+                ) : (
+                  <Upload className="h-4 w-4 text-accent" />
+                )}
+                <span>{uploading ? t("workspace.uploading") : t("workspace.upload")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!workspace || readOnly}
+                onClick={() => {
+                  setFabOpen(false);
+                  setFolderOpen(true);
+                }}
+                className="flex w-full cursor-pointer items-center gap-3 px-4 py-3 text-left text-sm font-medium text-text transition-colors hover:bg-surface2 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <FolderPlus className="h-4 w-4 text-muted" />
+                <span>{t("workspace.newFolder")}</span>
+              </button>
+              <div className="my-1 border-t border-border/70" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setFabOpen(false);
+                  setNewWsOpen(true);
+                }}
+                className="flex w-full cursor-pointer items-center gap-3 px-4 py-3 text-left text-sm font-medium text-text transition-colors hover:bg-surface2"
+              >
+                <Plus className="h-4 w-4 text-muted" />
+                <span>{t("workspace.newWorkspace")}</span>
+              </button>
+            </div>
+          ) : null}
+
+          <button
+            type="button"
+            onClick={() => setFabOpen((prev) => !prev)}
+            aria-label={t("workspace.addMenu")}
+            aria-haspopup="menu"
+            aria-expanded={fabOpen}
+            className="flex h-14 w-14 cursor-pointer items-center justify-center rounded-2xl bg-accent text-bg shadow-lg shadow-black/30 transition-transform active:scale-95 focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:outline-none"
+          >
+            {fabOpen ? (
+              <X className="h-6 w-6" />
+            ) : uploading ? (
+              <Spinner className="h-6 w-6" />
+            ) : (
+              <Plus className="h-6 w-6" />
+            )}
+          </button>
+        </div>
       </div>
+
+      <Modal
+        open={folderOpen}
+        onClose={() => setFolderOpen(false)}
+        title={t("workspace.newFolder")}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setFolderOpen(false)}>
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="primary"
+              onClick={() => void createFolder()}
+              disabled={!folderName.trim()}
+            >
+              {t("workspace.createFolder")}
+            </Button>
+          </>
+        }
+      >
+        <Field label={t("workspace.folderName")}>
+          <Input
+            value={folderName}
+            onChange={(event) => setFolderName(event.target.value)}
+            placeholder={t("workspace.folderName")}
+            autoFocus
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                void createFolder();
+              }
+            }}
+          />
+        </Field>
+      </Modal>
+
+      <Modal
+        open={Boolean(deleteTarget)}
+        onClose={() => !busyPath && setDeleteTarget(null)}
+        title={t("workspace.deleteFile")}
+        description={t("workspace.deleteFileConfirm", {
+          name: deleteTarget?.name ?? "",
+        })}
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              onClick={() => setDeleteTarget(null)}
+              disabled={Boolean(busyPath)}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="danger"
+              onClick={() => deleteTarget && void deleteEntry(deleteTarget)}
+              disabled={Boolean(busyPath)}
+            >
+              {busyPath ? <Spinner className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
+              {t("common.delete")}
+            </Button>
+          </>
+        }
+      />
 
       <WorkspaceNewModal
         open={newWsOpen}

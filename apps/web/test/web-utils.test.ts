@@ -15,6 +15,11 @@ import {
   updateOtherText,
   validateAskQuestionDrafts,
 } from "../src/components/chat/askQuestionHelpers";
+import {
+  formatWorkspaceLabel,
+  sortWorkspaceEntries,
+  toggleWorkspaceSort,
+} from "../src/components/workspace/workspaceHelpers";
 import { validatePasswordForm } from "../src/components/settings/AccountPasswordCard";
 import { resolveReasoningTiersForModel } from "../src/lib/models";
 import { mergeCatalogModels } from "../src/lib/modelPicker";
@@ -687,5 +692,55 @@ describe("validatePasswordForm", () => {
         maxLength: 128,
       }),
     ).toEqual({ field: "confirmPassword", code: "mismatch" });
+  });
+});
+
+describe("workspaceHelpers", () => {
+  it("hides .keep, keeps folders above files, filters, sorts by name/modified/size, and formats labels", () => {
+    const entries = [
+      { name: ".keep", path: ".keep", type: "file", size: 0, updatedAt: "2026-12-20T00:00:00Z" },
+      { name: "notes.md", path: "notes.md", type: "file", size: 120, updatedAt: "2026-12-21T00:00:00Z" },
+      { name: "archive.zip", path: "archive.zip", type: "file", size: 9000, updatedAt: "2026-12-23T00:00:00Z" },
+      { name: "zeta", path: "zeta", type: "folder", updatedAt: "2026-12-19T00:00:00Z" },
+      { name: "alpha", path: "alpha", type: "folder", updatedAt: "2026-12-22T00:00:00Z" },
+    ];
+
+    expect(
+      sortWorkspaceEntries(entries, "", { field: "name", dir: "asc" }).map((e) => e.name),
+    ).toEqual(["alpha", "zeta", "archive.zip", "notes.md"]);
+
+    expect(
+      sortWorkspaceEntries(entries, "", { field: "modified", dir: "desc" }).map((e) => e.name),
+    ).toEqual(["alpha", "zeta", "archive.zip", "notes.md"]);
+
+    expect(
+      sortWorkspaceEntries(entries, "", { field: "size", dir: "desc" }).map((e) => e.name),
+    ).toEqual(["alpha", "zeta", "archive.zip", "notes.md"]);
+
+    expect(
+      sortWorkspaceEntries(entries, "note", { field: "name", dir: "asc" }).map((e) => e.name),
+    ).toEqual(["notes.md"]);
+
+    expect(toggleWorkspaceSort({ field: "name", dir: "asc" }, "name")).toEqual({
+      field: "name",
+      dir: "desc",
+    });
+    expect(toggleWorkspaceSort({ field: "name", dir: "asc" }, "modified")).toEqual({
+      field: "modified",
+      dir: "desc",
+    });
+
+    const labels = {
+      defaultLabel: "Default",
+      privateLabel: "Private",
+      shared: "Shared",
+      personal: "Personal",
+    };
+    expect(formatWorkspaceLabel({ id: "w1", name: "Main", isDefault: true }, labels)).toBe(
+      "Default · Private",
+    );
+    expect(
+      formatWorkspaceLabel({ id: "w2", name: "Docs", orgId: "o1", orgName: "Acme" }, labels),
+    ).toBe("Acme · Docs");
   });
 });

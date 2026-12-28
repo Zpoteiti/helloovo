@@ -9,6 +9,17 @@ export const enApp = {
   "workspace.miniChatTag": "Context: {workspace}{file}",
   "workspace.noFile": "workspace root",
   "workspace.ovo": "OvO",
+  "workspace.sortBy": "Sort by",
+  "workspace.sortName": "Name",
+  "workspace.sortModified": "Modified",
+  "workspace.sortSize": "Size",
+  "workspace.moreActions": "More actions",
+  "workspace.openFolder": "Open folder",
+  "workspace.previewFile": "Preview",
+  "workspace.clearFilter": "Clear search",
+  "workspace.addMenu": "Create or upload",
+  "workspace.deleteFileConfirm": "Permanently delete \"{name}\"? This cannot be undone.",
+  "workspace.shareWorkspace": "Share workspace",
 
   // Automations
   "automations.title": "Automations",
