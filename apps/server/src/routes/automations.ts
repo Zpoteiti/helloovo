@@ -30,6 +30,16 @@ import {
   syncHeartbeatSchedule,
   unscheduleCron,
 } from "../scheduler/boss.js";
+import {
+  buildCronConfigJsonWithCancelCondition,
+  buildCronUpdatePatch,
+  buildWebhookUpdatePatch,
+  computeNextCronRun,
+  decorateCronJobForModel,
+  decorateCronJobsForModel,
+  normalizeTimezone,
+  parseCronExpression,
+} from "../scheduler/automation-helpers.js";
 import { ApiHttpError, parseJsonBody, requireUser } from "./helpers.js";
 
 export const automationRoutes = new Hono();
@@ -41,7 +51,21 @@ const cronCreateSchema = z.object({
   prompt: z.string().min(1),
   model: ModelRefSchema.nullable().optional(),
   permissionMode: PermissionModeSchema.optional(),
+  cancelOnTaskId: z.string().max(120).nullable().optional(),
 });
+
+const cronPatchSchema = z
+  .object({
+    name: z.string().max(120).nullable().optional(),
+    cronExpression: z.string().min(5).max(120).optional(),
+    timezone: z.string().max(80).optional(),
+    prompt: z.string().min(1).optional(),
+    model: ModelRefSchema.nullable().optional(),
+    permissionMode: PermissionModeSchema.optional(),
+    enabled: z.boolean().optional(),
+    cancelOnTaskId: z.string().max(120).nullable().optional(),
+  })
+  .passthrough();
 
 const webhookCreateSchema = z.object({
   name: z.string().min(1).max(120),
@@ -50,13 +74,15 @@ const webhookCreateSchema = z.object({
   permissionMode: PermissionModeSchema.optional(),
 });
 
-const webhookPatchSchema = z.object({
-  name: z.string().min(1).max(120).optional(),
-  prompt: z.string().optional(),
-  model: ModelRefSchema.nullable().optional(),
-  permissionMode: PermissionModeSchema.optional(),
-  enabled: z.boolean().optional(),
-});
+const webhookPatchSchema = z
+  .object({
+    name: z.string().min(1).max(120).optional(),
+    prompt: z.string().optional(),
+    model: ModelRefSchema.nullable().optional(),
+    permissionMode: PermissionModeSchema.optional(),
+    enabled: z.boolean().optional(),
+  })
+  .passthrough();
 
 function sanitizeWebhook(row: typeof inboundWebhooks.$inferSelect) {
   return {
@@ -102,10 +128,12 @@ automationRoutes.get("/api/automations", async (c) => {
     )
     .orderBy(desc(agentRuns.createdAt))
     .limit(50);
+  const decorated = decorateCronJobsForModel(crons, new Date());
   return c.json({
+    now: decorated.now,
     heartbeat: prefs?.heartbeatJson ?? null,
     dream: prefs?.dreamJson ?? null,
-    crons,
+    crons: decorated.crons,
     webhooks: webhooks.map(sanitizeWebhook),
     runs: runRows.map((row) => row.run),
   });
@@ -147,27 +175,92 @@ automationRoutes.put("/api/automations/dream", async (c) => {
 automationRoutes.post("/api/automations/crons", async (c) => {
   const user = await requireUser(c);
   const body = await parseJsonBody(c, cronCreateSchema);
+  const cronExpression = body.cronExpression.trim();
+  const parsedCron = parseCronExpression(cronExpression);
+  if (!parsedCron.ok) {
+    throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, parsedCron.error);
+  }
+  const tzResult = normalizeTimezone(body.timezone);
+  if (!tzResult.ok) {
+    throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, tzResult.error);
+  }
+  const now = new Date();
+  const nextRunAt = computeNextCronRun(cronExpression, tzResult.timezone, now);
+  const configJson = buildCronConfigJsonWithCancelCondition({}, body.cancelOnTaskId);
   const [created] = await db
     .insert(automationJobs)
     .values({
       userId: user.id,
       kind: "cron",
       name: body.name ?? null,
-      cronExpression: body.cronExpression,
-      timezone: body.timezone ?? "UTC",
+      cronExpression,
+      timezone: tzResult.timezone,
       prompt: body.prompt,
       modelJson: body.model ?? null,
       permissionMode: body.permissionMode ?? "plan",
+      nextRunAt,
+      configJson,
     })
     .returning();
   if (created) {
     await syncCronSchedule({
       jobId: created.id,
-      cronExpression: created.cronExpression ?? body.cronExpression,
+      cronExpression: created.cronExpression ?? cronExpression,
       timezone: created.timezone,
     });
   }
-  return c.json(created, 201);
+  return c.json(created ? decorateCronJobForModel(created, now) : created, 201);
+});
+
+automationRoutes.patch("/api/automations/crons/:id", async (c) => {
+  const user = await requireUser(c);
+  const id = c.req.param("id");
+  const body = await parseJsonBody(c, cronPatchSchema);
+  const [row] = await db
+    .select()
+    .from(automationJobs)
+    .where(
+      and(
+        eq(automationJobs.id, id),
+        eq(automationJobs.userId, user.id),
+        eq(automationJobs.kind, "cron"),
+      ),
+    )
+    .limit(1);
+  if (!row) {
+    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Cron job not found");
+  }
+  const now = new Date();
+  const patch = buildCronUpdatePatch(row, body as Record<string, unknown>, {
+    allowUnrestricted: true,
+    now,
+  });
+  if (!patch.ok) {
+    const status = patch.code === "forbidden" ? 403 : 400;
+    const code = patch.code === "forbidden" ? ErrorCodes.FORBIDDEN : ErrorCodes.VALIDATION_ERROR;
+    throw new ApiHttpError(status, code, patch.message);
+  }
+  const [updated] = await db
+    .update(automationJobs)
+    .set(patch.updates)
+    .where(eq(automationJobs.id, id))
+    .returning();
+  if (
+    patch.changedFields.includes("cronExpression") ||
+    patch.changedFields.includes("timezone") ||
+    patch.changedFields.includes("enabled")
+  ) {
+    if (!patch.effectiveEnabled) {
+      await unscheduleCron(id);
+    } else if (patch.effectiveCronExpression) {
+      await syncCronSchedule({
+        jobId: id,
+        cronExpression: patch.effectiveCronExpression,
+        timezone: patch.effectiveTimezone,
+      });
+    }
+  }
+  return c.json(decorateCronJobForModel(updated!, now));
 });
 
 automationRoutes.delete("/api/automations/crons/:id", async (c) => {
@@ -232,15 +325,13 @@ automationRoutes.patch("/api/automations/webhooks/:id", async (c) => {
   if (!row) {
     throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Webhook not found");
   }
-  const updates: Record<string, unknown> = { updatedAt: new Date() };
-  if (body.name !== undefined) updates.name = body.name;
-  if (body.prompt !== undefined) updates.prompt = body.prompt;
-  if (body.model !== undefined) updates.modelJson = body.model;
-  if (body.permissionMode !== undefined) updates.permissionMode = body.permissionMode;
-  if (body.enabled !== undefined) updates.enabled = body.enabled;
+  const patch = buildWebhookUpdatePatch(row, body as Record<string, unknown>, new Date());
+  if (!patch.ok) {
+    throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, patch.message);
+  }
   const [updated] = await db
     .update(inboundWebhooks)
-    .set(updates)
+    .set(patch.updates)
     .where(eq(inboundWebhooks.id, id))
     .returning();
   return c.json(sanitizeWebhook(updated!));
