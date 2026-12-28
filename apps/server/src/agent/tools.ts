@@ -1,5 +1,8 @@
+import { isUtf8 } from "node:buffer";
 import path from "node:path";
 import { jsonSchema, tool, type ToolSet } from "ai";
+import { applySmartEdit, withFileMutationLock } from "./edit-format.js";
+import { formatKeepEndsPreview } from "./tool-output-persistence.js";
 import { globToRegExp } from "../lib/glob.js";
 import {
   DOC_EXTENSIONS,
@@ -327,11 +330,12 @@ export async function offloadToolResult(
   const safeId = toolCallId.replace(/[^A-Za-z0-9_-]/g, "_");
   const key = `${ctx.workspacePrefix}/.offload/${safeId}.txt`;
   await ctx.storage.write(key, serialized, "text/plain");
+  const savedPath = `/workspace/.offload/${safeId}.txt`;
   return {
     offloaded: true,
-    path: `/workspace/.offload/${safeId}.txt`,
+    path: savedPath,
     bytes,
-    preview: serialized.slice(0, 2048),
+    preview: formatKeepEndsPreview(serialized, savedPath),
   };
 }
 
@@ -937,23 +941,25 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       const path = String(args.path ?? "");
       const content = String(args.content ?? "");
       const key = workspaceKey(ctx, path);
-      try {
-        await assertWorkspaceQuota({
-          ownerUserId: ctx.userId,
-          storage: ctx.storage,
-          newBytes: Buffer.byteLength(content, "utf8"),
-          existingKey: key,
-        });
-      } catch (err) {
-        if (err instanceof WorkspaceQuotaExceededError) {
-          return errorResult(err.code, err.message);
+      return withFileMutationLock(key, async () => {
+        try {
+          await assertWorkspaceQuota({
+            ownerUserId: ctx.userId,
+            storage: ctx.storage,
+            newBytes: Buffer.byteLength(content, "utf8"),
+            existingKey: key,
+          });
+        } catch (err) {
+          if (err instanceof WorkspaceQuotaExceededError) {
+            return errorResult(err.code, err.message);
+          }
+          throw err;
         }
-        throw err;
-      }
-      await ctx.storage.write(key, content, "text/plain");
-      const cleanPath = normalizeCloudWorkspacePath(path);
-      await afterCloudFileWrite(ctx, cleanPath, content);
-      return { ok: true, path: cleanPath, bytes: Buffer.byteLength(content) };
+        await ctx.storage.write(key, content, "text/plain");
+        const cleanPath = normalizeCloudWorkspacePath(path);
+        await afterCloudFileWrite(ctx, cleanPath, content);
+        return { ok: true, path: cleanPath, bytes: Buffer.byteLength(content) };
+      });
     }),
   );
 
@@ -1011,13 +1017,17 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const editFile = frozenTool(
     ctx,
     "edit_file",
-    "Replace the first occurrence of old_text with new_text in a workspace or paired-device file.",
+    "Edit a file by replacing exact text (omitting read_file's '1: ' line-number prefix). By default old_text must match exactly once; pass replace_all=true to replace every occurrence. Preserves CRLF/LF endings and retries Unicode quote/dash/space and trailing-whitespace variants if needed.",
     {
       type: "object",
       properties: {
         path: { type: "string" },
         old_text: { type: "string" },
         new_text: { type: "string" },
+        replace_all: {
+          type: "boolean",
+          description: "Replace every occurrence of old_text. When false (default), old_text must match exactly once.",
+        },
         ovo_target_device: TARGET_DEVICE_PROP,
       },
       required: ["path", "old_text", "new_text"],
@@ -1028,39 +1038,51 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       "edit_file",
       async (input) => {
         const args = asRecord(input);
-        const path = String(args.path ?? "");
+        const filePath = String(args.path ?? "");
         const oldText = String(args.old_text ?? "");
         const newText = String(args.new_text ?? "");
-        const key = workspaceKey(ctx, path);
-        const data = await ctx.storage.read(key);
-        if (!data) return errorResult("not_found", `File not found: ${path}`);
-        const current = data.toString("utf8");
-        if (!current.includes(oldText)) {
-          return errorResult("text_not_found", "old_text was not found in file");
-        }
-        const updated = current.replace(oldText, newText);
-        try {
-          await assertWorkspaceQuota({
-            ownerUserId: ctx.userId,
-            storage: ctx.storage,
-            newBytes: Buffer.byteLength(updated, "utf8"),
-            existingKey: key,
-          });
-        } catch (err) {
-          if (err instanceof WorkspaceQuotaExceededError) {
-            return errorResult(err.code, err.message);
+        const replaceAll = args.replace_all === true;
+        const key = workspaceKey(ctx, filePath);
+        return withFileMutationLock(key, async () => {
+          const data = await ctx.storage.read(key);
+          if (!data) return errorResult("not_found", `File not found: ${filePath}`);
+          if (!isUtf8(data)) {
+            return errorResult(
+              "invalid_utf8",
+              `File is not valid UTF-8 and was left unchanged: ${filePath}`,
+            );
           }
-          throw err;
-        }
-        await ctx.storage.write(key, updated, "text/plain");
-        const cleanPath = normalizeCloudWorkspacePath(path);
-        await afterCloudFileWrite(ctx, cleanPath, updated);
-        return { ok: true, path: cleanPath, replaced: true };
+          const current = data.toString("utf8");
+          const applied = applySmartEdit(current, oldText, newText, filePath, { replaceAll });
+          if (!applied.ok) {
+            return errorResult(applied.code, applied.message);
+          }
+          try {
+            await assertWorkspaceQuota({
+              ownerUserId: ctx.userId,
+              storage: ctx.storage,
+              newBytes: Buffer.byteLength(applied.updated, "utf8"),
+              existingKey: key,
+            });
+          } catch (err) {
+            if (err instanceof WorkspaceQuotaExceededError) {
+              return errorResult(err.code, err.message);
+            }
+            throw err;
+          }
+          await ctx.storage.write(key, applied.updated, "text/plain");
+          const cleanPath = normalizeCloudWorkspacePath(filePath);
+          await afterCloudFileWrite(ctx, cleanPath, applied.updated);
+          return replaceAll
+            ? { ok: true, path: cleanPath, replaced: true, replacements: applied.replacements }
+            : { ok: true, path: cleanPath, replaced: true };
+        });
       },
       (args) => ({
         path: args.path,
         oldString: args.old_text,
         newString: args.new_text,
+        ...(args.replace_all !== undefined ? { replaceAll: Boolean(args.replace_all) } : {}),
       }),
     ),
   );
