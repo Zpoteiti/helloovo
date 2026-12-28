@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Download, ExternalLink, FileText, Image as ImageIcon, Trash2, X } from "lucide-react";
+import { Download, ExternalLink, FileText, Image as ImageIcon, Sparkles, Trash2, X } from "lucide-react";
 import { api } from "../../lib/api";
 import { formatBytes, formatDateTime, isImageName } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
@@ -20,17 +20,30 @@ export function WorkspacePreview({
   readOnly,
   onClose,
   onDelete,
+  onAskOvo,
   deleting,
+  escapeDisabled = false,
 }: {
   workspaceId: string;
   file: FileEntry;
   readOnly: boolean;
   onClose: () => void;
   onDelete: (entry: FileEntry) => void;
+  onAskOvo?: (entry: FileEntry) => void;
   deleting: boolean;
+  escapeDisabled?: boolean;
 }) {
   const { t, lang } = useI18n();
   const [confirm, setConfirm] = useState(false);
+
+  useEffect(() => {
+    if (escapeDisabled) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [escapeDisabled, onClose]);
   const ext = getExtLower(file.name);
   const isInlineImage = INLINE_IMAGE_EXTS.has(ext);
   const isPdf = ext === "pdf";
@@ -54,7 +67,10 @@ export function WorkspacePreview({
   );
 
   return (
-    <aside className="flex w-[340px] shrink-0 flex-col border-l border-border bg-surface xl:w-[420px]">
+    <aside
+      aria-label={file.name}
+      className="fixed inset-0 z-40 flex flex-col bg-surface pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] md:static md:inset-auto md:z-auto md:w-[340px] md:shrink-0 md:border-l md:border-border md:pt-0 md:pb-0 xl:w-[420px]"
+    >
       <div className="flex items-start gap-2.5 border-b border-border px-4 py-3">
         <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border bg-surface2 text-accent">
           {isImageName(file.name) ? (
@@ -88,6 +104,17 @@ export function WorkspacePreview({
         >
           <Download className="h-3.5 w-3.5" />
         </a>
+        {onAskOvo ? (
+          <Button
+            variant="ghost"
+            size="iconSm"
+            onClick={() => onAskOvo(file)}
+            title={t("workspace.askOvo")}
+            aria-label={t("workspace.askOvo")}
+          >
+            <Sparkles className="h-3.5 w-3.5 text-accent" />
+          </Button>
+        ) : null}
         {!readOnly ? (
           confirm ? (
             <Button

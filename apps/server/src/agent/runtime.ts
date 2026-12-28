@@ -118,6 +118,8 @@ import {
   acquireSystemFreeRunSlot,
   isSystemFreeCredentialId,
   recordSystemFreeTokenUsage,
+  releaseSystemFreeRunSlotByRunId,
+  renewSystemFreeRunSlot,
 } from "../models/system-free.js";
 import { workspaceStorage } from "../storage/index.js";
 import { signApprovalPayload } from "../lib/crypto.js";
@@ -415,12 +417,16 @@ async function executeRun(runId: string): Promise<void> {
 
   const abort = new AbortController();
   let releaseFreeSlot: (() => Promise<void>) | null = null;
+  let renewFreeSlot: (() => Promise<void>) | null = null;
   const leaseTimer = setInterval(() => {
     void db
       .update(agentRuns)
       .set({ leaseExpiresAt: new Date(Date.now() + LEASE_DURATION_MS), updatedAt: new Date() })
       .where(and(eq(agentRuns.id, runId), eq(agentRuns.leaseOwner, REPLICA_ID)))
       .catch(() => undefined);
+    if (renewFreeSlot) {
+      void renewFreeSlot().catch(() => undefined);
+    }
   }, LEASE_HEARTBEAT_MS);
   leaseTimer.unref?.();
 
@@ -456,6 +462,11 @@ async function executeRun(runId: string): Promise<void> {
     unregisterActiveRun(runId);
     clearRunWakeups(runId);
     await managedSandbox.cleanup();
+    // Free the per-user free-model slot before flipping DB status to terminal
+    // or emitting SSE `done` so immediate follow-ups never race the lock.
+    if (releaseFreeSlot) {
+      await releaseFreeSlot().catch(() => undefined);
+    }
     await db
       .update(agentRuns)
       .set({
@@ -547,7 +558,12 @@ async function executeRun(runId: string): Promise<void> {
     );
     const usingFreeModel = isSystemFreeCredentialId(credential.id);
     if (usingFreeModel) {
-      releaseFreeSlot = await acquireSystemFreeRunSlot(run.userId);
+      releaseFreeSlot = await acquireSystemFreeRunSlot(run.userId, new Date(), {
+        runId,
+      });
+      renewFreeSlot = async () => {
+        await renewSystemFreeRunSlot(run.userId, runId);
+      };
     }
     const languageModel = createLanguageModel(
       {
@@ -2355,8 +2371,11 @@ export async function releaseOwnedRunLeases(): Promise<number> {
         inArray(agentRuns.status, ["queued", "running"]),
       ),
     )
-    .returning({ id: agentRuns.id })
+    .returning({ id: agentRuns.id, userId: agentRuns.userId })
     .catch(() => []);
+  await Promise.allSettled(
+    updated.map((row) => releaseSystemFreeRunSlotByRunId(row.userId, row.id)),
+  );
   return updated.length;
 }
 

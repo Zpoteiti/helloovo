@@ -151,8 +151,12 @@ function dailyTokensKey(userId: string, day: string): string {
   return `ovo:free:tokens:${userId}:${day}`;
 }
 
-function concurrencyKey(userId: string): string {
-  return `ovo:free:conc:${userId}`;
+export const SYSTEM_FREE_SLOT_TTL_MS = 90_000;
+const SYSTEM_FREE_SLOT_KEY_TTL_SECONDS =
+  Math.ceil(SYSTEM_FREE_SLOT_TTL_MS / 1000) + 30;
+
+function slotsKey(userId: string): string {
+  return `ovo:free:slots:${userId}`;
 }
 
 export async function getSystemFreeDailyTokensUsed(
@@ -190,18 +194,104 @@ export async function recordSystemFreeTokenUsage(
   }
 }
 
-const DECR_CLEANUP_LUA = `
-local v = redis.call("decr", KEYS[1])
-if v <= 0 then
-  redis.call("del", KEYS[1])
+const ACQUIRE_SLOT_LUA = `
+local key = KEYS[1]
+local slotId = ARGV[1]
+local nowMs = tonumber(ARGV[2])
+local ttlMs = tonumber(ARGV[3])
+local maxConc = tonumber(ARGV[4])
+local keyTtlSec = tonumber(ARGV[5])
+local entries = redis.call("HGETALL", key)
+local alive = 0
+local exists = false
+for i = 1, #entries, 2 do
+  local field = entries[i]
+  local exp = tonumber(entries[i + 1]) or 0
+  if exp <= nowMs then
+    redis.call("HDEL", key, field)
+  else
+    alive = alive + 1
+    if field == slotId then
+      exists = true
+    end
+  end
+end
+if exists then
+  redis.call("HSET", key, slotId, tostring(nowMs + ttlMs))
+  redis.call("EXPIRE", key, keyTtlSec)
+  return 1
+end
+if alive >= maxConc then
   return 0
 end
-return v
+redis.call("HSET", key, slotId, tostring(nowMs + ttlMs))
+redis.call("EXPIRE", key, keyTtlSec)
+return 1
 `;
+
+const RENEW_SLOT_LUA = `
+local key = KEYS[1]
+local slotId = ARGV[1]
+local nowMs = tonumber(ARGV[2])
+local ttlMs = tonumber(ARGV[3])
+local keyTtlSec = tonumber(ARGV[4])
+if redis.call("HEXISTS", key, slotId) == 1 then
+  redis.call("HSET", key, slotId, tostring(nowMs + ttlMs))
+  redis.call("EXPIRE", key, keyTtlSec)
+  return 1
+end
+return 0
+`;
+
+const RELEASE_SLOT_LUA = `
+local key = KEYS[1]
+local slotId = ARGV[1]
+redis.call("HDEL", key, slotId)
+if redis.call("HLEN", key) == 0 then
+  redis.call("DEL", key)
+  return 0
+end
+return redis.call("HLEN", key)
+`;
+
+export async function renewSystemFreeRunSlot(
+  userId: string,
+  runId: string,
+  now = new Date(),
+): Promise<boolean> {
+  if (!runId) return false;
+  try {
+    const res = await getRedisClient().eval(
+      RENEW_SLOT_LUA,
+      1,
+      slotsKey(userId),
+      runId,
+      now.getTime(),
+      SYSTEM_FREE_SLOT_TTL_MS,
+      SYSTEM_FREE_SLOT_KEY_TTL_SECONDS,
+    );
+    return Number(res) === 1;
+  } catch {
+    return false;
+  }
+}
+
+export async function releaseSystemFreeRunSlotByRunId(
+  userId: string,
+  runId: string,
+): Promise<void> {
+  if (!runId) return;
+  try {
+    await getRedisClient().eval(RELEASE_SLOT_LUA, 1, slotsKey(userId), runId);
+  } catch {
+    // Best-effort cleanup; lease TTL auto-prunes orphaned slots.
+  }
+}
 
 export async function acquireSystemFreeRunSlot(
   userId: string,
   now = new Date(),
+  options: { runId?: string } = {},
 ): Promise<() => Promise<void>> {
   const cfg = config.freeModel;
   if (!cfg) {
@@ -227,14 +317,20 @@ export async function acquireSystemFreeRunSlot(
       );
     }
   }
-  const client = getRedisClient();
-  const key = concurrencyKey(userId);
-  let active = 0;
+  const slotId = options.runId?.trim() || crypto.randomUUID();
+  const key = slotsKey(userId);
   try {
-    active = await client.incr(key);
-    await client.expire(key, 600);
-    if (active > cfg.maxConcurrency) {
-      await client.eval(DECR_CLEANUP_LUA, 1, key);
+    const acquired = await getRedisClient().eval(
+      ACQUIRE_SLOT_LUA,
+      1,
+      key,
+      slotId,
+      now.getTime(),
+      SYSTEM_FREE_SLOT_TTL_MS,
+      cfg.maxConcurrency,
+      SYSTEM_FREE_SLOT_KEY_TTL_SECONDS,
+    );
+    if (Number(acquired) !== 1) {
       throw Object.assign(
         new Error(
           "The free trial model is already running a request for your account. Please wait for it to finish.",
@@ -251,7 +347,7 @@ export async function acquireSystemFreeRunSlot(
   return async () => {
     if (released) return;
     released = true;
-    await client.eval(DECR_CLEANUP_LUA, 1, key).catch(() => undefined);
+    await releaseSystemFreeRunSlotByRunId(userId, slotId);
   };
 }
 

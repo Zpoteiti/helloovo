@@ -2,11 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { MessageCircle, PanelRightClose, Send, Sparkles } from "lucide-react";
 import { api, errorText } from "../../lib/api";
+import { useIsMobile } from "../../lib/hooks";
 import { useI18n } from "../../lib/i18n";
 import { streamRun } from "../../lib/sse";
 import type { FileEntry, Workspace } from "../../lib/types";
 import { Markdown } from "../Markdown";
-import { Button, Spinner, cn } from "../ui";
+import { Button, Spinner } from "../ui";
 
 interface MiniMessage {
   id: string;
@@ -28,6 +29,7 @@ export function WorkspaceMiniChat({
   onToggle: () => void;
 }) {
   const { t } = useI18n();
+  const isMobile = useIsMobile();
   const queryClient = useQueryClient();
   const [messages, setMessages] = useState<MiniMessage[]>([]);
   const [input, setInput] = useState("");
@@ -45,6 +47,15 @@ export function WorkspaceMiniChat({
     setConversationId(null);
     setInput("");
   }, [workspace?.id]);
+
+  useEffect(() => {
+    if (collapsed) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onToggle();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [collapsed, onToggle]);
 
   const workspaceName = workspace?.name || t("workspace.personal");
   const contextTag = t("workspace.miniChatTag", {
@@ -128,7 +139,7 @@ export function WorkspaceMiniChat({
 
   if (collapsed) {
     return (
-      <div className="flex w-12 shrink-0 flex-col items-center border-l border-border bg-surface/60 py-3">
+      <div className="hidden w-12 shrink-0 flex-col items-center border-l border-border bg-surface/60 py-3 md:flex">
         <button
           type="button"
           onClick={onToggle}
@@ -145,7 +156,18 @@ export function WorkspaceMiniChat({
   }
 
   return (
-    <div className="flex w-full shrink-0 flex-col border-l border-border bg-surface/70 sm:w-[340px]">
+    <div
+      className="fixed inset-0 z-50 flex justify-end md:static md:inset-auto md:z-auto md:w-[340px] md:shrink-0"
+      role={isMobile ? "dialog" : "complementary"}
+      aria-modal={isMobile ? true : undefined}
+      aria-label={t("workspace.miniChatTitle")}
+    >
+      <div
+        className="absolute inset-0 bg-black/55 backdrop-blur-[2px] md:hidden"
+        onClick={onToggle}
+        aria-hidden="true"
+      />
+      <div className="relative flex h-full w-full max-w-[400px] flex-col border-l border-border bg-surface pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] shadow-2xl shadow-black/40 md:w-[340px] md:max-w-none md:bg-surface/70 md:pt-0 md:pb-0 md:shadow-none">
       <div className="flex items-center gap-2 border-b border-border px-3 py-2.5">
         <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-accent/25 bg-accent/10 text-accent">
           <Sparkles className="h-3.5 w-3.5" />
@@ -223,7 +245,7 @@ export function WorkspaceMiniChat({
             value={input}
             onChange={(event) => setInput(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey) {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
                 void handleSend();
               }
@@ -231,10 +253,10 @@ export function WorkspaceMiniChat({
             rows={2}
             disabled={!workspace}
             placeholder={t("workspace.askOvoPlaceholder")}
-            className="max-h-32 w-full resize-none bg-transparent px-1 text-xs leading-relaxed text-text placeholder:text-faint focus:outline-none disabled:opacity-50"
+            className="max-h-32 w-full resize-none bg-transparent px-1 text-base leading-relaxed text-text placeholder:text-faint focus:outline-none disabled:opacity-50 md:text-xs"
           />
           <div className="flex items-center justify-between">
-            <span className="px-1 text-[10px] text-faint">
+            <span className="truncate px-1 text-[10px] text-faint">
               {activeFile ? activeFile.name : workspaceName}
             </span>
             <Button
@@ -248,6 +270,7 @@ export function WorkspaceMiniChat({
             </Button>
           </div>
         </div>
+      </div>
       </div>
     </div>
   );
