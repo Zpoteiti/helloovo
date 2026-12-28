@@ -16,14 +16,29 @@ import {
   isPdfEncrypted,
 } from "./read-format.js";
 import {
+  ASK_QUESTION_MAX_HEADER_CHARS,
+  ASK_QUESTION_MAX_OPTIONS,
+  ASK_QUESTION_MAX_OPTION_DESC_CHARS,
+  ASK_QUESTION_MAX_OPTION_LABEL_CHARS,
+  ASK_QUESTION_MAX_QUESTIONS,
+  ASK_QUESTION_MAX_QUESTION_CHARS,
+  ASK_QUESTION_MIN_OPTIONS,
+  ASK_QUESTION_MIN_QUESTIONS,
+  ASK_QUESTION_TOOL_DESCRIPTION,
+  ASK_QUESTION_TOOL_NAME,
   MAX_TODO_ITEMS,
   OVO_TARGET_DEVICE_PARAM,
   extractOvoTargetDevice,
+  formatAskQuestionAnswers,
   formatTodoSummary,
   isNoActionChannel,
   isReservedCloudTarget,
+  normalizeAskQuestions,
   normalizeTodoItems,
   stripOvoTargetDevice,
+  type AskQuestionAnswers,
+  type AskQuestionPrompt,
+  type AskQuestionStatus,
   type PermissionMode,
   type RunStreamEvent,
   type ToolResultImage,
@@ -106,6 +121,7 @@ export const FROZEN_TOOL_NAMES = [
   "delegate_subagent",
   "manage_task",
   "todowrite",
+  ASK_QUESTION_TOOL_NAME,
   "tool_search",
   "call_tool",
 ] as const;
@@ -158,6 +174,16 @@ export interface ToolContext {
     approved: boolean;
     reason?: string;
     secretValues?: Record<string, string>;
+  }>;
+  requestQuestion?: (input: {
+    toolCallId: string;
+    questions: AskQuestionPrompt[];
+    abortSignal?: AbortSignal;
+  }) => Promise<{
+    questionId: string;
+    status: AskQuestionStatus;
+    answers?: AskQuestionAnswers;
+    reason?: string | null;
   }>;
   managedRules?: PolicyRule[];
   savedApprovals?: Array<SavedApproval | string>;
@@ -1957,6 +1983,138 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     },
   });
 
+  const askQuestionTool = tool({
+    description: ASK_QUESTION_TOOL_DESCRIPTION,
+    inputSchema: jsonSchema({
+      type: "object",
+      properties: {
+        questions: {
+          type: "array",
+          minItems: ASK_QUESTION_MIN_QUESTIONS,
+          maxItems: ASK_QUESTION_MAX_QUESTIONS,
+          items: {
+            type: "object",
+            properties: {
+              header: { type: "string", minLength: 1, maxLength: ASK_QUESTION_MAX_HEADER_CHARS },
+              question: { type: "string", minLength: 1, maxLength: ASK_QUESTION_MAX_QUESTION_CHARS },
+              options: {
+                type: "array",
+                minItems: ASK_QUESTION_MIN_OPTIONS,
+                maxItems: ASK_QUESTION_MAX_OPTIONS,
+                items: {
+                  type: "object",
+                  properties: {
+                    label: {
+                      type: "string",
+                      minLength: 1,
+                      maxLength: ASK_QUESTION_MAX_OPTION_LABEL_CHARS,
+                    },
+                    description: {
+                      type: "string",
+                      maxLength: ASK_QUESTION_MAX_OPTION_DESC_CHARS,
+                    },
+                  },
+                  required: ["label"],
+                  additionalProperties: false,
+                },
+              },
+              multiple: { type: "boolean" },
+            },
+            required: ["header", "question", "options"],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ["questions"],
+      additionalProperties: false,
+    } as never),
+    execute: async (input, execOpts) => {
+      return executeWithPolicy(
+        ctx,
+        execOpts.toolCallId,
+        ASK_QUESTION_TOOL_NAME,
+        asRecord(input),
+        async (args) => {
+          if (ctx.unattended || ctx.isGroupChannel || !ctx.requestQuestion) {
+            return errorResult(
+              "question_unavailable_unattended",
+              "ask_question is unavailable in unattended runs and group channel chats. Proceed with a reasonable assumption or ask concisely in text.",
+            );
+          }
+          const normalized = normalizeAskQuestions(asRecord(args).questions);
+          if (!normalized.ok) {
+            return errorResult("validation_error", normalized.error);
+          }
+          const resolution = await ctx.requestQuestion({
+            toolCallId: execOpts.toolCallId,
+            questions: normalized.questions,
+            abortSignal: execOpts.abortSignal,
+          });
+          if (resolution.status === "answered" && resolution.answers) {
+            return {
+              ok: true as const,
+              status: "answered" as const,
+              questionId: resolution.questionId,
+              questions: normalized.questions,
+              answers: resolution.answers,
+              summary: `User answered: ${formatAskQuestionAnswers(normalized.questions, resolution.answers)}`,
+            };
+          }
+          if (resolution.status === "dismissed") {
+            const reason = resolution.reason ?? null;
+            return {
+              ok: false as const,
+              status: "dismissed" as const,
+              questionId: resolution.questionId,
+              questions: normalized.questions,
+              reason,
+              error: {
+                code: "question_dismissed",
+                message: reason
+                  ? `User dismissed the question: ${reason}`
+                  : "User dismissed the question without answering.",
+              },
+            };
+          }
+          if (resolution.status === "expired") {
+            return {
+              ok: false as const,
+              status: "expired" as const,
+              questionId: resolution.questionId,
+              questions: normalized.questions,
+              error: {
+                code: "question_timeout",
+                message: "Timed out waiting for the user's answer.",
+              },
+            };
+          }
+          return {
+            ok: false as const,
+            status: "cancelled" as const,
+            questionId: resolution.questionId,
+            questions: normalized.questions,
+            error: {
+              code: "question_cancelled",
+              message: resolution.reason
+                ? `Question cancelled (${resolution.reason}).`
+                : "Question cancelled.",
+            },
+          };
+        },
+        { abortSignal: execOpts.abortSignal },
+      );
+    },
+    toModelOutput: ({ output }) => {
+      if (output && typeof output === "object") {
+        const rec = output as Record<string, unknown>;
+        if (rec.ok === true && typeof rec.summary === "string") {
+          return { type: "text", value: rec.summary };
+        }
+      }
+      return { type: "json", value: (output ?? null) as never };
+    },
+  });
+
   const toolSearchTool = frozenTool(
     ctx,
     "tool_search",
@@ -2093,6 +2251,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     delegate_subagent: delegateSubagentTool,
     manage_task: manageTaskTool,
     todowrite: todowriteTool,
+    ask_question: askQuestionTool,
     tool_search: toolSearchTool,
     call_tool: callTool,
   } as const;

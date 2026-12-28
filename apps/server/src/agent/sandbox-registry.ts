@@ -3,6 +3,7 @@ import {
   REPLICA_ID,
   getRedisClient,
   publishJson,
+  registerHeartbeatCallback,
   subscribeJson,
 } from "../infra/redis.js";
 
@@ -45,6 +46,14 @@ else
 end
 `;
 
+const RENEW_BUSY_LUA = `
+if redis.call("get", KEYS[1]) == ARGV[1] then
+  return redis.call("expire", KEYS[1], ARGV[2])
+else
+  return 0
+end
+`;
+
 function warmConvKey(conversationId: string): string {
   return `ovo:sandbox:conv:${conversationId}`;
 }
@@ -54,8 +63,17 @@ function warmBusyKey(sandboxId: string): string {
 }
 
 const activeSandboxes = new Map<string, ActiveSandboxEntry>();
+/** Locally owned warm busy locks (`sandboxId -> runId`) renewed on replica heartbeat. */
+const ownedWarmLocks = new Map<string, string>();
 let unsubscribeEvict: (() => void) | null = null;
+let unregisterSandboxHeartbeat: (() => void) | null = null;
 let warmSandboxKiller: ((sandboxId: string, nodeId?: string) => Promise<void>) | null = null;
+
+function releaseOwnedWarmLock(sandboxId: string, runId: string): void {
+  if (ownedWarmLocks.get(sandboxId) === runId) {
+    ownedWarmLocks.delete(sandboxId);
+  }
+}
 
 export function setWarmSandboxKiller(
   killer: ((sandboxId: string, nodeId?: string) => Promise<void>) | null,
@@ -115,7 +133,11 @@ export async function acquireWarmSandboxLock(
       "EX",
       WARM_BUSY_TTL_SECONDS,
     );
-    return ok === "OK";
+    if (ok === "OK") {
+      ownedWarmLocks.set(sandboxId, runId);
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -125,6 +147,7 @@ export async function releaseWarmSandboxLock(
   sandboxId: string,
   runId: string,
 ): Promise<void> {
+  releaseOwnedWarmLock(sandboxId, runId);
   try {
     const client = getRedisClient();
     await client.eval(RELEASE_BUSY_LUA, 1, warmBusyKey(sandboxId), runId);
@@ -141,6 +164,11 @@ export async function releaseWarmSandboxLockByRunId(
   runId: string,
 ): Promise<number> {
   if (!runId) return 0;
+  for (const [sandboxId, ownerRunId] of ownedWarmLocks.entries()) {
+    if (ownerRunId === runId) {
+      ownedWarmLocks.delete(sandboxId);
+    }
+  }
   try {
     const client = getRedisClient();
     const records = await listWarmSandboxRecords();
@@ -172,6 +200,7 @@ export async function registerWarmSandbox(
       await client.set(warmConvKey(record.conversationId), record.sandboxId, "EX", ttlSeconds);
     }
     await client.set(warmBusyKey(record.sandboxId), runId, "EX", WARM_BUSY_TTL_SECONDS);
+    ownedWarmLocks.set(record.sandboxId, runId);
   } catch {
     // Best-effort; container still works for current run.
   }
@@ -201,6 +230,7 @@ export async function removeWarmSandbox(
   sandboxId: string,
   conversationId?: string,
 ): Promise<void> {
+  ownedWarmLocks.delete(sandboxId);
   try {
     const client = getRedisClient();
     await client.hdel(WARM_HASH_KEY, sandboxId);
@@ -319,6 +349,43 @@ async function evictLocalSandboxesForUser(userId: string): Promise<number> {
   return targets.length;
 }
 
+/**
+ * Renew TTL on warm busy locks held locally by this replica, using Lua
+ * compare-and-expire so locks stolen by or held on another replica are untouched.
+ */
+export async function renewOwnedWarmSandboxLocks(): Promise<number> {
+  if (ownedWarmLocks.size === 0) return 0;
+  let client: ReturnType<typeof getRedisClient>;
+  try {
+    client = getRedisClient();
+  } catch {
+    return 0;
+  }
+  const entries = [...ownedWarmLocks.entries()];
+  let renewed = 0;
+  await Promise.all(
+    entries.map(async ([sandboxId, runId]) => {
+      try {
+        const res = await client.eval(
+          RENEW_BUSY_LUA,
+          1,
+          warmBusyKey(sandboxId),
+          runId,
+          String(WARM_BUSY_TTL_SECONDS),
+        );
+        if (Number(res) > 0) {
+          renewed += 1;
+        } else {
+          releaseOwnedWarmLock(sandboxId, runId);
+        }
+      } catch {
+        // Best-effort; transient Redis errors should not drop ownership or break heartbeats.
+      }
+    }),
+  );
+  return renewed;
+}
+
 export function initSandboxRegistryCluster(): void {
   unsubscribeEvict?.();
   unsubscribeEvict = subscribeJson(REDIS_CHANNELS.CTRL_EVICT_SANDBOX, (payload) => {
@@ -334,6 +401,10 @@ export function initSandboxRegistryCluster(): void {
     } else if (msg.scope === "user" && typeof msg.userId === "string" && msg.userId) {
       void evictLocalSandboxesForUser(msg.userId);
     }
+  });
+  unregisterSandboxHeartbeat?.();
+  unregisterSandboxHeartbeat = registerHeartbeatCallback(async () => {
+    await renewOwnedWarmSandboxLocks();
   });
 }
 

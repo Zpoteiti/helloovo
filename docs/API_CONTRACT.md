@@ -84,6 +84,10 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `GET /api/approvals/saved`
 - `DELETE /api/approvals/saved/:id`
 
+### `ask-questions.ts`
+- `POST /api/conversations/:id/questions/:questionId/answer`
+- `POST /api/conversations/:id/questions/:questionId/dismiss`
+
 ### `automations.ts`
 - `GET /api/automations`
 - `POST /api/automations/crons`

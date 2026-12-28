@@ -13,6 +13,7 @@ import { healthRoutes } from "./routes/health.js";
 import { meRoutes } from "./routes/me.js";
 import { conversationRoutes } from "./routes/conversations.js";
 import { approvalRoutes } from "./routes/approvals.js";
+import { askQuestionRoutes } from "./routes/ask-questions.js";
 import { modelRoutes } from "./routes/models.js";
 import { deviceRoutes } from "./routes/devices.js";
 import { workspaceRoutes } from "./routes/workspaces.js";
@@ -73,6 +74,7 @@ export function createApp(): Hono {
   app.route("/", meRoutes);
   app.route("/", conversationRoutes);
   app.route("/", approvalRoutes);
+  app.route("/", askQuestionRoutes);
   app.route("/", modelRoutes);
   app.route("/", deviceRoutes);
   app.route("/", workspaceRoutes);

@@ -6,6 +6,15 @@ import { Markdown } from "../src/components/Markdown";
 import { formatDuration } from "../src/lib/format";
 import { approvalArgsOf } from "../src/components/chat/ApprovalCard";
 import { groupDisplayMessages } from "../src/components/chat/ChatThread";
+import {
+  buildAskQuestionAnswers,
+  createInitialQuestionDrafts,
+  filterVisibleOptions,
+  parseRecommendedLabel,
+  toggleOptionSelection,
+  updateOtherText,
+  validateAskQuestionDrafts,
+} from "../src/components/chat/askQuestionHelpers";
 import { resolveReasoningTiersForModel } from "../src/lib/models";
 import { mergeCatalogModels } from "../src/lib/modelPicker";
 import type { CatalogEntry, ChatMessage, ProviderCredential } from "../src/lib/types";
@@ -425,5 +434,197 @@ describe("user attachment extraction and marker stripping", () => {
     ]);
     // Assistant text must not be stripped.
     expect(normalized[3]!.content).toContain("[Image attachment:");
+  });
+});
+
+describe("ask_question helpers and message normalization", () => {
+  it("parses (Recommended) suffixes, filters reserved Other options, and builds/validates single + multi answers", () => {
+    expect(parseRecommendedLabel("PostgreSQL (Recommended)")).toEqual({
+      text: "PostgreSQL",
+      recommended: true,
+    });
+    expect(parseRecommendedLabel("SQLite（推荐）")).toEqual({
+      text: "SQLite",
+      recommended: true,
+    });
+    expect(parseRecommendedLabel("MySQL")).toEqual({
+      text: "MySQL",
+      recommended: false,
+    });
+
+    expect(
+      filterVisibleOptions([
+        { label: "Fast (Recommended)" },
+        { label: "Other" },
+        { label: "其他" },
+        { label: "Safe" },
+      ]),
+    ).toEqual([{ label: "Fast (Recommended)" }, { label: "Safe" }]);
+
+    const questions = [
+      {
+        header: "Database",
+        question: "Which DB should we use?",
+        options: [{ label: "PostgreSQL (Recommended)" }, { label: "SQLite" }],
+        multiple: false,
+      },
+      {
+        header: "Features",
+        question: "Which features do you want?",
+        options: [{ label: "Auth" }, { label: "Cron" }],
+        multiple: true,
+      },
+    ];
+
+    let drafts = createInitialQuestionDrafts(questions);
+    const missing = validateAskQuestionDrafts(questions, drafts);
+    expect(missing).toEqual({ ok: false, missingIndices: [0, 1] });
+
+    // Single-select keeps radio and custom text mutually exclusive.
+    drafts[0] = toggleOptionSelection(drafts[0]!, "PostgreSQL (Recommended)", false);
+    drafts[0] = updateOtherText(drafts[0]!, "DuckDB", false);
+    expect(drafts[0]).toEqual({ selected: [], otherText: "DuckDB" });
+    drafts[0] = toggleOptionSelection(drafts[0]!, "SQLite", false);
+    expect(drafts[0]).toEqual({ selected: ["SQLite"], otherText: "" });
+
+    // Multi-select combines checkboxes and custom text.
+    drafts[1] = toggleOptionSelection(drafts[1]!, "Auth", true);
+    drafts[1] = updateOtherText(drafts[1]!, "Audit log", true);
+    expect(buildAskQuestionAnswers(drafts)).toEqual([
+      ["SQLite"],
+      ["Auth", "Audit log"],
+    ]);
+    expect(validateAskQuestionDrafts(questions, drafts)).toEqual({
+      ok: true,
+      answers: [["SQLite"], ["Auth", "Audit log"]],
+    });
+  });
+
+  it("extracts answered, dismissed, and unattended ask_question tool-results into structured summaries", () => {
+    const raw = [
+      {
+        id: "a1",
+        role: "assistant",
+        partsJson: [
+          {
+            type: "tool-call",
+            toolCallId: "q-1",
+            toolName: "ask_question",
+            input: {
+              questions: [
+                {
+                  header: "DB",
+                  question: "Which DB?",
+                  options: [{ label: "Postgres (Recommended)" }],
+                  multiple: false,
+                },
+              ],
+            },
+          },
+          {
+            type: "tool-call",
+            toolCallId: "q-2",
+            toolName: "ask_question",
+            input: { questions: [] },
+          },
+          {
+            type: "tool-call",
+            toolCallId: "q-3",
+            toolName: "ask_question",
+            input: {
+              questions: [
+                {
+                  header: "Env",
+                  question: "Deploy target?",
+                  options: [{ label: "Prod" }],
+                  multiple: false,
+                },
+              ],
+            },
+          },
+        ],
+      },
+      {
+        id: "t1",
+        role: "tool",
+        partsJson: [
+          {
+            type: "tool-result",
+            toolCallId: "q-1",
+            toolName: "ask_question",
+            output: {
+              value: {
+                ok: true,
+                status: "answered",
+                questionId: "qid-1",
+                answers: [["Postgres (Recommended)"]],
+              },
+            },
+          },
+          {
+            type: "tool-result",
+            toolCallId: "q-2",
+            toolName: "ask_question",
+            output: {
+              value: {
+                ok: false,
+                status: "dismissed",
+                questionId: "qid-2",
+                questions: [
+                  {
+                    header: "Scope",
+                    question: "Include tests?",
+                    options: [{ label: "Yes" }],
+                  },
+                ],
+                reason: "Decide later",
+                error: { code: "question_dismissed", message: "User dismissed" },
+              },
+            },
+          },
+          {
+            type: "tool-result",
+            toolCallId: "q-3",
+            toolName: "ask_question",
+            output: {
+              value: {
+                ok: false,
+                error: {
+                  code: "question_unavailable_unattended",
+                  message: "Unavailable in cron runs",
+                },
+              },
+            },
+          },
+        ],
+      },
+    ];
+
+    const normalized = normalizeMessagesWithToolResults(raw);
+    const calls = normalized[0]!.toolCalls!;
+    expect(calls[0]!.askQuestion).toEqual({
+      questionId: "qid-1",
+      status: "answered",
+      questions: [
+        {
+          header: "DB",
+          question: "Which DB?",
+          options: [{ label: "Postgres (Recommended)" }],
+          multiple: false,
+        },
+      ],
+      answers: [["Postgres (Recommended)"]],
+    });
+    expect(calls[1]!.askQuestion).toMatchObject({
+      questionId: "qid-2",
+      status: "dismissed",
+      reason: "Decide later",
+      message: "User dismissed",
+    });
+    expect(calls[2]!.askQuestion).toMatchObject({
+      status: "unavailable",
+      message: "Unavailable in cron runs",
+    });
+    expect(calls[2]!.askQuestion!.questions).toHaveLength(1);
   });
 });

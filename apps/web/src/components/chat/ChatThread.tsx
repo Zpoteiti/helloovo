@@ -2,16 +2,19 @@ import { useEffect, useRef } from "react";
 import { RefreshCw } from "lucide-react";
 import { useI18n } from "../../lib/i18n";
 import type {
+  AskQuestionAnswers,
   ChatAttachment,
   ChatMessage,
   MessageError,
   PendingApproval,
+  PendingQuestion,
   ToolCallRecord,
 } from "../../lib/types";
 import { Button, InlineAlert, Spinner } from "../ui";
 import { ChatMessageView } from "./ChatMessage";
 import { OnboardingStarterChips, SoulOnboardingCard } from "./Onboarding";
 import { ApprovalCard } from "./ApprovalCard";
+import { AskQuestionCard } from "./AskQuestionCard";
 import { OvOLogo } from "../Logo";
 import type { LiveRun } from "./useRunStream";
 
@@ -45,6 +48,7 @@ function mergeToolCalls(
         summary: call.summary ?? prev.summary,
         images: call.images?.length ? call.images : prev.images,
         todos: call.todos ?? prev.todos,
+        askQuestion: call.askQuestion ?? prev.askQuestion,
       };
     }
   }
@@ -153,10 +157,13 @@ export function ChatThread({
   onSoulSkip,
   showStarterChips,
   approvals,
+  questions,
   notice,
   sendError,
   timezone,
   onDecision,
+  onAnswerQuestion,
+  onDismissQuestion,
 }: {
   currentUserName: string;
   onStarter: (prompt: string) => void;
@@ -175,6 +182,7 @@ export function ChatThread({
   onSoulSkip?: () => Promise<void>;
   showStarterChips?: boolean;
   approvals: PendingApproval[];
+  questions?: PendingQuestion[];
   notice: string | null;
   sendError: string | null;
   timezone: string | null;
@@ -187,6 +195,11 @@ export function ChatThread({
       alwaysAllow?: boolean;
     },
   ) => Promise<void>;
+  onAnswerQuestion?: (
+    questionId: string,
+    answers: AskQuestionAnswers,
+  ) => Promise<void>;
+  onDismissQuestion?: (questionId: string, reason?: string) => Promise<void>;
 }) {
   const { t } = useI18n();
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -205,6 +218,7 @@ export function ChatThread({
     showSoulCard,
     showStarterChips,
     approvals.length,
+    questions?.length ?? 0,
     notice,
   ]);
 
@@ -310,6 +324,16 @@ export function ChatThread({
             {approvals.map((approval) => (
               <ApprovalCard key={approval.id} approval={approval} onDecision={onDecision} />
             ))}
+            {onAnswerQuestion && onDismissQuestion
+              ? (questions ?? []).map((question) => (
+                  <AskQuestionCard
+                    key={question.questionId}
+                    pending={question}
+                    onAnswer={onAnswerQuestion}
+                    onDismiss={onDismissQuestion}
+                  />
+                ))
+              : null}
             {notice ? (
               <ChatMessageView
                 role="system_divider"

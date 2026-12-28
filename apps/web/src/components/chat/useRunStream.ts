@@ -1,11 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { streamRun } from "../../lib/sse";
 import type {
+  AskQuestionPrompt,
+  AskQuestionRequestedEvent,
+  AskQuestionResolvedEvent,
   MessageError,
   PendingApproval,
+  PendingQuestion,
   RunStreamEvent,
   ToolCallRecord,
 } from "../../lib/types";
+
+type IncomingRunEvent =
+  | RunStreamEvent
+  | AskQuestionRequestedEvent
+  | AskQuestionResolvedEvent;
 
 export interface LiveRun {
   runId: string;
@@ -22,6 +31,8 @@ export interface LiveRun {
 interface RunStreamOptions {
   onApprovalRequired?: (approval: PendingApproval) => void;
   onApprovalResolved?: (approvalId: string) => void;
+  onAskQuestionRequested?: (question: PendingQuestion) => void;
+  onAskQuestionResolved?: (event: AskQuestionResolvedEvent) => void;
   onUsage?: (usage: { used: number; limit: number | null }) => void;
   onDone?: (runId: string, status: string, finalLive: LiveRun) => void;
   onDisconnect?: (runId: string) => void;
@@ -53,6 +64,9 @@ export function useRunStream(options: RunStreamOptions) {
   const liveRef = useRef<LiveRun | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const seqRef = useRef(0);
+  const questionMetaRef = useRef(
+    new Map<string, { toolCallId: string; questions: AskQuestionPrompt[] }>(),
+  );
 
   const setLive = useCallback((next: LiveRun | null) => {
     liveRef.current = next;
@@ -75,21 +89,22 @@ export function useRunStream(options: RunStreamOptions) {
       if (typeof event.seq === "number") {
         seqRef.current = Math.max(seqRef.current, event.seq);
       }
-      switch (event.type) {
+      const incoming = event as IncomingRunEvent;
+      switch (incoming.type) {
         case "step_start":
           updateLive((prev) => ({ ...prev, thinkingActive: true }));
           break;
         case "reasoning_delta":
           updateLive((prev) => ({
             ...prev,
-            thinking: prev.thinking + event.text,
+            thinking: prev.thinking + incoming.text,
             thinkingActive: true,
           }));
           break;
         case "text_delta":
           updateLive((prev) => ({
             ...prev,
-            content: prev.content + event.text,
+            content: prev.content + incoming.text,
             thinkingActive: false,
           }));
           break;
@@ -98,12 +113,12 @@ export function useRunStream(options: RunStreamOptions) {
             ...prev,
             thinkingActive: false,
             toolCalls: [
-              ...prev.toolCalls.filter((item) => item.toolCallId !== event.toolCallId),
+              ...prev.toolCalls.filter((item) => item.toolCallId !== incoming.toolCallId),
               {
-                toolCallId: event.toolCallId,
-                toolName: event.toolName,
-                targetDevice: event.targetDevice,
-                args: event.args,
+                toolCallId: incoming.toolCallId,
+                toolName: incoming.toolName,
+                targetDevice: incoming.targetDevice,
+                args: incoming.args,
                 status: "running",
               },
             ],
@@ -111,21 +126,21 @@ export function useRunStream(options: RunStreamOptions) {
           break;
         case "tool_result":
           updateLive((prev) => {
-            const exists = prev.toolCalls.some((item) => item.toolCallId === event.toolCallId);
+            const exists = prev.toolCalls.some((item) => item.toolCallId === incoming.toolCallId);
             const updated: ToolCallRecord = {
-              toolCallId: event.toolCallId,
-              toolName: event.toolName,
-              ok: event.ok,
-              durationMs: event.durationMs,
-              summary: event.summary,
-              status: event.ok ? "ok" : "error",
-              ...(event.images && event.images.length > 0 ? { images: event.images } : {}),
+              toolCallId: incoming.toolCallId,
+              toolName: incoming.toolName,
+              ok: incoming.ok,
+              durationMs: incoming.durationMs,
+              summary: incoming.summary,
+              status: incoming.ok ? "ok" : "error",
+              ...(incoming.images && incoming.images.length > 0 ? { images: incoming.images } : {}),
             };
             return {
               ...prev,
               toolCalls: exists
                 ? prev.toolCalls.map((item) =>
-                    item.toolCallId === event.toolCallId ? { ...item, ...updated } : item,
+                    item.toolCallId === incoming.toolCallId ? { ...item, ...updated } : item,
                   )
                 : [...prev.toolCalls, updated],
             };
@@ -133,12 +148,12 @@ export function useRunStream(options: RunStreamOptions) {
           break;
         case "approval_required": {
           updateLive((prev) => {
-            const exists = prev.toolCalls.some((item) => item.toolCallId === event.toolCallId);
+            const exists = prev.toolCalls.some((item) => item.toolCallId === incoming.toolCallId);
             const updated: ToolCallRecord = {
-              toolCallId: event.toolCallId,
-              toolName: event.toolName,
-              targetDevice: event.targetDevice,
-              args: event.argsSummary,
+              toolCallId: incoming.toolCallId,
+              toolName: incoming.toolName,
+              targetDevice: incoming.targetDevice,
+              args: incoming.argsSummary,
               status: "pending_approval",
             };
             return {
@@ -146,47 +161,110 @@ export function useRunStream(options: RunStreamOptions) {
               thinkingActive: false,
               toolCalls: exists
                 ? prev.toolCalls.map((item) =>
-                    item.toolCallId === event.toolCallId
-                      ? { ...item, status: "pending_approval", toolName: event.toolName }
+                    item.toolCallId === incoming.toolCallId
+                      ? { ...item, status: "pending_approval", toolName: incoming.toolName }
                       : item,
                   )
                 : [...prev.toolCalls, updated],
             };
           });
           optionsRef.current.onApprovalRequired?.({
-            id: event.approvalId,
-            toolCallId: event.toolCallId,
-            toolName: event.toolName,
-            targetDevice: event.targetDevice,
-            argsSummary: event.argsSummary,
-            requiredApproverUserId: event.requiredApproverUserId,
-            expiresAt: event.expiresAt,
+            id: incoming.approvalId,
+            toolCallId: incoming.toolCallId,
+            toolName: incoming.toolName,
+            targetDevice: incoming.targetDevice,
+            argsSummary: incoming.argsSummary,
+            requiredApproverUserId: incoming.requiredApproverUserId,
+            expiresAt: incoming.expiresAt,
             status: "pending",
             createdAt: new Date().toISOString(),
           });
           break;
         }
         case "approval_resolved":
-          optionsRef.current.onApprovalResolved?.(event.approvalId);
+          optionsRef.current.onApprovalResolved?.(incoming.approvalId);
           updateLive((prev) => ({
             ...prev,
             toolCalls: prev.toolCalls.map((item) =>
               item.status === "pending_approval"
-                ? { ...item, status: event.status === "approved" ? "running" : "error" }
+                ? { ...item, status: incoming.status === "approved" ? "running" : "error" }
                 : item,
             ),
           }));
           break;
+        case "ask_question_requested": {
+          questionMetaRef.current.set(incoming.questionId, {
+            toolCallId: incoming.toolCallId,
+            questions: incoming.questions,
+          });
+          updateLive((prev) => {
+            const exists = prev.toolCalls.some(
+              (item) => item.toolCallId === incoming.toolCallId,
+            );
+            const updated: ToolCallRecord = {
+              toolCallId: incoming.toolCallId,
+              toolName: "ask_question",
+              args: { questions: incoming.questions },
+              status: "pending_approval",
+            };
+            return {
+              ...prev,
+              thinkingActive: false,
+              toolCalls: exists
+                ? prev.toolCalls.map((item) =>
+                    item.toolCallId === incoming.toolCallId
+                      ? { ...item, status: "pending_approval", toolName: "ask_question" }
+                      : item,
+                  )
+                : [...prev.toolCalls, updated],
+            };
+          });
+          optionsRef.current.onAskQuestionRequested?.({
+            questionId: incoming.questionId,
+            conversationId: incoming.conversationId,
+            toolCallId: incoming.toolCallId,
+            questions: incoming.questions,
+            requiredUserId: incoming.requiredUserId,
+            expiresAt: incoming.expiresAt,
+          });
+          break;
+        }
+        case "ask_question_resolved": {
+          const meta = questionMetaRef.current.get(incoming.questionId);
+          optionsRef.current.onAskQuestionResolved?.(incoming);
+          if (meta) {
+            updateLive((prev) => ({
+              ...prev,
+              toolCalls: prev.toolCalls.map((item) =>
+                item.toolCallId === meta.toolCallId
+                  ? {
+                      ...item,
+                      ok: incoming.status === "answered",
+                      status: incoming.status === "answered" ? "ok" : "error",
+                      askQuestion: {
+                        questionId: incoming.questionId,
+                        status: incoming.status,
+                        questions: meta.questions,
+                        ...(incoming.answers ? { answers: incoming.answers } : {}),
+                        ...(incoming.reason !== undefined ? { reason: incoming.reason } : {}),
+                      },
+                    }
+                  : item,
+              ),
+            }));
+          }
+          break;
+        }
         case "usage":
           optionsRef.current.onUsage?.({
-            used: event.inputTokens + event.outputTokens,
-            limit: event.contextLimit ?? null,
+            used: incoming.inputTokens + incoming.outputTokens,
+            limit: incoming.contextLimit ?? null,
           });
           break;
         case "error":
           updateLive((prev) => ({
             ...prev,
-            error: { code: event.code, message: event.message },
+            error: { code: incoming.code, message: incoming.message },
             failed: true,
             thinkingActive: false,
           }));
@@ -194,12 +272,12 @@ export function useRunStream(options: RunStreamOptions) {
         case "done": {
           updateLive((prev) => ({
             ...prev,
-            status: event.status,
+            status: incoming.status,
             thinkingActive: false,
           }));
           setStreaming(false);
           const finalLive = liveRef.current;
-          if (finalLive) optionsRef.current.onDone?.(event.runId, event.status, finalLive);
+          if (finalLive) optionsRef.current.onDone?.(incoming.runId, incoming.status, finalLive);
           break;
         }
         default:
@@ -212,6 +290,7 @@ export function useRunStream(options: RunStreamOptions) {
   const start = useCallback(
     (runId: string, afterSeq = 0) => {
       abortRef.current?.abort();
+      questionMetaRef.current.clear();
       const controller = new AbortController();
       abortRef.current = controller;
       seqRef.current = afterSeq;
@@ -297,6 +376,7 @@ export function useRunStream(options: RunStreamOptions) {
   const clear = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
+    questionMetaRef.current.clear();
     liveRef.current = null;
     setLiveState(null);
     setStreaming(false);

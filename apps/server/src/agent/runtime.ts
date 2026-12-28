@@ -37,6 +37,11 @@ import {
   approvalSignaturePayload,
   cancelPendingApprovalsForConversation,
 } from "./approvals.js";
+import {
+  ASK_QUESTION_TIMEOUT_MS,
+  askQuestionManager,
+  cancelPendingQuestionsForConversation,
+} from "./ask-question.js";
 import { eventBus, type RunEventInput } from "./event-bus.js";
 import {
   createFrozenTools,
@@ -92,6 +97,7 @@ import {
   REPLICA_ID,
   isReplicaAlive,
   publishJson,
+  subscribeJson,
 } from "../infra/redis.js";
 import {
   SELF_CONFIG_TOOLS,
@@ -864,6 +870,54 @@ async function executeRun(runId: string): Promise<void> {
           approved: decision.approved,
           reason: decision.reason,
           secretValues: decision.secretValues,
+        };
+      },
+      requestQuestion: async (questionInput) => {
+        const questionId = crypto.randomUUID();
+        const expiresAt = new Date(Date.now() + ASK_QUESTION_TIMEOUT_MS);
+        const record = {
+          questionId,
+          runId,
+          conversationId: run.conversationId,
+          toolCallId: questionInput.toolCallId,
+          userId: run.userId,
+          questions: questionInput.questions,
+          expiresAt: expiresAt.toISOString(),
+          ownerReplicaId: REPLICA_ID,
+        };
+        const waitSignal = questionInput.abortSignal
+          ? AbortSignal.any([abort.signal, questionInput.abortSignal])
+          : abort.signal;
+        emit(runId, {
+          type: "ask_question_requested",
+          questionId,
+          conversationId: run.conversationId,
+          toolCallId: questionInput.toolCallId,
+          questions: questionInput.questions,
+          requiredUserId: run.userId,
+          expiresAt: record.expiresAt,
+        });
+        const resolution = await askQuestionManager.registerAndWait(
+          record,
+          ASK_QUESTION_TIMEOUT_MS,
+          waitSignal,
+        );
+        if (!resolution.emittedByHandler) {
+          emit(runId, {
+            type: "ask_question_resolved",
+            questionId,
+            conversationId: run.conversationId,
+            status: resolution.status,
+            ...(resolution.answers !== undefined ? { answers: resolution.answers } : {}),
+            reason: resolution.reason ?? null,
+            resolvedByUserId: resolution.resolvedByUserId ?? null,
+          });
+        }
+        return {
+          questionId,
+          status: resolution.status,
+          ...(resolution.answers !== undefined ? { answers: resolution.answers } : {}),
+          reason: resolution.reason ?? null,
         };
       },
       callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
@@ -1858,6 +1912,27 @@ async function enqueueRun(
   return runId;
 }
 
+let unsubscribeProgressWakeup: (() => void) | null = null;
+
+export function initProgressWakeupCluster(): void {
+  unsubscribeProgressWakeup?.();
+  unsubscribeProgressWakeup = subscribeJson(
+    REDIS_CHANNELS.CTRL_WAKE_PROGRESS,
+    (payload) => {
+      const msg = payload as {
+        runId?: unknown;
+        notice?: BackgroundTaskNotice;
+      } | null;
+      if (!msg || typeof msg.runId !== "string" || !msg.runId || !msg.notice) {
+        return;
+      }
+      if (hasActiveRunHandle(msg.runId)) {
+        enqueueRunWakeup(msg.runId, msg.notice);
+      }
+    },
+  );
+}
+
 export async function triggerBackgroundProgressWakeup(
   conversationId: string,
   notice: BackgroundTaskNotice,
@@ -1866,6 +1941,11 @@ export async function triggerBackgroundProgressWakeup(
   if (active) {
     if (hasActiveRunHandle(active.id)) {
       enqueueRunWakeup(active.id, notice);
+    } else {
+      await publishJson(REDIS_CHANNELS.CTRL_WAKE_PROGRESS, {
+        runId: active.id,
+        notice,
+      });
     }
     return;
   }
@@ -2165,6 +2245,10 @@ export async function dispatchUserMessage(input: {
   }
 
   if (active) {
+    await cancelPendingQuestionsForConversation(
+      input.conversationId,
+      "superseded_by_new_message",
+    );
     const [pendingRow] = await db
       .insert(pendingMessages)
       .values({
@@ -2326,6 +2410,7 @@ export async function cancelRun(runId: string): Promise<boolean> {
   if (run.status === "waiting_approval") {
     await cancelPendingApprovalsForConversation(run.conversationId, "run_cancelled");
   }
+  await cancelPendingQuestionsForConversation(run.conversationId, "run_cancelled");
   const localHandle = getActiveRunHandle(runId);
   localHandle?.abort.abort(new Error("cancelled"));
   let remoteOwnerAlive = false;

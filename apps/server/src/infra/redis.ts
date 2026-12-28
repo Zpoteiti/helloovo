@@ -15,6 +15,7 @@ export const REDIS_CHANNELS = {
   CTRL_CANCEL_RUN: "ovo:ctrl:cancel-run",
   CTRL_KILL_TASK: "ovo:ctrl:kill-task",
   CTRL_STEER_TASK: "ovo:ctrl:steer-task",
+  CTRL_WAKE_PROGRESS: "ovo:ctrl:wake-progress",
   CTRL_EVICT_SANDBOX: "ovo:ctrl:evict-sandbox",
   CTRL_SKILLS_INVALIDATE: "ovo:ctrl:skills-invalidate",
 } as const;
@@ -25,6 +26,10 @@ export function deviceRpcChannel(replicaId: string): string {
 
 export function approvalRpcChannel(replicaId: string): string {
   return `ovo:approval:cmd:${replicaId}`;
+}
+
+export function askQuestionRpcChannel(replicaId: string): string {
+  return `ovo:askq:cmd:${replicaId}`;
 }
 
 export function rpcReplyChannel(replicaId: string): string {
