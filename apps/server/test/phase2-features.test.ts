@@ -18,7 +18,7 @@ function baseCtx(overrides: Partial<ToolContext> = {}): ToolContext {
     runId: "run-1",
     conversationId: "conv-1",
     userId: "user-1",
-    permissionMode: "ask",
+    permissionMode: "build",
     unattended: false,
     triggerSource: "web",
     workspacePrefix: "ws",
@@ -82,28 +82,28 @@ describe("permission alignment, .env guard, Dream, and subagent clamping", () =>
     expect(isSensitiveDotEnvPath(".env.template")).toBe(false);
 
     expect(
-      engine.evaluate({ mode: "read_only", toolName: "read_file", args: { path: ".env" } }).verdict,
+      engine.evaluate({ mode: "plan", toolName: "read_file", args: { path: ".env" } }).verdict,
     ).toBe("ask");
     expect(
-      engine.evaluate({ mode: "read_only", toolName: "read_file", args: { path: ".env" }, unattended: true }).verdict,
+      engine.evaluate({ mode: "plan", toolName: "read_file", args: { path: ".env" }, unattended: true }).verdict,
     ).toBe("deny");
     expect(
-      engine.evaluate({ mode: "ask", toolName: "read_file", args: { path: ".env.production" } }).verdict,
+      engine.evaluate({ mode: "build", toolName: "read_file", args: { path: ".env.production" } }).verdict,
     ).toBe("ask");
     expect(
-      engine.evaluate({ mode: "ask", toolName: "read_file", args: { path: ".env.example" } }).verdict,
+      engine.evaluate({ mode: "build", toolName: "read_file", args: { path: ".env.example" } }).verdict,
     ).toBe("allow");
   });
 
   it("auto-allows external MCP in Build mode, prompts on ovo_* and auto-mode coding CLIs", () => {
     expect(
-      engine.evaluate({ mode: "ask", toolName: "github__create_issue" }).verdict,
+      engine.evaluate({ mode: "build", toolName: "github__create_issue" }).verdict,
     ).toBe("allow");
     expect(
-      engine.evaluate({ mode: "ask", toolName: "github__create_issue", unattended: true }).verdict,
+      engine.evaluate({ mode: "build", toolName: "github__create_issue", unattended: true }).verdict,
     ).toBe("deny");
     expect(
-      engine.evaluate({ mode: "ask", toolName: "ovo_mcp_add" }).verdict,
+      engine.evaluate({ mode: "build", toolName: "ovo_mcp_add" }).verdict,
     ).toBe("ask");
     for (const cmd of [
       "opencode run --auto refactor src",
@@ -111,7 +111,7 @@ describe("permission alignment, .env guard, Dream, and subagent clamping", () =>
       "codex --full-auto patch",
     ]) {
       expect(
-        engine.evaluate({ mode: "ask", toolName: "exec", args: { command: cmd } }).verdict,
+        engine.evaluate({ mode: "build", toolName: "exec", args: { command: cmd } }).verdict,
         cmd,
       ).toBe("ask");
     }
@@ -120,7 +120,7 @@ describe("permission alignment, .env guard, Dream, and subagent clamping", () =>
   it("permits Dream to update long-term Memory only (never Soul or exec)", () => {
     expect(
       engine.evaluate({
-        mode: "read_only",
+        mode: "plan",
         isDreamRun: true,
         toolName: "memory_update_doc",
         args: { doc: "memory", content: "# Profile\n- ok" },
@@ -128,7 +128,7 @@ describe("permission alignment, .env guard, Dream, and subagent clamping", () =>
     ).toBe("allow");
     expect(
       engine.evaluate({
-        mode: "read_only",
+        mode: "plan",
         isDreamRun: true,
         toolName: "memory_update_doc",
         args: { doc: "soul", content: "hacked" },
@@ -136,7 +136,7 @@ describe("permission alignment, .env guard, Dream, and subagent clamping", () =>
     ).toBe("deny");
     expect(
       engine.evaluate({
-        mode: "read_only",
+        mode: "plan",
         isDreamRun: true,
         toolName: "exec",
         args: { command: "ls" },
@@ -145,23 +145,23 @@ describe("permission alignment, .env guard, Dream, and subagent clamping", () =>
   });
 
   it("clamps subagent permission mode monotonically without escalation", () => {
-    expect(clampSubagentMode("read_only", "inherit")).toBe("read_only");
-    expect(clampSubagentMode("read_only", "ask")).toBe("read_only");
-    expect(clampSubagentMode("read_only", "turbo")).toBe("read_only");
-    expect(clampSubagentMode("ask", "read_only")).toBe("read_only");
-    expect(clampSubagentMode("ask", "inherit")).toBe("ask");
-    expect(clampSubagentMode("ask", "turbo")).toBe("ask");
-    expect(clampSubagentMode("turbo", "read_only")).toBe("read_only");
-    expect(clampSubagentMode("turbo", "ask")).toBe("ask");
-    expect(clampSubagentMode("turbo", "inherit")).toBe("turbo");
+    expect(clampSubagentMode("plan", "inherit")).toBe("plan");
+    expect(clampSubagentMode("plan", "build")).toBe("plan");
+    expect(clampSubagentMode("plan", "unrestricted")).toBe("plan");
+    expect(clampSubagentMode("build", "plan")).toBe("plan");
+    expect(clampSubagentMode("build", "inherit")).toBe("build");
+    expect(clampSubagentMode("build", "unrestricted")).toBe("build");
+    expect(clampSubagentMode("unrestricted", "plan")).toBe("plan");
+    expect(clampSubagentMode("unrestricted", "build")).toBe("build");
+    expect(clampSubagentMode("unrestricted", "inherit")).toBe("unrestricted");
   });
 
   it("injects permission mode instructions into system prompt without .md file phrasing", () => {
     const prompt = buildSystemInstructions(
       { kind: "main" } as never,
-      { permissionMode: "read_only" },
+      { permissionMode: "plan" },
     );
-    expect(prompt).toContain("Plan (read_only)");
+    expect(prompt).toContain("Plan (plan)");
     expect(prompt).not.toContain("MEMORY.md");
     expect(prompt).not.toContain("SOUL.md");
   });
@@ -190,9 +190,9 @@ describe("background exec tool routing", () => {
     );
     expect(res).toMatchObject({ ok: true, taskId: "exec-1", status: "running" });
 
-    // Blocked in read_only mode!
+    // Blocked in plan mode!
     const denied = await executeFrozenTool(
-      baseCtx({ permissionMode: "read_only", runBackgroundExec }),
+      baseCtx({ permissionMode: "plan", runBackgroundExec }),
       "exec",
       { command: "pytest -q", background: true },
       "tc-exec-2",

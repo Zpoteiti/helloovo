@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { ApiError, errorText, normalizeMessagesWithToolResults } from "../src/lib/api-core";
+import { Markdown } from "../src/components/Markdown";
 import { formatDuration } from "../src/lib/format";
 import { approvalArgsOf } from "../src/components/chat/ApprovalCard";
 import { groupDisplayMessages } from "../src/components/chat/ChatThread";
@@ -229,5 +232,28 @@ describe("groupDisplayMessages", () => {
     });
     expect(unmerged.liveMerged).toBe(false);
     expect(unmerged.items[3]!.content).toBe("After divider");
+  });
+});
+
+describe("Markdown", () => {
+  it("renders headings without blank lines, nested inline code in bold, GFM tables, and neutralizes unsafe links", () => {
+    const html = renderToStaticMarkup(
+      createElement(Markdown, {
+        content: [
+          "### 硬件与配额",
+          "- **各目录下的 `SKILL.md`**：说明文档",
+          "",
+          "| A | B |",
+          "| --- | --- |",
+          "| 1 | 2 |",
+          "",
+          "[bad](javascript:alert(1))",
+        ].join("\n"),
+      }),
+    );
+    expect(html).toContain("<h3>硬件与配额</h3>");
+    expect(html).toContain("<strong>各目录下的 <code>SKILL.md</code></strong>");
+    expect(html).toContain("<table>");
+    expect(html).not.toContain("javascript:");
   });
 });

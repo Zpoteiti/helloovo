@@ -270,17 +270,17 @@ export function buildSystemInstructions(
     "Long-term Memory (database-backed, not a disk file) may be searched/updated via memory_search, memory_save, and memory_update_doc. Soul is user-only and cannot be edited by the agent.",
     "In automations, use the message tool to report back, or NO_ACTION/no_reply to finish silently.",
   ];
-  if (context.permissionMode === "read_only") {
+  if (context.permissionMode === "plan") {
     parts.push(
-      "Current permission mode: Plan (read_only). You may read files, search the web, inspect Co-Browser read-only, and delegate read-only subagents. Do NOT attempt file edits, shell commands, interactive browser actions, or self-config mutations (reading .env requires approval).",
+      "Current permission mode: Plan (plan). You may read files, search the web, inspect Co-Browser read-only, and delegate read-only subagents. Do NOT attempt file edits, shell commands, interactive browser actions, or self-config mutations (reading .env requires approval).",
     );
-  } else if (context.permissionMode === "ask") {
+  } else if (context.permissionMode === "build") {
     parts.push(
       "Current permission mode: Build (ask). File/memory edits, normal commands, web, Co-Browser, connected external MCP tools, and messaging run automatically; destructive commands (including auto-mode coding CLIs), reading .env files, self-config mutations, and secrets require user confirmation.",
     );
-  } else if (context.permissionMode === "turbo") {
+  } else if (context.permissionMode === "unrestricted") {
     parts.push(
-      "Current permission mode: Full access (turbo). Tools run autonomously; secret inputs and OAuth prompts still require user interaction, and shell injection constructs ($(...), backticks, sh -c) remain hard-blocked.",
+      "Current permission mode: Full access (unrestricted). Tools run autonomously; secret inputs and OAuth prompts still require user interaction, and shell injection constructs ($(...), backticks, sh -c) remain hard-blocked.",
     );
   }
   const profileLines: string[] = [];

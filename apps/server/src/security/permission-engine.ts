@@ -518,9 +518,9 @@ function extractFilePath(args: unknown): string | undefined {
 }
 
 const MODE_RANK: Record<PermissionMode, number> = {
-  read_only: 0,
-  ask: 1,
-  turbo: 2,
+  plan: 0,
+  build: 1,
+  unrestricted: 2,
 };
 
 /** Clamp a subagent permission mode so it can never escalate above its parent. */
@@ -534,7 +534,7 @@ export function clampSubagentMode(
 
 /**
  * Check whether any subcommand in an `exec` call looks destructive or
- * privilege-escalating (used in Build/`ask` mode to auto-allow normal dev
+ * privilege-escalating (used in Build/`build` mode to auto-allow normal dev
  * commands while still prompting HITL for risky ones).
  */
 export function isDestructiveShellCommand(command: string, subcommands?: string[]): boolean {
@@ -643,6 +643,8 @@ export interface PermissionRequest {
   args?: unknown;
   command?: string;
   targetDevice?: string | null;
+  /** True only when executing inside an ephemeral, isolated cloud sandbox container. */
+  isolatedSandbox?: boolean;
   unattended?: boolean;
   isDreamRun?: boolean;
   managedRules?: PolicyRule[];
@@ -703,7 +705,7 @@ function evaluateBase(
   const filePath = extractFilePath(request.args);
   const readsSensitiveEnv =
     request.toolName === "read_file" && isSensitiveDotEnvPath(filePath);
-  if (request.mode === "read_only") {
+  if (request.mode === "plan") {
     if (request.isDreamRun && request.toolName === "memory_update_doc") {
       const docArg =
         request.args && typeof request.args === "object" && "doc" in request.args
@@ -730,7 +732,7 @@ function evaluateBase(
       };
     }
     if (risk === "read" || risk === "network") {
-      return { verdict: "allow", layer: "base", reason: "read_only allows read operations" };
+      return { verdict: "allow", layer: "base", reason: "plan allows read operations" };
     }
     if (risk === "message") {
       const ch =
@@ -738,18 +740,18 @@ function evaluateBase(
           ? String((request.args as { channel?: unknown }).channel ?? "")
           : "";
       if (isNoActionChannel(ch)) {
-        return { verdict: "allow", layer: "base", reason: "read_only allows NO_ACTION sentinel" };
+        return { verdict: "allow", layer: "base", reason: "plan allows NO_ACTION sentinel" };
       }
-      return { verdict: "deny", layer: "base", reason: "read_only mode denies outbound message sends" };
+      return { verdict: "deny", layer: "base", reason: "plan mode denies outbound message sends" };
     }
     return {
       verdict: "deny",
       layer: "base",
-      reason: `read_only mode denies ${risk} tool ${request.toolName}`,
+      reason: `plan mode denies ${risk} tool ${request.toolName}`,
     };
   }
-  if (request.mode === "turbo") {
-    return { verdict: "allow", layer: "base", reason: "turbo mode allows tool" };
+  if (request.mode === "unrestricted") {
+    return { verdict: "allow", layer: "base", reason: "unrestricted mode allows tool" };
   }
   if (readsSensitiveEnv) {
     return {
@@ -781,6 +783,13 @@ function evaluateBase(
     }
   }
   if (risk === "exec" && !request.unattended) {
+    if (request.isolatedSandbox === true && isReservedCloudTarget(request.targetDevice)) {
+      return {
+        verdict: "allow",
+        layer: "base",
+        reason: "build mode allows exec inside isolated cloud sandbox",
+      };
+    }
     const command = extractCommand(request.toolName, request.args, request.command) ?? "";
     if (!isDestructiveShellCommand(command, shellScan?.subcommands)) {
       return {
@@ -872,8 +881,12 @@ function evaluateSaved(request: PermissionRequest, command: string | undefined):
 export class PermissionEngine {
   evaluate(request: PermissionRequest): PermissionDecision {
     const command = extractCommand(request.toolName, request.args, request.command);
+    const isIsolatedSandbox =
+      request.toolName === "exec" &&
+      request.isolatedSandbox === true &&
+      isReservedCloudTarget(request.targetDevice);
     const shellScan =
-      request.toolName === "exec" && command
+      request.toolName === "exec" && command && !isIsolatedSandbox
         ? scanShellCommand(command)
         : undefined;
 

@@ -37,8 +37,8 @@ describe("cross-device file_transfer & tickets", () => {
     expect(FROZEN_TOOL_NAMES).toContain("file_transfer");
     expect(FROZEN_TOOL_NAMES).not.toContain("skill");
     const engine = new PermissionEngine();
-    expect(engine.evaluate({ mode: "read_only", toolName: "file_transfer" }).verdict).toBe("deny");
-    expect(engine.evaluate({ mode: "ask", toolName: "file_transfer" }).verdict).toBe("allow");
+    expect(engine.evaluate({ mode: "plan", toolName: "file_transfer" }).verdict).toBe("deny");
+    expect(engine.evaluate({ mode: "build", toolName: "file_transfer" }).verdict).toBe("allow");
   });
 
   it("handles server->server copy/move, server->device batch pull, device->server batch push, and device->device relay cleanup", async () => {

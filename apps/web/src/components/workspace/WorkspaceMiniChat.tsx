@@ -95,7 +95,7 @@ export function WorkspaceMiniChat({
       const res = await api.sendMessage(convId, {
         content: contextPrefix + text,
         attachments: [],
-        permissionMode: "ask",
+        permissionMode: "build",
         steer: false,
         interrupt: false,
       });

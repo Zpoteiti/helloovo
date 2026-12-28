@@ -51,7 +51,7 @@ describe("todowrite tool & compaction preservation", () => {
     expect(FROZEN_TOOL_NAMES).toContain("todowrite");
     expect(classifyTool("todowrite")).toBe("read");
 
-    for (const mode of ["read_only", "ask", "turbo"] as const) {
+    for (const mode of ["plan", "build", "unrestricted"] as const) {
       const decision = permissionEngine.evaluate({
         mode,
         toolName: "todowrite",
@@ -108,7 +108,7 @@ describe("todowrite tool & compaction preservation", () => {
     expect(normalizeTodoItems(tooMany)).toBeNull();
 
     const invalidOut = (await executeFrozenTool(
-      makeCtx("ask"),
+      makeCtx("build"),
       "todowrite",
       { todos: tooMany },
       "tc-invalid",
@@ -116,7 +116,7 @@ describe("todowrite tool & compaction preservation", () => {
     expect(invalidOut.ok).toBe(false);
     expect(invalidOut.error?.code).toBe("validation_error");
 
-    const frozen = createFrozenTools(makeCtx("ask"));
+    const frozen = createFrozenTools(makeCtx("build"));
     const modelOutput = frozen.todowrite.toModelOutput?.({
       toolCallId: "tc-1",
       input: { todos: [] },

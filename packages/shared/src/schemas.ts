@@ -84,7 +84,7 @@ export const HeartbeatConfigSchema = z.object({
   interval: HeartbeatIntervalSchema,
   prompt: z.string().max(20_000),
   model: ModelRefSchema.nullable().default(null),
-  permissionMode: PermissionModeSchema.default("ask"),
+  permissionMode: PermissionModeSchema.default("build"),
 });
 export type HeartbeatConfig = z.infer<typeof HeartbeatConfigSchema>;
 

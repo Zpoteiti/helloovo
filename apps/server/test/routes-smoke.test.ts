@@ -20,7 +20,7 @@ vi.mock("../src/db/conversation-repo.js", async (importOriginal) => {
           id,
           ownerUserId: userId,
           kind: "channel_mirror",
-          permissionMode: "read_only",
+          permissionMode: "plan",
           allowOthersPersonalResources: false,
           lastUsedModelJson: null,
         };

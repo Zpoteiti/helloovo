@@ -352,7 +352,7 @@ export class ChannelIngressService {
         }),
         orgId: connection.orgId,
         channelType: connection.channelType,
-        permissionMode: "ask",
+        permissionMode: "build",
         allowOthersPersonalResources: false,
       })
       .returning();
@@ -515,7 +515,7 @@ export class ChannelIngressService {
         return [
           "Available commands:",
           "• /models — choose a model (3-tier menu; /models <query> searches)",
-          "• /perm [read_only|ask|turbo] — show or switch permission mode",
+          "• /perm [plan|build|unrestricted] — show or switch permission mode",
           "• /new [label] — start a fresh topic",
           "• /compact — compact conversation history",
           "• /undo — rewind the last turn",
@@ -529,25 +529,26 @@ export class ChannelIngressService {
         if (!raw) {
           return [
             `Current permission mode: ${current}`,
-            "Reply /perm read_only, /perm ask, or /perm turbo to switch.",
+            "Reply /perm plan, /perm build, or /perm unrestricted to switch.",
           ].join("\n");
         }
-        const map: Record<string, "read_only" | "ask" | "turbo"> = {
-          read_only: "read_only",
-          readonly: "read_only",
-          ro: "read_only",
-          只读: "read_only",
-          ask: "ask",
-          review: "ask",
-          request_review: "ask",
-          审批: "ask",
-          turbo: "turbo",
-          auto: "turbo",
-          极速: "turbo",
+        const map: Record<string, "plan" | "build" | "unrestricted"> = {
+          plan: "plan",
+          readonly: "plan",
+          ro: "plan",
+          只读: "plan",
+          build: "build",
+          review: "build",
+          request_review: "build",
+          审批: "build",
+          unrestricted: "unrestricted",
+          full: "unrestricted",
+          auto: "unrestricted",
+          极速: "unrestricted",
         };
         const next = map[raw];
         if (!next) {
-          return "Unknown permission mode. Use read_only, ask, or turbo.";
+          return "Unknown permission mode. Use plan, build, or unrestricted.";
         }
         if (isGroup && !(await this.canManageGroupConversation(conversation, linkedUserId))) {
           return "⛔ Only the conversation owner or organization admins can change permission mode in a group chat.";

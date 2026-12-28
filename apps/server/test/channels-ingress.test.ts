@@ -85,7 +85,7 @@ describe("channel ingress safety", () => {
         externalChatId: "g-1",
       }),
       topicStartSeq: 0,
-      permissionMode: "ask",
+      permissionMode: "build",
       allowOthersPersonalResources: false,
       lastUsedModelJson: null,
       lastDeviceEventAt: null,

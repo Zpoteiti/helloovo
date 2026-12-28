@@ -26,7 +26,7 @@ function baseCtx(overrides: Partial<ToolContext> = {}): ToolContext {
     runId: "run-1",
     conversationId: "conv-1",
     userId: "user-1",
-    permissionMode: "ask",
+    permissionMode: "build",
     unattended: false,
     triggerSource: "web",
     workspacePrefix: "ws",
@@ -254,7 +254,7 @@ describe("Phase 2: resumable, steerable, forkable subagents", () => {
       userId: "u-1",
       conversationId: "c-1",
       parentRunId: null,
-      permissionMode: "read_only" as const,
+      permissionMode: "plan" as const,
       triggerSource: "web" as const,
       modelId: "gpt-4.1-mini",
       provider: "openai",
@@ -297,7 +297,7 @@ describe("Phase 2: resumable, steerable, forkable subagents", () => {
     );
     expect(ok).toMatchObject({
       ok: true,
-      task: { id: "t-1", status: "running", permissionMode: "read_only", modelId: "gpt-4.1-mini" },
+      task: { id: "t-1", status: "running", permissionMode: "plan", modelId: "gpt-4.1-mini" },
     });
   });
 
@@ -342,8 +342,8 @@ describe("Phase 2: resumable, steerable, forkable subagents", () => {
   });
 
   it("enforces permission double-clamping and voice_realtime isolation on resume/fork", () => {
-    expect(clampSubagentMode("read_only", "turbo")).toBe("read_only");
-    expect(clampSubagentMode("ask", "turbo")).toBe("ask");
+    expect(clampSubagentMode("plan", "unrestricted")).toBe("plan");
+    expect(clampSubagentMode("build", "unrestricted")).toBe("build");
     expect(() =>
       createLanguageModel(
         { id: "cred-voice", provider: "openai", capability: "voice_realtime", apiKey: "sk-test" },

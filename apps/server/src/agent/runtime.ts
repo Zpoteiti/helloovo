@@ -1731,7 +1731,7 @@ export async function startAutomationRun(input: {
     triggerSource: input.triggerSource,
     sourceRef: input.sourceRef ?? null,
     modelJson: input.model ?? null,
-    permissionMode: input.permissionMode ?? "read_only",
+    permissionMode: input.permissionMode ?? "plan",
   });
 }
 
@@ -1796,7 +1796,7 @@ export async function startRestartResumeRun(input: {
     sourceRef: "restart_resume",
     modelJson: input.model ?? conversation?.lastUsedModelJson ?? null,
     permissionMode:
-      input.permissionMode ?? conversation?.permissionMode ?? "ask",
+      input.permissionMode ?? conversation?.permissionMode ?? "build",
   });
 }
 
@@ -1813,7 +1813,7 @@ export async function startApprovalResumeRun(input: {
     triggerSource: "approval_resume",
     modelJson: input.model ?? conversation?.lastUsedModelJson ?? null,
     permissionMode:
-      input.permissionMode ?? conversation?.permissionMode ?? "ask",
+      input.permissionMode ?? conversation?.permissionMode ?? "build",
   });
 }
 

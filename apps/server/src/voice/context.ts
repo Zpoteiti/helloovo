@@ -74,11 +74,11 @@ function extractVoicePlainText(partsJson: unknown): string {
 }
 
 function permissionModeRule(mode: PermissionMode): string {
-  if (mode === "read_only") {
-    return "Permission mode for this call: Plan (read_only). Background subagents can only read files, search the web, and inspect read-only state; do NOT expect them to edit files or run shell commands.";
+  if (mode === "plan") {
+    return "Permission mode for this call: Plan (plan). Background subagents can only read files, search the web, and inspect read-only state; do NOT expect them to edit files or run shell commands.";
   }
-  if (mode === "turbo") {
-    return "Permission mode for this call: Full access (turbo). Background subagents run autonomously (shell injection constructs remain hard-blocked).";
+  if (mode === "unrestricted") {
+    return "Permission mode for this call: Full access (unrestricted). Background subagents run autonomously (shell injection constructs remain hard-blocked).";
   }
   return "Permission mode for this call: Build (ask). Background subagents can edit workspace files and run non-destructive commands automatically; destructive actions or .env reads require human approval in the text chat.";
 }

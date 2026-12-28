@@ -68,7 +68,7 @@ function makeStubToolContext(): ToolContext {
     runId: "voice-spec",
     conversationId: "voice-spec",
     userId: "voice-spec",
-    permissionMode: "read_only",
+    permissionMode: "plan",
     unattended: false,
     triggerSource: "web",
     workspacePrefix: "voice-spec",
@@ -192,8 +192,8 @@ export async function executeVoiceToolCall(input: {
           ...input.args,
           background: true,
           mode:
-            effectivePermissionMode === "read_only" || input.args.mode === "read_only"
-              ? "read_only"
+            effectivePermissionMode === "plan" || input.args.mode === "plan"
+              ? "plan"
               : "inherit",
         }
       : input.args;

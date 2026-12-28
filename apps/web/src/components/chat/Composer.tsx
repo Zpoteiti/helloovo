@@ -42,21 +42,21 @@ const PERMISSIONS: Array<{
     | "chat.permissionTurboDesc";
 }> = [
   {
-    value: "read_only",
+    value: "plan",
     icon: Eye,
-    titleKey: permissionLabelKey("read_only"),
+    titleKey: permissionLabelKey("plan"),
     descKey: "chat.permissionReadOnlyDesc",
   },
   {
-    value: "ask",
+    value: "build",
     icon: ShieldCheck,
-    titleKey: permissionLabelKey("ask"),
+    titleKey: permissionLabelKey("build"),
     descKey: "chat.permissionAskDesc",
   },
   {
-    value: "turbo",
+    value: "unrestricted",
     icon: Zap,
-    titleKey: permissionLabelKey("turbo"),
+    titleKey: permissionLabelKey("unrestricted"),
     descKey: "chat.permissionTurboDesc",
   },
 ];

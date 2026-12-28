@@ -45,7 +45,7 @@ export function HeartbeatCard({ config }: { config?: HeartbeatConfig | null }) {
   const [prompt, setPrompt] = useState("");
   const [interval, setInterval] = useState<HeartbeatInterval>("off");
   const [model, setModel] = useState<ModelRef | null>(null);
-  const [permissionMode, setPermissionMode] = useState<PermissionMode>("ask");
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>("build");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
@@ -55,7 +55,7 @@ export function HeartbeatCard({ config }: { config?: HeartbeatConfig | null }) {
     setPrompt(config.prompt ?? "");
     setInterval(config.interval ?? "off");
     setModel(config.model ?? null);
-    setPermissionMode(config.permissionMode ?? "ask");
+    setPermissionMode(config.permissionMode ?? "build");
   }, [config]);
 
   const handleSave = async () => {
@@ -159,7 +159,7 @@ export function HeartbeatCard({ config }: { config?: HeartbeatConfig | null }) {
               </Select>
             </div>
           </div>
-          {permissionMode === "ask" ? (
+          {permissionMode === "build" ? (
             <p className="w-full text-[11px] text-faint">
               {t("automations.heartbeatAskUnattendedHint")}
             </p>

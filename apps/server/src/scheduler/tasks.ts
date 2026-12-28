@@ -125,7 +125,7 @@ async function getOrCreateAutomationConversation(
       ownerUserId: userId,
       kind: "automation",
       title,
-      permissionMode: "read_only",
+      permissionMode: "plan",
       unread: true,
     })
     .returning({ id: conversations.id });
@@ -159,7 +159,7 @@ export async function runHeartbeatTask(userId: string): Promise<void> {
     sourceRef: "heartbeat",
     prompt,
     model: (heartbeat.model as never) ?? null,
-    permissionMode: (heartbeat.permissionMode as never) ?? "read_only",
+    permissionMode: (heartbeat.permissionMode as never) ?? "plan",
   });
 }
 
@@ -194,7 +194,7 @@ export async function runDreamTask(userId: string): Promise<void> {
       `\n<recent_conversations>\n${digest}\n</recent_conversations>`,
     ].join("\n"),
     model: (dream.model as never) ?? null,
-    permissionMode: "read_only",
+    permissionMode: "plan",
   });
 }
 

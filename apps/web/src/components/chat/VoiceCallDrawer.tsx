@@ -264,7 +264,7 @@ export function VoiceCallDrawer({
               <Field
                 label={t("chat.voicePermission")}
                 hint={
-                  conversationPermissionMode !== "turbo"
+                  conversationPermissionMode !== "unrestricted"
                     ? t("chat.voicePermissionClampHint")
                     : undefined
                 }

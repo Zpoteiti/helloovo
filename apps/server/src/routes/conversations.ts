@@ -167,7 +167,7 @@ conversationRoutes.post("/api/conversations/side-quest", async (c) => {
         kind: "side_quest",
         parentConversationId: parent?.id ?? null,
         title: body.title ?? "Side quest",
-        permissionMode: parent?.permissionMode ?? "ask",
+        permissionMode: parent?.permissionMode ?? "build",
         allowOthersPersonalResources: false,
         lastUsedModelJson: parent?.lastUsedModelJson ?? null,
       })

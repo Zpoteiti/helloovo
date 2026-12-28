@@ -21,7 +21,7 @@ function makeCtx(
     runId: "r1",
     conversationId: "c1",
     userId: "u1",
-    permissionMode: "read_only",
+    permissionMode: "plan",
     unattended: false,
     triggerSource: "web",
     workspacePrefix: "users/u1/workspace",

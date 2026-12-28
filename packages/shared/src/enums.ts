@@ -70,7 +70,7 @@ export const ReasoningTierSchema = z.enum([
 ]);
 export type ReasoningTier = z.infer<typeof ReasoningTierSchema>;
 
-export const PermissionModeSchema = z.enum(["read_only", "ask", "turbo"]);
+export const PermissionModeSchema = z.enum(["plan", "build", "unrestricted"]);
 export type PermissionMode = z.infer<typeof PermissionModeSchema>;
 
 export const PermissionVerdictSchema = z.enum(["allow", "ask", "deny"]);

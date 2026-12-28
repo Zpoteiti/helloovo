@@ -9,7 +9,7 @@ function baseCtx(overrides: Partial<ToolContext> = {}): ToolContext {
     runId: "run-1",
     conversationId: "conv-1",
     userId: "user-1",
-    permissionMode: "ask",
+    permissionMode: "build",
     unattended: false,
     triggerSource: "web",
     workspacePrefix: "ws",

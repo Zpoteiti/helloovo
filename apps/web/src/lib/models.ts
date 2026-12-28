@@ -13,15 +13,15 @@ export type { ProviderPreset };
 export const CAPABILITIES: ModelCapability[] = ["chat", "voice_realtime"];
 
 export const PERMISSION_MODES: readonly PermissionMode[] = [
-  "read_only",
-  "ask",
-  "turbo",
+  "plan",
+  "build",
+  "unrestricted",
 ];
 
 export const PERMISSION_RANK: Record<PermissionMode, number> = {
-  read_only: 0,
-  ask: 1,
-  turbo: 2,
+  plan: 0,
+  build: 1,
+  unrestricted: 2,
 };
 
 export function clampPermissionMode(
@@ -34,8 +34,8 @@ export function clampPermissionMode(
 export function permissionLabelKey(
   mode: PermissionMode,
 ): "chat.permissionReadOnly" | "chat.permissionAsk" | "chat.permissionTurbo" {
-  if (mode === "read_only") return "chat.permissionReadOnly";
-  if (mode === "turbo") return "chat.permissionTurbo";
+  if (mode === "plan") return "chat.permissionReadOnly";
+  if (mode === "unrestricted") return "chat.permissionTurbo";
   return "chat.permissionAsk";
 }
 

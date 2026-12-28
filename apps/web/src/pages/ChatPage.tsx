@@ -122,7 +122,7 @@ export function ChatPage() {
   const [optimistic, setOptimistic] = useState<ChatMessage[]>([]);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [model, setModel] = useState<ModelRef | null>(null);
-  const [permissionMode, setPermissionMode] = useState<PermissionMode>("ask");
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>("build");
   const [allowOthers, setAllowOthers] = useState(false);
   const [usage, setUsage] = useState<{ used: number | null; limit: number | null }>({
     used: null,

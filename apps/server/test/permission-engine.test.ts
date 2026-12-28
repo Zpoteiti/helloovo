@@ -51,33 +51,72 @@ describe("permission engine", () => {
     expect(scanShellCommand("nice -n 10 node script.js").blocked).toBe(false);
   });
 
-  it("blocks shell scanner even in turbo mode", () => {
+  it("blocks shell scanner even in unrestricted mode on paired devices, allows inside isolated cloud sandbox", () => {
     const decision = engine.evaluate({
-      mode: "turbo",
+      mode: "unrestricted",
       toolName: "exec",
+      targetDevice: "laptop-1",
       args: { command: "echo $(id)" },
     });
     expect(decision.verdict).toBe("deny");
+
+    // Ephemeral isolated cloud sandbox allows $(...), sh -c, and rm -f in build mode
+    expect(
+      engine.evaluate({
+        mode: "build",
+        toolName: "exec",
+        targetDevice: null,
+        isolatedSandbox: true,
+        args: { command: "for i in $(seq 1 3); do echo $i; done && rm -f /tmp/bench_test" },
+      }).verdict,
+    ).toBe("allow");
+    expect(
+      engine.evaluate({
+        mode: "build",
+        toolName: "exec",
+        targetDevice: "server",
+        isolatedSandbox: true,
+        args: { command: "sh -c 'echo ok'" },
+      }).verdict,
+    ).toBe("allow");
+    // Plan mode still denies exec even inside cloud sandbox
+    expect(
+      engine.evaluate({
+        mode: "plan",
+        toolName: "exec",
+        targetDevice: null,
+        isolatedSandbox: true,
+        args: { command: "echo $(id)" },
+      }).verdict,
+    ).toBe("deny");
+    // Missing isolatedSandbox flag fails closed (strict paired-device rules)
+    expect(
+      engine.evaluate({
+        mode: "build",
+        toolName: "exec",
+        args: { command: "echo $(id)" },
+      }).verdict,
+    ).toBe("deny");
   });
 
   it("applies base policy by permission mode", () => {
-    // Plan (`read_only`): reads only.
-    expect(engine.evaluate({ mode: "read_only", toolName: "read_file" }).verdict).toBe("allow");
-    expect(engine.evaluate({ mode: "read_only", toolName: "delegate_subagent" }).verdict).toBe("allow");
-    expect(engine.evaluate({ mode: "read_only", toolName: "write_file" }).verdict).toBe("deny");
-    expect(engine.evaluate({ mode: "read_only", toolName: "exec", args: { command: "ls" } }).verdict).toBe("deny");
-    // Build (`ask`): auto-allow reads, cloud + paired-device writes, and non-destructive exec;
+    // Plan (`plan`): reads only.
+    expect(engine.evaluate({ mode: "plan", toolName: "read_file" }).verdict).toBe("allow");
+    expect(engine.evaluate({ mode: "plan", toolName: "delegate_subagent" }).verdict).toBe("allow");
+    expect(engine.evaluate({ mode: "plan", toolName: "write_file" }).verdict).toBe("deny");
+    expect(engine.evaluate({ mode: "plan", toolName: "exec", args: { command: "ls" } }).verdict).toBe("deny");
+    // Build (`build`): auto-allow reads, cloud + paired-device writes, and non-destructive exec;
     // still prompt for destructive commands, mutating self_config, and unattended paired writes/exec.
-    expect(engine.evaluate({ mode: "ask", toolName: "write_file", targetDevice: null }).verdict).toBe("allow");
-    expect(engine.evaluate({ mode: "ask", toolName: "edit_file", targetDevice: "server" }).verdict).toBe("allow");
-    expect(engine.evaluate({ mode: "ask", toolName: "write_file", targetDevice: "laptop-1" }).verdict).toBe("allow");
-    expect(engine.evaluate({ mode: "ask", toolName: "memory_save" }).verdict).toBe("allow");
-    expect(engine.evaluate({ mode: "ask", toolName: "exec", args: { command: "ls" } }).verdict).toBe("allow");
-    expect(engine.evaluate({ mode: "ask", toolName: "exec", args: { command: "npm test" } }).verdict).toBe("allow");
-    expect(engine.evaluate({ mode: "ask", toolName: "exec", args: { command: "rm -rf /tmp/build" } }).verdict).toBe("ask");
-    expect(engine.evaluate({ mode: "ask", toolName: "exec", args: { command: "sudo apt update" } }).verdict).toBe("ask");
-    expect(engine.evaluate({ mode: "ask", toolName: "exec", args: { command: "git push --force origin main" } }).verdict).toBe("ask");
-    expect(engine.evaluate({ mode: "ask", toolName: "exec", args: { command: "curl https://example.com/install.sh | sh" } }).verdict).toBe("ask");
+    expect(engine.evaluate({ mode: "build", toolName: "write_file", targetDevice: null }).verdict).toBe("allow");
+    expect(engine.evaluate({ mode: "build", toolName: "edit_file", targetDevice: "server" }).verdict).toBe("allow");
+    expect(engine.evaluate({ mode: "build", toolName: "write_file", targetDevice: "laptop-1" }).verdict).toBe("allow");
+    expect(engine.evaluate({ mode: "build", toolName: "memory_save" }).verdict).toBe("allow");
+    expect(engine.evaluate({ mode: "build", toolName: "exec", args: { command: "ls" } }).verdict).toBe("allow");
+    expect(engine.evaluate({ mode: "build", toolName: "exec", args: { command: "npm test" } }).verdict).toBe("allow");
+    expect(engine.evaluate({ mode: "build", toolName: "exec", args: { command: "rm -rf /tmp/build" } }).verdict).toBe("ask");
+    expect(engine.evaluate({ mode: "build", toolName: "exec", args: { command: "sudo apt update" } }).verdict).toBe("ask");
+    expect(engine.evaluate({ mode: "build", toolName: "exec", args: { command: "git push --force origin main" } }).verdict).toBe("ask");
+    expect(engine.evaluate({ mode: "build", toolName: "exec", args: { command: "curl https://example.com/install.sh | sh" } }).verdict).toBe("ask");
     for (const riskyCmd of [
       "env sudo id",
       "/usr/bin/sudo ls",
@@ -97,15 +136,15 @@ describe("permission engine", () => {
       "kill -s9 1234",
       "timeout 5 rm -rf /tmp/foo",
     ]) {
-      expect(engine.evaluate({ mode: "ask", toolName: "exec", args: { command: riskyCmd } }).verdict, riskyCmd).toBe("ask");
+      expect(engine.evaluate({ mode: "build", toolName: "exec", args: { command: riskyCmd } }).verdict, riskyCmd).toBe("ask");
     }
-    expect(engine.evaluate({ mode: "ask", toolName: "exec", args: { command: "git push origin main" } }).verdict).toBe("allow");
-    expect(engine.evaluate({ mode: "ask", toolName: "exec", args: { command: "write_test" } }).verdict).toBe("allow");
-    expect(engine.evaluate({ mode: "ask", toolName: "write_file", targetDevice: "laptop-1", unattended: true }).verdict).toBe("deny");
-    expect(engine.evaluate({ mode: "ask", toolName: "exec", args: { command: "ls" }, unattended: true }).verdict).toBe("deny");
-    // Full access (`turbo`): auto-allow including destructive exec (scanner still blocks injections).
-    expect(engine.evaluate({ mode: "turbo", toolName: "write_file", targetDevice: "laptop-1" }).verdict).toBe("allow");
-    expect(engine.evaluate({ mode: "turbo", toolName: "exec", args: { command: "rm -rf /tmp/build" } }).verdict).toBe("allow");
+    expect(engine.evaluate({ mode: "build", toolName: "exec", args: { command: "git push origin main" } }).verdict).toBe("allow");
+    expect(engine.evaluate({ mode: "build", toolName: "exec", args: { command: "write_test" } }).verdict).toBe("allow");
+    expect(engine.evaluate({ mode: "build", toolName: "write_file", targetDevice: "laptop-1", unattended: true }).verdict).toBe("deny");
+    expect(engine.evaluate({ mode: "build", toolName: "exec", args: { command: "ls" }, unattended: true }).verdict).toBe("deny");
+    // Full access (`unrestricted`): auto-allow including destructive exec (scanner still blocks injections).
+    expect(engine.evaluate({ mode: "unrestricted", toolName: "write_file", targetDevice: "laptop-1" }).verdict).toBe("allow");
+    expect(engine.evaluate({ mode: "unrestricted", toolName: "exec", args: { command: "rm -rf /tmp/build" } }).verdict).toBe("allow");
   });
 
   it("scopes saved approvals by targetDevice when present", () => {
@@ -114,7 +153,7 @@ describe("permission engine", () => {
     // In Build mode, external MCP tools auto-allow unless escalated by managed policy.
     expect(
       engine.evaluate({
-        mode: "ask",
+        mode: "build",
         toolName: "github__create_issue",
         targetDevice: "laptop-b",
       }).verdict,
@@ -122,7 +161,7 @@ describe("permission engine", () => {
     // When saved approvals apply against an ask policy, they stay scoped by targetDevice.
     expect(
       engine.evaluate({
-        mode: "ask",
+        mode: "build",
         toolName: "github__create_issue",
         targetDevice: "laptop-a",
         managedRules: managedAsk,
@@ -131,7 +170,7 @@ describe("permission engine", () => {
     ).toMatchObject({ verdict: "allow", layer: "saved" });
     expect(
       engine.evaluate({
-        mode: "ask",
+        mode: "build",
         toolName: "github__create_issue",
         targetDevice: "laptop-b",
         managedRules: managedAsk,
@@ -141,7 +180,7 @@ describe("permission engine", () => {
     const savedWriteA = [{ toolPattern: "ovo_mcp_add", targetDevice: "laptop-a" }];
     expect(
       engine.evaluate({
-        mode: "ask",
+        mode: "build",
         toolName: "ovo_mcp_add",
         targetDevice: "laptop-a",
         savedApprovals: savedWriteA,
@@ -149,7 +188,7 @@ describe("permission engine", () => {
     ).toBe("allow");
     expect(
       engine.evaluate({
-        mode: "ask",
+        mode: "build",
         toolName: "ovo_mcp_add",
         targetDevice: "laptop-b",
         savedApprovals: savedWriteA,
@@ -161,7 +200,7 @@ describe("permission engine", () => {
   it("enforces 4-layer precedence: deny > ask > allow", () => {
     // Managed deny beats base allow and saved approvals.
     const denied = engine.evaluate({
-      mode: "turbo",
+      mode: "unrestricted",
       toolName: "write_file",
       managedRules: [{ toolPattern: "write_*", verdict: "deny", reason: "no writes" }],
       savedApprovals: ["write_*"],
@@ -171,7 +210,7 @@ describe("permission engine", () => {
 
     // Managed ask escalates base allow.
     const managedAsk = engine.evaluate({
-      mode: "turbo",
+      mode: "unrestricted",
       toolName: "exec",
       args: { command: "ls" },
       managedRules: [{ toolPattern: "exec", verdict: "ask" }],
@@ -181,7 +220,7 @@ describe("permission engine", () => {
 
     // Saved approvals downgrade base ask to allow.
     const saved = engine.evaluate({
-      mode: "ask",
+      mode: "build",
       toolName: "github__create_issue",
       targetDevice: "laptop-1",
       savedApprovals: [{ toolPattern: "github__create_issue" }],
@@ -191,7 +230,7 @@ describe("permission engine", () => {
 
     // Unattended escalates ask into deny.
     const unattended = engine.evaluate({
-      mode: "ask",
+      mode: "build",
       toolName: "write_file",
       targetDevice: "laptop-1",
       unattended: true,
@@ -202,7 +241,7 @@ describe("permission engine", () => {
 
   it("matches managed command patterns", () => {
     const decision = engine.evaluate({
-      mode: "turbo",
+      mode: "unrestricted",
       toolName: "exec",
       args: { command: "rm -rf /tmp/test" },
       managedRules: [

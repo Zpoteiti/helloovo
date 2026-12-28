@@ -197,6 +197,36 @@ html[data-theme="light"] .prose-ovo pre {
   color: var(--color-muted);
   font-style: italic;
 }
+.prose-ovo hr {
+  border: 0;
+  border-top: 1px solid var(--color-border);
+}
+.prose-ovo ul ul,
+.prose-ovo ol ul,
+.prose-ovo ul ol,
+.prose-ovo ol ol {
+  margin-top: 0.3em;
+}
+.prose-ovo table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+.prose-ovo th,
+.prose-ovo td {
+  border: 1px solid var(--color-border);
+  padding: 0.45em 0.7em;
+  text-align: left;
+  vertical-align: top;
+}
+.prose-ovo th {
+  background: var(--color-surface2);
+  font-weight: 600;
+}
+.prose-ovo input[type="checkbox"] {
+  margin-right: 0.4em;
+  accent-color: var(--color-accent);
+}
 
 @keyframes ovo-fade-up {
   from {

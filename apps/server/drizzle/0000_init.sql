@@ -6,7 +6,7 @@ CREATE TYPE "public"."group_policy" AS ENUM('mention_only');--> statement-breakp
 CREATE TYPE "public"."heartbeat_interval" AS ENUM('off', '30m', '1h', '2h', '6h');--> statement-breakpoint
 CREATE TYPE "public"."message_role" AS ENUM('user', 'assistant', 'tool', 'system_divider');--> statement-breakpoint
 CREATE TYPE "public"."model_capability" AS ENUM('chat', 'voice_realtime');--> statement-breakpoint
-CREATE TYPE "public"."permission_mode" AS ENUM('read_only', 'ask', 'turbo');--> statement-breakpoint
+CREATE TYPE "public"."permission_mode" AS ENUM('plan', 'build', 'unrestricted');--> statement-breakpoint
 CREATE TYPE "public"."provider_kind" AS ENUM('openai', 'anthropic', 'google', 'openai_compatible');--> statement-breakpoint
 CREATE TYPE "public"."resource_role" AS ENUM('viewer', 'editor', 'operator', 'admin');--> statement-breakpoint
 CREATE TYPE "public"."resource_type" AS ENUM('device', 'provider_credential', 'workspace', 'mcp_server');--> statement-breakpoint
@@ -38,7 +38,7 @@ CREATE TABLE "agent_runs" (
 	"trigger_source" "trigger_source" DEFAULT 'web' NOT NULL,
 	"source_ref" text,
 	"model_json" jsonb,
-	"permission_mode" "permission_mode" DEFAULT 'ask' NOT NULL,
+	"permission_mode" "permission_mode" DEFAULT 'build' NOT NULL,
 	"lease_owner" text,
 	"lease_expires_at" timestamp with time zone,
 	"cancel_requested" boolean DEFAULT false NOT NULL,
@@ -87,7 +87,7 @@ CREATE TABLE "automation_jobs" (
 	"timezone" text DEFAULT 'UTC' NOT NULL,
 	"prompt" text NOT NULL,
 	"model_json" jsonb,
-	"permission_mode" "permission_mode" DEFAULT 'read_only' NOT NULL,
+	"permission_mode" "permission_mode" DEFAULT 'plan' NOT NULL,
 	"enabled" boolean DEFAULT true NOT NULL,
 	"next_run_at" timestamp with time zone,
 	"last_run_at" timestamp with time zone,
@@ -113,7 +113,7 @@ CREATE TABLE "background_tasks" (
 	"credential_id" text,
 	"reasoning" text,
 	"system_instructions" text,
-	"permission_mode" "permission_mode" DEFAULT 'ask' NOT NULL,
+	"permission_mode" "permission_mode" DEFAULT 'build' NOT NULL,
 	"trigger_source" "trigger_source" DEFAULT 'web' NOT NULL,
 	"status" text DEFAULT 'running' NOT NULL,
 	"result_summary" text,
@@ -171,7 +171,7 @@ CREATE TABLE "conversations" (
 	"parent_conversation_id" text,
 	"title" text,
 	"topic_start_seq" integer DEFAULT 0 NOT NULL,
-	"permission_mode" "permission_mode" DEFAULT 'ask' NOT NULL,
+	"permission_mode" "permission_mode" DEFAULT 'build' NOT NULL,
 	"allow_others_personal_resources" boolean DEFAULT false NOT NULL,
 	"last_used_model_json" jsonb,
 	"last_device_event_at" timestamp with time zone,
@@ -238,7 +238,7 @@ CREATE TABLE "inbound_webhooks" (
 	"encrypted_signing_secret" text,
 	"prompt" text DEFAULT '' NOT NULL,
 	"model_json" jsonb,
-	"permission_mode" "permission_mode" DEFAULT 'read_only' NOT NULL,
+	"permission_mode" "permission_mode" DEFAULT 'plan' NOT NULL,
 	"enabled" boolean DEFAULT true NOT NULL,
 	"last_triggered_at" timestamp with time zone,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
@@ -583,7 +583,7 @@ CREATE TABLE "voice_calls" (
 	"model_id" text NOT NULL,
 	"protocol" text NOT NULL,
 	"voice" text,
-	"permission_mode" "permission_mode" DEFAULT 'read_only' NOT NULL,
+	"permission_mode" "permission_mode" DEFAULT 'plan' NOT NULL,
 	"status" "voice_call_status" DEFAULT 'active' NOT NULL,
 	"started_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"ended_at" timestamp with time zone,

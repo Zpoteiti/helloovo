@@ -39,6 +39,32 @@ function safeArgs(args: unknown): string {
   }
 }
 
+function formatSummary(toolName: string, summary: string): string {
+  if (toolName !== "exec") return summary;
+  try {
+    const parsed = JSON.parse(summary) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return summary;
+    if ("stdout" in parsed || "stderr" in parsed || "exitCode" in parsed) {
+      const sections: string[] = [];
+      if (typeof parsed.exitCode === "number") {
+        sections.push(
+          `exitCode: ${parsed.exitCode}${parsed.timedOut ? " (timed out)" : ""}`,
+        );
+      }
+      if (typeof parsed.stdout === "string" && parsed.stdout.length > 0) {
+        sections.push(parsed.stdout.replace(/\n$/, ""));
+      }
+      if (typeof parsed.stderr === "string" && parsed.stderr.length > 0) {
+        sections.push(`[stderr]\n${parsed.stderr.replace(/\n$/, "")}`);
+      }
+      return sections.length > 0 ? sections.join("\n\n") : summary;
+    }
+  } catch {
+    // Non-JSON or truncated output falls back to raw summary text.
+  }
+  return summary;
+}
+
 function TraceRow({ item }: { item: ToolCallRecord }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -94,7 +120,7 @@ function TraceRow({ item }: { item: ToolCallRecord }) {
                 {t("chat.toolCallResponse")}
               </p>
               <pre className="max-h-56 overflow-auto rounded-md bg-bg/70 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-muted">
-                {item.summary}
+                {formatSummary(item.toolName, item.summary)}
               </pre>
             </div>
           ) : null}
@@ -117,14 +143,16 @@ export function WorkTraceCard({
   const [open, setOpen] = useState(false);
   if (!items || items.length === 0) return null;
   const hasError = failed || items.some((item) => traceStatus(item) === "error");
+  const hasWaiting = items.some((item) => traceStatus(item) === "waiting");
   const hasRunning = running || items.some((item) => traceStatus(item) === "running");
   const activeTool = items.find((item) => traceStatus(item) === "running");
   const errorCount = items.filter((item) => traceStatus(item) === "error").length;
+  const showFailed = !hasRunning && !hasWaiting && hasError;
   return (
     <div
       className={cn(
         "mb-3 overflow-hidden rounded-xl border bg-surface/70",
-        hasError ? "border-danger/30" : "border-border",
+        showFailed ? "border-danger/30" : "border-border",
       )}
     >
       <button
@@ -133,9 +161,9 @@ export function WorkTraceCard({
         className="flex w-full cursor-pointer items-center gap-2.5 px-3 py-2 text-left text-xs transition-colors hover:bg-surface2/50"
         aria-expanded={open}
       >
-        <Wrench className={cn("h-3.5 w-3.5", hasError ? "text-danger" : "text-accent")} />
+        <Wrench className={cn("h-3.5 w-3.5", showFailed ? "text-danger" : "text-accent")} />
         <span className="font-medium text-text">
-          {hasError ? t("chat.workTraceFailed") : t("chat.workTrace")}
+          {showFailed ? t("chat.workTraceFailed") : t("chat.workTrace")}
         </span>
         <span className="rounded-full bg-surface2 px-2 py-0.5 text-[10px] text-muted">
           {items.length} {t("chat.toolCalls")}
@@ -146,6 +174,11 @@ export function WorkTraceCard({
             <span className="truncate font-mono">
               {activeTool ? activeTool.toolName : t("chat.workTraceRunning")}
             </span>
+          </span>
+        ) : hasWaiting ? (
+          <span className="inline-flex min-w-0 items-center gap-1 text-[11px] text-warning">
+            <Clock className="h-3 w-3 shrink-0" />
+            <span className="truncate">{t("chat.approvalWaiting")}</span>
           </span>
         ) : null}
         {errorCount > 0 ? (

@@ -54,9 +54,9 @@ export const providerKindEnum = pgEnum("provider_kind", [
   "openai_compatible",
 ]);
 export const permissionModeEnum = pgEnum("permission_mode", [
-  "read_only",
-  "ask",
-  "turbo",
+  "plan",
+  "build",
+  "unrestricted",
 ]);
 export const resourceTypeEnum = pgEnum("resource_type", [
   "device",
@@ -359,7 +359,7 @@ export const conversations = pgTable(
     topicStartSeq: integer("topic_start_seq").notNull().default(0),
     permissionMode: permissionModeEnum("permission_mode")
       .notNull()
-      .default("ask"),
+      .default("build"),
     allowOthersPersonalResources: boolean("allow_others_personal_resources")
       .notNull()
       .default(false),
@@ -421,7 +421,7 @@ export const agentRuns = pgTable(
     modelJson: jsonb("model_json").$type<ModelRef | null>(),
     permissionMode: permissionModeEnum("permission_mode")
       .notNull()
-      .default("ask"),
+      .default("build"),
     leaseOwner: text("lease_owner"),
     leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
     cancelRequested: boolean("cancel_requested").notNull().default(false),
@@ -551,7 +551,7 @@ export const backgroundTasks = pgTable(
     systemInstructions: text("system_instructions"),
     permissionMode: permissionModeEnum("permission_mode")
       .notNull()
-      .default("ask"),
+      .default("build"),
     triggerSource: triggerSourceEnum("trigger_source").notNull().default("web"),
     status: text("status").notNull().default("running"),
     resultSummary: text("result_summary"),
@@ -990,7 +990,7 @@ export const automationJobs = pgTable(
     modelJson: jsonb("model_json").$type<ModelRef | null>(),
     permissionMode: permissionModeEnum("permission_mode")
       .notNull()
-      .default("read_only"),
+      .default("plan"),
     enabled: boolean("enabled").notNull().default(true),
     nextRunAt: timestamp("next_run_at", { withTimezone: true }),
     lastRunAt: timestamp("last_run_at", { withTimezone: true }),
@@ -1018,7 +1018,7 @@ export const inboundWebhooks = pgTable(
     modelJson: jsonb("model_json").$type<ModelRef | null>(),
     permissionMode: permissionModeEnum("permission_mode")
       .notNull()
-      .default("read_only"),
+      .default("plan"),
     enabled: boolean("enabled").notNull().default(true),
     lastTriggeredAt: timestamp("last_triggered_at", { withTimezone: true }),
     ...timestamps(),
@@ -1221,7 +1221,7 @@ export const voiceCalls = pgTable(
     voice: text("voice"),
     permissionMode: permissionModeEnum("permission_mode")
       .notNull()
-      .default("read_only"),
+      .default("plan"),
     status: voiceCallStatusEnum("status").notNull().default("active"),
     startedAt: timestamp("started_at", { withTimezone: true })
       .notNull()

@@ -22,7 +22,7 @@ function baseCtx(overrides: Partial<ToolContext> = {}): ToolContext {
     runId: "run-1",
     conversationId: "conv-1",
     userId: "user-1",
-    permissionMode: "ask",
+    permissionMode: "build",
     unattended: false,
     triggerSource: "web",
     workspacePrefix: "ws",
@@ -76,14 +76,14 @@ describe("delegate_subagent & Plan/Build/Full access modes", () => {
 
     const engine = new PermissionEngine();
     // Non-prompting subagent in Build mode can run normal writes and tests,
-    // while destructive exec returns `ask` so subagent cleanly escalates to parent.
-    expect(engine.evaluate({ mode: "ask", toolName: "write_file", targetDevice: "laptop-1" }).verdict).toBe("allow");
-    expect(engine.evaluate({ mode: "ask", toolName: "exec", args: { command: "npm test" } }).verdict).toBe("allow");
-    expect(engine.evaluate({ mode: "ask", toolName: "exec", args: { command: "rm -rf dist" } }).verdict).toBe("ask");
-    expect(engine.evaluate({ mode: "read_only", toolName: "write_file" }).verdict).toBe("deny");
-    expect(engine.evaluate({ mode: "read_only", toolName: "exec", args: { command: "npm test" } }).verdict).toBe("deny");
-    expect(engine.evaluate({ mode: "turbo", toolName: "exec", args: { command: "rm -rf dist" } }).verdict).toBe("allow");
-    expect(engine.evaluate({ mode: "turbo", toolName: "exec", args: { command: "echo $(id)" } }).verdict).toBe("deny");
+    // while destructive exec returns `build` so subagent cleanly escalates to parent.
+    expect(engine.evaluate({ mode: "build", toolName: "write_file", targetDevice: "laptop-1" }).verdict).toBe("allow");
+    expect(engine.evaluate({ mode: "build", toolName: "exec", args: { command: "npm test" } }).verdict).toBe("allow");
+    expect(engine.evaluate({ mode: "build", toolName: "exec", args: { command: "rm -rf dist" } }).verdict).toBe("ask");
+    expect(engine.evaluate({ mode: "plan", toolName: "write_file" }).verdict).toBe("deny");
+    expect(engine.evaluate({ mode: "plan", toolName: "exec", args: { command: "npm test" } }).verdict).toBe("deny");
+    expect(engine.evaluate({ mode: "unrestricted", toolName: "exec", args: { command: "rm -rf dist" } }).verdict).toBe("allow");
+    expect(engine.evaluate({ mode: "unrestricted", toolName: "exec", args: { command: "echo $(id)" } }).verdict).toBe("deny");
   });
 
   it("forwards model, reasoning, mode, and max_steps through delegate_subagent", async () => {
@@ -102,7 +102,7 @@ describe("delegate_subagent & Plan/Build/Full access modes", () => {
       {
         task: "Search repo for foo",
         role: "Fast Searcher",
-        mode: "read_only",
+        mode: "plan",
         model: "gemini-2.5-flash",
         reasoning: "low",
         max_steps: 99,
@@ -113,7 +113,7 @@ describe("delegate_subagent & Plan/Build/Full access modes", () => {
       expect.objectContaining({
         task: "Search repo for foo",
         role: "Fast Searcher",
-        mode: "read_only",
+        mode: "plan",
         model: "gemini-2.5-flash",
         reasoning: "low",
         maxSteps: 25,
@@ -191,8 +191,8 @@ describe("delegate_subagent & Plan/Build/Full access modes", () => {
   it("registers ovo_models_set_subagent as mutating self-config and advertises defaultSubagentModel in dynamic context", () => {
     expect(isSelfConfigTool("ovo_models_set_subagent")).toBe(true);
     const engine = new PermissionEngine();
-    expect(engine.evaluate({ mode: "ask", toolName: "ovo_models_set_subagent" }).verdict).toBe("ask");
-    expect(engine.evaluate({ mode: "read_only", toolName: "ovo_models_set_subagent" }).verdict).toBe("deny");
+    expect(engine.evaluate({ mode: "build", toolName: "ovo_models_set_subagent" }).verdict).toBe("ask");
+    expect(engine.evaluate({ mode: "plan", toolName: "ovo_models_set_subagent" }).verdict).toBe("deny");
 
     const dynamic = buildTrailingDynamicContext({
       defaultSubagentModel: "gemini-2.5-flash (reasoning: low)",

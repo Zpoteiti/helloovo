@@ -157,7 +157,7 @@ automationRoutes.post("/api/automations/crons", async (c) => {
       timezone: body.timezone ?? "UTC",
       prompt: body.prompt,
       modelJson: body.model ?? null,
-      permissionMode: body.permissionMode ?? "read_only",
+      permissionMode: body.permissionMode ?? "plan",
     })
     .returning();
   if (created) {
@@ -207,7 +207,7 @@ automationRoutes.post("/api/automations/webhooks", async (c) => {
       encryptedSigningSecret: encryptAtRest(signingSecret),
       prompt: body.prompt ?? "",
       modelJson: body.model ?? null,
-      permissionMode: body.permissionMode ?? "read_only",
+      permissionMode: body.permissionMode ?? "plan",
     })
     .returning();
   return c.json(

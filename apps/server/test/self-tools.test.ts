@@ -17,7 +17,7 @@ function baseCtx(overrides: Partial<ToolContext> = {}): ToolContext {
     runId: "run-1",
     conversationId: "conv-1",
     userId: "user-1",
-    permissionMode: "ask",
+    permissionMode: "build",
     unattended: false,
     triggerSource: "web",
     workspacePrefix: "ws",
@@ -79,8 +79,8 @@ describe("self-config deferred toolset", () => {
   it("classifies read vs mutating self-config tools strictly in the permission engine", () => {
     const engine = new PermissionEngine();
     for (const toolName of SELF_CONFIG_READ_TOOLS) {
-      expect(engine.evaluate({ mode: "read_only", toolName }).verdict).toBe("allow");
-      expect(engine.evaluate({ mode: "ask", toolName }).verdict).toBe("allow");
+      expect(engine.evaluate({ mode: "plan", toolName }).verdict).toBe("allow");
+      expect(engine.evaluate({ mode: "build", toolName }).verdict).toBe("allow");
     }
     for (const toolName of [
       "ovo_mcp_add",
@@ -96,13 +96,13 @@ describe("self-config deferred toolset", () => {
       "ovo_channel_toggle",
       "ovo_channel_delete",
     ]) {
-      expect(engine.evaluate({ mode: "ask", toolName }).verdict).toBe("ask");
-      expect(engine.evaluate({ mode: "read_only", toolName }).verdict).toBe("deny");
-      expect(engine.evaluate({ mode: "ask", toolName, unattended: true }).verdict).toBe("deny");
+      expect(engine.evaluate({ mode: "build", toolName }).verdict).toBe("ask");
+      expect(engine.evaluate({ mode: "plan", toolName }).verdict).toBe("deny");
+      expect(engine.evaluate({ mode: "build", toolName, unattended: true }).verdict).toBe("deny");
     }
   });
 
-  it("collects BYOK/bearer secrets strictly via HITL modal even in turbo mode and blocks unattended", async () => {
+  it("collects BYOK/bearer secrets strictly via HITL modal even in unrestricted mode and blocks unattended", async () => {
     expect(getSelfConfigSecretFields("ovo_model_add_credential", {})).toEqual(["apiKey"]);
     expect(getSelfConfigSecretFields("ovo_mcp_add", { authType: "bearer" })).toEqual(["secret"]);
     expect(getSelfConfigSecretFields("ovo_mcp_add", { authType: "none" })).toEqual([]);
@@ -117,7 +117,7 @@ describe("self-config deferred toolset", () => {
 
     const res = await executeFrozenTool(
       baseCtx({
-        permissionMode: "turbo",
+        permissionMode: "unrestricted",
         requestApproval,
         mcpCallTool,
         emit,
@@ -147,7 +147,7 @@ describe("self-config deferred toolset", () => {
 
     const unattendedRes = await executeFrozenTool(
       baseCtx({
-        permissionMode: "turbo",
+        permissionMode: "unrestricted",
         unattended: true,
         requestApproval: vi.fn(async () => ({ approved: true })),
         mcpCallTool: vi.fn(async () => ({ ok: true })),
@@ -201,7 +201,7 @@ describe("self-config deferred toolset", () => {
     });
     expect(rejectedMissingOrg).toMatchObject({ ok: false, error: { code: "validation_error" } });
 
-    // Slack org channel triggers HITL secret modal for bot_token + app_token even in turbo mode
+    // Slack org channel triggers HITL secret modal for bot_token + app_token even in unrestricted mode
     const botToken = "xoxb-super-secret";
     const appToken = "xapp-super-secret";
     const requestApproval = vi.fn(async () => ({
@@ -212,7 +212,7 @@ describe("self-config deferred toolset", () => {
     const emit = vi.fn((payload) => payload as never);
 
     const res = await executeFrozenTool(
-      baseCtx({ permissionMode: "turbo", requestApproval, mcpCallTool, emit }),
+      baseCtx({ permissionMode: "unrestricted", requestApproval, mcpCallTool, emit }),
       "call_tool",
       {
         tool_name: "ovo_channel_add",
@@ -240,7 +240,7 @@ describe("self-config deferred toolset", () => {
 
     const unattendedRes = await executeFrozenTool(
       baseCtx({
-        permissionMode: "turbo",
+        permissionMode: "unrestricted",
         unattended: true,
         requestApproval: vi.fn(async () => ({ approved: true })),
         mcpCallTool: vi.fn(async () => ({ ok: true })),

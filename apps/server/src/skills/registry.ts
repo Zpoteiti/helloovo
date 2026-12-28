@@ -107,7 +107,7 @@ If a skill script needs local software (like Blender on the user's computer):
 
 - **NEVER ask the user to paste API keys, OAuth tokens, or bearer secrets in plain chat.**
 - For \`ovo_model_add_credential\`, \`ovo_channel_add\`, cloud \`ovo_mcp_add\` (\`authType: "bearer"\`), or device-local \`ovo_mcp_add\`/\`ovo_mcp_update\` (\`secretKeys: ["API_KEY"]\`), call the tool with metadata only — the server opens a secure HITL password modal for the user.
-- Read tools (\`*_list\`, \`ovo_profile_get\`) run automatically. Mutating tools require human approval in \`ask\` mode and are blocked in \`read_only\` / unattended runs.
+- Read tools (\`*_list\`, \`ovo_profile_get\`) run automatically. Mutating tools require human approval in \`ask\` mode and are blocked in \`plan\` / unattended runs.
 - For org-scoped mutations (\`orgId\`), verify the user has \`owner\` or \`admin\` role first using \`ovo_org_list\`.`,
   },
   {

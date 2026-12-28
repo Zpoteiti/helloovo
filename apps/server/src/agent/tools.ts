@@ -153,7 +153,7 @@ export interface ToolContext {
   runSubagent?: (input: {
     task: string;
     role?: string;
-    mode?: "read_only" | "inherit";
+    mode?: "plan" | "inherit";
     model?: string;
     reasoning?: string;
     maxSteps?: number;
@@ -535,6 +535,7 @@ async function executeWithPolicy(
     toolName: policyName,
     args: policyArgs,
     targetDevice,
+    isolatedSandbox: policyName === "exec" && !targetDevice,
     unattended: ctx.unattended,
     isDreamRun: ctx.isDreamRun,
     managedRules: ctx.managedRules,
@@ -1389,7 +1390,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const delegateSubagentTool = frozenTool(
     ctx,
     "delegate_subagent",
-    "Spawn an isolated subagent to offload multi-step research, codebase exploration, or parallel file edits and non-destructive tests. Set background=true to return immediately and continue other work — you will be automatically woken up when it finishes. Every subagent keeps a resumable session: use manage_task(action='send') to steer/resume/switch models or manage_task(action='fork') to branch its history. Subagents inherit your permission mode (or clamp to read_only) and never prompt for human approval directly — destructive actions return to you. Leave model empty to use the user's configured default subagent model (or inherit yours); pass model/reasoning to choose a faster/cheaper accessible chat model.",
+    "Spawn an isolated subagent to offload multi-step research, codebase exploration, or parallel file edits and non-destructive tests. Set background=true to return immediately and continue other work — you will be automatically woken up when it finishes. Every subagent keeps a resumable session: use manage_task(action='send') to steer/resume/switch models or manage_task(action='fork') to branch its history. Subagents inherit your permission mode (or clamp to plan) and never prompt for human approval directly — destructive actions return to you. Leave model empty to use the user's configured default subagent model (or inherit yours); pass model/reasoning to choose a faster/cheaper accessible chat model.",
     {
       type: "object",
       properties: {
@@ -1403,8 +1404,8 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         },
         mode: {
           type: "string",
-          enum: ["read_only", "inherit"],
-          description: "Use 'read_only' to force Plan mode, or 'inherit' to match parent mode (never escalates).",
+          enum: ["plan", "inherit"],
+          description: "Use 'plan' to force Plan mode, or 'inherit' to match parent mode (never escalates).",
         },
         model: {
           type: "string",
@@ -1434,7 +1435,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         return errorResult("subagent_unavailable", "Subagent delegation is not available in this context");
       }
       const mode =
-        args.mode === "read_only" || args.mode === "inherit"
+        args.mode === "plan" || args.mode === "inherit"
           ? args.mode
           : undefined;
       const role = typeof args.role === "string" && args.role.trim() ? args.role.trim() : undefined;

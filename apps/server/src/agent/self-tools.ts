@@ -1055,11 +1055,11 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       })
       .strict(),
     run: async ({ userId }, body) => {
-      const permissionMode = body.permissionMode ?? "read_only";
-      if (permissionMode === "turbo") {
+      const permissionMode = body.permissionMode ?? "plan";
+      if (permissionMode === "unrestricted") {
         return fail(
           "forbidden",
-          "Unattended cron jobs cannot use turbo (full access) permission mode",
+          "Unattended cron jobs cannot use unrestricted (full access) permission mode",
         );
       }
       const [created] = await db
