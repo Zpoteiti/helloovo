@@ -5,6 +5,7 @@ import type { ChatAttachment, MessageError, ToolCallRecord } from "../../lib/typ
 import { Markdown } from "../Markdown";
 import { WorkTraceCard } from "../WorkTraceCard";
 import { OvOLogo } from "../Logo";
+import { AskQuestionSummaryCard } from "./AskQuestionCard";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { cn } from "../ui";
 
@@ -232,9 +233,18 @@ export function ChatMessageView({
 
   const errorObj = errorInfo(error);
   const hasError = Boolean(errorObj.code || errorObj.message) || Boolean(failed);
-  const visibleToolCalls = (toolCalls ?? []).filter(
-    (call) => call.toolName !== "todowrite" || call.ok === false || call.status === "error",
+  const askQuestionCalls = (toolCalls ?? []).filter(
+    (call) => call.toolName === "ask_question" && Boolean(call.askQuestion),
   );
+  const visibleToolCalls = (toolCalls ?? []).filter((call) => {
+    if (call.toolName === "todowrite") {
+      return call.ok === false || call.status === "error";
+    }
+    if (call.toolName === "ask_question") {
+      return !call.askQuestion && call.status === "error";
+    }
+    return true;
+  });
   const showTrace = visibleToolCalls.length > 0;
   const toolImages = (toolCalls ?? []).flatMap((call) => call.images ?? []);
   const showEmptyStreaming = streaming && !content && !thinking && !showTrace;
@@ -273,6 +283,13 @@ export function ChatMessageView({
         {showTrace ? (
           <WorkTraceCard items={visibleToolCalls} failed={failed || hasError} running={streaming} />
         ) : null}
+
+        {askQuestionCalls.map((call) => (
+          <AskQuestionSummaryCard
+            key={call.toolCallId}
+            summary={call.askQuestion!}
+          />
+        ))}
 
         {toolImages.length > 0 ? (
           <div className="mb-3 flex flex-wrap gap-2.5">

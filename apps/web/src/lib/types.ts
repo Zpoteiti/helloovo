@@ -1,4 +1,7 @@
 import type {
+  AskQuestionAnswers,
+  AskQuestionOption,
+  AskQuestionPrompt,
   ConcreteReasoningTier,
   CreateProviderCredentialInput,
   DiscoveredModel,
@@ -24,6 +27,9 @@ import type {
 } from "@helloovo/shared";
 
 export type {
+  AskQuestionAnswers,
+  AskQuestionOption,
+  AskQuestionPrompt,
   ConcreteReasoningTier,
   CreateProviderCredentialInput,
   DiscoveredModel,
@@ -100,6 +106,44 @@ export interface ConversationsResponse {
   unreadAutomations?: number;
 }
 
+export type AskQuestionStatus = "answered" | "dismissed" | "expired" | "cancelled";
+
+export interface PendingQuestion {
+  questionId: string;
+  conversationId: string;
+  toolCallId: string;
+  questions: AskQuestionPrompt[];
+  requiredUserId: string;
+  expiresAt: string;
+}
+
+export interface AskQuestionRequestedEvent extends PendingQuestion {
+  seq: number;
+  runId: string;
+  type: "ask_question_requested";
+}
+
+export interface AskQuestionResolvedEvent {
+  seq: number;
+  runId: string;
+  type: "ask_question_resolved";
+  questionId: string;
+  conversationId: string;
+  status: AskQuestionStatus;
+  answers?: AskQuestionAnswers;
+  reason?: string | null;
+  resolvedByUserId: string | null;
+}
+
+export interface AskQuestionSummary {
+  questionId?: string;
+  status: AskQuestionStatus | "unavailable";
+  questions: AskQuestionPrompt[];
+  answers?: AskQuestionAnswers;
+  reason?: string | null;
+  message?: string | null;
+}
+
 export interface ToolCallRecord {
   toolCallId: string;
   toolName: string;
@@ -111,6 +155,7 @@ export interface ToolCallRecord {
   status?: "running" | "ok" | "error" | "pending_approval" | "interrupted";
   images?: ToolResultImage[];
   todos?: TodoItem[];
+  askQuestion?: AskQuestionSummary;
 }
 
 export interface MessageError {
@@ -167,6 +212,7 @@ export interface PendingApproval {
 export interface MessagesResponse {
   messages: ChatMessage[];
   pendingApprovals?: PendingApproval[];
+  pendingQuestions?: PendingQuestion[];
   activeRunId?: string | null;
   lastUsedModel?: ModelRef | null;
   permissionMode?: PermissionMode;

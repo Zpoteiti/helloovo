@@ -1,5 +1,9 @@
 import { extractTodosFromPayload } from "@helloovo/shared";
 import type {
+  AskQuestionOption,
+  AskQuestionPrompt,
+  AskQuestionStatus,
+  AskQuestionSummary,
   ChatAttachment,
   ChatMessage,
   ConversationsResponse,
@@ -307,11 +311,104 @@ function extractSafeToolImages(rawValue: unknown): ToolResultImage[] | undefined
   return images.length > 0 ? images : undefined;
 }
 
-function formatToolOutput(output: unknown): {
+const ASK_QUESTION_STATUSES = new Set<string>([
+  "answered",
+  "dismissed",
+  "expired",
+  "cancelled",
+]);
+
+function normalizeAskQuestionPrompts(raw: unknown): AskQuestionPrompt[] {
+  if (!Array.isArray(raw)) return [];
+  const prompts: AskQuestionPrompt[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const header = typeof rec.header === "string" ? rec.header.trim() : "";
+    const question = typeof rec.question === "string" ? rec.question.trim() : "";
+    if (!header && !question) continue;
+    const options: AskQuestionOption[] = [];
+    if (Array.isArray(rec.options)) {
+      for (const opt of rec.options) {
+        if (!opt || typeof opt !== "object") continue;
+        const o = opt as Record<string, unknown>;
+        if (typeof o.label !== "string" || !o.label.trim()) continue;
+        const description =
+          typeof o.description === "string" && o.description.trim()
+            ? o.description.trim()
+            : undefined;
+        options.push(
+          description !== undefined ? { label: o.label.trim(), description } : { label: o.label.trim() },
+        );
+      }
+    }
+    prompts.push({
+      header: header || question.slice(0, 30),
+      question: question || header,
+      options,
+      ...(rec.multiple ? { multiple: true } : { multiple: false }),
+    });
+  }
+  return prompts;
+}
+
+function normalizeAskQuestionAnswers(raw: unknown): string[][] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.map((group) =>
+    Array.isArray(group)
+      ? group.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+      : [],
+  );
+}
+
+export function extractAskQuestionSummary(
+  rawValue: unknown,
+  fallbackArgs?: unknown,
+): AskQuestionSummary | undefined {
+  if (!rawValue || typeof rawValue !== "object") return undefined;
+  const rec = rawValue as Record<string, unknown>;
+  const errorObj =
+    rec.error && typeof rec.error === "object"
+      ? (rec.error as Record<string, unknown>)
+      : null;
+  const errorCode = typeof errorObj?.code === "string" ? errorObj.code : null;
+  const errorMessage = typeof errorObj?.message === "string" ? errorObj.message : null;
+  const argObj =
+    fallbackArgs && typeof fallbackArgs === "object"
+      ? (fallbackArgs as Record<string, unknown>)
+      : null;
+  const questions = normalizeAskQuestionPrompts(rec.questions ?? argObj?.questions);
+  if (typeof rec.status === "string" && ASK_QUESTION_STATUSES.has(rec.status)) {
+    const status = rec.status as AskQuestionStatus;
+    const answers = normalizeAskQuestionAnswers(rec.answers);
+    return {
+      ...(typeof rec.questionId === "string" ? { questionId: rec.questionId } : {}),
+      status,
+      questions,
+      ...(answers ? { answers } : {}),
+      ...(typeof rec.reason === "string" ? { reason: rec.reason } : rec.reason === null ? { reason: null } : {}),
+      ...(errorMessage ? { message: errorMessage } : {}),
+    };
+  }
+  if (errorCode === "question_unavailable_unattended") {
+    return {
+      status: "unavailable",
+      questions,
+      ...(errorMessage ? { message: errorMessage } : {}),
+    };
+  }
+  return undefined;
+}
+
+function formatToolOutput(
+  output: unknown,
+  toolName?: string,
+): {
   ok: boolean;
   summary: string;
   images?: ToolResultImage[];
   todos?: TodoItem[];
+  askQuestion?: AskQuestionSummary;
 } {
   if (!output || typeof output !== "object") {
     const text = output == null ? "" : String(output);
@@ -324,6 +421,8 @@ function formatToolOutput(output: unknown): {
   const rawValue = "value" in obj ? obj.value : obj;
   const images = extractSafeToolImages(rawValue);
   const todos = extractTodosFromPayload(rawValue) ?? undefined;
+  const askQuestion =
+    toolName === "ask_question" ? extractAskQuestionSummary(rawValue) : undefined;
   let ok = true;
   if (rawValue && typeof rawValue === "object") {
     const rec = rawValue as Record<string, unknown>;
@@ -339,7 +438,13 @@ function formatToolOutput(output: unknown): {
     text = String(rawValue);
   }
   if (text.length > 2000) text = `${text.slice(0, 2000)}\n…`;
-  return { ok, summary: text, ...(images ? { images } : {}), ...(todos ? { todos } : {}) };
+  return {
+    ok,
+    summary: text,
+    ...(images ? { images } : {}),
+    ...(todos ? { todos } : {}),
+    ...(askQuestion ? { askQuestion } : {}),
+  };
 }
 
 /**
@@ -350,7 +455,13 @@ function formatToolOutput(output: unknown): {
 export function normalizeMessagesWithToolResults(rawMessages: unknown[]): ChatMessage[] {
   const resultMap = new Map<
     string,
-    { ok: boolean; summary: string; images?: ToolResultImage[]; todos?: TodoItem[] }
+    {
+      ok: boolean;
+      summary: string;
+      images?: ToolResultImage[];
+      todos?: TodoItem[];
+      askQuestion?: AskQuestionSummary;
+    }
   >();
   for (const raw of rawMessages) {
     if (!raw || typeof raw !== "object") continue;
@@ -362,7 +473,13 @@ export function normalizeMessagesWithToolResults(rawMessages: unknown[]): ChatMe
       if (!part || typeof part !== "object") continue;
       const item = part as Record<string, unknown>;
       if (item.type === "tool-result" && typeof item.toolCallId === "string") {
-        resultMap.set(item.toolCallId, formatToolOutput(item.output));
+        resultMap.set(
+          item.toolCallId,
+          formatToolOutput(
+            item.output,
+            typeof item.toolName === "string" ? item.toolName : undefined,
+          ),
+        );
       }
     }
   }
@@ -374,6 +491,27 @@ export function normalizeMessagesWithToolResults(rawMessages: unknown[]): ChatMe
       toolCalls: normalized.toolCalls.map((call) => {
         const res = resultMap.get(call.toolCallId);
         if (!res) return call;
+        let askQuestion = call.askQuestion ?? res.askQuestion;
+        if (!askQuestion && call.toolName === "ask_question" && res.summary) {
+          try {
+            askQuestion = extractAskQuestionSummary(JSON.parse(res.summary), call.args);
+          } catch {
+            // Non-JSON summary falls back cleanly.
+          }
+        }
+        if (
+          askQuestion &&
+          askQuestion.questions.length === 0 &&
+          call.args &&
+          typeof call.args === "object"
+        ) {
+          const fallbackQuestions = normalizeAskQuestionPrompts(
+            (call.args as Record<string, unknown>).questions,
+          );
+          if (fallbackQuestions.length > 0) {
+            askQuestion = { ...askQuestion, questions: fallbackQuestions };
+          }
+        }
         return {
           ...call,
           ok: res.ok,
@@ -381,6 +519,7 @@ export function normalizeMessagesWithToolResults(rawMessages: unknown[]): ChatMe
           summary: call.summary ?? res.summary,
           ...(call.images?.length ? {} : res.images ? { images: res.images } : {}),
           ...(call.todos ? {} : res.todos ? { todos: res.todos } : {}),
+          ...(askQuestion ? { askQuestion } : {}),
         };
       }),
     };

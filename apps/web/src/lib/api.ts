@@ -1,4 +1,5 @@
 import type {
+  AskQuestionAnswers,
   Attachment,
   AuthConfig,
   AutomationsResponse,
@@ -281,6 +282,37 @@ export const api = {
       method: "POST",
       body: input,
     }),
+
+  // Interactive questions
+  answerQuestion: (
+    conversationId: string,
+    questionId: string,
+    answers: AskQuestionAnswers,
+  ) =>
+    request<{
+      ok: true;
+      status: "answered";
+      questionId: string;
+      answers: AskQuestionAnswers;
+      formatted: string;
+    }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/questions/${encodeURIComponent(questionId)}/answer`,
+      { method: "POST", body: { answers } },
+    ),
+  dismissQuestion: (
+    conversationId: string,
+    questionId: string,
+    reason?: string,
+  ) =>
+    request<{
+      ok: true;
+      status: "dismissed";
+      questionId: string;
+      reason: string | null;
+    }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/questions/${encodeURIComponent(questionId)}/dismiss`,
+      { method: "POST", body: reason ? { reason } : {} },
+    ),
 
   // Saved always-allow rules
   getSavedApprovals: async (): Promise<SavedApproval[]> => {
