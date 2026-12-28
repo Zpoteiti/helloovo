@@ -40,7 +40,7 @@ export function attachmentWorkspacePath(
   const actual =
     idx >= 0 ? normalized.slice(idx + marker.length) : normalized.split("/").pop();
   const clean = actual?.replace(/^\/+/, "").trim() || fallbackFilename;
-  return `/workspace/attachments/${clean}`;
+  return `/workspaces/default/attachments/${clean}`;
 }
 
 export async function hydrateModelMessages(
@@ -277,7 +277,7 @@ export function buildSystemInstructions(
     [
       "Core tool rules:",
       "- Skills: When a task matches <available_skills>, call read_file with its server path before acting.",
-      "- Workspace paths: Cloud root is /workspace. Pass relative paths or /workspace/<path> to read_file, write_file, and edit_file — both map to /workspace/<path>.",
+      "- Workspace paths: Each persistent cloud workspace is mounted under /workspaces/ (default is /workspaces/default). Pass relative paths (for default) or /workspaces/<slug>/<path> to read_file, write_file, edit_file, glob, and grep. Creating folders directly under /workspaces/ does NOT create a new persisted workspace.",
       "- Shell commands: For long-running jobs (crawls, builds, tests), pass background=true to exec and stop waiting — never run '&'/'nohup' jobs with 'sleep' polling loops. Use 'python3 -u' for unbuffered background logs.",
       "- Tasks & subagents: Use delegate_subagent (background=true to run async) to offload multi-step research or parallel work in an isolated context; subagents inherit your permission mode and return concise summaries. Use manage_task to list/status/kill/steer/resume/fork tasks (never poll in a loop). If a subagent needs human approval, handle it in the parent turn.",
       "- Planning: Use todowrite only for tasks with 3+ distinct steps or explicit plans; send the full updated list each time.",

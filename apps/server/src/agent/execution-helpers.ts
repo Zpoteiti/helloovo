@@ -391,7 +391,7 @@ export interface ManagedSandbox {
   getSandbox: () => Promise<SandboxInstance>;
   getWarmSandbox: () => SandboxInstance | null;
   invalidateSandbox: () => Promise<void>;
-  onCloudFileWrite: (relPath: string, data: string | Buffer) => Promise<void>;
+  onCloudFileWrite: (relPath: string, data: string | Buffer, storagePrefix?: string) => Promise<void>;
   afterSandboxExec: () => Promise<void>;
   cleanup: () => Promise<void>;
   forceKill: () => Promise<void>;
@@ -572,7 +572,7 @@ export function createManagedSandbox(input: {
             }
             instance = await input.sandboxProvider.create({
               workspaceId: input.workspaceId,
-              env: { OVO_WORKSPACE: "/workspace" },
+              env: { OVO_WORKSPACE: "/workspaces/default" },
               ...(warmForThisRun ? { timeoutSeconds: targetTimeoutSeconds } : {}),
               skipLocalLimit: useGlobalCap,
             });
@@ -654,10 +654,11 @@ export function createManagedSandbox(input: {
       }
     },
 
-    onCloudFileWrite: async (relPath, data) => {
+    onCloudFileWrite: async (relPath, data, storagePrefix) => {
       if (!syncSession) return;
-      await syncSession.mirrorWrite(input.workspacePrefix, relPath, data);
-      if (shouldInvalidateSkillsForPath(relPath)) {
+      const targetPrefix = storagePrefix ?? input.workspacePrefix;
+      await syncSession.mirrorWrite(targetPrefix, relPath, data);
+      if (targetPrefix === input.workspacePrefix && shouldInvalidateSkillsForPath(relPath)) {
         await invalidateSkillsIndex(input.userId, input.storage, input.workspacePrefix);
       }
     },

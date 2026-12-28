@@ -36,7 +36,7 @@ export function sanitizeToolCallId(id: string): string {
 }
 
 function attachmentNote(filename: string | undefined, mediaType: string): string {
-  return `[Image attachment at /workspace/attachments/${filename ?? "image"} (${mediaType}); this model does not support inline vision.]`;
+  return `[Image attachment at /workspaces/default/attachments/${filename ?? "image"} (${mediaType}); this model does not support inline vision.]`;
 }
 
 function pdfNote(filename: string | undefined): string {

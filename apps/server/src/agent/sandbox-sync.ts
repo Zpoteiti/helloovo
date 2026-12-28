@@ -47,10 +47,15 @@ const SKIP_PUSH_SEGMENTS = new Set([
 
 const CURL_NETWORK_FAILURE_CODES = new Set([6, 7, 28, 35, 52, 55, 56, 60, 127]);
 
+export const SANDBOX_WORKSPACES_ROOT = "/workspaces";
+export const SANDBOX_DEFAULT_MOUNT_PATH = "/workspaces/default";
+
 export interface SandboxMountPlan {
   workspaceId: string;
   name: string;
   ownerUserId?: string;
+  ownerName?: string;
+  orgName?: string;
   storagePrefix: string;
   mountPath: string;
   writable: boolean;
@@ -68,8 +73,10 @@ export function slugifyWorkspaceName(name: string): string {
 }
 
 /**
- * Map the user's Default workspace to `/workspace` and every additional owned,
- * org, or shared workspace to `/workspaces/<slug>` (disambiguating collisions).
+ * Map every accessible workspace as a sibling under `/workspaces/`:
+ * - Personal Default workspace -> `/workspaces/default`
+ * - Additional owned, org, or shared workspaces -> `/workspaces/<slug>`
+ *   (appending org/owner name slug, then short id, on collisions or `"default"`).
  */
 export function resolveSandboxMountPlans(
   workspaces: AccessibleWorkspaceInfo[],
@@ -89,24 +96,36 @@ export function resolveSandboxMountPlans(
         workspaceId: ws.id,
         name: ws.name,
         ownerUserId: ws.ownerUserId ?? undefined,
+        ownerName: ws.ownerName ?? undefined,
+        orgName: ws.orgName ?? undefined,
         storagePrefix: ws.storagePrefix,
-        mountPath: "/workspace",
+        mountPath: SANDBOX_DEFAULT_MOUNT_PATH,
         writable: true,
         isDefault: true,
       });
-      usedPaths.add("/workspace");
+      usedPaths.add(SANDBOX_DEFAULT_MOUNT_PATH);
       continue;
     }
     const baseSlug = slugifyWorkspaceName(ws.name);
-    let slug =
-      (slugCounts.get(baseSlug) ?? 0) > 1
-        ? `${baseSlug}-${ws.id.slice(0, 6).toLowerCase()}`
-        : baseSlug;
-    let mountPath = `/workspaces/${slug}`;
+    const needsDisambiguation =
+      baseSlug === "default" || (slugCounts.get(baseSlug) ?? 0) > 1;
+    const ownerOrOrgRaw = (ws.orgName ?? ws.ownerName ?? "").trim();
+    const ownerOrOrgSlug = ownerOrOrgRaw ? slugifyWorkspaceName(ownerOrOrgRaw) : "";
+    let slug = baseSlug;
+    if (needsDisambiguation) {
+      slug = ownerOrOrgSlug
+        ? `${baseSlug}-${ownerOrOrgSlug}`
+        : `${baseSlug}-${ws.id.slice(0, 6).toLowerCase()}`;
+    }
+    let mountPath = `${SANDBOX_WORKSPACES_ROOT}/${slug}`;
+    if (usedPaths.has(mountPath)) {
+      slug = `${baseSlug}-${ws.id.slice(0, 6).toLowerCase()}`;
+      mountPath = `${SANDBOX_WORKSPACES_ROOT}/${slug}`;
+    }
     let counter = 2;
     while (usedPaths.has(mountPath)) {
       slug = `${baseSlug}-${ws.id.slice(0, 6).toLowerCase()}-${counter}`;
-      mountPath = `/workspaces/${slug}`;
+      mountPath = `${SANDBOX_WORKSPACES_ROOT}/${slug}`;
       counter += 1;
     }
     usedPaths.add(mountPath);
@@ -114,6 +133,8 @@ export function resolveSandboxMountPlans(
       workspaceId: ws.id,
       name: ws.name,
       ownerUserId: ws.ownerUserId ?? undefined,
+      ownerName: ws.ownerName ?? undefined,
+      orgName: ws.orgName ?? undefined,
       storagePrefix: ws.storagePrefix,
       mountPath,
       writable: ws.writable,
@@ -1318,8 +1339,10 @@ export class SandboxSyncSession {
     const plan = this.plansByPrefix.get(storagePrefix);
     if (!plan || !plan.writable) return;
     let cleanRel = relPath.replace(/\\/g, "/").trim();
-    if (/^\/?workspace(?:\/|$)/.test(cleanRel)) {
-      cleanRel = cleanRel.replace(/^\/?workspace(?:\/|$)/, "");
+    const mountPrefix = plan.mountPath.replace(/\/+$/, "");
+    if (cleanRel === mountPrefix) return;
+    if (cleanRel.startsWith(`${mountPrefix}/`)) {
+      cleanRel = cleanRel.slice(mountPrefix.length + 1);
     }
     cleanRel = cleanRel.replace(/^\.?\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
     if (!cleanRel || cleanRel.includes("..") || isSkippedForPull(cleanRel)) return;

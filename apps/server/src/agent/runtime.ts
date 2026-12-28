@@ -741,6 +741,7 @@ async function executeRun(runId: string): Promise<void> {
       triggerSource: run.triggerSource,
       workspaceId: defaultWs.id,
       workspacePrefix,
+      mountedWorkspaces: sandboxPlans,
       storage: workspaceStorage,
       sandboxProvider,
       isVisionModel: supportsVision,
@@ -1013,6 +1014,7 @@ async function executeRun(runId: string): Promise<void> {
         triggerSource: run.triggerSource,
         workspaceId: defaultWs.id,
         workspacePrefix,
+        mountedWorkspaces: sandboxPlans,
         storage: workspaceStorage,
         sandboxProvider,
         savedApprovals: savedApprovalRows.map((row) => ({
@@ -1029,8 +1031,8 @@ async function executeRun(runId: string): Promise<void> {
         },
         parentAbortSignal: abort.signal,
         getSandbox: () => ctx.getSandbox(),
-        onCloudFileWrite: (relPath, data) =>
-          ctx.onCloudFileWrite ? ctx.onCloudFileWrite(relPath, data) : Promise.resolve(),
+        onCloudFileWrite: (relPath, data, targetPrefix) =>
+          ctx.onCloudFileWrite ? ctx.onCloudFileWrite(relPath, data, targetPrefix) : Promise.resolve(),
         afterSandboxExec: () =>
           ctx.afterSandboxExec ? ctx.afterSandboxExec() : Promise.resolve(),
         callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
@@ -1382,6 +1384,7 @@ async function executeRun(runId: string): Promise<void> {
         triggerSource: run.triggerSource,
         workspaceId: defaultWs.id,
         workspacePrefix,
+        mountedWorkspaces: sandboxPlans,
         storage: workspaceStorage,
         sandboxProvider,
         savedApprovals: savedApprovalRows.map((row) => ({
@@ -1398,8 +1401,8 @@ async function executeRun(runId: string): Promise<void> {
         },
         parentAbortSignal: abort.signal,
         getSandbox: () => ctx.getSandbox(),
-        onCloudFileWrite: (relPath, data) =>
-          ctx.onCloudFileWrite ? ctx.onCloudFileWrite(relPath, data) : Promise.resolve(),
+        onCloudFileWrite: (relPath, data, targetPrefix) =>
+          ctx.onCloudFileWrite ? ctx.onCloudFileWrite(relPath, data, targetPrefix) : Promise.resolve(),
         afterSandboxExec: () =>
           ctx.afterSandboxExec ? ctx.afterSandboxExec() : Promise.resolve(),
         callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,

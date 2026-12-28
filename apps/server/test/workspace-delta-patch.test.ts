@@ -287,14 +287,14 @@ describe("workspace base tarball + ETag delta patch", () => {
     expect(rmCalls).toHaveLength(1);
     const rmCmd = rmCalls[0]!;
     expect(spawnSync("sh", ["-n"], { input: rmCmd, encoding: "utf8" }).status).toBe(0);
-    expect(rmCmd).toContain("'/workspace/dir/old '\\''quoted'\\'' file.md'");
+    expect(rmCmd).toContain("'/workspaces/default/dir/old '\\''quoted'\\'' file.md'");
     expect(rmCmd).not.toContain("/etc/passwd");
     expect(rmCmd).not.toContain("/etc/shadow");
     expect(rmCmd).not.toContain("win");
 
     const deltaLog = infoSpy.mock.calls
       .map((args) => args.join(" "))
-      .find((line) => line.includes("[sandbox-sync] delta pull /workspace:"));
+      .find((line) => line.includes("[sandbox-sync] delta pull /workspaces/default:"));
     expect(deltaLog).toBeDefined();
     expect(deltaLog).toContain("baseGen=0");
     expect(deltaLog).toContain("currentGen=1");
