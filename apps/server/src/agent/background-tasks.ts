@@ -1,4 +1,4 @@
-import { and, count, desc, eq, inArray, lt, ne, sql } from "drizzle-orm";
+import { and, count, desc, eq, inArray, lt, lte, ne, sql } from "drizzle-orm";
 import { db } from "../db/index.js";
 import { backgroundTasks } from "../db/schema.js";
 import {
@@ -8,6 +8,7 @@ import {
   registerHeartbeatCallback,
   subscribeJson,
 } from "../infra/redis.js";
+import { hasActiveRunHandle } from "./active-runs.js";
 import type { PermissionMode, TriggerSource } from "@helloovo/shared";
 
 export const MAX_BACKGROUND_TASKS_PER_CONVERSATION = 4;
@@ -15,7 +16,62 @@ export const MAX_BACKGROUND_TASKS_PER_USER = 8;
 export const MAX_BACKGROUND_WAKEUP_DEPTH = 4;
 export const BACKGROUND_SUBAGENT_TIMEOUT_MS = 10 * 60 * 1000;
 export const BACKGROUND_EXEC_TIMEOUT_MS = 30 * 60 * 1000;
+export const MIN_NOTIFY_AFTER_SECONDS = 10;
+export const MAX_NOTIFY_AFTER_SECONDS = 3600;
+export const BG_EXEC_LOG_PREVIEW_BYTES = 8000;
+export const BG_EXEC_LOG_TAIL_BYTES = 1000;
+const BG_EXEC_LOG_TAIL_ATTR_BYTES = 400;
 const TASK_ALIVE_TTL_SECONDS = 45;
+
+export function clampNotifyAfterSeconds(seconds?: number | null): number | null {
+  if (seconds === undefined || seconds === null || !Number.isFinite(seconds) || seconds <= 0) {
+    return null;
+  }
+  return Math.min(
+    MAX_NOTIFY_AFTER_SECONDS,
+    Math.max(MIN_NOTIFY_AFTER_SECONDS, Math.round(seconds)),
+  );
+}
+
+export function backgroundExecLogRelPath(taskId: string): string {
+  return `.offload/bg-${taskId}.log`;
+}
+
+export function backgroundExecWorkspaceLogPath(taskId: string): string {
+  return `/workspace/${backgroundExecLogRelPath(taskId)}`;
+}
+
+/**
+ * Return a UTF-8-safe tail snippet capped at `maxBytes`, advancing past any
+ * leading continuation bytes and snapping to a newline when near the start.
+ */
+export function extractUtf8Tail(text: string, maxBytes = BG_EXEC_LOG_TAIL_BYTES): string {
+  if (!text) return "";
+  const limit = Math.max(1, maxBytes);
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= limit) return text;
+  let start = buf.byteLength - limit;
+  while (start < buf.byteLength && (buf[start]! & 0b1100_0000) === 0b1000_0000) {
+    start += 1;
+  }
+  const nextLine = buf.indexOf(10, start);
+  if (
+    nextLine !== -1 &&
+    nextLine + 1 < buf.byteLength &&
+    nextLine + 1 - start < (buf.byteLength - start) / 2
+  ) {
+    start = nextLine + 1;
+  }
+  return buf.subarray(start).toString("utf8");
+}
+
+function sanitizeXmlAttr(value: string, maxBytes?: number): string {
+  const collapsed = value.replace(/"/g, "'").replace(/\r?\n/g, "\\n");
+  if (maxBytes && Buffer.byteLength(collapsed, "utf8") > maxBytes) {
+    return extractUtf8Tail(collapsed, maxBytes);
+  }
+  return collapsed;
+}
 
 export type BackgroundTaskStatus =
   | "running"
@@ -24,12 +80,27 @@ export type BackgroundTaskStatus =
   | "cancelled"
   | "interrupted";
 
+export type BackgroundTaskNoticeKind = "completed" | "progress";
+
+export type KillTaskOutcome = "cancelled" | "already_finished" | "not_found";
+
+export interface KillBackgroundTaskResult {
+  ok: boolean;
+  outcome: KillTaskOutcome;
+  status?: BackgroundTaskStatus;
+  alreadyFinished?: boolean;
+  quiet?: boolean;
+  error?: { code: string; message: string };
+}
+
 export interface ActiveBackgroundTaskHandle {
   taskId: string;
   conversationId: string;
   parentRunId: string | null;
   userId: string;
   abort: AbortController;
+  getLogTail?: () => string | null | undefined;
+  notifyTimer?: ReturnType<typeof setTimeout> | null;
 }
 
 export interface BackgroundTaskNotice {
@@ -38,6 +109,10 @@ export interface BackgroundTaskNotice {
   role: string;
   modelId?: string | null;
   status: BackgroundTaskStatus;
+  noticeKind?: BackgroundTaskNoticeKind;
+  elapsedSeconds?: number;
+  logPath?: string | null;
+  logTail?: string | null;
   steps: number;
   toolCallCount: number;
   summary: string;
@@ -79,6 +154,7 @@ export function initBackgroundTasksCluster(): void {
 
   unregisterTaskHeartbeat = registerHeartbeatCallback(async () => {
     await Promise.all([...activeTasks.keys()].map((id) => mirrorTaskAliveToRedis(id)));
+    await checkDueBackgroundTaskNotifications().catch(() => 0);
   });
 
   unsubscribeKillTask = subscribeJson(REDIS_CHANNELS.CTRL_KILL_TASK, (payload) => {
@@ -86,6 +162,10 @@ export function initBackgroundTasksCluster(): void {
     if (typeof taskId !== "string" || !taskId) return;
     const handle = activeTasks.get(taskId);
     if (!handle) return;
+    if (handle.notifyTimer) {
+      clearTimeout(handle.notifyTimer);
+      handle.notifyTimer = null;
+    }
     handle.abort.abort(new Error("cancelled"));
     activeTasks.delete(taskId);
     void removeTaskAliveFromRedis(taskId);
@@ -128,7 +208,36 @@ export function registerBackgroundTask(handle: ActiveBackgroundTaskHandle): void
   void mirrorTaskAliveToRedis(handle.taskId);
 }
 
+export function setBackgroundTaskNotifyTimer(
+  taskId: string,
+  timer: ReturnType<typeof setTimeout> | null,
+): void {
+  const handle = activeTasks.get(taskId);
+  if (!handle) {
+    if (timer) clearTimeout(timer);
+    return;
+  }
+  if (handle.notifyTimer) clearTimeout(handle.notifyTimer);
+  handle.notifyTimer = timer;
+}
+
+export function getActiveBackgroundTaskLogTail(taskId: string): string | null {
+  const handle = activeTasks.get(taskId);
+  if (!handle?.getLogTail) return null;
+  try {
+    const tail = handle.getLogTail();
+    return typeof tail === "string" && tail.length > 0 ? tail : null;
+  } catch {
+    return null;
+  }
+}
+
 export function unregisterBackgroundTask(taskId: string): void {
+  const handle = activeTasks.get(taskId);
+  if (handle?.notifyTimer) {
+    clearTimeout(handle.notifyTimer);
+    handle.notifyTimer = null;
+  }
   activeTasks.delete(taskId);
   pendingSteersByTask.delete(taskId);
   void removeTaskAliveFromRedis(taskId);
@@ -249,6 +358,8 @@ export async function reserveBackgroundTaskSlot(input: {
   credentialId?: string | null;
   reasoning?: string | null;
   systemInstructions?: string | null;
+  logPath?: string | null;
+  notifyAt?: Date | null;
   permissionMode: PermissionMode;
   triggerSource: TriggerSource;
 }): Promise<{ ok: true } | { ok: false; code: "task_limit_reached"; message: string }> {
@@ -272,6 +383,8 @@ export async function reserveBackgroundTaskSlot(input: {
       credentialId: input.credentialId ?? null,
       reasoning: input.reasoning ?? null,
       systemInstructions: input.systemInstructions ?? null,
+      logPath: input.logPath ?? null,
+      notifyAt: input.notifyAt ?? null,
       permissionMode: input.permissionMode,
       triggerSource: input.triggerSource,
       status: "running",
@@ -371,6 +484,7 @@ export async function reserveSubagentResumeSlot(
         errorCode: null,
         errorMessage: null,
         wakePending: false,
+        notifyAt: null,
         finishedAt: null,
         updatedAt: now,
       })
@@ -404,6 +518,7 @@ export async function cancelBackgroundTasksForParentRun(
       errorCode: reason,
       errorMessage: "Cancelled because parent run was cancelled",
       wakePending: false,
+      notifyAt: null,
       finishedAt: now,
       updatedAt: now,
     })
@@ -418,13 +533,19 @@ export async function cancelBackgroundTasksForParentRun(
   const abortedLocalIds = new Set<string>();
   for (const [taskId, handle] of [...activeTasks.entries()]) {
     if (handle.parentRunId !== parentRunId) continue;
+    if (handle.notifyTimer) {
+      clearTimeout(handle.notifyTimer);
+      handle.notifyTimer = null;
+    }
     handle.abort.abort(new Error(reason));
     activeTasks.delete(taskId);
     abortedLocalIds.add(taskId);
+    removeTaskWakeupsEverywhere(taskId);
     void removeTaskAliveFromRedis(taskId);
     aborted += 1;
   }
   for (const row of updated) {
+    removeTaskWakeupsEverywhere(row.id);
     if (!abortedLocalIds.has(row.id)) {
       void publishJson(REDIS_CHANNELS.CTRL_KILL_TASK, { taskId: row.id });
     }
@@ -476,11 +597,15 @@ export function buildBackgroundTaskNoticeParts(
 ) {
   return notices.map((item) => ({
     type: "background-task-notice",
+    noticeKind: item.noticeKind ?? "completed",
     taskId: item.taskId,
     kind: item.kind,
     role: item.role,
     modelId: item.modelId ?? null,
     status: item.status,
+    elapsedSeconds: item.elapsedSeconds ?? null,
+    logPath: item.logPath ?? null,
+    logTail: item.logTail ?? null,
     steps: item.steps,
     toolCallCount: item.toolCallCount,
     summary: item.summary.slice(0, 300),
@@ -490,11 +615,37 @@ export function buildBackgroundTaskNoticeParts(
 }
 
 export function enqueueRunWakeup(runId: string, notice: BackgroundTaskNotice): void {
+  const incomingKind = notice.noticeKind ?? "completed";
   const list = pendingWakeupsByRun.get(runId) ?? [];
-  if (!list.some((item) => item.taskId === notice.taskId)) {
-    list.push(notice);
-    pendingWakeupsByRun.set(runId, list);
+  if (incomingKind === "completed") {
+    const filtered = list.filter(
+      (item) => !(item.taskId === notice.taskId && (item.noticeKind ?? "completed") === "progress"),
+    );
+    if (!filtered.some((item) => item.taskId === notice.taskId && (item.noticeKind ?? "completed") === "completed")) {
+      filtered.push(notice);
+    }
+    pendingWakeupsByRun.set(runId, filtered);
+    return;
   }
+  if (list.some((item) => item.taskId === notice.taskId)) {
+    return;
+  }
+  list.push(notice);
+  pendingWakeupsByRun.set(runId, list);
+}
+
+export function removeTaskWakeupsEverywhere(taskId: string): number {
+  let removed = 0;
+  for (const [runId, list] of [...pendingWakeupsByRun.entries()]) {
+    const next = list.filter((item) => item.taskId !== taskId);
+    removed += list.length - next.length;
+    if (next.length === 0) {
+      pendingWakeupsByRun.delete(runId);
+    } else if (next.length !== list.length) {
+      pendingWakeupsByRun.set(runId, next);
+    }
+  }
+  return removed;
 }
 
 export function drainRunWakeups(runId: string): BackgroundTaskNotice[] {
@@ -508,22 +659,53 @@ export function clearRunWakeups(runId: string): void {
   pendingWakeupsByRun.delete(runId);
 }
 
+export function formatBackgroundTaskProgressNotice(
+  notice: BackgroundTaskNotice,
+): string {
+  const elapsed =
+    typeof notice.elapsedSeconds === "number"
+      ? Math.max(0, Math.round(notice.elapsedSeconds))
+      : undefined;
+  const tail = notice.logTail ? extractUtf8Tail(notice.logTail, BG_EXEC_LOG_TAIL_BYTES) : "";
+  const attrs = [
+    `task_id="${sanitizeXmlAttr(notice.taskId)}"`,
+    `kind="${sanitizeXmlAttr(notice.kind)}"`,
+    ...(elapsed !== undefined ? [`elapsed_seconds="${elapsed}"`] : []),
+    ...(notice.logPath ? [`log_path="${sanitizeXmlAttr(notice.logPath)}"`] : []),
+    `log_tail="${sanitizeXmlAttr(tail, BG_EXEC_LOG_TAIL_ATTR_BYTES)}"`,
+  ].join(" ");
+  const bodyLines = [
+    `Task is still running${elapsed !== undefined ? ` (${elapsed}s elapsed)` : ""}.`,
+    ...(notice.logPath ? [`Log: ${notice.logPath}`] : []),
+    ...(tail ? [`Recent output:\n${tail}`] : []),
+  ];
+  return `<background_task_progress ${attrs}>\n${bodyLines.join("\n")}\n</background_task_progress>`;
+}
+
 export function formatBackgroundTaskNotice(notice: BackgroundTaskNotice): string {
+  if (notice.noticeKind === "progress") {
+    return formatBackgroundTaskProgressNotice(notice);
+  }
   const attrs = [
     `id="${notice.taskId}"`,
     `kind="${notice.kind}"`,
     `role="${notice.role.replace(/"/g, "'")}"`,
     `status="${notice.status}"`,
     ...(notice.modelId ? [`model="${notice.modelId.replace(/"/g, "'")}"`] : []),
+    ...(notice.logPath ? [`log_path="${sanitizeXmlAttr(notice.logPath)}"`] : []),
     `steps="${notice.steps}"`,
     `tool_calls="${notice.toolCallCount}"`,
   ].join(" ");
-  const body =
+  const tail = notice.logTail ? extractUtf8Tail(notice.logTail, BG_EXEC_LOG_TAIL_BYTES) : "";
+  let body =
     notice.status === "completed"
       ? notice.summary
       : notice.errorMessage
         ? `${notice.errorCode ? `[${notice.errorCode}] ` : ""}${notice.errorMessage}`
         : notice.summary || `Task ended with status: ${notice.status}`;
+  if (notice.status !== "completed" && tail && !body.includes(tail)) {
+    body = `${body}\n${tail}`;
+  }
   return `<background_task_completed ${attrs}>\n${body}\n</background_task_completed>`;
 }
 
@@ -556,53 +738,173 @@ export async function getBackgroundTaskForUser(taskId: string, userId: string) {
   return row ?? null;
 }
 
+export async function checkDueBackgroundTaskNotifications(
+  options: {
+    taskId?: string;
+    now?: Date;
+    database?: Pick<typeof db, "update">;
+    hasActiveRun?: (runId: string) => boolean;
+    enqueueWakeup?: (runId: string, notice: BackgroundTaskNotice) => void;
+    onProgressWakeup?: (conversationId: string, notice: BackgroundTaskNotice) => Promise<void>;
+  } = {},
+): Promise<number> {
+  const now = options.now ?? new Date();
+  const database = options.database ?? db;
+  const hasActiveRun = options.hasActiveRun ?? hasActiveRunHandle;
+  const enqueueWakeup = options.enqueueWakeup ?? enqueueRunWakeup;
+  const conds = [
+    eq(backgroundTasks.status, "running"),
+    lte(backgroundTasks.notifyAt, now),
+  ];
+  if (options.taskId) {
+    conds.push(eq(backgroundTasks.id, options.taskId));
+  }
+  // Single-shot atomic CAS: clears notify_at while leaving status='running'
+  // so only one replica/timer emits a progress notice and the command keeps running.
+  const due = await database
+    .update(backgroundTasks)
+    .set({ notifyAt: null, updatedAt: now })
+    .where(and(...conds))
+    .returning();
+  if (due.length === 0) return 0;
+
+  for (const row of due) {
+    const elapsedSeconds = Math.max(
+      0,
+      Math.round((now.getTime() - row.startedAt.getTime()) / 1000),
+    );
+    const liveTail = getActiveBackgroundTaskLogTail(row.id);
+    const rawTail = liveTail ?? row.resultSummary ?? "";
+    const logTail = rawTail ? extractUtf8Tail(rawTail, BG_EXEC_LOG_TAIL_BYTES) : "";
+    const notice: BackgroundTaskNotice = {
+      taskId: row.id,
+      kind: row.kind,
+      role: row.role ?? (row.kind === "exec" ? `exec (${row.targetDevice ?? "server"})` : "Subagent"),
+      modelId: row.modelId,
+      status: "running",
+      noticeKind: "progress",
+      elapsedSeconds,
+      logPath: row.logPath ?? null,
+      logTail,
+      steps: row.steps,
+      toolCallCount: row.toolCallCount,
+      summary: "",
+    };
+    if (row.parentRunId && hasActiveRun(row.parentRunId)) {
+      enqueueWakeup(row.parentRunId, notice);
+    } else if (options.onProgressWakeup) {
+      await options.onProgressWakeup(row.conversationId, notice).catch((err) => {
+        console.warn("[tasks] progress wakeup failed", err);
+      });
+    } else {
+      const { triggerBackgroundProgressWakeup } = await import("./runtime.js");
+      await triggerBackgroundProgressWakeup(row.conversationId, notice).catch((err) => {
+        console.warn("[tasks] progress wakeup failed", err);
+      });
+    }
+  }
+  return due.length;
+}
+
 export async function killBackgroundTask(
   taskId: string,
   userId: string,
   conversationId?: string,
-): Promise<{
-  ok: boolean;
-  status?: BackgroundTaskStatus;
-  alreadyFinished?: boolean;
-  error?: { code: string; message: string };
-}> {
+  options: { quiet?: boolean } = {},
+): Promise<KillBackgroundTaskResult> {
+  const quiet = options.quiet ?? true;
   const row = await getBackgroundTaskForUser(taskId, userId);
   if (!row || (conversationId && row.conversationId !== conversationId)) {
     return {
       ok: false,
+      outcome: "not_found",
       error: { code: "not_found", message: `Background task not found: ${taskId}` },
     };
   }
   if (row.status !== "running") {
     return {
       ok: true,
+      outcome: "already_finished",
       status: row.status as BackgroundTaskStatus,
       alreadyFinished: true,
+      quiet,
     };
   }
   const now = new Date();
-  await db
+  const [updated] = await db
     .update(backgroundTasks)
     .set({
       status: "cancelled",
       errorCode: "cancelled",
       errorMessage: "Cancelled by user or parent agent",
-      wakePending: false,
+      wakePending: !quiet,
+      notifyAt: null,
       finishedAt: now,
       updatedAt: now,
     })
     .where(
       and(eq(backgroundTasks.id, taskId), eq(backgroundTasks.status, "running")),
-    );
+    )
+    .returning();
+  if (!updated) {
+    const latest = await getBackgroundTaskForUser(taskId, userId);
+    if (!latest || (conversationId && latest.conversationId !== conversationId)) {
+      return {
+        ok: false,
+        outcome: "not_found",
+        error: { code: "not_found", message: `Background task not found: ${taskId}` },
+      };
+    }
+    return {
+      ok: true,
+      outcome: "already_finished",
+      status: latest.status as BackgroundTaskStatus,
+      alreadyFinished: true,
+      quiet,
+    };
+  }
   const handle = activeTasks.get(taskId);
   if (handle) {
+    if (handle.notifyTimer) {
+      clearTimeout(handle.notifyTimer);
+      handle.notifyTimer = null;
+    }
     handle.abort.abort(new Error("cancelled"));
     activeTasks.delete(taskId);
     void removeTaskAliveFromRedis(taskId);
   } else {
     await publishJson(REDIS_CHANNELS.CTRL_KILL_TASK, { taskId });
   }
-  return { ok: true, status: "cancelled" };
+  if (quiet) {
+    removeTaskWakeupsEverywhere(taskId);
+  } else {
+    const notice: BackgroundTaskNotice = {
+      taskId,
+      kind: updated.kind,
+      role: updated.role ?? "Subagent",
+      modelId: updated.modelId,
+      status: "cancelled",
+      steps: updated.steps,
+      toolCallCount: updated.toolCallCount,
+      summary: updated.resultSummary ?? "Cancelled by user or parent agent",
+      errorCode: "cancelled",
+      errorMessage: "Cancelled by user or parent agent",
+      logPath: updated.logPath ?? null,
+    };
+    if (updated.parentRunId && hasActiveRunHandle(updated.parentRunId)) {
+      enqueueRunWakeup(updated.parentRunId, notice);
+    } else {
+      const { triggerBackgroundWakeupRun } = await import("./runtime.js");
+      await triggerBackgroundWakeupRun(updated.conversationId).catch(() => undefined);
+    }
+  }
+  return {
+    ok: true,
+    outcome: "cancelled",
+    status: "cancelled",
+    alreadyFinished: false,
+    quiet,
+  };
 }
 
 /**
@@ -612,6 +914,9 @@ export async function killBackgroundTask(
 export async function reapStaleBackgroundTasks(
   options: { startup?: boolean; maxAgeMs?: number } = {},
 ): Promise<number> {
+  if (!options.startup) {
+    await checkDueBackgroundTaskNotifications().catch(() => 0);
+  }
   const now = new Date();
   const staleBefore = new Date(now.getTime() - (options.maxAgeMs ?? 60_000));
   const conds = [eq(backgroundTasks.status, "running")];
@@ -644,6 +949,7 @@ export async function reapStaleBackgroundTasks(
       status: "interrupted",
       errorCode: "reaped",
       errorMessage: "Server restarted while background task was running",
+      notifyAt: null,
       finishedAt: now,
       updatedAt: now,
     })

@@ -1,5 +1,6 @@
 import { config } from "../config.js";
 import { safeFetch } from "../lib/safe-fetch.js";
+import { truncateUtf8Bytes } from "./search-helpers.js";
 
 export interface SearchResult {
   title: string;
@@ -102,10 +103,12 @@ export async function searxngSearch(
   }
 }
 
+export { WEB_FETCH_MAX_TEXT_BYTES } from "./search-helpers.js";
+
 export async function fetchWebPage(
   rawUrl: string,
-  options: { timeoutMs?: number; maxBytes?: number } = {},
-): Promise<{ url: string; status: number; contentType: string; text: string }> {
+  options: { timeoutMs?: number; maxBytes?: number; maxTextBytes?: number } = {},
+): Promise<{ url: string; status: number; contentType: string; text: string; truncated?: boolean }> {
   const response = await safeFetch(rawUrl, {
     headers: {
       accept: "text/html,application/xhtml+xml,application/json;q=0.9,text/plain;q=0.8,*/*;q=0.5",
@@ -151,10 +154,17 @@ export async function fetchWebPage(
       .replace(/\s+/g, " ")
       .trim();
   }
+  let truncated: boolean | undefined;
+  if (typeof options.maxTextBytes === "number" && options.maxTextBytes > 0) {
+    const capped = truncateUtf8Bytes(text, options.maxTextBytes);
+    text = capped.text;
+    truncated = capped.truncated;
+  }
   return {
     url: response.url || rawUrl,
     status: response.status,
     contentType,
     text,
+    ...(truncated !== undefined ? { truncated } : {}),
   };
 }

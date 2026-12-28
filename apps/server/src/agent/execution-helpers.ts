@@ -384,6 +384,7 @@ export async function recordStepUsageLedger(input: {
 
 export interface ManagedSandbox {
   getSandbox: () => Promise<SandboxInstance>;
+  getWarmSandbox: () => SandboxInstance | null;
   onCloudFileWrite: (relPath: string, data: string | Buffer) => Promise<void>;
   afterSandboxExec: () => Promise<void>;
   cleanup: () => Promise<void>;
@@ -624,6 +625,8 @@ export function createManagedSandbox(input: {
       }
       return sandboxPromise;
     },
+
+    getWarmSandbox: () => (sandboxEvicted ? null : sandbox),
 
     onCloudFileWrite: async (relPath, data) => {
       if (!syncSession) return;
