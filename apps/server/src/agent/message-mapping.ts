@@ -30,6 +30,19 @@ function isImageRefPart(part: unknown): part is ImageRefPart {
  * raw bytes (<= 10 MiB) are lazily read from object storage ONLY when the
  * target model supports vision and the key passes access control.
  */
+export function attachmentWorkspacePath(
+  storageKey: string | null | undefined,
+  fallbackFilename: string,
+): string {
+  const normalized = (storageKey ?? "").replace(/\\/g, "/");
+  const marker = "/attachments/";
+  const idx = normalized.lastIndexOf(marker);
+  const actual =
+    idx >= 0 ? normalized.slice(idx + marker.length) : normalized.split("/").pop();
+  const clean = actual?.replace(/^\/+/, "").trim() || fallbackFilename;
+  return `/workspace/attachments/${clean}`;
+}
+
 export async function hydrateModelMessages(
   rows: Awaited<ReturnType<typeof listMessages>>,
   options: {
@@ -66,7 +79,7 @@ export async function hydrateModelMessages(
         if (!options.supportsVision) {
           content.push({
             type: "text",
-            text: `[Image attachment at /workspace/attachments/${p.filename} (${p.mimeType}); this model does not support inline vision.]`,
+            text: `[Image attachment at ${attachmentWorkspacePath(p.storageKey, p.filename)} (${p.mimeType}); this model does not support inline vision.]`,
           });
           textCount += 1;
           continue;
@@ -74,7 +87,7 @@ export async function hydrateModelMessages(
         if (typeof p.sizeBytes === "number" && p.sizeBytes > maxBytes) {
           content.push({
             type: "text",
-            text: `[Image attachment at /workspace/attachments/${p.filename} (${p.mimeType}) exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB inline limit.]`,
+            text: `[Image attachment at ${attachmentWorkspacePath(p.storageKey, p.filename)} (${p.mimeType}) exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB inline limit.]`,
           });
           textCount += 1;
           continue;
@@ -83,7 +96,7 @@ export async function hydrateModelMessages(
         if (!bytes || bytes.byteLength > maxBytes) {
           content.push({
             type: "text",
-            text: `[Image attachment at /workspace/attachments/${p.filename} (${p.mimeType}) could not be inlined.]`,
+            text: `[Image attachment at ${attachmentWorkspacePath(p.storageKey, p.filename)} (${p.mimeType}) could not be inlined.]`,
           });
           textCount += 1;
           continue;

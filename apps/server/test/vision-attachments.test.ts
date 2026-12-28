@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { hydrateModelMessages } from "../src/agent/message-mapping.js";
+import {
+  attachmentWorkspacePath,
+  hydrateModelMessages,
+} from "../src/agent/message-mapping.js";
 import { resolveVisionSupport } from "../src/agent/runtime.js";
 
 describe("multimodal image attachments & custom vision flag", () => {
@@ -86,5 +89,30 @@ describe("multimodal image attachments & custom vision flag", () => {
     expect(resolveVisionSupport({ isCustom: true, endpointSupportsVision: false })).toBe(false);
     expect(resolveVisionSupport({ isCustom: false, catalogSupportsVision: true })).toBe(true);
     expect(resolveVisionSupport({ isCustom: false, catalogSupportsVision: false })).toBe(false);
+  });
+
+  it("formats real timestamped attachment paths from storageKey in fallback notes", async () => {
+    expect(
+      attachmentWorkspacePath(
+        "users/u1/workspace/attachments/1798447036760-image.png",
+        "image.png",
+      ),
+    ).toBe("/workspace/attachments/1798447036760-image.png");
+
+    const read = vi.fn();
+    const messages = await hydrateModelMessages(
+      [sampleRow("users/u1/workspace/attachments/1798447036760-shot.png")],
+      {
+        storage: { read },
+        supportsVision: false,
+        canReadKey: () => true,
+      },
+    );
+    const content = messages[0]!.content as Array<{ type: string; text?: string }>;
+    expect(
+      content.some((p) =>
+        p.text?.includes("/workspace/attachments/1798447036760-shot.png"),
+      ),
+    ).toBe(true);
   });
 });

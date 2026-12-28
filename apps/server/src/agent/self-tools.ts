@@ -588,7 +588,12 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
           supportsVision: body.supportsVision,
         });
       }
-      return { ok: true, credential: created };
+      return {
+        ok: true,
+        credential: { ...created, hasApiKey: true },
+        secretSubmitted: true,
+        note: "User approved and submitted the API key securely via the modal. It is now encrypted and saved — do not ask the user to enter it again.",
+      };
     },
   }),
 
@@ -779,9 +784,19 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
           }
         }
       }
+      const bearerSaved = body.authType === "bearer" && Boolean(bearerSecret);
       return {
         ok: true,
-        server: created,
+        server: {
+          ...created,
+          ...(body.authType === "bearer" ? { hasSecret: bearerSaved } : {}),
+        },
+        ...(bearerSaved
+          ? {
+              secretSubmitted: true,
+              note: "User approved and submitted the bearer token securely via the modal. It is now encrypted and saved — do not ask the user to enter it again.",
+            }
+          : {}),
         ...(authorizeUrl ? { authorizeUrl } : {}),
         ...(authNote ? { note: authNote } : {}),
       };
@@ -1384,6 +1399,8 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
           enabled: body.enabled,
           hasCredentials: true,
         },
+        secretSubmitted: true,
+        note: "User approved and submitted the channel credential(s) securely via the modal. They are now encrypted and saved — do not ask the user to enter them again.",
       };
     },
   }),
