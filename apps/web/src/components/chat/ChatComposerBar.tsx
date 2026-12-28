@@ -4,10 +4,12 @@ import { useI18n } from "../../lib/i18n";
 import type {
   Attachment,
   ModelRef,
+  PendingMessageItem,
   PermissionMode,
   Skill,
 } from "../../lib/types";
 import { Composer } from "./Composer";
+import { QueuedMessagesBar } from "./QueuedMessagesBar";
 
 export function ChatComposerBar({
   readOnly,
@@ -26,6 +28,10 @@ export function ChatComposerBar({
   onAttach,
   initialText,
   onInitialTextConsumed,
+  queuedMessages = [],
+  onSteerQueued,
+  onEditQueued,
+  onDeleteQueued,
 }: {
   readOnly: boolean;
   hasNoModel: boolean;
@@ -48,6 +54,10 @@ export function ChatComposerBar({
   onAttach: (file: File) => Promise<Attachment>;
   initialText?: string;
   onInitialTextConsumed?: () => void;
+  queuedMessages?: PendingMessageItem[];
+  onSteerQueued?: (pendingId: string) => Promise<void>;
+  onEditQueued?: (pendingId: string, content: string) => Promise<void>;
+  onDeleteQueued?: (pendingId: string) => Promise<void>;
 }) {
   const { t } = useI18n();
 
@@ -75,6 +85,14 @@ export function ChatComposerBar({
               {t("settings.tabModels")}
             </Link>
           </div>
+        ) : null}
+        {queuedMessages.length > 0 && onSteerQueued && onEditQueued && onDeleteQueued ? (
+          <QueuedMessagesBar
+            items={queuedMessages}
+            onSteer={onSteerQueued}
+            onEdit={onEditQueued}
+            onDelete={onDeleteQueued}
+          />
         ) : null}
         <Composer
           onSend={onSend}

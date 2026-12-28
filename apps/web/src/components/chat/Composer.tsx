@@ -257,18 +257,28 @@ export function Composer({
   };
 
   const handleSend = async () => {
-    if (disabled || streaming || submitting) return;
+    if (disabled || submitting) return;
     const content = text.trim();
     if (!content && attachments.length === 0) return;
+    const wasStreaming = streaming;
+    if (wasStreaming) {
+      setText("");
+      setAttachments([]);
+      setAttachError(null);
+      setSlashClosed(false);
+    }
     setSubmitting(true);
     try {
       const safeModel = model ? { ...model, reasoning: safeReasoning } : null;
       const accepted = await onSend(content, attachments, safeModel, permissionMode);
-      if (accepted) {
+      if (accepted && !wasStreaming) {
         setText("");
         setAttachments([]);
         setAttachError(null);
         setSlashClosed(false);
+      } else if (!accepted && wasStreaming) {
+        setText(content);
+        setAttachments(attachments);
       }
     } finally {
       setSubmitting(false);
@@ -388,7 +398,9 @@ export function Composer({
     availableReasoningTiers.find((item) => item.value === safeReasoning) ?? REASONING_TIERS[0]!;
   const permission = PERMISSIONS.find((item) => item.value === permissionMode) ?? PERMISSIONS[1]!;
   const PermissionIcon = permission.icon;
-  const canSend = (text.trim().length > 0 || attachments.length > 0) && !disabled;
+  const hasDraft = text.trim().length > 0 || attachments.length > 0;
+  const canSend = hasDraft && !disabled;
+  const showStopButton = streaming && !hasDraft;
 
   return (
     <div className="relative w-full">
@@ -470,7 +482,7 @@ export function Composer({
             variant="ghost"
             size="iconSm"
             onClick={() => fileInputRef.current?.click()}
-            disabled={attaching || disabled || streaming}
+            disabled={attaching || disabled}
             title={t("chat.attach")}
             aria-label={t("chat.attach")}
           >
@@ -607,7 +619,7 @@ export function Composer({
 
           <ContextRing used={contextUsed} limit={contextLimit} />
 
-          {streaming ? (
+          {showStopButton ? (
             <Button
               variant="danger"
               size="icon"
@@ -624,8 +636,16 @@ export function Composer({
               size="icon"
               onClick={() => void handleSend()}
               disabled={!canSend || submitting}
-              title={t("chat.sendMessage")}
-              aria-label={t("chat.sendMessage")}
+              title={
+                streaming
+                  ? t("chat.queuedSendWhileRunning")
+                  : t("chat.sendMessage")
+              }
+              aria-label={
+                streaming
+                  ? t("chat.queuedSendWhileRunning")
+                  : t("chat.sendMessage")
+              }
               className="h-8 w-8 shrink-0 rounded-xl sm:h-9 sm:w-9"
             >
               {submitting ? <Spinner className="h-4 w-4" /> : <Send className="h-4 w-4" />}

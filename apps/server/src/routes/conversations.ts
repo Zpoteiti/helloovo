@@ -15,6 +15,7 @@ import {
   conversations,
   messages,
   pendingApprovals,
+  pendingMessages,
 } from "../db/schema.js";
 import {
   appendMessage,
@@ -23,7 +24,11 @@ import {
   getOrCreateMainConversation,
   listMessages,
 } from "../db/conversation-repo.js";
-import { cancelRun, dispatchUserMessage } from "../agent/runtime.js";
+import {
+  cancelRun,
+  dispatchUserMessage,
+  toPendingMessageItem,
+} from "../agent/runtime.js";
 import {
   killBackgroundTask,
   listBackgroundTasksForConversation,
@@ -50,6 +55,15 @@ const patchConversationSchema = z.object({
   permissionMode: PermissionModeSchema.optional(),
   allowOthersPersonalResources: z.boolean().optional(),
 });
+
+const patchPendingMessageSchema = z
+  .object({
+    content: z.string().trim().min(1).max(100_000).optional(),
+    steer: z.boolean().optional(),
+  })
+  .refine((data) => data.content !== undefined || data.steer !== undefined, {
+    message: "At least one of content or steer is required",
+  });
 
 const commandSchema = z.object({
   command: z.enum(["/new", "/compact", "/undo", "/help"]),
@@ -277,8 +291,99 @@ conversationRoutes.post("/api/conversations/:id/messages", async (c) => {
     interrupt: body.interrupt,
     triggerSource: "web",
   });
-  return c.json({ runId: result.runId, messageId: result.messageId });
+  return c.json({
+    runId: result.runId,
+    messageId: result.messageId,
+    queued: result.queued,
+  });
 });
+
+conversationRoutes.get("/api/conversations/:id/pending-messages", async (c) => {
+  const user = await requireUser(c);
+  const id = c.req.param("id");
+  const conversation = await findConversationForUser(id, user.id);
+  if (!conversation) {
+    throw new ApiHttpError(404, "not_found", "Conversation not found");
+  }
+  if (conversation.kind === "channel_mirror") {
+    return c.json({ items: [] });
+  }
+  const rows = await db
+    .select()
+    .from(pendingMessages)
+    .where(
+      and(
+        eq(pendingMessages.conversationId, id),
+        eq(pendingMessages.userId, user.id),
+        eq(pendingMessages.status, "pending"),
+      ),
+    )
+    .orderBy(asc(pendingMessages.createdAt), asc(pendingMessages.id));
+  return c.json({ items: rows.map(toPendingMessageItem) });
+});
+
+conversationRoutes.patch(
+  "/api/conversations/:id/pending-messages/:pendingId",
+  async (c) => {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    const pendingId = c.req.param("pendingId");
+    const conversation = await findConversationForUser(id, user.id);
+    if (!conversation) {
+      throw new ApiHttpError(404, "not_found", "Conversation not found");
+    }
+    assertConversationWritable(conversation);
+    const body = await parseJsonBody(c, patchPendingMessageSchema);
+    const updates: Record<string, unknown> = { updatedAt: new Date() };
+    if (body.content !== undefined) updates.content = body.content;
+    if (body.steer !== undefined) updates.steer = body.steer;
+    const [updated] = await db
+      .update(pendingMessages)
+      .set(updates)
+      .where(
+        and(
+          eq(pendingMessages.id, pendingId),
+          eq(pendingMessages.conversationId, id),
+          eq(pendingMessages.userId, user.id),
+          eq(pendingMessages.status, "pending"),
+        ),
+      )
+      .returning();
+    if (!updated) {
+      throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Pending message not found");
+    }
+    return c.json({ item: toPendingMessageItem(updated) });
+  },
+);
+
+conversationRoutes.delete(
+  "/api/conversations/:id/pending-messages/:pendingId",
+  async (c) => {
+    const user = await requireUser(c);
+    const id = c.req.param("id");
+    const pendingId = c.req.param("pendingId");
+    const conversation = await findConversationForUser(id, user.id);
+    if (!conversation) {
+      throw new ApiHttpError(404, "not_found", "Conversation not found");
+    }
+    assertConversationWritable(conversation);
+    const [deleted] = await db
+      .delete(pendingMessages)
+      .where(
+        and(
+          eq(pendingMessages.id, pendingId),
+          eq(pendingMessages.conversationId, id),
+          eq(pendingMessages.userId, user.id),
+          eq(pendingMessages.status, "pending"),
+        ),
+      )
+      .returning({ id: pendingMessages.id });
+    if (!deleted) {
+      throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Pending message not found");
+    }
+    return c.json({ ok: true });
+  },
+);
 
 conversationRoutes.post("/api/conversations/:id/commands", async (c) => {
   const user = await requireUser(c);

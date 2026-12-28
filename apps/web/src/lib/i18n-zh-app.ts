@@ -437,4 +437,16 @@ export const zhApp = {
   "legal.termsTitle": "服务条款",
   "legal.lastUpdated": "最后更新：2026 年 12 月 25 日",
   "legal.backHome": "返回 helloovo",
+
+  // Queued messages / mid-run steering
+  "chat.queuedTitle": "排队消息",
+  "chat.queuedSubtitle": "代理完成后发送",
+  "chat.queuedSteer": "插队到下一步",
+  "chat.queuedSteering": "插队中",
+  "chat.queuedEdit": "编辑排队消息",
+  "chat.queuedDelete": "删除排队消息",
+  "chat.queuedSave": "保存",
+  "chat.queuedCancel": "取消",
+  "chat.queuedSendWhileRunning": "加入队列（当前轮结束后发送）",
+  "chat.queuedAttachments": "{count} 个附件",
 } as const;

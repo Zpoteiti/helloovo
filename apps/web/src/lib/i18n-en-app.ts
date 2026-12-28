@@ -437,4 +437,16 @@ export const enApp = {
   "legal.termsTitle": "Terms of Service",
   "legal.lastUpdated": "Last updated: December 25, 2026",
   "legal.backHome": "Back to helloovo",
+
+  // Queued messages / mid-run steering
+  "chat.queuedTitle": "Queued Messages",
+  "chat.queuedSubtitle": "Sends after agent finishes working",
+  "chat.queuedSteer": "Steer into next step",
+  "chat.queuedSteering": "Steering",
+  "chat.queuedEdit": "Edit queued message",
+  "chat.queuedDelete": "Delete queued message",
+  "chat.queuedSave": "Save",
+  "chat.queuedCancel": "Cancel",
+  "chat.queuedSendWhileRunning": "Queue message (sends after current turn)",
+  "chat.queuedAttachments": "{count} attachment(s)",
 } as const;

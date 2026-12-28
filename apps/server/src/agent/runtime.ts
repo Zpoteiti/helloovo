@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, inArray, isNull, lte } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, lte } from "drizzle-orm";
 import { ToolLoopAgent, stepCountIs, type ModelMessage } from "ai";
 import {
   OVO_TARGET_DEVICE_PARAM,
@@ -1145,7 +1145,7 @@ async function executeRun(runId: string): Promise<void> {
     let persistChain: Promise<void> = Promise.resolve();
     const persistStepItems = (
       items: Array<{
-        role: "assistant" | "tool" | "system_divider";
+        role: "user" | "assistant" | "tool" | "system_divider";
         partsJson: unknown[];
         userId?: string | null;
       }>,
@@ -1302,9 +1302,59 @@ async function executeRun(runId: string): Promise<void> {
             },
           ]).catch(() => undefined);
         }
+        const steeredRows = await claimPendingMessages(run.conversationId, {
+          steerOnly: true,
+        }).catch(() => []);
+        const steeredModelMessages: ModelMessage[] = [];
+        if (steeredRows.length > 0) {
+          const itemsToPersist: Array<{
+            role: "user";
+            partsJson: unknown[];
+            userId: string;
+          }> = [];
+          const rowsToHydrate: Array<typeof pendingMessages.$inferSelect & { partsJson: unknown[] }> = [];
+          for (const row of steeredRows) {
+            const parts = await buildUserMessageParts(
+              row.userId,
+              row.content,
+              Array.isArray(row.attachmentsJson) ? row.attachmentsJson : [],
+            );
+            itemsToPersist.push({
+              role: "user",
+              partsJson: parts,
+              userId: row.userId,
+            });
+            rowsToHydrate.push({ ...row, partsJson: parts });
+          }
+          await persistStepItems(itemsToPersist).catch((err) => {
+            console.warn("[runtime] failed to persist steered message(s)", err);
+          });
+          const hydratedSteers = await hydrateModelMessages(
+            rowsToHydrate.map((row) => ({
+              id: row.id,
+              conversationId: run.conversationId,
+              seq: 0,
+              role: "user" as const,
+              partsJson: row.partsJson,
+              supersededBySeq: null,
+              isCompactedSummary: false,
+              userId: row.userId,
+              createdAt: row.createdAt,
+              updatedAt: row.updatedAt,
+            })) as Parameters<typeof hydrateModelMessages>[0],
+            {
+              storage: workspaceStorage,
+              supportsVision,
+              canReadKey: (key) =>
+                accessiblePrefixes.some((prefix) => key.startsWith(`${prefix}/`)),
+            },
+          );
+          steeredModelMessages.push(...hydratedSteers);
+        }
+        const injectedMessages = [...freshWakeups, ...steeredModelMessages];
         const combinedMessages =
-          freshWakeups.length > 0
-            ? [...stepMessages, ...freshWakeups]
+          injectedMessages.length > 0
+            ? [...stepMessages, ...injectedMessages]
             : stepMessages;
         return {
           messages: normalizeMessagesForProvider(combinedMessages, {
@@ -1545,30 +1595,117 @@ export async function triggerBackgroundWakeupRun(conversationId: string): Promis
   });
 }
 
-async function drainPendingAndContinue(conversationId: string): Promise<void> {
-  const [nextPending] = await db
-    .select()
-    .from(pendingMessages)
-    .where(
-      and(
-        eq(pendingMessages.conversationId, conversationId),
-        eq(pendingMessages.status, "pending"),
-      ),
-    )
-    .orderBy(pendingMessages.createdAt)
-    .limit(1);
-  if (!nextPending) return;
-  await db
+export interface PendingMessageItem {
+  id: string;
+  content: string;
+  attachments: SendMessageInput["attachments"];
+  steer: boolean;
+  createdAt: string;
+}
+
+export function sortPendingMessageRows<T extends { createdAt: Date; id: string }>(
+  rows: T[],
+): T[] {
+  return [...rows].sort(
+    (a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id),
+  );
+}
+
+export function toPendingMessageItem(
+  row: typeof pendingMessages.$inferSelect,
+): PendingMessageItem {
+  return {
+    id: row.id,
+    content: row.content,
+    attachments: Array.isArray(row.attachmentsJson) ? row.attachmentsJson : [],
+    steer: row.steer,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+export async function claimPendingMessages(
+  conversationId: string,
+  opts: { steerOnly?: boolean } = {},
+): Promise<Array<typeof pendingMessages.$inferSelect>> {
+  const conds = [
+    eq(pendingMessages.conversationId, conversationId),
+    eq(pendingMessages.status, "pending"),
+  ];
+  if (opts.steerOnly) {
+    conds.push(eq(pendingMessages.steer, true));
+  }
+  const claimed = await db
     .update(pendingMessages)
     .set({ status: "delivered", updatedAt: new Date() })
-    .where(eq(pendingMessages.conversationId, conversationId));
+    .where(and(...conds))
+    .returning();
+  return sortPendingMessageRows(claimed);
+}
+
+export async function buildUserMessageParts(
+  userId: string,
+  content: string,
+  attachments: SendMessageInput["attachments"] = [],
+): Promise<unknown[]> {
+  const userParts: unknown[] = [];
+  if (content.trim()) userParts.push({ type: "text", text: content });
+  const allowedPrefixes =
+    attachments.length > 0
+      ? (await listAccessibleWorkspacesForUser(userId)).map((ws) => ws.storagePrefix)
+      : [];
+  for (const attachment of attachments) {
+    if (attachment.mimeType.startsWith("image/")) {
+      userParts.push({
+        type: "text",
+        text: `[Image attachment: /workspace/attachments/${attachment.filename} (${attachment.mimeType}, ${attachment.sizeBytes} bytes)]`,
+      });
+      const keyAllowed = allowedPrefixes.some((prefix) =>
+        attachment.storageKey.startsWith(`${prefix}/`),
+      );
+      if (keyAllowed) {
+        userParts.push({
+          type: "image-ref",
+          storageKey: attachment.storageKey,
+          filename: attachment.filename,
+          mimeType: attachment.mimeType,
+          sizeBytes: attachment.sizeBytes,
+        });
+      }
+    } else {
+      userParts.push({
+        type: "text",
+        text: `[File attachment: /workspace/attachments/${attachment.filename} (${attachment.mimeType}, ${attachment.sizeBytes} bytes)]`,
+      });
+    }
+  }
+  return userParts;
+}
+
+async function drainPendingAndContinue(conversationId: string): Promise<void> {
+  const claimed = await claimPendingMessages(conversationId);
+  if (claimed.length === 0) return;
   const conversation = await findConversationById(conversationId);
   if (!conversation) return;
+  for (const row of claimed) {
+    const parts = await buildUserMessageParts(
+      row.userId,
+      row.content,
+      Array.isArray(row.attachmentsJson) ? row.attachmentsJson : [],
+    );
+    await appendMessage({
+      conversationId,
+      role: "user",
+      partsJson: parts,
+      userId: row.userId,
+    });
+  }
+  const firstPending = claimed[0]!;
+  const lastPending = claimed[claimed.length - 1]!;
   await enqueueRun({
     conversationId,
-    userId: nextPending.userId,
+    userId: firstPending.userId,
     triggerSource: conversation.kind === "automation" ? "heartbeat" : "web",
-    modelJson: nextPending.modelJson ?? conversation.lastUsedModelJson,
+    modelJson: lastPending.modelJson ?? firstPending.modelJson ?? conversation.lastUsedModelJson,
     permissionMode: conversation.permissionMode,
   });
 }
@@ -1601,44 +1738,6 @@ export async function dispatchUserMessage(input: {
       code: "channel_mirror_readonly",
     });
   }
-
-  const userParts: unknown[] = [];
-  if (input.content.trim()) userParts.push({ type: "text", text: input.content });
-  const allowedPrefixes =
-    (input.attachments ?? []).length > 0
-      ? (await listAccessibleWorkspacesForUser(input.userId)).map((ws) => ws.storagePrefix)
-      : [];
-  for (const attachment of input.attachments ?? []) {
-    if (attachment.mimeType.startsWith("image/")) {
-      userParts.push({
-        type: "text",
-        text: `[Image attachment: /workspace/attachments/${attachment.filename} (${attachment.mimeType}, ${attachment.sizeBytes} bytes)]`,
-      });
-      const keyAllowed = allowedPrefixes.some((prefix) =>
-        attachment.storageKey.startsWith(`${prefix}/`),
-      );
-      if (keyAllowed) {
-        userParts.push({
-          type: "image-ref",
-          storageKey: attachment.storageKey,
-          filename: attachment.filename,
-          mimeType: attachment.mimeType,
-          sizeBytes: attachment.sizeBytes,
-        });
-      }
-    } else {
-      userParts.push({
-        type: "text",
-        text: `[File attachment: /workspace/attachments/${attachment.filename} (${attachment.mimeType}, ${attachment.sizeBytes} bytes)]`,
-      });
-    }
-  }
-  const userMessage = await appendMessage({
-    conversationId: input.conversationId,
-    role: "user",
-    partsJson: userParts,
-    userId: input.userId,
-  });
 
   const updates: Record<string, unknown> = { updatedAt: new Date() };
   if (input.permissionMode) updates.permissionMode = input.permissionMode;
@@ -1676,28 +1775,9 @@ export async function dispatchUserMessage(input: {
   }
 
   if (active) {
-    const [lastPending] = await db
-      .select()
-      .from(pendingMessages)
-      .where(
-        and(
-          eq(pendingMessages.conversationId, input.conversationId),
-          eq(pendingMessages.status, "pending"),
-          eq(pendingMessages.userId, input.userId),
-        ),
-      )
-      .orderBy(desc(pendingMessages.createdAt))
-      .limit(1);
-    if (lastPending && !input.interrupt) {
-      await db
-        .update(pendingMessages)
-        .set({
-          content: `${lastPending.content}\n${input.content}`.trim(),
-          updatedAt: new Date(),
-        })
-        .where(eq(pendingMessages.id, lastPending.id));
-    } else {
-      await db.insert(pendingMessages).values({
+    const [pendingRow] = await db
+      .insert(pendingMessages)
+      .values({
         conversationId: input.conversationId,
         runId: active.id,
         userId: input.userId,
@@ -1706,10 +1786,22 @@ export async function dispatchUserMessage(input: {
         modelJson: input.model ?? null,
         steer: input.steer ?? false,
         interrupt: input.interrupt ?? false,
-      });
-    }
-    return { runId: active.id, messageId: userMessage.id, queued: true };
+      })
+      .returning({ id: pendingMessages.id });
+    return { runId: active.id, messageId: pendingRow!.id, queued: true };
   }
+
+  const userParts = await buildUserMessageParts(
+    input.userId,
+    input.content,
+    input.attachments ?? [],
+  );
+  const userMessage = await appendMessage({
+    conversationId: input.conversationId,
+    role: "user",
+    partsJson: userParts,
+    userId: input.userId,
+  });
 
   const runId = await enqueueRun({
     conversationId: input.conversationId,

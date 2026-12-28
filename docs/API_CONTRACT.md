@@ -117,6 +117,9 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `GET /api/conversations/:id/messages`
 - `POST /api/conversations/:id/messages`
 - `POST /api/conversations/:id/onboarding`
+- `GET /api/conversations/:id/pending-messages`
+- `DELETE /api/conversations/:id/pending-messages/:pendingId`
+- `PATCH /api/conversations/:id/pending-messages/:pendingId`
 - `GET /api/conversations/:id/tasks`
 - `POST /api/conversations/side-quest`
 - `POST /api/runs/:runId/cancel`

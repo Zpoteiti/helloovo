@@ -1,0 +1,348 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Hono } from "hono";
+
+type PendingRow = {
+  id: string;
+  conversationId: string;
+  runId: string | null;
+  userId: string;
+  content: string;
+  attachmentsJson: Array<{
+    storageKey: string;
+    filename: string;
+    mimeType: string;
+    sizeBytes: number;
+  }>;
+  modelJson: null;
+  steer: boolean;
+  interrupt: boolean;
+  status: string;
+  createdAt: Date;
+  updatedAt: Date;
+};
+
+const state = vi.hoisted(() => ({
+  pending: [] as PendingRow[],
+  conversations: new Map<string, { id: string; ownerUserId: string; kind: string; permissionMode: string; lastUsedModelJson: null }>(),
+  activeRun: null as null | { id: string; status: string },
+  appendedMessages: [] as Array<{ role: string; partsJson: unknown[]; userId: string }>,
+  enqueuedRuns: 0,
+  idSeq: 0,
+}));
+
+vi.mock("../src/auth/context.js", () => ({
+  resolveRequestUser: async () => ({
+    id: "u1",
+    email: "u1@example.com",
+    name: "User 1",
+    image: null,
+  }),
+}));
+
+vi.mock("../src/db/conversation-repo.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/db/conversation-repo.js")>();
+  return {
+    ...actual,
+    findConversationForUser: async (id: string, userId: string) => {
+      const conv = state.conversations.get(id);
+      return conv && conv.ownerUserId === userId ? (conv as never) : null;
+    },
+    findConversationById: async (id: string) => {
+      return (state.conversations.get(id) as never) ?? null;
+    },
+    findActiveRun: async () => state.activeRun as never,
+    appendMessage: async (input: { role: string; partsJson: unknown[]; userId: string }) => {
+      state.appendedMessages.push(input);
+      state.idSeq += 1;
+      return { id: `msg-${state.idSeq}`, seq: state.idSeq, ...input } as never;
+    },
+  };
+});
+
+vi.mock("../src/db/index.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/db/index.js")>();
+
+  function extractEqFilters(node: unknown): {
+    convId?: string;
+    userId?: string;
+    id?: string;
+    status?: string;
+    steer?: boolean;
+  } {
+    const out: { convId?: string; userId?: string; id?: string; status?: string; steer?: boolean } = {};
+    const visit = (cur: unknown): void => {
+      if (!cur || typeof cur !== "object") return;
+      const obj = cur as { queryChunks?: unknown[]; name?: string; value?: unknown };
+      if (Array.isArray(obj.queryChunks)) {
+        const chunks = obj.queryChunks;
+        for (let i = 0; i < chunks.length; i += 1) {
+          const ch = chunks[i] as { name?: string; value?: unknown };
+          if (ch?.name === "conversation_id" || ch?.name === "user_id" || ch?.name === "id" || ch?.name === "status" || ch?.name === "steer") {
+            const param = chunks[i + 2] as { value?: unknown } | undefined;
+            if (param && "value" in param) {
+              if (ch.name === "conversation_id") out.convId = String(param.value);
+              if (ch.name === "user_id") out.userId = String(param.value);
+              if (ch.name === "id") out.id = String(param.value);
+              if (ch.name === "status") out.status = String(param.value);
+              if (ch.name === "steer") out.steer = Boolean(param.value);
+            }
+          } else {
+            visit(ch);
+          }
+        }
+      }
+    };
+    visit(node);
+    return out;
+  }
+
+  return {
+    ...actual,
+    db: {
+      ...actual.db,
+      select: () => ({
+        from: () => ({
+          where: (cond: unknown) => ({
+            orderBy: async () => {
+              const f = extractEqFilters(cond);
+              return state.pending
+                .filter((row) => {
+                  if (f.convId !== undefined && row.conversationId !== f.convId) return false;
+                  if (f.userId !== undefined && row.userId !== f.userId) return false;
+                  if (f.status !== undefined && row.status !== f.status) return false;
+                  if (f.steer !== undefined && row.steer !== f.steer) return false;
+                  return true;
+                })
+                .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
+            },
+          }),
+        }),
+      }),
+      insert: (table: unknown) => ({
+        values: (vals: Record<string, unknown>) => {
+          const tblName = String((table as { [Symbol.toStringTag]?: string; _: { name?: string } })?._?.name ?? "");
+          if (tblName === "agent_runs" || "triggerSource" in vals) {
+            state.enqueuedRuns += 1;
+            const id = `run-${state.enqueuedRuns}`;
+            return {
+              returning: async () => [{ id }],
+              onConflictDoUpdate: async () => undefined,
+            };
+          }
+          if ("steer" in vals) {
+            state.idSeq += 1;
+            const now = new Date(Date.now() + state.idSeq * 10);
+            const row: PendingRow = {
+              id: `pend-${state.idSeq}`,
+              conversationId: String(vals.conversationId),
+              runId: (vals.runId as string | null) ?? null,
+              userId: String(vals.userId),
+              content: String(vals.content ?? ""),
+              attachmentsJson: (vals.attachmentsJson as PendingRow["attachmentsJson"]) ?? [],
+              modelJson: null,
+              steer: Boolean(vals.steer),
+              interrupt: Boolean(vals.interrupt),
+              status: "pending",
+              createdAt: now,
+              updatedAt: now,
+            };
+            state.pending.push(row);
+            return {
+              returning: async () => [row],
+            };
+          }
+          return {
+            returning: async () => [{ id: `row-${++state.idSeq}` }],
+            onConflictDoUpdate: async () => undefined,
+          };
+        },
+      }),
+      update: () => ({
+        set: (vals: Record<string, unknown>) => ({
+          where: (cond: unknown) => {
+            const f = extractEqFilters(cond);
+            const apply = () => {
+              const matched: PendingRow[] = [];
+              for (const row of state.pending) {
+                if (f.id !== undefined && row.id !== f.id) continue;
+                if (f.convId !== undefined && row.conversationId !== f.convId) continue;
+                if (f.userId !== undefined && row.userId !== f.userId) continue;
+                if (f.status !== undefined && row.status !== f.status) continue;
+                if (f.steer !== undefined && row.steer !== f.steer) continue;
+                if (vals.content !== undefined) row.content = String(vals.content);
+                if (vals.steer !== undefined) row.steer = Boolean(vals.steer);
+                if (vals.status !== undefined) row.status = String(vals.status);
+                row.updatedAt = new Date();
+                matched.push(row);
+              }
+              return matched;
+            };
+            return {
+              returning: async () => apply(),
+              then: (resolve: (v: unknown) => unknown, reject?: (r: unknown) => unknown) =>
+                Promise.resolve(apply()).then(resolve, reject),
+            };
+          },
+        }),
+      }),
+      delete: () => ({
+        where: (cond: unknown) => ({
+          returning: async () => {
+            const f = extractEqFilters(cond);
+            const removed: Array<{ id: string }> = [];
+            state.pending = state.pending.filter((row) => {
+              const match =
+                (f.id === undefined || row.id === f.id) &&
+                (f.convId === undefined || row.conversationId === f.convId) &&
+                (f.userId === undefined || row.userId === f.userId) &&
+                (f.status === undefined || row.status === f.status);
+              if (match) {
+                removed.push({ id: row.id });
+                return false;
+              }
+              return true;
+            });
+            return removed;
+          },
+        }),
+      }),
+    },
+  };
+});
+
+import {
+  claimPendingMessages,
+  dispatchUserMessage,
+  sortPendingMessageRows,
+} from "../src/agent/runtime.js";
+import { conversationRoutes } from "../src/routes/conversations.js";
+import { handleRouteError } from "../src/routes/helpers.js";
+
+const app = new Hono();
+app.onError((err, c) => handleRouteError(c, err));
+app.route("/", conversationRoutes);
+
+describe("pending messages queue & mid-run steering", () => {
+  beforeEach(() => {
+    state.pending = [];
+    state.conversations = new Map([
+      ["c1", { id: "c1", ownerUserId: "u1", kind: "main", permissionMode: "build", lastUsedModelJson: null }],
+      ["mirror-1", { id: "mirror-1", ownerUserId: "u1", kind: "channel_mirror", permissionMode: "plan", lastUsedModelJson: null }],
+    ]);
+    state.activeRun = null;
+    state.appendedMessages = [];
+    state.enqueuedRuns = 0;
+    state.idSeq = 0;
+  });
+
+  it("queues multiple messages separately without appending to messages yet", async () => {
+    state.activeRun = { id: "run-active", status: "running" };
+    const r1 = await dispatchUserMessage({
+      conversationId: "c1",
+      userId: "u1",
+      content: "First follow-up",
+    });
+    const r2 = await dispatchUserMessage({
+      conversationId: "c1",
+      userId: "u1",
+      content: "Second follow-up",
+      steer: true,
+    });
+    expect(r1).toEqual({ runId: "run-active", messageId: "pend-1", queued: true });
+    expect(r2).toEqual({ runId: "run-active", messageId: "pend-2", queued: true });
+    expect(state.pending).toHaveLength(2);
+    expect(state.pending.map((p) => p.content)).toEqual([
+      "First follow-up",
+      "Second follow-up",
+    ]);
+    expect(state.appendedMessages).toHaveLength(0);
+  });
+
+  it("supports GET, PATCH (edit & steer), DELETE routes and enforces validation/404", async () => {
+    state.activeRun = { id: "run-active", status: "running" };
+    await app.request("/api/conversations/c1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content: "Alpha" }),
+    });
+    const send2 = await app.request("/api/conversations/c1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content: "Beta" }),
+    });
+    expect(await send2.json()).toMatchObject({ runId: "run-active", queued: true });
+
+    const listRes = await app.request("/api/conversations/c1/pending-messages");
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      items: Array<{ id: string; content: string; steer: boolean }>;
+    };
+    expect(listBody.items.map((i) => i.content)).toEqual(["Alpha", "Beta"]);
+
+    // Mirror returns empty list cleanly
+    const mirrorList = await app.request("/api/conversations/mirror-1/pending-messages");
+    expect(mirrorList.status).toBe(200);
+    expect(await mirrorList.json()).toEqual({ items: [] });
+
+    // Empty body / whitespace content rejected
+    const badPatch = await app.request(`/api/conversations/c1/pending-messages/${listBody.items[0]!.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content: "   " }),
+    });
+    expect(badPatch.status).toBe(400);
+
+    // Edit content + toggle steer
+    const patchRes = await app.request(`/api/conversations/c1/pending-messages/${listBody.items[1]!.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content: "Beta edited", steer: true }),
+    });
+    expect(patchRes.status).toBe(200);
+    expect(await patchRes.json()).toMatchObject({
+      item: { id: listBody.items[1]!.id, content: "Beta edited", steer: true },
+    });
+
+    // Claiming steered rows returns only steer=true and leaves Alpha pending
+    const claimed = await claimPendingMessages("c1", { steerOnly: true });
+    expect(claimed.map((r) => r.content)).toEqual(["Beta edited"]);
+    expect(state.pending.find((r) => r.id === listBody.items[0]!.id)?.status).toBe("pending");
+
+    // Deleting already-delivered row returns 404
+    const delDelivered = await app.request(`/api/conversations/c1/pending-messages/${listBody.items[1]!.id}`, {
+      method: "DELETE",
+    });
+    expect(delDelivered.status).toBe(404);
+
+    // Deleting pending row succeeds
+    const delPending = await app.request(`/api/conversations/c1/pending-messages/${listBody.items[0]!.id}`, {
+      method: "DELETE",
+    });
+    expect(delPending.status).toBe(200);
+    expect(await delPending.json()).toEqual({ ok: true });
+    expect(state.pending.filter((r) => r.status === "pending")).toHaveLength(0);
+  });
+
+  it("sorts claimed rows deterministically by createdAt ASC then id ASC", () => {
+    const t1 = new Date("2026-12-28T00:00:01.000Z");
+    const t2 = new Date("2026-12-28T00:00:02.000Z");
+    const sorted = sortPendingMessageRows([
+      { id: "b", createdAt: t2 },
+      { id: "c", createdAt: t1 },
+      { id: "a", createdAt: t1 },
+    ]);
+    expect(sorted.map((r) => r.id)).toEqual(["a", "c", "b"]);
+  });
+
+  it("appends immediately and returns queued=false when no active run exists", async () => {
+    state.activeRun = null;
+    const res = await dispatchUserMessage({
+      conversationId: "c1",
+      userId: "u1",
+      content: "Start fresh",
+    });
+    expect(res.queued).toBe(false);
+    expect(state.appendedMessages).toHaveLength(1);
+    expect(state.pending).toHaveLength(0);
+  });
+});
