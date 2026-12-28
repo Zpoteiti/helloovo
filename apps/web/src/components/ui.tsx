@@ -1,5 +1,4 @@
-import { useEffect, useState } from "react";
-import type { ReactNode } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { ChevronDown, X } from "lucide-react";
 import { cn, Button } from "./ui-core";
@@ -228,17 +227,29 @@ export function EmptyState({
   );
 }
 
+function isSafeAvatarSrc(src?: string | null): src is string {
+  if (!src) return false;
+  const trimmed = src.trim();
+  return /^https?:\/\//i.test(trimmed) || trimmed.startsWith("/api/avatars/");
+}
+
 export function Avatar({
+  src,
   name,
   email,
   size = "md",
   className,
 }: {
+  src?: string | null;
   name?: string | null;
   email?: string | null;
   size?: "sm" | "md" | "lg";
   className?: string;
 }) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
   const source = (name || email || "O").trim();
   const parts = source.split(/\s+/).filter(Boolean);
   const label =
@@ -248,17 +259,28 @@ export function Avatar({
   const sizes = {
     sm: "h-7 w-7 text-[10px]",
     md: "h-8 w-8 text-xs",
-    lg: "h-11 w-11 text-sm",
+    lg: "h-12 w-12 text-sm",
   } as const;
+  const showImage = isSafeAvatarSrc(src) && !failed;
   return (
     <span
       className={cn(
-        "inline-flex shrink-0 items-center justify-center rounded-full border border-accent/20 bg-accent/12 font-semibold tracking-wide text-accent uppercase",
+        "inline-flex shrink-0 items-center justify-center overflow-hidden rounded-full border border-accent/20 bg-accent/12 font-semibold tracking-wide text-accent uppercase",
         sizes[size],
         className,
       )}
     >
-      {label}
+      {showImage ? (
+        <img
+          src={src}
+          alt={name || email || ""}
+          referrerPolicy="no-referrer"
+          onError={() => setFailed(true)}
+          className="h-full w-full object-cover"
+        />
+      ) : (
+        label
+      )}
     </span>
   );
 }

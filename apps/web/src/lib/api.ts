@@ -111,6 +111,14 @@ export const api = {
   }) => request<MeResponse>("/api/me", { method: "PATCH", body: input }),
   deleteMe: (confirmEmail: string) =>
     request<{ ok: true }>("/api/me", { method: "DELETE", body: { confirmEmail } }),
+  uploadAvatar: (file: File) =>
+    request<{ image: string }>("/api/me/avatar", {
+      method: "PUT",
+      rawBody: file,
+      headers: { "Content-Type": file.type || "application/octet-stream" },
+    }),
+  deleteAvatar: () =>
+    request<{ image: null }>("/api/me/avatar", { method: "DELETE" }),
 
   // Memory
   getMemory: async (): Promise<MemoryResponse> => {

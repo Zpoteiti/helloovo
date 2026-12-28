@@ -255,7 +255,7 @@ export function OrgMembersGroups({ org }: { org: Organization }) {
                   key={member.userId ?? member.id ?? index}
                   className="flex flex-wrap items-center gap-2.5 rounded-lg border border-border bg-surface2/40 px-3 py-2"
                 >
-                  <Avatar name={member.name} email={member.email} size="sm" />
+                  <Avatar src={member.image} name={member.name} email={member.email} size="sm" />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span className="truncate text-xs font-medium text-text">

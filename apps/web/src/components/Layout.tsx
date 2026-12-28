@@ -386,7 +386,7 @@ export function Layout({ children }: { children: ReactNode }) {
             collapsed ? "justify-center px-0" : "gap-3 px-4",
           )}
         >
-          <Avatar name={me?.user?.name} email={me?.user?.email} size="md" />
+          <Avatar src={me?.user?.image} name={me?.user?.name} email={me?.user?.email} size="md" />
           {!collapsed ? (
             <>
               <span className="min-w-0 flex-1">

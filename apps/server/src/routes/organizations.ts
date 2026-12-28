@@ -416,6 +416,7 @@ organizationRoutes.get("/api/organizations/:id/members", async (c) => {
         role: members.role,
         name: users.name,
         email: users.email,
+        image: users.image,
       })
       .from(members)
       .innerJoin(users, eq(users.id, members.userId))
@@ -652,6 +653,7 @@ organizationRoutes.get("/api/organizations/:id/groups/:groupId/members", async (
         userId: users.id,
         name: users.name,
         email: users.email,
+        image: users.image,
       })
       .from(orgGroupMembers)
       .innerJoin(users, eq(users.id, orgGroupMembers.userId))

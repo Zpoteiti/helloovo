@@ -30,6 +30,185 @@ import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
 
 export const meRoutes = new Hono();
 
+const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
+const AVATAR_FILENAME_RE = /^[a-f0-9-]{16,64}\.(png|jpg|webp|gif)$/i;
+const AVATAR_USER_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
+function detectAvatarFormat(buf: Buffer): { ext: "png" | "jpg" | "webp" | "gif"; mime: string } | null {
+  if (
+    buf.byteLength >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return { ext: "png", mime: "image/png" };
+  }
+  if (buf.byteLength >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { ext: "jpg", mime: "image/jpeg" };
+  }
+  if (
+    buf.byteLength >= 6 &&
+    buf.subarray(0, 6).toString("ascii").startsWith("GIF8")
+  ) {
+    return { ext: "gif", mime: "image/gif" };
+  }
+  if (
+    buf.byteLength >= 12 &&
+    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buf.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return { ext: "webp", mime: "image/webp" };
+  }
+  return null;
+}
+
+function avatarKeyFromUrl(userId: string, url: string | null | undefined): string | null {
+  if (!url) return null;
+  const prefix = `/api/avatars/${userId}/`;
+  if (!url.startsWith(prefix)) return null;
+  const filename = url.slice(prefix.length);
+  if (!AVATAR_FILENAME_RE.test(filename)) return null;
+  return `users/${userId}/avatar/${filename}`;
+}
+
+function mimeFromAvatarFilename(filename: string): string {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".gif")) return "image/gif";
+  return "application/octet-stream";
+}
+
+meRoutes.put("/api/me/avatar", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const rawLen = c.req.header("content-length");
+    if (rawLen) {
+      const parsedLen = Number.parseInt(rawLen, 10);
+      if (Number.isFinite(parsedLen) && parsedLen > AVATAR_MAX_BYTES) {
+        return c.json(
+          { error: { code: "validation_error", message: "Avatar must be 2 MB or smaller." } },
+          413,
+        );
+      }
+    }
+    const buf = Buffer.from(await c.req.arrayBuffer());
+    if (buf.byteLength === 0) {
+      return c.json(
+        { error: { code: "validation_error", message: "Avatar image is empty." } },
+        400,
+      );
+    }
+    if (buf.byteLength > AVATAR_MAX_BYTES) {
+      return c.json(
+        { error: { code: "validation_error", message: "Avatar must be 2 MB or smaller." } },
+        413,
+      );
+    }
+    const format = detectAvatarFormat(buf);
+    if (!format) {
+      return c.json(
+        {
+          error: {
+            code: "validation_error",
+            message: "Unsupported image format. Use PNG, JPEG, WebP, or GIF.",
+          },
+        },
+        400,
+      );
+    }
+    const [existing] = await db
+      .select({ image: users.image })
+      .from(users)
+      .where(eq(users.id, user.id))
+      .limit(1);
+    const oldKey = avatarKeyFromUrl(user.id, existing?.image);
+    const filename = `${crypto.randomUUID()}.${format.ext}`;
+    const storageKey = `users/${user.id}/avatar/${filename}`;
+    await workspaceStorage.write(storageKey, buf, format.mime);
+    const imageUrl = `/api/avatars/${user.id}/${filename}`;
+    await db
+      .update(users)
+      .set({ image: imageUrl, updatedAt: new Date() })
+      .where(eq(users.id, user.id));
+    if (oldKey && oldKey !== storageKey) {
+      await workspaceStorage.delete(oldKey).catch(() => undefined);
+    }
+    return c.json({ image: imageUrl });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+meRoutes.delete("/api/me/avatar", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const [existing] = await db
+      .select({ image: users.image })
+      .from(users)
+      .where(eq(users.id, user.id))
+      .limit(1);
+    const oldKey = avatarKeyFromUrl(user.id, existing?.image);
+    await db
+      .update(users)
+      .set({ image: null, updatedAt: new Date() })
+      .where(eq(users.id, user.id));
+    if (oldKey) {
+      await workspaceStorage.delete(oldKey).catch(() => undefined);
+    }
+    return c.json({ image: null });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+meRoutes.get("/api/avatars/:userId/:filename", async (c) => {
+  try {
+    const viewer = await requireUser(c);
+    const userId = c.req.param("userId");
+    const filename = c.req.param("filename");
+    if (!AVATAR_USER_ID_RE.test(userId) || !AVATAR_FILENAME_RE.test(filename)) {
+      return c.json({ error: { code: "not_found", message: "Avatar not found" } }, 404);
+    }
+    if (viewer.id !== userId) {
+      const viewerOrgs = await db
+        .select({ orgId: members.organizationId })
+        .from(members)
+        .where(eq(members.userId, viewer.id));
+      const orgIds = viewerOrgs.map((r) => r.orgId);
+      if (orgIds.length === 0) {
+        return c.json({ error: { code: "forbidden", message: "Forbidden" } }, 403);
+      }
+      const shared = await db
+        .select({ userId: members.userId })
+        .from(members)
+        .where(
+          and(eq(members.userId, userId), inArray(members.organizationId, orgIds)),
+        )
+        .limit(1);
+      if (shared.length === 0) {
+        return c.json({ error: { code: "forbidden", message: "Forbidden" } }, 403);
+      }
+    }
+    const data = await workspaceStorage.read(`users/${userId}/avatar/${filename}`);
+    if (!data) {
+      return c.json({ error: { code: "not_found", message: "Avatar not found" } }, 404);
+    }
+    c.header("Content-Type", mimeFromAvatarFilename(filename));
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("Cache-Control", "private, max-age=86400");
+    return c.body(new Uint8Array(data));
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
 const patchMeSchema = z.object({
   timezone: z.string().min(1).max(100).optional(),
   lastUsedModel: ModelRefSchema.optional(),

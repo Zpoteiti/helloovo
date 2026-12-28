@@ -1,11 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import {
+  Camera,
   LogOut,
   ShieldCheck,
   Trash2,
-  UserRound,
 } from "lucide-react";
 import { api, errorText } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
@@ -32,6 +32,8 @@ export function SettingsAccount() {
 
   const [name, setName] = useState(me?.user?.name ?? "");
   const [savingName, setSavingName] = useState(false);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const [profileNotice, setProfileNotice] = useState<string | null>(null);
   const [profileError, setProfileError] = useState<string | null>(null);
   const [signOutOpen, setSignOutOpen] = useState(false);
@@ -68,6 +70,46 @@ export function SettingsAccount() {
     }
   };
 
+  const handleAvatarSelected = async (file: File | undefined) => {
+    if (!file) return;
+    setUploadingAvatar(true);
+    setProfileError(null);
+    setProfileNotice(null);
+    try {
+      const res = await api.uploadAvatar(file);
+      if (me) {
+        setMe({ ...me, user: { ...me.user, image: res.image } });
+      }
+      await queryClient.invalidateQueries({ queryKey: ["me"] });
+      setProfileNotice(t("settings.avatarUpdated"));
+      window.setTimeout(() => setProfileNotice(null), 2500);
+    } catch (err) {
+      setProfileError(errorText(err, t("common.error")));
+    } finally {
+      setUploadingAvatar(false);
+      if (avatarInputRef.current) avatarInputRef.current.value = "";
+    }
+  };
+
+  const handleRemoveAvatar = async () => {
+    setUploadingAvatar(true);
+    setProfileError(null);
+    setProfileNotice(null);
+    try {
+      await api.deleteAvatar();
+      if (me) {
+        setMe({ ...me, user: { ...me.user, image: null } });
+      }
+      await queryClient.invalidateQueries({ queryKey: ["me"] });
+      setProfileNotice(t("settings.avatarUpdated"));
+      window.setTimeout(() => setProfileNotice(null), 2500);
+    } catch (err) {
+      setProfileError(errorText(err, t("common.error")));
+    } finally {
+      setUploadingAvatar(false);
+    }
+  };
+
   const handleSignOut = async () => {
     setSigningOut(true);
     try {
@@ -91,9 +133,15 @@ export function SettingsAccount() {
     try {
       await api.deleteMe(confirmEmail.trim());
       setDeleteOpen(false);
+      try {
+        window.sessionStorage.removeItem(`ovo:desktop-autopair:${window.location.origin}`);
+      } catch {
+        // ignore
+      }
+      await queryClient.cancelQueries();
       queryClient.clear();
       setMe(undefined);
-      navigate("/auth", { replace: true });
+      window.location.replace("/auth");
     } catch (err) {
       setDeleteError(errorText(err, t("common.error")));
     } finally {
@@ -106,20 +154,66 @@ export function SettingsAccount() {
       <p className="text-xs leading-relaxed text-muted">{t("settings.accountDesc")}</p>
 
       <Card className="p-5">
-        <div className="flex items-start gap-3">
-          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-accent/25 bg-accent/10 text-accent">
-            <UserRound className="h-4 w-4" />
-          </span>
+        <h3 className="text-sm font-semibold text-text">{t("settings.profile")}</h3>
+        <div className="mt-3 flex flex-wrap items-center gap-4">
+          <button
+            type="button"
+            onClick={() => avatarInputRef.current?.click()}
+            disabled={uploadingAvatar}
+            title={t("settings.changeAvatar")}
+            className="group relative shrink-0 cursor-pointer rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+          >
+            <Avatar
+              src={me?.user?.image}
+              name={me?.user?.name}
+              email={me?.user?.email}
+              size="lg"
+            />
+            <span className="absolute inset-0 flex items-center justify-center rounded-full bg-black/50 text-white opacity-0 transition-opacity group-hover:opacity-100">
+              {uploadingAvatar ? (
+                <Spinner className="h-4 w-4" />
+              ) : (
+                <Camera className="h-4 w-4" />
+              )}
+            </span>
+          </button>
+          <input
+            ref={avatarInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            className="hidden"
+            onChange={(event) => void handleAvatarSelected(event.target.files?.[0])}
+          />
           <div className="min-w-0 flex-1">
-            <h3 className="text-sm font-semibold text-text">{t("settings.profile")}</h3>
-            <div className="mt-3 flex items-center gap-3">
-              <Avatar name={me?.user?.name} email={me?.user?.email} size="lg" />
-              <div className="min-w-0">
-                <p className="truncate text-sm font-medium text-text">
-                  {me?.user?.name || me?.user?.email || "—"}
-                </p>
-                <p className="truncate text-xs text-muted">{me?.user?.email || "—"}</p>
-              </div>
+            <p className="truncate text-sm font-medium text-text">
+              {me?.user?.name || me?.user?.email || "—"}
+            </p>
+            <p className="truncate text-xs text-muted">{me?.user?.email || "—"}</p>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => avatarInputRef.current?.click()}
+                disabled={uploadingAvatar}
+              >
+                {uploadingAvatar ? (
+                  <Spinner className="h-3.5 w-3.5" />
+                ) : (
+                  <Camera className="h-3.5 w-3.5" />
+                )}
+                {t("settings.changeAvatar")}
+              </Button>
+              {me?.user?.image ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => void handleRemoveAvatar()}
+                  disabled={uploadingAvatar}
+                >
+                  {t("settings.removeAvatar")}
+                </Button>
+              ) : null}
+              <span className="text-[11px] text-faint">{t("settings.avatarHint")}</span>
             </div>
           </div>
         </div>
@@ -146,6 +240,7 @@ export function SettingsAccount() {
               <Button
                 variant="primary"
                 size="md"
+                className="shrink-0 whitespace-nowrap"
                 onClick={() => void saveName()}
                 disabled={savingName}
               >
