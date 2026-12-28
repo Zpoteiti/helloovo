@@ -361,6 +361,7 @@ export const enApp = {
   "settings.apiKeyKeepPlaceholder": "Leave blank to keep existing API key",
   "settings.customVisionLabel": "Vision",
   "settings.customRemoveModel": "Remove model",
+  "settings.customPricingOptional": "Custom pricing (optional, USD / 1M tokens)",
   "settings.connectionHint": "Test Connection only checks connectivity — it never saves or clears your form.",
   "settings.openaiCompatible": "OpenAI-compatible",
 
