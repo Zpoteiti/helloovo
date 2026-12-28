@@ -35,3 +35,7 @@ export function getActiveRunHandle(runId: string): ActiveRunHandle | undefined {
 export function hasActiveRunHandle(runId: string): boolean {
   return activeRunHandles.has(runId);
 }
+
+export function listActiveRunHandles(): Array<[string, ActiveRunHandle]> {
+  return [...activeRunHandles.entries()];
+}

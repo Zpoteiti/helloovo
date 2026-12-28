@@ -20,6 +20,23 @@ redis.call("set", KEYS[2], ARGV[2])
 return 1
 `;
 
+const CAS_SET_ARCHIVE_MONOTONIC_LUA = `
+local cur = tonumber(redis.call("get", KEYS[1]) or "0")
+local snapshotGen = tonumber(ARGV[1])
+if snapshotGen > cur then
+  return 0
+end
+local existing = redis.call("get", KEYS[2])
+if existing then
+  local ok, parsed = pcall(cjson.decode, existing)
+  if ok and type(parsed) == "table" and type(parsed.gen) == "number" and parsed.gen >= snapshotGen then
+    return 0
+  end
+end
+redis.call("set", KEYS[2], ARGV[2])
+return 1
+`;
+
 export function archiveIdForPrefix(storagePrefix: string): string {
   const normalized = storagePrefix.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
   return sha256Hex(normalized).slice(0, 24);
@@ -88,20 +105,25 @@ export async function getWorkspaceArchivePointer(
 }
 
 /**
- * Atomically store the archive pointer only if `ovo:ws:gen:<id>` still equals
- * `expectedGen` (prevents publishing a stale tarball after a concurrent write).
+ * Atomically store the archive pointer.
+ * - `"exact"` (default): only succeeds if `ovo:ws:gen:<id>` still equals `expectedGen`.
+ * - `"monotonic"`: succeeds if `expectedGen <= currentGen` and any existing pointer is older,
+ *   so a cold-pull baseline tarball isn't discarded just because one file changed mid-pull.
  */
 export async function setWorkspaceArchivePointer(
   storagePrefix: string,
   pointer: WorkspaceArchivePointer,
   expectedGen: number,
   storage?: Pick<WorkspaceStorage, "delete">,
+  options?: { mode?: "exact" | "monotonic" },
 ): Promise<boolean> {
   try {
     const client = getRedisClient();
     const prev = storage ? await getWorkspaceArchivePointer(storagePrefix) : null;
+    const script =
+      options?.mode === "monotonic" ? CAS_SET_ARCHIVE_MONOTONIC_LUA : CAS_SET_ARCHIVE_LUA;
     const res = await client.eval(
-      CAS_SET_ARCHIVE_LUA,
+      script,
       2,
       genRedisKey(storagePrefix),
       archiveRedisKey(storagePrefix),

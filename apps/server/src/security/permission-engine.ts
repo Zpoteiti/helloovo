@@ -785,7 +785,7 @@ function evaluateBase(
       };
     }
   }
-  if (risk === "exec" && !request.unattended) {
+  if (risk === "exec") {
     if (request.isolatedSandbox === true && isReservedCloudTarget(request.targetDevice)) {
       return {
         verdict: "allow",
@@ -793,19 +793,21 @@ function evaluateBase(
         reason: "build mode allows exec inside isolated cloud sandbox",
       };
     }
-    const command = extractCommand(request.toolName, request.args, request.command) ?? "";
-    if (!isDestructiveShellCommand(command, shellScan?.subcommands)) {
+    if (!request.unattended) {
+      const command = extractCommand(request.toolName, request.args, request.command) ?? "";
+      if (!isDestructiveShellCommand(command, shellScan?.subcommands)) {
+        return {
+          verdict: "allow",
+          layer: "base",
+          reason: "build mode allows non-destructive exec commands",
+        };
+      }
       return {
-        verdict: "allow",
+        verdict: "ask",
         layer: "base",
-        reason: "build mode allows non-destructive exec commands",
+        reason: "build mode requires approval for destructive exec command",
       };
     }
-    return {
-      verdict: "ask",
-      layer: "base",
-      reason: "build mode requires approval for destructive exec command",
-    };
   }
   if (COBROWSER_INTERACTIVE_TOOLS.has(request.toolName) && !request.unattended) {
     return {

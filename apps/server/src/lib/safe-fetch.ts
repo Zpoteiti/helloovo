@@ -195,13 +195,18 @@ export function createPinnedLookup(options?: {
   };
 }
 
+export interface PinnedIpAgentOptions {
+  resolver?: (hostname: string) => Promise<LookupAddress[]>;
+  headersTimeoutMs?: number;
+  bodyTimeoutMs?: number;
+  connectTimeoutMs?: number;
+}
+
 /**
  * Creates an undici Agent whose connector resolves DNS once, validates every
  * resolved address, and pins the socket to the validated address.
  */
-export function createPinnedIpAgent(options?: {
-  resolver?: (hostname: string) => Promise<LookupAddress[]>;
-}): Agent {
+export function createPinnedIpAgent(options?: PinnedIpAgentOptions): Agent {
   const pinnedLookup = createPinnedLookup(options);
   return new Agent({
     connect: {
@@ -209,19 +214,39 @@ export function createPinnedIpAgent(options?: {
       // Resolve once and pin; never allow autoSelectFamily to bypass our check.
       autoSelectFamily: false,
     },
-    headersTimeout: 30_000,
-    bodyTimeout: 30_000,
-    connectTimeout: 10_000,
+    headersTimeout: options?.headersTimeoutMs ?? 30_000,
+    bodyTimeout: options?.bodyTimeoutMs ?? 30_000,
+    connectTimeout: options?.connectTimeoutMs ?? 10_000,
   });
 }
 
 export const pinnedIpAgent = createPinnedIpAgent();
+
+/**
+ * Dedicated SSRF-safe agent for long-running / reasoning / streaming LLM calls
+ * whose first response header or inter-chunk gap can legitimately exceed 30s.
+ */
+export const llmPinnedIpAgent = createPinnedIpAgent({
+  headersTimeoutMs: 180_000,
+  bodyTimeoutMs: 180_000,
+  connectTimeoutMs: 15_000,
+});
 
 export interface SafeFetchOptions extends Omit<RequestInit, "dispatcher"> {
   timeoutMs?: number;
   maxRedirects?: never;
   maxRedirections?: never;
   agent?: Agent;
+}
+
+export function llmSafeFetch(
+  input: string | URL | Request,
+  init: SafeFetchOptions = {},
+): Promise<Response> {
+  return safeFetch(input, {
+    ...init,
+    agent: init.agent ?? llmPinnedIpAgent,
+  });
 }
 
 export async function safeFetch(

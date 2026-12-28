@@ -5,7 +5,7 @@ import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import type { ModelCapability, ProviderKind } from "@helloovo/shared";
 import { decryptAtRest } from "../lib/crypto.js";
-import { safeFetch } from "../lib/safe-fetch.js";
+import { llmSafeFetch } from "../lib/safe-fetch.js";
 
 export class CapabilityMismatchError extends Error {
   readonly code = "capability_mismatch";
@@ -75,7 +75,7 @@ export function createLanguageModel(
     );
   }
   const apiKey = resolveCredentialApiKey(credential, options.apiKey);
-  const providerFetch = (options.fetch ?? safeFetch) as never;
+  const providerFetch = (options.fetch ?? llmSafeFetch) as never;
   const baseURL = credential.baseUrl?.trim() || undefined;
 
   switch (credential.provider) {

@@ -159,6 +159,8 @@ export interface ToolContext {
   getSandbox: () => Promise<SandboxInstance>;
   /** Optional warm-only sandbox lookup (must NOT cold-boot a container). */
   getWarmSandbox?: () => SandboxInstance | null | Promise<SandboxInstance | null>;
+  /** Drop a dead/expired sandbox handle so the next `getSandbox()` recreates it. */
+  invalidateSandbox?: () => Promise<void>;
   onCloudFileWrite?: (relPath: string, data: string | Buffer) => Promise<void>;
   afterSandboxExec?: () => Promise<void>;
   emit: (payload: RunEventInput) => RunStreamEvent;
@@ -1450,11 +1452,29 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
             "Cloud sandbox is not configured; pass ovo_target_device for a paired device.",
           );
         }
-        const sandbox = await ctx.getSandbox();
-        await sandbox.renew(Math.max(600, Math.ceil(timeoutSeconds) + 120));
+        const isSandboxGone = (err: unknown): boolean => {
+          const msg = err instanceof Error ? err.message : String(err ?? "");
+          return /sandbox\s+\S+\s+not found|sandbox not found/i.test(msg);
+        };
+        const acquireAndRenew = async () => {
+          const sbx = await ctx.getSandbox();
+          await sbx.renew(Math.max(600, Math.ceil(timeoutSeconds) + 120));
+          return sbx;
+        };
+        let sandbox: SandboxInstance;
+        try {
+          sandbox = await acquireAndRenew();
+        } catch (err) {
+          if (ctx.invalidateSandbox && isSandboxGone(err)) {
+            await ctx.invalidateSandbox().catch(() => undefined);
+            sandbox = await acquireAndRenew();
+          } else {
+            throw err;
+          }
+        }
         if (!ctx.runBackgroundExec) {
-          try {
-            const result = await sandbox.exec(command, {
+          const runDirectExec = async (sbx: SandboxInstance) => {
+            const result = await sbx.exec(command, {
               workingDirectory: cwd ?? "/workspace",
               timeoutSeconds,
             });
@@ -1464,7 +1484,15 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
               return { ...result, ok: false, error: workdirErr };
             }
             return result;
+          };
+          try {
+            return await runDirectExec(sandbox);
           } catch (error) {
+            if (ctx.invalidateSandbox && isSandboxGone(error)) {
+              await ctx.invalidateSandbox().catch(() => undefined);
+              const fresh = await acquireAndRenew();
+              return await runDirectExec(fresh);
+            }
             const workdirErr = classifyExecWorkdirError(error, cwd);
             if (workdirErr) {
               return errorResult(workdirErr.code, workdirErr.message);
@@ -1473,27 +1501,42 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           }
         }
         const taskAbort = new AbortController();
-        const execPromise = sandbox.exec(command, {
-          workingDirectory: cwd ?? "/workspace",
-          timeoutSeconds,
-          signal: taskAbort.signal,
-        });
+        const startExec = (sbx: SandboxInstance) =>
+          sbx.exec(command, {
+            workingDirectory: cwd ?? "/workspace",
+            timeoutSeconds,
+            signal: taskAbort.signal,
+          });
+        let execPromise = startExec(sandbox);
         const waitMs = Math.max(0, ctx.autoBackgroundMs ?? EXEC_AUTO_BACKGROUND_MS);
         let timer: ReturnType<typeof setTimeout> | undefined;
         type RaceOutcome =
           | { state: "ok"; result: SandboxExecResult }
           | { state: "err"; error: unknown }
           | { state: "background" };
-        const outcome: RaceOutcome = await Promise.race([
-          execPromise.then(
-            (result): RaceOutcome => ({ state: "ok", result }),
-            (error): RaceOutcome => ({ state: "err", error }),
-          ),
-          new Promise<RaceOutcome>((resolve) => {
-            timer = setTimeout(() => resolve({ state: "background" }), waitMs);
-          }),
-        ]);
-        if (timer) clearTimeout(timer);
+        const raceExec = async (promise: Promise<SandboxExecResult>): Promise<RaceOutcome> => {
+          const res = await Promise.race([
+            promise.then(
+              (result): RaceOutcome => ({ state: "ok", result }),
+              (error): RaceOutcome => ({ state: "err", error }),
+            ),
+            new Promise<RaceOutcome>((resolve) => {
+              timer = setTimeout(() => resolve({ state: "background" }), waitMs);
+            }),
+          ]);
+          if (timer) {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+          return res;
+        };
+        let outcome = await raceExec(execPromise);
+        if (outcome.state === "err" && ctx.invalidateSandbox && isSandboxGone(outcome.error)) {
+          await ctx.invalidateSandbox().catch(() => undefined);
+          sandbox = await acquireAndRenew();
+          execPromise = startExec(sandbox);
+          outcome = await raceExec(execPromise);
+        }
         if (outcome.state === "ok") {
           await ctx.afterSandboxExec?.().catch(() => undefined);
           const workdirErr = classifyExecWorkdirError(outcome.result, cwd);

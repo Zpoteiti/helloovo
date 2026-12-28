@@ -239,7 +239,7 @@ describe("per-workspace archive sync & presigned R2 transfer", () => {
     expect(summary.pulledFiles).toBe(1);
     expect(fs.get("/workspaces/shared/a.txt")?.toString()).toBe("alpha");
     expect(presignGet).toHaveBeenCalledTimes(1);
-    expect(presignGet).toHaveBeenCalledWith(archKey, 120);
+    expect(presignGet).toHaveBeenCalledWith(archKey, 300);
     expect(read).toHaveBeenCalledWith(manKey);
     const curlCmd = commands.find((c) => c.includes("curl -f"))!;
     expect(curlCmd).toContain('chmod 600 "$cfg"');
@@ -364,8 +364,8 @@ describe("per-workspace archive sync & presigned R2 transfer", () => {
 
     const pushed = await session.pushAll();
     expect(pushed.pushedFiles).toBe(1);
-    expect(presignPut).toHaveBeenCalledWith(keyBig, 120);
-    expect(presignPut).not.toHaveBeenCalledWith(keyErr, 120);
+    expect(presignPut).toHaveBeenCalledWith(keyBig, 300);
+    expect(presignPut).not.toHaveBeenCalledWith(keyErr, 300);
     expect(pushed.warnings.some((w) => w.includes("S3 503 SlowDown"))).toBe(true);
     expect(store.get(keyErr)?.toString()).toBe("v1-err");
   });
