@@ -128,14 +128,7 @@ export async function setWorkspaceArchivePointer(
 export async function invalidateWorkspaceArchive(storagePrefix: string): Promise<number> {
   try {
     const client = getRedisClient();
-    const key = genRedisKey(storagePrefix);
-    const res = await client.eval(
-      `local n = redis.call("incr", KEYS[1]); redis.call("del", KEYS[2]); return n`,
-      2,
-      key,
-      archiveRedisKey(storagePrefix),
-    );
-    const next = Number(res);
+    const next = await client.incr(genRedisKey(storagePrefix));
     return Number.isFinite(next) ? next : 0;
   } catch {
     return 0;
