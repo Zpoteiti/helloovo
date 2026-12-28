@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { api, errorText } from "../lib/api";
 import { useAuth } from "../lib/auth";
+import { getBrowserTimezone } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { mergeCatalogModels } from "../lib/modelPicker";
 import type { ProviderCredential } from "../lib/types";
@@ -41,6 +42,33 @@ export function SetupPage() {
   );
   const [modelQuery, setModelQuery] = useState("");
   const [savingModel, setSavingModel] = useState<string | null>(null);
+
+  // Auto-sync the browser's IANA timezone once during onboarding (covers both
+  // email signup and Google OAuth without adding a DB migration).
+  useEffect(() => {
+    const userId = me?.user?.id;
+    if (!userId) return;
+    if (me?.timezone && me.timezone !== "UTC") return;
+    const detected = getBrowserTimezone();
+    if (!detected || detected === "UTC") return;
+    const key = `ovo:tz-autosynced:${userId}`;
+    try {
+      if (localStorage.getItem(key) === "1") return;
+      localStorage.setItem(key, "1");
+    } catch {
+      // Ignore storage errors and still try once.
+    }
+    void api
+      .patchMe({ timezone: detected })
+      .then(() => queryClient.invalidateQueries({ queryKey: ["me"] }))
+      .catch(() => {
+        try {
+          localStorage.removeItem(key);
+        } catch {
+          // ignore
+        }
+      });
+  }, [me?.user?.id, me?.timezone, queryClient]);
 
   const credentialsQuery = useQuery({
     queryKey: ["credentials"],
