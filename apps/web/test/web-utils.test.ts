@@ -15,6 +15,7 @@ import {
   updateOtherText,
   validateAskQuestionDrafts,
 } from "../src/components/chat/askQuestionHelpers";
+import { validatePasswordForm } from "../src/components/settings/AccountPasswordCard";
 import { resolveReasoningTiersForModel } from "../src/lib/models";
 import { mergeCatalogModels } from "../src/lib/modelPicker";
 import type { CatalogEntry, ChatMessage, ProviderCredential } from "../src/lib/types";
@@ -626,5 +627,65 @@ describe("ask_question helpers and message normalization", () => {
       message: "Unavailable in cron runs",
     });
     expect(calls[2]!.askQuestion!.questions).toHaveLength(1);
+  });
+});
+
+describe("validatePasswordForm", () => {
+  it("validates Google-only set-password mode and existing-password change mode", () => {
+    // Google-only user (!hasPassword) does not need currentPassword.
+    expect(
+      validatePasswordForm({
+        hasPassword: false,
+        currentPassword: "",
+        newPassword: "strong-password-123",
+        confirmPassword: "strong-password-123",
+        minLength: 8,
+        maxLength: 128,
+      }),
+    ).toBeNull();
+
+    // Existing password user requires currentPassword.
+    expect(
+      validatePasswordForm({
+        hasPassword: true,
+        currentPassword: "",
+        newPassword: "strong-password-123",
+        confirmPassword: "strong-password-123",
+        minLength: 8,
+        maxLength: 128,
+      }),
+    ).toEqual({ field: "currentPassword", code: "required" });
+
+    // Min/max bounds and mismatch.
+    expect(
+      validatePasswordForm({
+        hasPassword: false,
+        currentPassword: "",
+        newPassword: "short",
+        confirmPassword: "short",
+        minLength: 8,
+        maxLength: 128,
+      }),
+    ).toEqual({ field: "newPassword", code: "too_short" });
+    expect(
+      validatePasswordForm({
+        hasPassword: false,
+        currentPassword: "",
+        newPassword: "x".repeat(129),
+        confirmPassword: "x".repeat(129),
+        minLength: 8,
+        maxLength: 128,
+      }),
+    ).toEqual({ field: "newPassword", code: "too_long" });
+    expect(
+      validatePasswordForm({
+        hasPassword: true,
+        currentPassword: "old-password",
+        newPassword: "new-password-1",
+        confirmPassword: "new-password-2",
+        minLength: 8,
+        maxLength: 128,
+      }),
+    ).toEqual({ field: "confirmPassword", code: "mismatch" });
   });
 });

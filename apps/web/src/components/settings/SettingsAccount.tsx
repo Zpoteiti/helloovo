@@ -20,6 +20,7 @@ import {
   Spinner,
   Switch,
 } from "../ui";
+import { AccountPasswordCard } from "./AccountPasswordCard";
 import { PushNotificationsCard } from "./PushNotificationsCard";
 
 
@@ -286,6 +287,8 @@ export function SettingsAccount() {
           </Button>
         </div>
       </Card>
+
+      <AccountPasswordCard />
 
       <Card className="p-5">
         <div className="flex items-start justify-between gap-4">

@@ -83,6 +83,23 @@ export interface AuthConfig {
   publicBaseUrl: string;
 }
 
+export interface AccountPasswordStatus {
+  hasPassword: boolean;
+  providers: string[];
+  minPasswordLength: number;
+  maxPasswordLength: number;
+}
+
+export type UpdateAccountPasswordInput =
+  | { newPassword: string }
+  | { currentPassword: string; newPassword: string; revokeOtherSessions?: boolean };
+
+export interface UpdateAccountPasswordResult {
+  ok: true;
+  action: "set" | "changed";
+  hasPassword: true;
+}
+
 export interface Conversation {
   id: string;
   kind?: string;

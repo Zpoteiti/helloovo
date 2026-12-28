@@ -1,4 +1,5 @@
 import type {
+  AccountPasswordStatus,
   AskQuestionAnswers,
   Attachment,
   AuthConfig,
@@ -49,6 +50,8 @@ import type {
   StartVoiceCallResponse,
   TestConnectionInput,
   TestConnectionResult,
+  UpdateAccountPasswordInput,
+  UpdateAccountPasswordResult,
   UpdateProviderCredentialInput,
   UsageResponse,
   VoiceActiveTask,
@@ -133,6 +136,13 @@ export const api = {
     }),
   deleteAvatar: () =>
     request<{ image: null }>("/api/me/avatar", { method: "DELETE" }),
+  getPasswordStatus: () =>
+    request<AccountPasswordStatus>("/api/account/password-status"),
+  updatePassword: (input: UpdateAccountPasswordInput) =>
+    request<UpdateAccountPasswordResult>("/api/account/password", {
+      method: "POST",
+      body: input,
+    }),
 
   // Memory
   getMemory: async (): Promise<MemoryResponse> => {
