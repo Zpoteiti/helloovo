@@ -161,6 +161,8 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `DELETE /api/mcp/servers/:id`
 
 ### `me.ts`
+- `POST /api/account/password`
+- `GET /api/account/password-status`
 - `GET /api/avatars/:userId/:filename`
 - `DELETE /api/me`
 - `GET /api/me`
