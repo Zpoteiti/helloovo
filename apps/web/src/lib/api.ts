@@ -109,6 +109,8 @@ export const api = {
     name?: string;
     language?: "en" | "zh";
   }) => request<MeResponse>("/api/me", { method: "PATCH", body: input }),
+  deleteMe: (confirmEmail: string) =>
+    request<{ ok: true }>("/api/me", { method: "DELETE", body: { confirmEmail } }),
 
   // Memory
   getMemory: async (): Promise<MemoryResponse> => {

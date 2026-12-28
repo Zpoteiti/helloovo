@@ -1,14 +1,24 @@
 import { Hono } from "hono";
-import { and, eq, inArray, or } from "drizzle-orm";
+import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import { z } from "zod";
 import { ModelRefSchema } from "@helloovo/shared";
 import { db } from "../db/index.js";
 import {
+  agentRuns,
+  channelConnections,
+  devices,
   members,
+  organizations,
   providerCredentials,
   userPreferences,
   users,
+  workspaces,
 } from "../db/schema.js";
+import { cancelRun } from "../agent/runtime.js";
+import { evictSandboxesForUser } from "../agent/sandbox-registry.js";
+import { channelManager } from "../channels/manager.js";
+import { closeDeviceConnection } from "../mcp/device-gateway.js";
+import { workspaceStorage } from "../storage/index.js";
 import { canAccessModelCredential } from "../security/access.js";
 import { getServerFingerprint } from "../security/server-identity.js";
 import {
@@ -33,6 +43,9 @@ const memoryPutSchema = z.object({ content: z.string() });
 const rollbackSchema = z.object({
   doc: z.enum(["memory", "soul"]),
   version: z.number().int().min(1),
+});
+const deleteMeSchema = z.object({
+  confirmEmail: z.string().email(),
 });
 
 async function hasAnyAccessibleChatModel(userId: string): Promise<boolean> {
@@ -281,6 +294,149 @@ meRoutes.post("/api/me/memory/rollback", async (c) => {
       content: updated.content,
       version: updated.version,
     });
+  } catch (error) {
+    return handleRouteError(c, error);
+  }
+});
+
+meRoutes.delete("/api/me", async (c) => {
+  try {
+    const user = await requireUser(c);
+    const body = await parseJsonBody(c, deleteMeSchema);
+    const [userRow] = await db
+      .select({ id: users.id, email: users.email })
+      .from(users)
+      .where(eq(users.id, user.id))
+      .limit(1);
+    if (!userRow) {
+      return c.json({ error: { code: "unauthorized", message: "User not found" } }, 401);
+    }
+    if (body.confirmEmail.trim().toLowerCase() !== userRow.email.trim().toLowerCase()) {
+      return c.json(
+        {
+          error: {
+            code: "validation_error",
+            message: "Confirmation email does not match your account email.",
+          },
+        },
+        400,
+      );
+    }
+
+    // Refuse deletion while the user is the sole owner of any organization.
+    const ownedMemberships = await db
+      .select({
+        orgId: members.organizationId,
+        orgName: organizations.name,
+      })
+      .from(members)
+      .innerJoin(organizations, eq(organizations.id, members.organizationId))
+      .where(and(eq(members.userId, user.id), eq(members.role, "owner")));
+    if (ownedMemberships.length > 0) {
+      const soleOwnedNames: string[] = [];
+      for (const membership of ownedMemberships) {
+        const owners = await db
+          .select({ userId: members.userId })
+          .from(members)
+          .where(
+            and(
+              eq(members.organizationId, membership.orgId),
+              eq(members.role, "owner"),
+            ),
+          );
+        if (owners.length <= 1) {
+          soleOwnedNames.push(membership.orgName);
+        }
+      }
+      if (soleOwnedNames.length > 0) {
+        return c.json(
+          {
+            error: {
+              code: "conflict",
+              message: `Transfer ownership or delete organization(s) first: ${soleOwnedNames.join(", ")}`,
+            },
+          },
+          409,
+        );
+      }
+    }
+
+    // Gather personal resources to clean up before cascading DB deletion.
+    const [userDevices, personalChannels, activeRuns, personalWorkspaces] =
+      await Promise.all([
+        db
+          .select({ id: devices.id })
+          .from(devices)
+          .where(eq(devices.ownerUserId, user.id)),
+        db
+          .select({ id: channelConnections.id })
+          .from(channelConnections)
+          .where(
+            and(
+              eq(channelConnections.userId, user.id),
+              isNull(channelConnections.orgId),
+            ),
+          ),
+        db
+          .select({ id: agentRuns.id })
+          .from(agentRuns)
+          .where(
+            and(
+              eq(agentRuns.userId, user.id),
+              inArray(agentRuns.status, ["queued", "running", "waiting_approval"]),
+            ),
+          ),
+        db
+          .select({ storagePrefix: workspaces.storagePrefix })
+          .from(workspaces)
+          .where(
+            and(
+              eq(workspaces.ownerUserId, user.id),
+              isNull(workspaces.orgId),
+            ),
+          ),
+      ]);
+
+    await Promise.allSettled([
+      ...activeRuns.map((run) => cancelRun(run.id)),
+      ...personalChannels.map((ch) => channelManager.stopConnection(ch.id)),
+      evictSandboxesForUser(user.id),
+    ]);
+    for (const dev of userDevices) {
+      closeDeviceConnection(dev.id, 4001, "account_deleted");
+    }
+
+    await db.delete(users).where(eq(users.id, user.id));
+
+    // Best-effort cleanup of personal workspace / user objects in S3/R2.
+    const prefixes = new Set<string>([
+      `users/${user.id}/`,
+      ...personalWorkspaces
+        .map((ws) => ws.storagePrefix.replace(/\/+$/, "") + "/")
+        .filter((p) => p.length > 1),
+    ]);
+    for (const prefix of prefixes) {
+      try {
+        const objects = await workspaceStorage.list(prefix, { limit: 1000 });
+        await Promise.allSettled(
+          objects.map((obj) => workspaceStorage.delete(obj.key)),
+        );
+      } catch {
+        // Object cleanup is best-effort after account deletion succeeds.
+      }
+    }
+
+    c.header(
+      "Set-Cookie",
+      "better-auth.session_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
+      { append: true },
+    );
+    c.header(
+      "Set-Cookie",
+      "__Secure-better-auth.session_token=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax",
+      { append: true },
+    );
+    return c.json({ ok: true });
   } catch (error) {
     return handleRouteError(c, error);
   }

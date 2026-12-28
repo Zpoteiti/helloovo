@@ -254,7 +254,13 @@ export function AuthPage() {
             {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
 
             {tab === "login" ? (
-              <>
+              <form
+                className="space-y-4"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (busy === null) void handleLogin();
+                }}
+              >
                 <Field label={t("auth.emailLabel")}>
                   <Input
                     type="email"
@@ -279,9 +285,6 @@ export function AuthPage() {
                       }}
                       placeholder={t("auth.passwordPlaceholder")}
                       className="pr-9"
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") void handleLogin();
-                      }}
                     />
                     <button
                       type="button"
@@ -303,20 +306,26 @@ export function AuthPage() {
                   </button>
                 </div>
                 <Button
+                  type="submit"
                   variant="primary"
                   size="lg"
                   className="w-full"
-                  onClick={() => void handleLogin()}
                   disabled={busy !== null}
                 >
                   {busy === "login" ? <Spinner className="h-4 w-4" /> : null}
                   {busy === "login" ? t("auth.signingIn") : t("auth.signIn")}
                 </Button>
-              </>
+              </form>
             ) : null}
 
             {tab === "signup" ? (
-              <>
+              <form
+                className="space-y-4"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (busy === null) void handleSignup();
+                }}
+              >
                 <Field label={t("auth.name")}>
                   <Input
                     autoComplete="name"
@@ -373,20 +382,26 @@ export function AuthPage() {
                   <TurnstileWidget siteKey={turnstileSiteKey} onToken={setTurnstileToken} />
                 ) : null}
                 <Button
+                  type="submit"
                   variant="primary"
                   size="lg"
                   className="w-full"
-                  onClick={() => void handleSignup()}
                   disabled={busy !== null}
                 >
                   {busy === "signup" ? <Spinner className="h-4 w-4" /> : null}
                   {busy === "signup" ? t("auth.creating") : t("auth.createAccount")}
                 </Button>
-              </>
+              </form>
             ) : null}
 
             {tab === "verify" ? (
-              <>
+              <form
+                className="space-y-4"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (busy === null) void handleVerify();
+                }}
+              >
                 <div className="flex items-start gap-2.5 rounded-lg border border-border bg-surface2/50 px-3 py-2.5">
                   <Mail className="mt-0.5 h-4 w-4 shrink-0 text-accent" />
                   <p className="text-xs leading-relaxed text-muted">{t("auth.verifyDesc")}</p>
@@ -414,10 +429,10 @@ export function AuthPage() {
                   <TurnstileWidget siteKey={turnstileSiteKey} onToken={setTurnstileToken} />
                 ) : null}
                 <Button
+                  type="submit"
                   variant="primary"
                   size="lg"
                   className="w-full"
-                  onClick={() => void handleVerify()}
                   disabled={busy !== null}
                 >
                   {busy === "verify" ? <Spinner className="h-4 w-4" /> : null}
@@ -441,11 +456,17 @@ export function AuthPage() {
                     {t("auth.backToLogin")}
                   </button>
                 </div>
-              </>
+              </form>
             ) : null}
 
             {tab === "forgot" ? (
-              <>
+              <form
+                className="space-y-4"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (busy === null) void handleForgot();
+                }}
+              >
                 <div className="flex items-start gap-2.5 rounded-lg border border-border bg-surface2/50 px-3 py-2.5">
                   <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-accent" />
                   <p className="text-xs leading-relaxed text-muted">{t("auth.forgotDesc")}</p>
@@ -463,10 +484,10 @@ export function AuthPage() {
                   <TurnstileWidget siteKey={turnstileSiteKey} onToken={setTurnstileToken} />
                 ) : null}
                 <Button
+                  type="submit"
                   variant="primary"
                   size="lg"
                   className="w-full"
-                  onClick={() => void handleForgot()}
                   disabled={busy !== null}
                 >
                   {busy === "forgot" ? <Spinner className="h-4 w-4" /> : null}
@@ -480,7 +501,7 @@ export function AuthPage() {
                   <ArrowLeft className="h-3.5 w-3.5" />
                   {t("auth.backToLogin")}
                 </button>
-              </>
+              </form>
             ) : null}
 
             {oauthProviders.length > 0 && (tab === "login" || tab === "signup") ? (

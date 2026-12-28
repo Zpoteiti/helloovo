@@ -4,6 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   LogOut,
   ShieldCheck,
+  Trash2,
   UserRound,
 } from "lucide-react";
 import { api, errorText } from "../../lib/api";
@@ -35,6 +36,10 @@ export function SettingsAccount() {
   const [profileError, setProfileError] = useState<string | null>(null);
   const [signOutOpen, setSignOutOpen] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [confirmEmail, setConfirmEmail] = useState("");
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   useEffect(() => {
     setName(me?.user?.name ?? "");
@@ -71,6 +76,28 @@ export function SettingsAccount() {
       setSigningOut(false);
       setSignOutOpen(false);
       navigate("/auth", { replace: true });
+    }
+  };
+
+  const userEmail = me?.user?.email ?? "";
+  const emailMatches =
+    Boolean(userEmail) &&
+    confirmEmail.trim().toLowerCase() === userEmail.trim().toLowerCase();
+
+  const handleDeleteAccount = async () => {
+    if (!emailMatches) return;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await api.deleteMe(confirmEmail.trim());
+      setDeleteOpen(false);
+      queryClient.clear();
+      setMe(undefined);
+      navigate("/auth", { replace: true });
+    } catch (err) {
+      setDeleteError(errorText(err, t("common.error")));
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -143,10 +170,23 @@ export function SettingsAccount() {
           </div>
         ) : null}
 
-        <div className="mt-5 border-t border-border pt-4">
+        <div className="mt-5 flex flex-wrap items-center gap-2 border-t border-border pt-4">
           <Button variant="danger" size="sm" onClick={() => setSignOutOpen(true)}>
             <LogOut className="h-3.5 w-3.5" />
             {t("settings.signOut")}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="text-danger hover:bg-danger/10 hover:text-danger"
+            onClick={() => {
+              setConfirmEmail("");
+              setDeleteError(null);
+              setDeleteOpen(true);
+            }}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            {t("settings.deleteAccount")}
           </Button>
         </div>
       </Card>
@@ -170,6 +210,48 @@ export function SettingsAccount() {
           </>
         }
       />
+
+      <Modal
+        open={deleteOpen}
+        onClose={() => !deleting && setDeleteOpen(false)}
+        title={t("settings.deleteAccount")}
+        description={t("settings.deleteAccountDesc")}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setDeleteOpen(false)} disabled={deleting}>
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="danger"
+              onClick={() => void handleDeleteAccount()}
+              disabled={deleting || !emailMatches}
+            >
+              {deleting ? <Spinner className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
+              {t("settings.deleteAccountAction")}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          {deleteError ? <InlineAlert tone="error">{deleteError}</InlineAlert> : null}
+          <Field
+            label={t("settings.deleteAccountConfirm", { email: userEmail })}
+          >
+            <Input
+              type="email"
+              value={confirmEmail}
+              onChange={(event) => setConfirmEmail(event.target.value)}
+              placeholder={t("settings.deleteAccountPlaceholder")}
+              autoComplete="off"
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && emailMatches && !deleting) {
+                  void handleDeleteAccount();
+                }
+              }}
+            />
+          </Field>
+        </div>
+      </Modal>
     </div>
   );
 }

@@ -153,6 +153,7 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `DELETE /api/mcp/servers/:id`
 
 ### `me.ts`
+- `DELETE /api/me`
 - `GET /api/me`
 - `PATCH /api/me`
 - `GET /api/me/memory`

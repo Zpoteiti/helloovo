@@ -96,7 +96,7 @@ const privacyEn = [
   {
     title: "Retention and your choices",
     body: [
-      "You can edit or delete memories, workspaces, devices, credentials, and automations at any time. Deleting a resource removes it from the active service; backups and logs expire on a limited operational schedule. You may request account deletion by contacting the operator of this deployment.",
+      "You can edit or delete memories, workspaces, devices, credentials, and automations at any time. Deleting a resource removes it from the active service; backups and logs expire on a limited operational schedule. You can permanently delete your account at any time from Settings → Account.",
     ],
   },
   {
@@ -146,7 +146,7 @@ const privacyZh = [
   {
     title: "保留期限与你的选择",
     body: [
-      "你可以随时编辑或删除记忆、工作区、设备、凭证和自动化。删除资源后，它会从活跃服务中移除；备份与日志会在有限运维周期内过期。你可以联系本部署的运营者申请删除账号。",
+      "你可以随时编辑或删除记忆、工作区、设备、凭证和自动化。删除资源后，它会从活跃服务中移除；备份与日志会在有限运维周期内过期。你可以随时在“设置 → 账号”中永久删除自己的账号。",
     ],
   },
   {
