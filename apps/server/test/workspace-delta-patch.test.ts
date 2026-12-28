@@ -25,6 +25,21 @@ function installCasArchiveLuaSupport(): void {
   const client = getRedisClient();
   const origEval = client.eval.bind(client);
   client.eval = async (script: string, numkeys: number, ...args: (string | number)[]) => {
+    if (script.includes("local snapshotGen = tonumber")) {
+      const genKey = String(args[0]);
+      const archKey = String(args[1]);
+      const snapshotGen = Number.parseInt(String(args[2]), 10);
+      const payload = String(args[3]);
+      const cur = Number.parseInt((await client.get(genKey)) ?? "0", 10);
+      if (snapshotGen > cur) return 0;
+      const existingRaw = await client.get(archKey);
+      if (existingRaw) {
+        const parsed = JSON.parse(existingRaw) as { gen?: number };
+        if (typeof parsed.gen === "number" && parsed.gen >= snapshotGen) return 0;
+      }
+      await client.set(archKey, payload);
+      return 1;
+    }
     if (script.includes("local cur = tonumber")) {
       const genKey = String(args[0]);
       const archKey = String(args[1]);
@@ -316,7 +331,7 @@ describe("workspace base tarball + ETag delta patch", () => {
     const summary = await session.pullAll();
 
     expect(summary.pulledFiles).toBe(2);
-    expect(env.execCalls.some((c) => c.includes("curl --parallel --parallel-max 16"))).toBe(true);
+    expect(env.execCalls.some((c) => c.includes("curl --parallel --parallel-max 24"))).toBe(true);
     expect(summary.warnings.some((w) => w.includes("falling back to full pull"))).toBe(true);
 
     // Unexpected pointer.gen > currentGen also falls back to full parallel pull.
@@ -335,7 +350,7 @@ describe("workspace base tarball + ETag delta patch", () => {
     const session2 = new SandboxSyncSession(env2.sandbox, env2.storage, [makePlan(prefix2)]);
     const summary2 = await session2.pullAll();
     expect(summary2.pulledFiles).toBe(1);
-    expect(env2.execCalls.some((c) => c.includes("curl --parallel --parallel-max 16"))).toBe(true);
+    expect(env2.execCalls.some((c) => c.includes("curl --parallel --parallel-max 24"))).toBe(true);
 
     // Transient storage.list() failure during dirty baseline pull never deletes baseline files.
     const prefix3 = "users/u-list-err/workspace";
@@ -417,5 +432,33 @@ describe("workspace base tarball + ETag delta patch", () => {
     });
     expect(env.del).toHaveBeenCalledWith(archiveKeyForGen(prefix, 2));
     expect(env.del).toHaveBeenCalledWith(manifestKeyForGen(prefix, 2));
+  });
+
+  it("retains a cold-pull baseline archive via monotonic CAS even when gen bumps mid-pull", async () => {
+    const prefix = "users/u-cold-mono/workspace";
+    const env = makeDeltaEnv(prefix, {
+      [`${prefix}/a.txt`]: { body: Buffer.from("aaa"), etag: "etag-a" },
+      [`${prefix}/b.txt`]: { body: Buffer.from("bbb"), etag: "etag-b" },
+    });
+    const origExec = env.sandbox.exec.bind(env.sandbox);
+    env.sandbox.exec = vi.fn(async (cmd, opts) => {
+      if (cmd.includes("tar -czf")) {
+        await invalidateWorkspaceArchive(prefix); // gen 0 -> 1 mid-pull
+      }
+      return origExec(cmd, opts);
+    });
+
+    const session = new SandboxSyncSession(env.sandbox, env.storage, [makePlan(prefix)]);
+    const summary = await session.pullAll();
+    expect(summary.pulledFiles).toBe(2);
+    expect(await getWorkspaceArchiveGen(prefix)).toBe(1);
+    expect(await getWorkspaceArchivePointer(prefix)).toEqual({
+      gen: 0,
+      archiveKey: archiveKeyForGen(prefix, 0),
+      manifestKey: manifestKeyForGen(prefix, 0),
+    });
+
+    const id = sha(prefix).slice(0, 24);
+    await getRedisClient().del(`ovo:ws:gen:${id}`, `ovo:ws:archive:${id}`);
   });
 });

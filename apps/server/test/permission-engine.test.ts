@@ -142,6 +142,56 @@ describe("permission engine", () => {
     expect(engine.evaluate({ mode: "build", toolName: "exec", args: { command: "write_test" } }).verdict).toBe("allow");
     expect(engine.evaluate({ mode: "build", toolName: "write_file", targetDevice: "laptop-1", unattended: true }).verdict).toBe("deny");
     expect(engine.evaluate({ mode: "build", toolName: "exec", args: { command: "ls" }, unattended: true }).verdict).toBe("deny");
+    // Unattended isolated cloud sandbox exec is allowed in build mode, except .env reads,
+    // plan mode, or non-cloud paired targets.
+    expect(
+      engine.evaluate({
+        mode: "build",
+        toolName: "exec",
+        args: { command: "python3 -c 'print(1)' && mkdir -p /workspace/tmp" },
+        isolatedSandbox: true,
+        targetDevice: null,
+        unattended: true,
+      }).verdict,
+    ).toBe("allow");
+    expect(
+      engine.evaluate({
+        mode: "build",
+        toolName: "exec",
+        args: { command: "ls" },
+        isolatedSandbox: true,
+        targetDevice: "server",
+        unattended: true,
+      }).verdict,
+    ).toBe("allow");
+    expect(
+      engine.evaluate({
+        mode: "build",
+        toolName: "exec",
+        args: { command: "ls" },
+        isolatedSandbox: true,
+        targetDevice: "laptop-1",
+        unattended: true,
+      }).verdict,
+    ).toBe("deny");
+    expect(
+      engine.evaluate({
+        mode: "build",
+        toolName: "read_file",
+        args: { path: ".env" },
+        unattended: true,
+      }).verdict,
+    ).toBe("deny");
+    expect(
+      engine.evaluate({
+        mode: "plan",
+        toolName: "exec",
+        args: { command: "ls" },
+        isolatedSandbox: true,
+        targetDevice: null,
+        unattended: true,
+      }).verdict,
+    ).toBe("deny");
     // Full access (`unrestricted`): auto-allow including destructive exec (scanner still blocks injections).
     expect(engine.evaluate({ mode: "unrestricted", toolName: "write_file", targetDevice: "laptop-1" }).verdict).toBe("allow");
     expect(engine.evaluate({ mode: "unrestricted", toolName: "exec", args: { command: "rm -rf /tmp/build" } }).verdict).toBe("allow");

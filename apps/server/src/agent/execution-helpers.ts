@@ -382,9 +382,15 @@ export async function recordStepUsageLedger(input: {
   });
 }
 
+export function isSandboxNotFoundError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  return /sandbox\s+\S+\s+not found|sandbox not found/i.test(msg);
+}
+
 export interface ManagedSandbox {
   getSandbox: () => Promise<SandboxInstance>;
   getWarmSandbox: () => SandboxInstance | null;
+  invalidateSandbox: () => Promise<void>;
   onCloudFileWrite: (relPath: string, data: string | Buffer) => Promise<void>;
   afterSandboxExec: () => Promise<void>;
   cleanup: () => Promise<void>;
@@ -627,6 +633,26 @@ export function createManagedSandbox(input: {
     },
 
     getWarmSandbox: () => (sandboxEvicted ? null : sandbox),
+
+    invalidateSandbox: async () => {
+      const currentWarm = warmRecord;
+      const currentSandbox = sandbox;
+      const locked = hasWarmLock;
+      warmRecord = null;
+      sandbox = null;
+      hasWarmLock = false;
+      syncSession = null;
+      sandboxPromise = null;
+      if (currentWarm) {
+        await removeWarmSandbox(currentWarm.sandboxId, currentWarm.conversationId);
+        if (locked) {
+          await releaseWarmSandboxLock(currentWarm.sandboxId, lockToken);
+        }
+      }
+      if (currentSandbox) {
+        await currentSandbox.close().catch(() => undefined);
+      }
+    },
 
     onCloudFileWrite: async (relPath, data) => {
       if (!syncSession) return;
