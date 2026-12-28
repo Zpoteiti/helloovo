@@ -125,6 +125,7 @@ import {
 } from "./active-runs.js";
 import {
   appendTrailingUserContext,
+  attachmentWorkspacePath,
   buildSystemInstructions,
   hydrateModelMessages,
 } from "./message-mapping.js";
@@ -1655,10 +1656,11 @@ export async function buildUserMessageParts(
       ? (await listAccessibleWorkspacesForUser(userId)).map((ws) => ws.storagePrefix)
       : [];
   for (const attachment of attachments) {
+    const wsPath = attachmentWorkspacePath(attachment.storageKey, attachment.filename);
     if (attachment.mimeType.startsWith("image/")) {
       userParts.push({
         type: "text",
-        text: `[Image attachment: /workspace/attachments/${attachment.filename} (${attachment.mimeType}, ${attachment.sizeBytes} bytes)]`,
+        text: `[Image attachment: ${wsPath} (${attachment.mimeType}, ${attachment.sizeBytes} bytes) — attached inline when vision is enabled; do not call read_file on it unless you need the file on disk.]`,
       });
       const keyAllowed = allowedPrefixes.some((prefix) =>
         attachment.storageKey.startsWith(`${prefix}/`),
@@ -1675,7 +1677,7 @@ export async function buildUserMessageParts(
     } else {
       userParts.push({
         type: "text",
-        text: `[File attachment: /workspace/attachments/${attachment.filename} (${attachment.mimeType}, ${attachment.sizeBytes} bytes)]`,
+        text: `[File attachment: ${wsPath} (${attachment.mimeType}, ${attachment.sizeBytes} bytes)]`,
       });
     }
   }
