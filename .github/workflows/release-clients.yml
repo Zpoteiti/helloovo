@@ -55,12 +55,18 @@ jobs:
             NOTES=$(cat <<'EOF'
           ## helloovo Desktop clients
 
-          > [!WARNING]
-          > **Unsigned pre-release builds.** These desktop artifacts are built in unsigned preview mode (no Windows or macOS signing certificates). Windows SmartScreen / macOS Gatekeeper may warn. Verify the source and checksums before running.
+          > [!NOTE]
+          > **Unsigned builds.** No Windows or macOS code-signing certificate is configured yet. Verify downloaded files against `SHA256SUMS.txt` before installing.
+          >
+          > - **Windows (SmartScreen warning)**: Click **More info** → **Run anyway**.
+          > - **macOS (Gatekeeper warning)**: Drag `helloovo.app` to Applications, then either right-click → **Open**, or run:
+          >   `xattr -dr com.apple.quarantine /Applications/helloovo.app`
+          > - **Linux**: `chmod +x helloovo-Linux-x64.AppImage && ./helloovo-Linux-x64.AppImage` (or `sudo dpkg -i helloovo-Linux-x64.deb`).
 
           - Linux: AppImage + deb (x64)
           - Windows: NSIS installer (x64)
           - macOS: DMG (arm64 + x64)
+          - Checksums: `SHA256SUMS.txt`
           EOF
             )
             FLAGS=(--title "helloovo ${TAG}" --notes "$NOTES" --generate-notes)
@@ -155,3 +161,25 @@ jobs:
             exit 1
           fi
           gh release upload "$TAG" "${files[@]}" --clobber -R "$GITHUB_REPOSITORY"
+
+  checksums:
+    name: Publish SHA256SUMS.txt
+    needs: [meta, build-desktop]
+    if: needs.meta.outputs.upload_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate and upload SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          cd artifacts
+          sha256sum *.AppImage *.deb *.exe *.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" SHA256SUMS.txt --clobber -R "$GITHUB_REPOSITORY"
