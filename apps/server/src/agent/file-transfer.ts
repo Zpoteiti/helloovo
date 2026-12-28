@@ -20,6 +20,7 @@ import {
 } from "../skills/registry.js";
 import { sanitizeStorageKey, type WorkspaceStorage } from "../storage/index.js";
 import { assertWorkspaceQuota } from "../storage/quota.js";
+import { invalidateWorkspaceArchive } from "./workspace-archive-cache.js";
 
 export interface FileTransferInput {
   src_device: string;
@@ -215,6 +216,7 @@ export async function executeFileTransfer(
         await ctx.storage.delete(file.key).catch(() => undefined);
       }
     }
+    await invalidateWorkspaceArchive(ctx.workspacePrefix).catch(() => undefined);
     if (shouldInvalidateSkillsForPath(srcRel) || shouldInvalidateSkillsForPath(dstRel)) {
       await invalidateSkillsIndex(ctx.userId, ctx.storage, ctx.workspacePrefix);
     }
@@ -257,6 +259,7 @@ export async function executeFileTransfer(
       for (const file of plan.files) {
         await ctx.storage.delete(file.key).catch(() => undefined);
       }
+      await invalidateWorkspaceArchive(ctx.workspacePrefix).catch(() => undefined);
       if (shouldInvalidateSkillsForPath(srcRel)) {
         await invalidateSkillsIndex(ctx.userId, ctx.storage, ctx.workspacePrefix);
       }
@@ -314,6 +317,7 @@ export async function executeFileTransfer(
           storageKey: targetKey,
           maxBytes: TRANSFER_MAX_FILE_BYTES,
           ownerUserId: ctx.userId,
+          workspacePrefix: ctx.workspacePrefix,
         }),
       });
     }

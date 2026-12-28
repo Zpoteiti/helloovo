@@ -1,6 +1,7 @@
 import { asc, eq } from "drizzle-orm";
 import { db, type Database } from "../db/index.js";
 import { messages, type MessageRow } from "../db/schema.js";
+import { invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
 import { safeFetch } from "../lib/safe-fetch.js";
 import type { WorkspaceStorage } from "../storage/index.js";
 import type { ChannelKind, InboundAttachment } from "./types.js";
@@ -155,6 +156,7 @@ export async function ingestInboundAttachments(input: {
       const isImage = mimeType.startsWith("image/") || attachment.kind === "image";
       const key = `${input.workspacePrefix}/channels/${input.channelType}/${input.connectionId}/${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${safeName}`;
       await input.storage.write(key, buffer, mimeType);
+      await invalidateWorkspaceArchive(input.workspacePrefix).catch(() => undefined);
       stored.push({
         kind: isImage ? "image" : "file",
         storageKey: key,

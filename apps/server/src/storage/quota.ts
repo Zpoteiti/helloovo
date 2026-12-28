@@ -34,7 +34,8 @@ export async function getUserWorkspaceUsage(
   let usedBytes = 0;
   let existingBytes = 0;
   for (const ws of owned) {
-    const objects = await storage.list(ws.storagePrefix, { limit: 50_000 });
+    // Pass a generous high limit so quota checks do not silently truncate at 50k objects.
+    const objects = await storage.list(ws.storagePrefix, { limit: Number.MAX_SAFE_INTEGER });
     for (const obj of objects) {
       usedBytes += obj.size;
       if (existingKey && obj.key === existingKey) {

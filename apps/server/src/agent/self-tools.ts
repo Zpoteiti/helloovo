@@ -65,6 +65,7 @@ import {
   slugifySkillId,
 } from "../skills/registry.js";
 import { workspaceStorage } from "../storage/index.js";
+import { invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
 import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
 
 export interface SelfConfigToolDef {
@@ -954,6 +955,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
         }),
         "text/markdown",
       );
+      await invalidateWorkspaceArchive(defaultWs.storagePrefix).catch(() => undefined);
       await invalidateSkillsIndex(userId, workspaceStorage, defaultWs.storagePrefix);
       return {
         ok: true,
@@ -991,6 +993,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
         }),
         "text/markdown",
       );
+      await invalidateWorkspaceArchive(defaultWs.storagePrefix).catch(() => undefined);
       await invalidateSkillsIndex(userId, workspaceStorage, defaultWs.storagePrefix);
       return { ok: true, skill: { id, name: parsed.name, enabled: body.enabled } };
     },
@@ -1012,6 +1015,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
         await workspaceStorage.delete(obj.key);
       }
       await markBuiltinSkillDeleted(id, workspaceStorage, defaultWs.storagePrefix);
+      await invalidateWorkspaceArchive(defaultWs.storagePrefix).catch(() => undefined);
       await invalidateSkillsIndex(userId, workspaceStorage, defaultWs.storagePrefix);
       return { ok: true, deletedId: id };
     },

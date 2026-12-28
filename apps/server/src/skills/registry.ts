@@ -4,6 +4,7 @@ import {
   publishJson,
   subscribeJson,
 } from "../infra/redis.js";
+import { invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
 import { sha256Hex } from "../lib/crypto.js";
 import type { WorkspaceStorage } from "../storage/index.js";
 
@@ -561,6 +562,7 @@ export async function ensureUserBuiltinSkills(
   }
   syncedBuildByUser.set(userId, BUILTIN_BUILD_HASH);
   if (changed) {
+    await invalidateWorkspaceArchive(workspacePrefix).catch(() => undefined);
     await invalidateSkillsIndex(userId, storage, workspacePrefix);
   }
   return { changed };
@@ -580,6 +582,7 @@ export async function resetBuiltinSkill(
   await storage.write(`${workspacePrefix}/skills/${builtin.id}/SKILL.md`, expectedMd, "text/markdown");
   manifest.entries[builtin.id] = { sha256: expectedHash };
   await saveManifest(storage, workspacePrefix, manifest);
+  await invalidateWorkspaceArchive(workspacePrefix).catch(() => undefined);
   await invalidateSkillsIndex(userId, storage, workspacePrefix);
   syncedBuildByUser.set(userId, BUILTIN_BUILD_HASH);
   return true;
@@ -598,6 +601,7 @@ export async function resetAllBuiltinSkills(
     manifest.entries[builtin.id] = { sha256: expectedHash };
   }
   await saveManifest(storage, workspacePrefix, manifest);
+  await invalidateWorkspaceArchive(workspacePrefix).catch(() => undefined);
   await invalidateSkillsIndex(userId, storage, workspacePrefix);
   syncedBuildByUser.set(userId, BUILTIN_BUILD_HASH);
   return BUILTIN_SKILLS.length;
