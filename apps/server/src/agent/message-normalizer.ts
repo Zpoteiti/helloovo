@@ -240,13 +240,34 @@ export function normalizeMessagesForProvider(
       for (const part of message.content) {
         if (part.type === "reasoning" || part.type === "reasoning-file") {
           if (options.reasoning === "none") continue;
+          const partSource = (part as { sourceProvider?: ProviderKind }).sourceProvider;
+          const effectiveSource = partSource ?? options.sourceProvider;
+          const partSwitched =
+            effectiveSource !== undefined && effectiveSource !== options.targetProvider;
+          if (partSwitched || switchedProvider) continue;
           const kept = filterProviderOptions(
             part.providerOptions as Record<string, unknown> | undefined,
             targetKeys,
             true,
           );
-          if (switchedProvider || !kept) continue;
-          content.push({ ...part, providerOptions: kept } as AssistantPart);
+          if (kept) {
+            const cleanPart = { ...part, providerOptions: kept } as Record<string, unknown>;
+            delete cleanPart.sourceProvider;
+            content.push(cleanPart as AssistantPart);
+            continue;
+          }
+          // Preserve unsigned plain-text reasoning_content for OpenAI-compatible
+          // providers (e.g. DeepSeek tool loops require reasoning_content replay).
+          if (
+            part.type === "reasoning" &&
+            options.targetProvider === "openai_compatible" &&
+            (effectiveSource === "openai_compatible" || effectiveSource === undefined)
+          ) {
+            content.push({
+              type: "reasoning",
+              text: part.text,
+            } as AssistantPart);
+          }
           continue;
         }
         if (part.type === "tool-call") {

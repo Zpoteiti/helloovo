@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Brain, ChevronDown } from "lucide-react";
 import { useI18n } from "../../lib/i18n";
 import { cn } from "../ui";
@@ -12,6 +12,13 @@ export function ThinkingBlock({
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open || !active || !bodyRef.current) return;
+    bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
+  }, [open, active, content]);
+
   if (!content.trim()) return null;
   return (
     <div className="mb-3">
@@ -28,7 +35,13 @@ export function ThinkingBlock({
         />
       </button>
       {open ? (
-        <div className="mt-1.5 border-l-2 border-border py-0.5 pl-3 font-serif text-sm leading-relaxed whitespace-pre-wrap text-muted italic">
+        <div
+          ref={bodyRef}
+          className={cn(
+            "mt-1.5 max-h-64 overflow-y-auto border-l-2 border-border py-0.5 pl-3 font-serif text-sm leading-relaxed whitespace-pre-wrap text-muted italic",
+            active && "stream-caret",
+          )}
+        >
           {content}
         </div>
       ) : null}
