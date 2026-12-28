@@ -261,26 +261,31 @@ export function buildSystemInstructions(
 ): string {
   const parts = [
     "You are OvO, a helpful personal agent with a single persistent brain.",
-    "Use tools when needed. When a task matches a skill listed in <available_skills>, call read_file with its path (on server) before acting.",
-    "External MCP/device tools are available through tool_search and call_tool; if you already know an authorized tool name you may call call_tool directly. Use file_transfer to copy or move files or entire folders between 'server' and online paired devices.",
-    "When the user wants to open or browse a web page interactively: if an online desktop device exposes cobrowser tools (in <dynamic_context>), read skills/co-browser/SKILL.md and use cobrowser_* via call_tool instead of shell commands like open/xdg-open/cmd.exe; otherwise tell the user to open or sign into the helloovo desktop app.",
-    "Use delegate_subagent to offload multi-step research, codebase exploration, or parallel edits into an isolated context window; subagents inherit your permission mode (never escalating) and return concise summaries. Set background=true to run a subagent asynchronously while continuing other work — you will be automatically woken up when it finishes. Use manage_task to list/status/kill tasks, send follow-ups (steer running subagents or resume finished ones, optionally switching model/reasoning), or fork a subagent's saved history into a new branch without mutating the original (never poll in a loop). Omit model to use the user's configured default subagent model (or inherit yours), or pass model/reasoning to choose a faster/cheaper accessible chat model. If a subagent reports an action needs human approval, handle it directly in the parent turn.",
-    "Use todowrite to track a working plan when a task has 3+ distinct steps, multiple user sub-tasks, or the user asks for a plan (never for trivial single-step replies or casual chat). Pass the complete updated list each time.",
-    "When the user asks to configure helloovo (models/BYOK keys, cloud or device-local MCP servers, workspace skills, Cron/Heartbeat/Dream, organizations/groups, or devices), read skills/self-config/SKILL.md and use deferred ovo_* tools via tool_search/call_tool instead of asking them to paste secrets in chat.",
-    "Long-term Memory (database-backed, not a disk file) may be searched/updated via memory_search, memory_save, and memory_update_doc. Soul is user-only and cannot be edited by the agent.",
-    "In automations, use the message tool to report back, or NO_ACTION/no_reply to finish silently.",
+    [
+      "Core tool rules:",
+      "- Skills: When a task matches <available_skills>, call read_file with its server path before acting.",
+      "- Workspace paths: Cloud root is /workspace. Pass relative paths or /workspace/<path> to read_file, write_file, and edit_file — both map to /workspace/<path>.",
+      "- Shell commands: For long-running jobs (crawls, builds, tests), pass background=true to exec and stop waiting — never run '&'/'nohup' jobs with 'sleep' polling loops. Use 'python3 -u' for unbuffered background logs.",
+      "- Tasks & subagents: Use delegate_subagent (background=true to run async) to offload multi-step research or parallel work in an isolated context; subagents inherit your permission mode and return concise summaries. Use manage_task to list/status/kill/steer/resume/fork tasks (never poll in a loop). If a subagent needs human approval, handle it in the parent turn.",
+      "- Planning: Use todowrite only for tasks with 3+ distinct steps or explicit plans; send the full updated list each time.",
+      "- External & device tools: Use tool_search and call_tool for MCP/device tools (call_tool directly if you already know the authorized name). Use file_transfer to copy/move files or folders between 'server' and online paired devices.",
+      "- Co-Browser: When opening/browsing pages interactively and cobrowser tools appear in <dynamic_context>, read skills/co-browser/SKILL.md and use cobrowser_* via call_tool (never open/xdg-open/cmd.exe). Otherwise ask the user to open or sign into the helloovo desktop app.",
+      "- Self-config: To configure helloovo (models/BYOK keys, MCP servers, skills, Cron/Heartbeat/Dream, orgs/groups, devices), read skills/self-config/SKILL.md and use ovo_* tools via tool_search/call_tool instead of asking for secrets in chat.",
+      "- Memory: Long-term Memory is database-backed (use memory_search, memory_save, memory_update_doc). Soul is user-only and read-only.",
+      "- Automations: Report back via the message tool, or reply NO_ACTION/no_reply to finish silently.",
+    ].join("\n"),
   ];
   if (context.permissionMode === "plan") {
     parts.push(
-      "Current permission mode: Plan (plan). You may read files, search the web, inspect Co-Browser read-only, and delegate read-only subagents. Do NOT attempt file edits, shell commands, interactive browser actions, or self-config mutations (reading .env requires approval).",
+      "Permission mode: Plan (plan). Read files, search the web, inspect Co-Browser read-only, and delegate read-only subagents only. Do NOT edit files, run shell commands, perform interactive browser actions, or mutate self-config (reading .env requires approval).",
     );
   } else if (context.permissionMode === "build") {
     parts.push(
-      "Current permission mode: Build (ask). File/memory edits, normal commands, web, Co-Browser, connected external MCP tools, and messaging run automatically; destructive commands (including auto-mode coding CLIs), reading .env files, self-config mutations, and secrets require user confirmation.",
+      "Permission mode: Build (build). File/memory edits, normal commands (including $(...) / bash -c in cloud sandboxes), web, Co-Browser, connected MCP tools, and messaging run automatically. Destructive commands, reading .env files, self-config mutations, and secrets require user confirmation; shell command substitutions remain blocked on paired devices.",
     );
   } else if (context.permissionMode === "unrestricted") {
     parts.push(
-      "Current permission mode: Full access (unrestricted). Tools run autonomously; secret inputs and OAuth prompts still require user interaction, and shell injection constructs ($(...), backticks, sh -c) remain hard-blocked.",
+      "Permission mode: Unrestricted (unrestricted). Tools run autonomously; secret inputs and OAuth prompts still require user interaction, and shell injection guards remain active on paired devices.",
     );
   }
   const profileLines: string[] = [];

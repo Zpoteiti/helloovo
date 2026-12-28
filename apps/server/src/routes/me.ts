@@ -192,6 +192,7 @@ const patchMeSchema = z.object({
   lastUsedModel: ModelRefSchema.optional(),
   subagentModel: ModelRefSchema.nullable().optional(),
   favoriteModels: z.array(z.string().min(1).max(300)).max(50).optional(),
+  telemetryOptIn: z.boolean().optional(),
   name: z.string().min(1).max(120).optional(),
   language: z.string().min(1).max(32).optional(),
 });
@@ -248,6 +249,7 @@ meRoutes.get("/api/me", async (c) => {
     favoriteModels: Array.isArray(prefs?.favoriteModelsJson)
       ? prefs.favoriteModelsJson
       : [],
+    telemetryOptIn: Boolean(prefs?.telemetryOptIn),
     hasAnyModel,
     hasAnyOrg,
     needsSetup: !hasAnyModel && !hasAnyOrg,
@@ -321,6 +323,7 @@ meRoutes.patch("/api/me", async (c) => {
   if (body.lastUsedModel) update.lastUsedModelJson = body.lastUsedModel;
   if (body.subagentModel !== undefined) update.subagentModelJson = body.subagentModel;
   if (dedupedFavorites !== undefined) update.favoriteModelsJson = dedupedFavorites;
+  if (body.telemetryOptIn !== undefined) update.telemetryOptIn = body.telemetryOptIn;
   await db
     .insert(userPreferences)
     .values({
@@ -330,6 +333,7 @@ meRoutes.patch("/api/me", async (c) => {
       lastUsedModelJson: body.lastUsedModel ?? null,
       subagentModelJson: body.subagentModel ?? null,
       favoriteModelsJson: dedupedFavorites ?? [],
+      telemetryOptIn: body.telemetryOptIn ?? false,
     })
     .onConflictDoUpdate({
       target: userPreferences.userId,
@@ -356,6 +360,7 @@ meRoutes.patch("/api/me", async (c) => {
     favoriteModels: Array.isArray(prefs?.favoriteModelsJson)
       ? prefs.favoriteModelsJson
       : [],
+    telemetryOptIn: Boolean(prefs?.telemetryOptIn),
   });
 });
 

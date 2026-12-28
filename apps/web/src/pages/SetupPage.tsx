@@ -42,6 +42,19 @@ export function SetupPage() {
   );
   const [modelQuery, setModelQuery] = useState("");
   const [savingModel, setSavingModel] = useState<string | null>(null);
+  const [telemetrySaving, setTelemetrySaving] = useState(false);
+
+  const handleToggleTelemetry = async (next: boolean) => {
+    setTelemetrySaving(true);
+    try {
+      await api.patchMe({ telemetryOptIn: next });
+      await queryClient.invalidateQueries({ queryKey: ["me"] });
+    } catch {
+      // Non-blocking during onboarding; user can toggle later in Settings.
+    } finally {
+      setTelemetrySaving(false);
+    }
+  };
 
   // Auto-sync the browser's IANA timezone once during onboarding (covers both
   // email signup and Google OAuth without adding a DB migration).
@@ -416,6 +429,24 @@ export function SetupPage() {
                   <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" />
                   {t("setup.addModelDesc")}
                 </p>
+
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border bg-surface2/30 px-3 py-2.5 text-left transition-colors hover:bg-surface2/50">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(me?.telemetryOptIn)}
+                    disabled={telemetrySaving}
+                    onChange={(event) => void handleToggleTelemetry(event.target.checked)}
+                    className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-accent"
+                  />
+                  <span className="min-w-0 space-y-0.5">
+                    <span className="block text-xs font-medium text-text">
+                      {t("settings.telemetryTitle")}
+                    </span>
+                    <span className="block text-[11px] leading-relaxed text-muted">
+                      {t("settings.telemetryDesc")}
+                    </span>
+                  </span>
+                </label>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4">
                   <Button variant="ghost" size="sm" onClick={() => setStep(1)}>

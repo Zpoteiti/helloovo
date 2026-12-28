@@ -276,6 +276,7 @@ export const userPreferences = pgTable("user_preferences", {
   lastUsedModelJson: jsonb("last_used_model_json").$type<ModelRef | null>(),
   subagentModelJson: jsonb("subagent_model_json").$type<ModelRef | null>(),
   favoriteModelsJson: jsonb("favorite_models_json").$type<string[]>().notNull().default([]),
+  telemetryOptIn: boolean("telemetry_opt_in").notNull().default(false),
   heartbeatJson: jsonb("heartbeat_json").$type<Record<string, unknown> | null>(),
   dreamJson: jsonb("dream_json").$type<Record<string, unknown> | null>(),
   ...timestamps(),

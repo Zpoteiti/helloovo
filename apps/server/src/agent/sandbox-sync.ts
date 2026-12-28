@@ -419,8 +419,12 @@ export class SandboxSyncSession {
     if (!this.pulled) return;
     const plan = this.plansByPrefix.get(storagePrefix);
     if (!plan || !plan.writable) return;
-    const cleanRel = relPath.replace(/\\/g, "/").replace(/^\.?\//, "").replace(/^\/+/, "");
-    if (isSkippedForPull(cleanRel)) return;
+    let cleanRel = relPath.replace(/\\/g, "/").trim();
+    if (/^\/?workspace(?:\/|$)/.test(cleanRel)) {
+      cleanRel = cleanRel.replace(/^\/?workspace(?:\/|$)/, "");
+    }
+    cleanRel = cleanRel.replace(/^\.?\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
+    if (!cleanRel || cleanRel.includes("..") || isSkippedForPull(cleanRel)) return;
     const bytes = typeof data === "string" ? Buffer.from(data, "utf8") : data;
     if (bytes.byteLength > SANDBOX_MAX_FILE_BYTES) return;
     const absPath = `${plan.mountPath}/${cleanRel}`;
