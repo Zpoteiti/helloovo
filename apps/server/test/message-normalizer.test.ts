@@ -5,6 +5,11 @@ import {
   resolveReasoningOption,
   sanitizeToolCallId,
 } from "../src/agent/message-normalizer.js";
+import {
+  MAX_PERSISTED_REASONING_CHARS,
+  buildStepMessageBatch,
+  extractStepReasoning,
+} from "../src/agent/execution-helpers.js";
 
 describe("message normalizer", () => {
   it("strips foreign reasoning blocks when switching providers", () => {
@@ -328,5 +333,91 @@ describe("message normalizer", () => {
     expect(resolveReasoningOption(undefined)).toBeUndefined();
     expect(resolveReasoningOption("provider-default")).toBeUndefined();
     expect(resolveReasoningOption("high")).toBe("high");
+  });
+
+  it("persists step reasoning with metadata and replays openai_compatible reasoning_content safely", () => {
+    const extracted = extractStepReasoning({
+      reasoning: [
+        {
+          type: "reasoning",
+          text: "check tool output",
+          providerMetadata: { anthropic: { signature: "sig-1" } },
+        },
+      ],
+      reasoningText: "fallback ignored",
+    });
+    expect(extracted).toEqual([
+      {
+        text: "check tool output",
+        providerMetadata: { anthropic: { signature: "sig-1" } },
+      },
+    ]);
+    expect(extractStepReasoning({ reasoningText: "plain deepseek thought" })).toEqual([
+      { text: "plain deepseek thought" },
+    ]);
+
+    const batch = buildStepMessageBatch({
+      text: "done",
+      reasoning: [
+        { text: "plan first" },
+        { text: "x".repeat(MAX_PERSISTED_REASONING_CHARS + 50) },
+      ],
+      sourceProvider: "openai_compatible",
+      toolCalls: [],
+      toolResults: [],
+    });
+    const parts = batch[0]!.partsJson as Array<Record<string, unknown>>;
+    expect(parts[0]).toMatchObject({
+      type: "reasoning",
+      text: "plan first",
+      sourceProvider: "openai_compatible",
+    });
+    expect(String(parts[1]?.text)).toContain("[truncated]");
+    expect(parts[2]).toEqual({ type: "text", text: "done" });
+
+    // Replaying persisted openai_compatible reasoning to openai_compatible keeps text and strips sourceProvider.
+    const sameCompat = normalizeMessagesForProvider(
+      [{ role: "assistant", content: [parts[0]!, parts[2]!] as never }],
+      { targetProvider: "openai_compatible", reasoning: "high" },
+    );
+    const sameContent = sameCompat[0]!.content as Array<Record<string, unknown>>;
+    expect(sameContent).toEqual([
+      { type: "reasoning", text: "plan first" },
+      { type: "text", text: "done" },
+    ]);
+
+    // Switching from openai_compatible to anthropic strips unsigned reasoning.
+    const switchedToAnthropic = normalizeMessagesForProvider(
+      [{ role: "assistant", content: [parts[0]!, parts[2]!] as never }],
+      { targetProvider: "anthropic", reasoning: "high" },
+    );
+    expect(switchedToAnthropic[0]!.content).toEqual([{ type: "text", text: "done" }]);
+
+    // Disabling reasoning strips reasoning_content even on openai_compatible.
+    const disabledReasoning = normalizeMessagesForProvider(
+      [{ role: "assistant", content: [parts[0]!, parts[2]!] as never }],
+      { targetProvider: "openai_compatible", reasoning: "none" },
+    );
+    expect(disabledReasoning[0]!.content).toEqual([{ type: "text", text: "done" }]);
+
+    // Switching from anthropic signed reasoning to openai_compatible strips it.
+    const anthropicToCompat = normalizeMessagesForProvider(
+      [
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "reasoning",
+              text: "claude thought",
+              sourceProvider: "anthropic",
+              providerOptions: { anthropic: { signature: "sig-1" } },
+            },
+            { type: "text", text: "ok" },
+          ] as never,
+        },
+      ],
+      { targetProvider: "openai_compatible", reasoning: "high" },
+    );
+    expect(anthropicToCompat[0]!.content).toEqual([{ type: "text", text: "ok" }]);
   });
 });

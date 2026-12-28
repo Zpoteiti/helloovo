@@ -66,6 +66,7 @@ import {
   buildStepMessageBatch,
   computeStepUsageCost,
   createManagedSandbox,
+  extractStepReasoning,
   recordStepUsageLedger,
   resolveChatModelCapabilities,
   resolvePdfSupport,
@@ -1228,6 +1229,17 @@ async function executeRun(runId: string): Promise<void> {
         }
         const batch = buildStepMessageBatch({
           text: step.text,
+          reasoning: extractStepReasoning(
+            step as {
+              reasoning?: ReadonlyArray<{
+                type?: string;
+                text?: string;
+                providerMetadata?: unknown;
+              }>;
+              reasoningText?: string;
+            },
+          ),
+          sourceProvider: credential.provider,
           toolCalls: (step.toolCalls ?? []).map(
             (tc): PersistedStepToolCall => ({
               toolCallId: tc.toolCallId,
@@ -1388,6 +1400,7 @@ async function executeRun(runId: string): Promise<void> {
         const fallbackCalls: PersistedStepToolCall[] = [];
         const fallbackResults: PersistedStepToolResult[] = [];
         let assistantText = "";
+        let fallbackReasoning = "";
         let streamError: { code: string; message: string } | null = null;
 
         for await (const part of stream.fullStream) {
@@ -1401,6 +1414,7 @@ async function executeRun(runId: string): Promise<void> {
               emit(runId, { type: "text_delta", text: part.text });
               break;
             case "reasoning-delta":
+              if (persistedSteps === 0) fallbackReasoning += part.text;
               emit(runId, { type: "reasoning_delta", text: part.text });
               break;
             case "tool-call": {
@@ -1466,7 +1480,13 @@ async function executeRun(runId: string): Promise<void> {
           }
         }
         await Promise.resolve(stream.text).catch(() => assistantText);
-        return { assistantText, fallbackCalls, fallbackResults, streamError };
+        return {
+          assistantText,
+          fallbackReasoning,
+          fallbackCalls,
+          fallbackResults,
+          streamError,
+        };
       },
     );
 
@@ -1474,9 +1494,18 @@ async function executeRun(runId: string): Promise<void> {
     if (!lastAssistantText && result.assistantText.trim()) {
       lastAssistantText = result.assistantText.trim();
     }
-    if (persistedSteps === 0 && (result.assistantText.trim() || result.fallbackCalls.length > 0)) {
+    if (
+      persistedSteps === 0 &&
+      (result.assistantText.trim() ||
+        result.fallbackCalls.length > 0 ||
+        result.fallbackReasoning.trim())
+    ) {
       const fallbackItems = buildStepMessageBatch({
         text: result.assistantText,
+        reasoning: result.fallbackReasoning.trim()
+          ? [{ text: result.fallbackReasoning }]
+          : undefined,
+        sourceProvider: credential.provider,
         toolCalls: result.fallbackCalls,
         toolResults: result.fallbackResults,
         getToolImages: (callId) => toolImagesByCallId.get(callId),

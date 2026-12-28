@@ -208,6 +208,38 @@ export interface PersistedStepToolResult {
   output?: unknown;
 }
 
+export interface PersistedStepReasoning {
+  text: string;
+  providerMetadata?: Record<string, unknown>;
+}
+
+export const MAX_PERSISTED_REASONING_CHARS = 100_000;
+
+export function extractStepReasoning(step: {
+  reasoning?: ReadonlyArray<{ type?: string; text?: string; providerMetadata?: unknown }>;
+  reasoningText?: string;
+}): PersistedStepReasoning[] {
+  const fromArray: PersistedStepReasoning[] = [];
+  if (Array.isArray(step.reasoning)) {
+    for (const item of step.reasoning) {
+      if (item?.type !== "reasoning" || typeof item.text !== "string" || !item.text.trim()) {
+        continue;
+      }
+      fromArray.push({
+        text: item.text,
+        ...(item.providerMetadata && typeof item.providerMetadata === "object"
+          ? { providerMetadata: item.providerMetadata as Record<string, unknown> }
+          : {}),
+      });
+    }
+  }
+  if (fromArray.length > 0) return fromArray;
+  if (typeof step.reasoningText === "string" && step.reasoningText.trim()) {
+    return [{ text: step.reasoningText }];
+  }
+  return [];
+}
+
 export type StepMessageItem = {
   role: "assistant" | "tool";
   partsJson: unknown[];
@@ -221,12 +253,32 @@ export type StepMessageItem = {
  */
 export function buildStepMessageBatch(input: {
   text?: string;
+  reasoning?: ReadonlyArray<PersistedStepReasoning>;
+  sourceProvider?: ProviderKind;
   toolCalls: ReadonlyArray<PersistedStepToolCall>;
   toolResults: ReadonlyArray<PersistedStepToolResult>;
   getToolImages?: (toolCallId: string) => ToolResultImage[] | undefined;
   userId?: string | null;
 }): StepMessageItem[] {
   const assistantParts: unknown[] = [];
+  if (input.reasoning) {
+    for (const block of input.reasoning) {
+      if (!block.text?.trim()) continue;
+      const hasMeta =
+        Boolean(block.providerMetadata) &&
+        Object.keys(block.providerMetadata!).length > 0;
+      const truncated = !hasMeta && block.text.length > MAX_PERSISTED_REASONING_CHARS;
+      const text = truncated
+        ? `${block.text.slice(0, MAX_PERSISTED_REASONING_CHARS)}\n…[truncated]`
+        : block.text;
+      assistantParts.push({
+        type: "reasoning",
+        text,
+        ...(input.sourceProvider ? { sourceProvider: input.sourceProvider } : {}),
+        ...(hasMeta && !truncated ? { providerOptions: block.providerMetadata } : {}),
+      });
+    }
+  }
   if (input.text?.trim()) {
     assistantParts.push({ type: "text", text: input.text });
   }

@@ -59,6 +59,7 @@ import {
   buildStepMessageBatch,
   computeStepUsageCost,
   createManagedSandbox,
+  extractStepReasoning,
   recordStepUsageLedger,
   resolveChatModelCapabilities,
   resolvePdfSupport,
@@ -420,6 +421,17 @@ async function executeSubagentTurn(input: {
       // so kill/timeout/crash preserves prior steps without orphan tool-calls.
       const itemsToPersist = buildStepMessageBatch({
         text: step.text,
+        reasoning: extractStepReasoning(
+          step as {
+            reasoning?: ReadonlyArray<{
+              type?: string;
+              text?: string;
+              providerMetadata?: unknown;
+            }>;
+            reasoningText?: string;
+          },
+        ),
+        sourceProvider: subCred.provider,
         toolCalls: (step.toolCalls ?? []).map(
           (tc): PersistedStepToolCall => ({
             toolCallId: tc.toolCallId,
