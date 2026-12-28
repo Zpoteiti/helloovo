@@ -3,7 +3,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   Camera,
   LogOut,
-  ShieldCheck,
   Trash2,
 } from "lucide-react";
 import { api, errorText } from "../../lib/api";
@@ -13,7 +12,6 @@ import {
   Avatar,
   Button,
   Card,
-  CopyButton,
   Field,
   InlineAlert,
   Input,
@@ -239,17 +237,6 @@ export function SettingsAccount() {
             <Input value={me?.user?.email ?? ""} readOnly disabled />
           </Field>
         </div>
-
-        {me?.serverFingerprint ? (
-          <div className="mt-4 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface2/40 px-3 py-2">
-            <ShieldCheck className="h-4 w-4 shrink-0 text-accent" />
-            <span className="text-[11px] font-medium text-muted">{t("settings.fingerprint")}</span>
-            <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-faint">
-              {me.serverFingerprint}
-            </code>
-            <CopyButton text={me.serverFingerprint} />
-          </div>
-        ) : null}
 
         <div className="mt-5 flex flex-wrap items-center gap-2 border-t border-border pt-4">
           <Button variant="danger" size="sm" onClick={() => setSignOutOpen(true)}>
