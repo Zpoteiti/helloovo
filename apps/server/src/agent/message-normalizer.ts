@@ -290,6 +290,7 @@ export function normalizeMessagesForProvider(
         }
         content.push(part);
       }
+      if (content.length === 0) continue;
       const normalized: AssistantModelMessage = { ...message, content };
       result.push(normalized);
       continue;
