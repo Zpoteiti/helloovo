@@ -255,6 +255,7 @@ export function useVoiceCall({
       }
 
       const mySeq = ++sessionSeqRef.current;
+      const isStale = () => unmountedRef.current || sessionSeqRef.current !== mySeq;
       endingRef.current = false;
       clearTimers();
       pendingUserTurnsRef.current = [];
@@ -278,7 +279,7 @@ export function useVoiceCall({
           permissionMode: params.permissionMode,
         });
         createdCallId = started.call.id;
-        if (unmountedRef.current || sessionSeqRef.current !== mySeq) {
+        if (isStale()) {
           void api.endVoiceCall(started.call.id, "ended").catch(() => {});
           return;
         }
@@ -287,21 +288,21 @@ export function useVoiceCall({
 
         const callbacks = {
           onUserTranscriptDelta: (text: string) => {
-            if (unmountedRef.current || sessionSeqRef.current !== mySeq) return;
+            if (isStale()) return;
             setUserCaption(text);
           },
           onUserTranscriptDone: (text: string) => {
-            if (unmountedRef.current || sessionSeqRef.current !== mySeq) return;
+            if (isStale()) return;
             setUserCaption(text);
             void enqueueTurns([{ role: "user", text }]);
           },
           onAssistantTranscriptDelta: (delta: string) => {
-            if (unmountedRef.current || sessionSeqRef.current !== mySeq) return;
+            if (isStale()) return;
             pendingAssistantTextRef.current += delta;
             setAssistantCaption(pendingAssistantTextRef.current);
           },
           onAssistantTranscriptDone: (text: string) => {
-            if (unmountedRef.current || sessionSeqRef.current !== mySeq) return;
+            if (isStale()) return;
             pendingAssistantTextRef.current = "";
             setAssistantCaption(text);
             void enqueueTurns([{ role: "assistant", text }]);
@@ -316,7 +317,7 @@ export function useVoiceCall({
             args: Record<string, unknown>;
           }) => {
             const call = activeCallRef.current;
-            if (!call || unmountedRef.current || sessionSeqRef.current !== mySeq) {
+            if (!call || isStale()) {
               return { ok: false, result: { error: "No active voice call" } };
             }
             const callId = call.id;
@@ -337,17 +338,12 @@ export function useVoiceCall({
             if (
               result.endCall &&
               !endCallTimeoutRef.current &&
-              !unmountedRef.current &&
-              sessionSeqRef.current === mySeq &&
+              !isStale() &&
               activeCallRef.current?.id === callId
             ) {
               endCallTimeoutRef.current = setTimeout(() => {
                 endCallTimeoutRef.current = null;
-                if (
-                  !unmountedRef.current &&
-                  sessionSeqRef.current === mySeq &&
-                  activeCallRef.current?.id === callId
-                ) {
+                if (!isStale() && activeCallRef.current?.id === callId) {
                   void stop();
                 }
               }, END_CALL_GOODBYE_DELAY_MS);
@@ -355,7 +351,7 @@ export function useVoiceCall({
             return result;
           },
           onError: (message: string) => {
-            if (unmountedRef.current || sessionSeqRef.current !== mySeq) return;
+            if (isStale()) return;
             setError(message);
           },
           onClosed: () => {
@@ -381,7 +377,7 @@ export function useVoiceCall({
                 callbacks,
               });
 
-        if (unmountedRef.current || sessionSeqRef.current !== mySeq) {
+        if (isStale()) {
           transport.close();
           if (activeCallRef.current?.id === createdCallId) {
             activeCallRef.current = null;
@@ -405,7 +401,7 @@ export function useVoiceCall({
         }, NOTICE_POLL_INTERVAL_MS);
         void pollNotices();
       } catch (err) {
-        if (unmountedRef.current || sessionSeqRef.current !== mySeq) {
+        if (isStale()) {
           if (createdCallId && activeCallRef.current?.id === createdCallId) {
             activeCallRef.current = null;
             void api.endVoiceCall(createdCallId, "failed").catch(() => {});

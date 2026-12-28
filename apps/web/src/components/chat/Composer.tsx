@@ -25,6 +25,7 @@ import type {
   ReasoningTier,
   Skill,
 } from "../../lib/types";
+import { permissionLabelKey } from "../../lib/models";
 import { ModelPicker } from "../ModelPicker";
 import { SlashMenu } from "../SlashMenu";
 import type { SlashItem } from "../SlashMenu";
@@ -43,19 +44,19 @@ const PERMISSIONS: Array<{
   {
     value: "read_only",
     icon: Eye,
-    titleKey: "chat.permissionReadOnly",
+    titleKey: permissionLabelKey("read_only"),
     descKey: "chat.permissionReadOnlyDesc",
   },
   {
     value: "ask",
     icon: ShieldCheck,
-    titleKey: "chat.permissionAsk",
+    titleKey: permissionLabelKey("ask"),
     descKey: "chat.permissionAskDesc",
   },
   {
     value: "turbo",
     icon: Zap,
-    titleKey: "chat.permissionTurbo",
+    titleKey: permissionLabelKey("turbo"),
     descKey: "chat.permissionTurboDesc",
   },
 ];

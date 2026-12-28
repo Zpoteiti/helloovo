@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, or } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import {
   ReasoningTierSchema,
   findProviderPresetForCredential,
@@ -10,12 +10,10 @@ import {
 import { db, type Database } from "../db/index.js";
 import {
   conversations,
-  members,
   modelEndpoints,
-  organizations,
-  providerCredentials,
   userPreferences,
 } from "../db/schema.js";
+import { listAccessibleProviderCredentials } from "../security/access.js";
 import { findCatalogEntry, getModelCatalog } from "../models/catalog.js";
 import { pickDefaultModelIdForCredential } from "../agent/run-resources.js";
 import type { ChannelKind } from "./types.js";
@@ -266,6 +264,60 @@ function pageCount(total: number, pageSize: number): number {
   return Math.max(1, Math.ceil(total / pageSize));
 }
 
+interface MenuButtonOption {
+  buttonText: string;
+  callbackData: string;
+  discordLabel?: string;
+  discordDescription?: string;
+}
+
+function buildMenuControls(
+  channelKind: ChannelKind | undefined,
+  options: MenuButtonOption[],
+  nav: Array<{ text: string; callbackData: string }> = [],
+  discordPlaceholder?: string,
+): { replyMarkup?: Record<string, unknown>; components?: unknown[] } {
+  if (channelKind === "telegram") {
+    const rows: Array<Array<Record<string, string>>> = options.map((opt) => [
+      {
+        text: opt.buttonText.slice(0, 40),
+        callback_data: opt.callbackData,
+      },
+    ]);
+    if (nav.length > 0) {
+      rows.push(
+        nav.map((item) => ({
+          text: item.text,
+          callback_data: item.callbackData,
+        })),
+      );
+    }
+    return rows.length > 0 ? { replyMarkup: { inline_keyboard: rows } } : {};
+  }
+  if (channelKind === "discord" && discordPlaceholder && options.length > 0) {
+    return {
+      components: [
+        {
+          type: 1,
+          components: [
+            {
+              type: 3,
+              custom_id: "ovo:select:menu",
+              placeholder: discordPlaceholder,
+              options: options.slice(0, 25).map((opt) => ({
+                label: (opt.discordLabel ?? opt.buttonText).slice(0, 100),
+                description: (opt.discordDescription ?? "").slice(0, 100),
+                value: opt.callbackData,
+              })),
+            },
+          ],
+        },
+      ],
+    };
+  }
+  return {};
+}
+
 export class ModelsMenuService {
   private readonly states = new Map<string, MenuState>();
   private readonly now: () => number;
@@ -346,50 +398,28 @@ export class ModelsMenuService {
         index += 1;
       }
       lines.push("", "Tip: reply a number, or search directly with /models <query>.");
-      if (this.deps.channelKind === "telegram") {
-        const rows: Array<Array<Record<string, string>>> = [];
-        for (let i = 0; i < optionRefs.length; i += 1) {
-          const ref = optionRefs[i]!;
-          const label =
+      const controls = buildMenuControls(
+        this.deps.channelKind,
+        optionRefs.map((ref, i) => ({
+          buttonText:
             ref.kind === "favorite"
               ? `⭐ ${ref.candidate.modelId} (${ref.candidate.sourceLabel})`
-              : `📂 ${ref.source.sourceLabel} (${ref.source.modelCount})`;
-          rows.push([
-            {
-              text: label.slice(0, 40),
-              callback_data: `ovo:menu:${i + 1}`,
-            },
-          ]);
-        }
-        if (rows.length > 0) replyMarkup = { inline_keyboard: rows };
-      } else if (this.deps.channelKind === "discord") {
-        const options = optionRefs.slice(0, 25).map((ref, i) => ({
-          label:
+              : `📂 ${ref.source.sourceLabel} (${ref.source.modelCount})`,
+          discordLabel:
             ref.kind === "favorite"
-              ? ref.candidate.modelId.slice(0, 100)
-              : ref.source.sourceLabel.slice(0, 100),
-          description:
+              ? ref.candidate.modelId
+              : ref.source.sourceLabel,
+          discordDescription:
             ref.kind === "favorite"
-              ? `${ref.candidate.credentialLabel} · ${ref.candidate.sourceLabel}`.slice(0, 100)
-              : `${ref.source.providers.length} providers · ${ref.source.modelCount} models`.slice(0, 100),
-          value: `ovo:menu:${i + 1}`,
-        }));
-        if (options.length > 0) {
-          components = [
-            {
-              type: 1,
-              components: [
-                {
-                  type: 3,
-                  custom_id: "ovo:select:menu",
-                  placeholder: "Choose a favorite or source",
-                  options,
-                },
-              ],
-            },
-          ];
-        }
-      }
+              ? `${ref.candidate.credentialLabel} · ${ref.candidate.sourceLabel}`
+              : `${ref.source.providers.length} providers · ${ref.source.modelCount} models`,
+          callbackData: `ovo:menu:${i + 1}`,
+        })),
+        [],
+        "Choose a favorite or source",
+      );
+      replyMarkup = controls.replyMarkup;
+      components = controls.components;
       if (input.store) {
         this.touch({
           key: input.key,
@@ -443,22 +473,20 @@ export class ModelsMenuService {
           ? "Reply a number to continue, or 0 to go back."
           : "Reply a number to continue, or search directly with /models <query>.",
       );
-      if (this.deps.channelKind === "telegram") {
-        const rows: Array<Array<Record<string, string>>> = optionRefs.map((ref, i) => [
-          {
-            text: (
-              ref.kind === "favorite"
-                ? `⭐ ${ref.candidate.modelId}`
-                : `🔌 ${ref.provider.providerLabel} (${ref.provider.models.length})`
-            ).slice(0, 40),
-            callback_data: `ovo:menu:${i + 1}`,
-          },
-        ]);
-        if (input.backStack.length > 0) {
-          rows.push([{ text: "← Back", callback_data: "ovo:menu:0" }]);
-        }
-        if (rows.length > 0) replyMarkup = { inline_keyboard: rows };
-      }
+      const controls = buildMenuControls(
+        this.deps.channelKind,
+        optionRefs.map((ref, i) => ({
+          buttonText:
+            ref.kind === "favorite"
+              ? `⭐ ${ref.candidate.modelId}`
+              : `🔌 ${ref.provider.providerLabel} (${ref.provider.models.length})`,
+          callbackData: `ovo:menu:${i + 1}`,
+        })),
+        input.backStack.length > 0
+          ? [{ text: "← Back", callbackData: "ovo:menu:0" }]
+          : [],
+      );
+      replyMarkup = controls.replyMarkup;
       if (input.store) {
         this.touch({
           key: input.key,
@@ -534,22 +562,19 @@ export class ModelsMenuService {
     if (page > 0) hints.push("p previous");
     if (input.backStack.length > 0) hints.push("0 back");
     lines.push("", `${hints.join(", ")}.`);
-    if (this.deps.channelKind === "telegram") {
-      const rows: Array<Array<Record<string, string>>> = pageItems.map(
-        (candidate, i) => [
-          {
-            text: `${candidate.favorite ? "⭐ " : ""}${candidate.modelId}`.slice(0, 40),
-            callback_data: `ovo:menu:${i + 1}`,
-          },
-        ],
-      );
-      const nav: Array<Record<string, string>> = [];
-      if (page > 0) nav.push({ text: "‹ Prev", callback_data: `ovo:menu:p` });
-      if (page + 1 < totalPages) nav.push({ text: "Next ›", callback_data: `ovo:menu:n` });
-      if (input.backStack.length > 0) nav.push({ text: "← Back", callback_data: "ovo:menu:0" });
-      if (nav.length > 0) rows.push(nav);
-      replyMarkup = { inline_keyboard: rows };
-    }
+    const navButtons: Array<{ text: string; callbackData: string }> = [];
+    if (page > 0) navButtons.push({ text: "‹ Prev", callbackData: "ovo:menu:p" });
+    if (page + 1 < totalPages) navButtons.push({ text: "Next ›", callbackData: "ovo:menu:n" });
+    if (input.backStack.length > 0) navButtons.push({ text: "← Back", callbackData: "ovo:menu:0" });
+    const controls = buildMenuControls(
+      this.deps.channelKind,
+      pageItems.map((candidate, i) => ({
+        buttonText: `${candidate.favorite ? "⭐ " : ""}${candidate.modelId}`,
+        callbackData: `ovo:menu:${i + 1}`,
+      })),
+      navButtons,
+    );
+    replyMarkup = controls.replyMarkup;
     if (input.store) {
       this.touch({
         key: input.key,
@@ -858,31 +883,12 @@ export async function listCallableModelsForUser(
   options: ListCallableModelsOptions = {},
 ): Promise<ModelCandidate[]> {
   const database = options.database ?? db;
-  const membershipRows = await database
-    .select({
-      orgId: organizations.id,
-      orgName: organizations.name,
-    })
-    .from(members)
-    .innerJoin(organizations, eq(organizations.id, members.organizationId))
-    .where(eq(members.userId, userId));
-  const orgNameById = new Map(membershipRows.map((row) => [row.orgId, row.orgName]));
-  const orgIds = membershipRows.map((row) => row.orgId);
-
-  const credentialConditions = [eq(providerCredentials.userId, userId)];
-  if (orgIds.length > 0) {
-    credentialConditions.push(inArray(providerCredentials.orgId, orgIds));
-  }
-  const credentialRows = await database
-    .select()
-    .from(providerCredentials)
-    .where(
-      and(
-        eq(providerCredentials.capability, "chat"),
-        or(...credentialConditions),
-      ),
-    )
-    .orderBy(desc(providerCredentials.createdAt));
+  const { all: credentialRows, orgNameById } =
+    await listAccessibleProviderCredentials(userId, {
+      capability: "chat",
+      includeShared: true,
+      database,
+    });
   if (credentialRows.length === 0) return [];
 
   const credentialIds = credentialRows.map((row) => row.id);

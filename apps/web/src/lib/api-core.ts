@@ -57,7 +57,7 @@ export async function parseError(res: Response): Promise<ApiError> {
   return new ApiError(res.status, code, message, details);
 }
 
-export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+export async function fetchResponse(path: string, options: RequestOptions = {}): Promise<Response> {
   const headers: Record<string, string> = { ...(options.headers ?? {}) };
   let body: BodyInit | undefined;
   if (options.rawBody !== undefined) {
@@ -80,6 +80,11 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     throw new ApiError(0, "network_error", (error as Error).message || "Network error");
   }
   if (!res.ok) throw await parseError(res);
+  return res;
+}
+
+export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const res = await fetchResponse(path, options);
   if (res.status === 204) return undefined as T;
   const contentType = res.headers.get("content-type") ?? "";
   if (contentType.includes("application/json")) {
@@ -93,6 +98,16 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
 
 export function asArray<T>(value: unknown): T[] {
   return Array.isArray(value) ? (value as T[]) : [];
+}
+
+export async function getList<T>(path: string, keys: readonly string[]): Promise<T[]> {
+  const raw = await request<unknown>(path);
+  if (Array.isArray(raw)) return raw as T[];
+  const obj = (raw ?? {}) as Record<string, unknown>;
+  for (const key of keys) {
+    if (key in obj) return asArray<T>(obj[key]);
+  }
+  return [];
 }
 
 export function normalizeConversation(raw: unknown): ConversationsResponse["main"] {

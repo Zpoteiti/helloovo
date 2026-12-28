@@ -1495,152 +1495,143 @@ function registerIpc(): void {
 
   // -- Co-Browser channels ------------------------------------------------------
 
-  ipcMain.handle(IPC_CHANNELS.cobrowserGetState, (event) => {
-    assertTrustedCobrowserSender(event);
-    return cobrowserStateOut();
-  });
-  ipcMain.handle(IPC_CHANNELS.cobrowserToggle, (event) => {
-    assertTrustedCobrowserSender(event);
-    const state = cobrowser ? cobrowser.toggleVisible() : cobrowserStateOut();
-    pushCoBrowserStatus();
-    return state;
-  });
-  ipcMain.handle(IPC_CHANNELS.cobrowserTakeover, (event) => {
-    assertTrustedCobrowserSender(event);
+  const handleCobrowser = (
+    channel: string,
+    fn: () => unknown,
+    shouldPush = true,
+  ) => {
+    ipcMain.handle(channel, async (event) => {
+      assertTrustedCobrowserSender(event);
+      const result = await fn();
+      if (shouldPush) pushCoBrowserStatus();
+      return result === undefined ? cobrowserStateOut() : result;
+    });
+  };
+  const handleCobrowserPayload = <T>(
+    channel: string,
+    parse: (raw: unknown) => T,
+    fn: (payload: T) => unknown,
+    shouldPush = true,
+  ) => {
+    ipcMain.handle(channel, async (event, rawPayload: unknown) => {
+      assertTrustedCobrowserSender(event);
+      const result = await fn(parse(rawPayload));
+      if (shouldPush) pushCoBrowserStatus();
+      return result === undefined ? cobrowserStateOut() : result;
+    });
+  };
+
+  handleCobrowser(IPC_CHANNELS.cobrowserGetState, () => cobrowserStateOut(), false);
+  handleCobrowser(IPC_CHANNELS.cobrowserToggle, () =>
+    cobrowser ? cobrowser.toggleVisible() : cobrowserStateOut(),
+  );
+  handleCobrowser(IPC_CHANNELS.cobrowserTakeover, () => {
     cobrowser?.takeover("manual", "Human takeover");
-    pushCoBrowserStatus();
-    return cobrowserStateOut();
   });
-  ipcMain.handle(IPC_CHANNELS.cobrowserHandBack, (event) => {
-    assertTrustedCobrowserSender(event);
+  handleCobrowser(IPC_CHANNELS.cobrowserHandBack, () => {
     cobrowser?.handBack();
-    pushCoBrowserStatus();
-    return cobrowserStateOut();
   });
-  ipcMain.handle(IPC_CHANNELS.cobrowserPause, (event) => {
-    assertTrustedCobrowserSender(event);
-    const state = cobrowser ? cobrowser.pauseByUser() : cobrowserStateOut();
-    pushCoBrowserStatus();
-    return state;
-  });
-  ipcMain.handle(IPC_CHANNELS.cobrowserStop, (event) => {
-    assertTrustedCobrowserSender(event);
-    const state = cobrowser ? cobrowser.stopByUser() : cobrowserStateOut();
-    pushCoBrowserStatus();
-    return state;
-  });
-  ipcMain.handle(IPC_CHANNELS.cobrowserSetVisible, (event, payload: unknown) => {
-    assertTrustedCobrowserSender(event);
-    const { visible } = CoBrowserSetVisiblePayloadSchema.parse(payload);
-    cobrowser?.setVisible(visible);
-    pushCoBrowserStatus();
-    return cobrowserStateOut();
-  });
-  ipcMain.handle(IPC_CHANNELS.cobrowserSetWidth, (event, payload: unknown) => {
-    assertTrustedCobrowserSender(event);
-    const { widthPercent } = CoBrowserSetWidthPayloadSchema.parse(payload);
-    cobrowser?.setWidthPercent(widthPercent);
-    pushCoBrowserStatus();
-    return cobrowserStateOut();
-  });
-  ipcMain.handle(IPC_CHANNELS.cobrowserSetBounds, (event, payload: unknown) => {
-    assertTrustedCobrowserSender(event);
-    const parsed = CoBrowserSetBoundsPayloadSchema.parse(payload);
-    dragBounds = parsed.bounds ? CoBrowserBoundsSchema.parse(parsed.bounds) : null;
-    cobrowser?.setViewportBounds(dragBounds);
-    pushCoBrowserStatus();
-    return cobrowserStateOut();
-  });
-  ipcMain.handle(IPC_CHANNELS.cobrowserNavigate, async (event, payload: unknown) => {
-    assertTrustedCobrowserSender(event);
-    const { url } = CoBrowserNavigatePayloadSchema.parse(payload);
-    if (cobrowser) {
-      try {
-        await cobrowser.navigateTab(url);
-      } catch {
-        // invalid URL / navigation failure reflected in state
+  handleCobrowser(IPC_CHANNELS.cobrowserPause, () =>
+    cobrowser ? cobrowser.pauseByUser() : cobrowserStateOut(),
+  );
+  handleCobrowser(IPC_CHANNELS.cobrowserStop, () =>
+    cobrowser ? cobrowser.stopByUser() : cobrowserStateOut(),
+  );
+  handleCobrowserPayload(
+    IPC_CHANNELS.cobrowserSetVisible,
+    (raw) => CoBrowserSetVisiblePayloadSchema.parse(raw),
+    ({ visible }) => {
+      cobrowser?.setVisible(visible);
+    },
+  );
+  handleCobrowserPayload(
+    IPC_CHANNELS.cobrowserSetWidth,
+    (raw) => CoBrowserSetWidthPayloadSchema.parse(raw),
+    ({ widthPercent }) => {
+      cobrowser?.setWidthPercent(widthPercent);
+    },
+  );
+  handleCobrowserPayload(
+    IPC_CHANNELS.cobrowserSetBounds,
+    (raw) => CoBrowserSetBoundsPayloadSchema.parse(raw),
+    (parsed) => {
+      dragBounds = parsed.bounds ? CoBrowserBoundsSchema.parse(parsed.bounds) : null;
+      cobrowser?.setViewportBounds(dragBounds);
+    },
+  );
+  handleCobrowserPayload(
+    IPC_CHANNELS.cobrowserNavigate,
+    (raw) => CoBrowserNavigatePayloadSchema.parse(raw),
+    async ({ url }) => {
+      if (cobrowser) {
+        try {
+          await cobrowser.navigateTab(url);
+        } catch {
+          // invalid URL / navigation failure reflected in state
+        }
       }
-    }
-    pushCoBrowserStatus();
-    return cobrowserStateOut();
-  });
-  ipcMain.handle(IPC_CHANNELS.cobrowserGoBack, (event) => {
-    assertTrustedCobrowserSender(event);
+    },
+  );
+  handleCobrowser(IPC_CHANNELS.cobrowserGoBack, () => {
     cobrowser?.goBack();
-    pushCoBrowserStatus();
-    return cobrowserStateOut();
   });
-  ipcMain.handle(IPC_CHANNELS.cobrowserGoForward, (event) => {
-    assertTrustedCobrowserSender(event);
+  handleCobrowser(IPC_CHANNELS.cobrowserGoForward, () => {
     cobrowser?.goForward();
-    pushCoBrowserStatus();
-    return cobrowserStateOut();
   });
-  ipcMain.handle(IPC_CHANNELS.cobrowserReload, (event) => {
-    assertTrustedCobrowserSender(event);
+  handleCobrowser(IPC_CHANNELS.cobrowserReload, () => {
     cobrowser?.reload();
-    pushCoBrowserStatus();
-    return cobrowserStateOut();
   });
-  ipcMain.handle(IPC_CHANNELS.cobrowserTabOpen, async (event, payload: unknown) => {
-    assertTrustedCobrowserSender(event);
-    const { url } = CoBrowserTabOpenPayloadSchema.parse(payload);
-    if (cobrowser) {
-      try {
-        await cobrowser.newTab(url || "about:blank");
-      } catch {
-        // reflected via state
+  handleCobrowserPayload(
+    IPC_CHANNELS.cobrowserTabOpen,
+    (raw) => CoBrowserTabOpenPayloadSchema.parse(raw),
+    async ({ url }) => {
+      if (cobrowser) {
+        try {
+          await cobrowser.newTab(url || "about:blank");
+        } catch {
+          // reflected via state
+        }
       }
-    }
-    pushCoBrowserStatus();
-    return cobrowserStateOut();
-  });
-  ipcMain.handle(IPC_CHANNELS.cobrowserTabActivate, (event, payload: unknown) => {
-    assertTrustedCobrowserSender(event);
-    const { tabId } = CoBrowserTabIdPayloadSchema.parse(payload);
-    cobrowser?.activateTab(tabId);
-    pushCoBrowserStatus();
-    return cobrowserStateOut();
-  });
-  ipcMain.handle(IPC_CHANNELS.cobrowserTabClose, (event, payload: unknown) => {
-    assertTrustedCobrowserSender(event);
-    const { tabId } = CoBrowserTabIdPayloadSchema.parse(payload);
-    cobrowser?.closeTab(tabId);
-    pushCoBrowserStatus();
-    return cobrowserStateOut();
-  });
-  ipcMain.handle(IPC_CHANNELS.cobrowserOpenExternal, (event) => {
-    assertTrustedCobrowserSender(event);
+    },
+  );
+  handleCobrowserPayload(
+    IPC_CHANNELS.cobrowserTabActivate,
+    (raw) => CoBrowserTabIdPayloadSchema.parse(raw),
+    ({ tabId }) => {
+      cobrowser?.activateTab(tabId);
+    },
+  );
+  handleCobrowserPayload(
+    IPC_CHANNELS.cobrowserTabClose,
+    (raw) => CoBrowserTabIdPayloadSchema.parse(raw),
+    ({ tabId }) => {
+      cobrowser?.closeTab(tabId);
+    },
+  );
+  handleCobrowser(IPC_CHANNELS.cobrowserOpenExternal, () => {
     cobrowser?.openInSystemBrowser();
-    pushCoBrowserStatus();
-    return cobrowserStateOut();
   });
-  ipcMain.handle(IPC_CHANNELS.cobrowserSendContext, async (event, payload: unknown) => {
-    assertTrustedCobrowserSender(event);
-    const parsed = CoBrowserSendContextPayloadSchema.parse(payload);
-    if (!cobrowser) return false;
-    return await cobrowser.sendActiveContextToChat(parsed.kind, parsed.selectedText);
-  });
-  ipcMain.handle(IPC_CHANNELS.cobrowserInspectStart, async (event) => {
-    assertTrustedCobrowserSender(event);
+  handleCobrowserPayload(
+    IPC_CHANNELS.cobrowserSendContext,
+    (raw) => CoBrowserSendContextPayloadSchema.parse(raw),
+    async (parsed) => {
+      if (!cobrowser) return false;
+      return await cobrowser.sendActiveContextToChat(parsed.kind, parsed.selectedText);
+    },
+    false,
+  );
+  handleCobrowser(IPC_CHANNELS.cobrowserInspectStart, async () => {
     try {
       await cobrowser?.startInspect();
     } catch {
       // no active tab / CDP failure
     }
-    pushCoBrowserStatus();
-    return cobrowserStateOut();
   });
-  ipcMain.handle(IPC_CHANNELS.cobrowserInspectCancel, async (event) => {
-    assertTrustedCobrowserSender(event);
+  handleCobrowser(IPC_CHANNELS.cobrowserInspectCancel, async () => {
     await cobrowser?.cancelInspect();
-    pushCoBrowserStatus();
-    return cobrowserStateOut();
   });
-  ipcMain.handle(IPC_CHANNELS.cobrowserInspectClear, async (event) => {
-    assertTrustedCobrowserSender(event);
+  handleCobrowser(IPC_CHANNELS.cobrowserInspectClear, async () => {
     await cobrowser?.clearInspectHighlight();
-    pushCoBrowserStatus();
     return { ok: true };
   });
 

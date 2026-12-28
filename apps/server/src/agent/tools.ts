@@ -49,6 +49,7 @@ import {
   type FileTransferResult,
 } from "./file-transfer.js";
 import { getSelfConfigSecretFields } from "./self-tools.js";
+import { asRecord } from "../lib/value.js";
 
 export { READ_CHANNEL_ATTACHMENT_TOOL } from "../channels/attachments.js";
 
@@ -215,10 +216,6 @@ export interface ToolContext {
   isDreamRun?: boolean;
   /** Tool call IDs already approved (used by durable approval resume). */
   preApprovedToolCallIds?: Set<string>;
-}
-
-function asRecord(input: unknown): Record<string, unknown> {
-  return input && typeof input === "object" ? (input as Record<string, unknown>) : {};
 }
 
 function errorResult(code: string, message: string) {
@@ -657,6 +654,17 @@ function createRoutedHandler(
   };
 }
 
+async function afterCloudFileWrite(
+  ctx: Pick<ToolContext, "userId" | "storage" | "workspacePrefix" | "onCloudFileWrite">,
+  relPath: string,
+  content: string,
+): Promise<void> {
+  if (shouldInvalidateSkillsForPath(relPath)) {
+    await invalidateSkillsIndex(ctx.userId, ctx.storage, ctx.workspacePrefix);
+  }
+  await ctx.onCloudFileWrite?.(relPath, content).catch(() => undefined);
+}
+
 export function createFrozenTools(ctx: ToolContext): ToolSet {
   const readFileHandler = createRoutedHandler(ctx, "read_file", async (input) => {
     const args = asRecord(input);
@@ -914,10 +922,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       const path = String(args.path ?? "");
       const content = String(args.content ?? "");
       await ctx.storage.write(workspaceKey(ctx, path), content, "text/plain");
-      if (shouldInvalidateSkillsForPath(path)) {
-        await invalidateSkillsIndex(ctx.userId, ctx.storage, ctx.workspacePrefix);
-      }
-      await ctx.onCloudFileWrite?.(path, content).catch(() => undefined);
+      await afterCloudFileWrite(ctx, path, content);
       return { ok: true, path, bytes: Buffer.byteLength(content) };
     }),
   );
@@ -1005,10 +1010,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         }
         const updated = current.replace(oldText, newText);
         await ctx.storage.write(key, updated, "text/plain");
-        if (shouldInvalidateSkillsForPath(path)) {
-          await invalidateSkillsIndex(ctx.userId, ctx.storage, ctx.workspacePrefix);
-        }
-        await ctx.onCloudFileWrite?.(path, updated).catch(() => undefined);
+        await afterCloudFileWrite(ctx, path, updated);
         return { ok: true, path, replaced: true };
       },
       (args) => ({

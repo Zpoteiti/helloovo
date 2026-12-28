@@ -208,6 +208,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       "Missing required S3 configuration: S3_BUCKET, S3_ACCESS_KEY_ID, and S3_SECRET_ACCESS_KEY are required.",
     );
   }
+  if (raw.NODE_ENV !== "test" && !raw.REDIS_URL) {
+    throw new Error(
+      "Missing required Redis configuration: REDIS_URL is required.",
+    );
+  }
 
   return {
     nodeEnv: raw.NODE_ENV,

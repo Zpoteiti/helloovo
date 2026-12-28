@@ -17,7 +17,6 @@ import {
   REPLICA_ID,
   deviceRpcChannel,
   getRedisClient,
-  isRedisEnabled,
   isReplicaAlive,
   publishJson,
   registerHeartbeatCallback,
@@ -267,7 +266,6 @@ function deserializeRemoteDevice(raw: unknown): OnlineDeviceSnapshot | null {
 
 async function syncDeviceToRedis(conn: DeviceConnection): Promise<void> {
   const redis = getRedisClient();
-  if (!redis) return;
   try {
     const record = serializeDeviceConnection(conn);
     await redis.hset(DEVICES_REDIS_HASH, conn.deviceId, JSON.stringify(record));
@@ -295,7 +293,6 @@ return redis.call("hdel", KEYS[1], ARGV[1])
 
 async function removeDeviceFromRedis(deviceId: string): Promise<void> {
   const redis = getRedisClient();
-  if (!redis) return;
   try {
     const deleted = await redis.eval(
       REMOVE_OWNED_DEVICE_LUA,
@@ -320,8 +317,8 @@ async function removeDeviceFromRedis(deviceId: string): Promise<void> {
 }
 
 async function refreshAllLocalDevicesToRedis(): Promise<void> {
+  if (connections.size === 0) return;
   const redis = getRedisClient();
-  if (!redis || connections.size === 0) return;
   for (const conn of connections.values()) {
     try {
       const record = serializeDeviceConnection(conn);
@@ -334,7 +331,6 @@ async function refreshAllLocalDevicesToRedis(): Promise<void> {
 
 async function refreshRemoteDevicesFromRedis(): Promise<void> {
   const redis = getRedisClient();
-  if (!redis) return;
   try {
     const all = await redis.hgetall(DEVICES_REDIS_HASH);
     const aliveCache = new Map<string, boolean>();
@@ -362,14 +358,21 @@ async function refreshRemoteDevicesFromRedis(): Promise<void> {
   }
 }
 
-export function isDeviceOnline(deviceId: string): boolean {
-  return connections.has(deviceId) || remoteDevices.has(deviceId);
+function rpcIfRemote<T = unknown>(
+  deviceId: string,
+  cmd: DeviceRpcCommand,
+): Promise<T> | null {
+  const remote = remoteDevices.get(deviceId);
+  if (!remote) return null;
+  return sendRpcToReplica<DeviceRpcCommand, T>(
+    remote.replicaId,
+    deviceRpcChannel(remote.replicaId),
+    cmd,
+  );
 }
 
-export function getOnlineDeviceIds(): Set<string> {
-  const ids = new Set<string>(connections.keys());
-  for (const id of remoteDevices.keys()) ids.add(id);
-  return ids;
+export function isDeviceOnline(deviceId: string): boolean {
+  return connections.has(deviceId) || remoteDevices.has(deviceId);
 }
 
 export function getOnlineDeviceSnapshot(deviceId: string): OnlineDeviceSnapshot | null {
@@ -400,13 +403,10 @@ function updateLocalLiveDeviceName(deviceId: string, name: string): boolean {
 export function updateLiveDeviceName(deviceId: string, name: string): void {
   if (updateLocalLiveDeviceName(deviceId, name)) return;
   const remote = remoteDevices.get(deviceId);
-  if (remote && isRedisEnabled()) {
+  const rpc = rpcIfRemote(deviceId, { action: "updateLiveDeviceName", deviceId, name });
+  if (remote && rpc) {
     remote.name = name;
-    void sendRpcToReplica<DeviceRpcCommand, unknown>(
-      remote.replicaId,
-      deviceRpcChannel(remote.replicaId),
-      { action: "updateLiveDeviceName", deviceId, name },
-    ).catch(() => undefined);
+    void rpc.catch(() => undefined);
   }
 }
 
@@ -454,14 +454,10 @@ export function closeDeviceConnection(
   reason = "server_closed",
 ): boolean {
   if (closeLocalDeviceConnection(deviceId, code, reason)) return true;
-  const remote = remoteDevices.get(deviceId);
-  if (remote && isRedisEnabled()) {
+  const rpc = rpcIfRemote(deviceId, { action: "closeDeviceConnection", deviceId, code, reason });
+  if (rpc) {
     remoteDevices.delete(deviceId);
-    void sendRpcToReplica<DeviceRpcCommand, unknown>(
-      remote.replicaId,
-      deviceRpcChannel(remote.replicaId),
-      { action: "closeDeviceConnection", deviceId, code, reason },
-    ).catch(() => undefined);
+    void rpc.catch(() => undefined);
     return true;
   }
   return false;
@@ -642,13 +638,9 @@ export async function refreshDeviceLocalMcpTools(deviceId: string): Promise<void
     await refreshLocalDeviceLocalMcpTools(deviceId);
     return;
   }
-  const remote = remoteDevices.get(deviceId);
-  if (remote && isRedisEnabled()) {
-    await sendRpcToReplica<DeviceRpcCommand, unknown>(
-      remote.replicaId,
-      deviceRpcChannel(remote.replicaId),
-      { action: "refreshDeviceLocalMcpTools", deviceId },
-    ).catch(() => undefined);
+  const rpc = rpcIfRemote(deviceId, { action: "refreshDeviceLocalMcpTools", deviceId });
+  if (rpc) {
+    await rpc.catch(() => undefined);
   }
 }
 
@@ -795,14 +787,8 @@ export async function callDeviceTool(
   if (connections.has(deviceId)) {
     return callLocalDeviceTool(deviceId, toolName, args);
   }
-  const remote = remoteDevices.get(deviceId);
-  if (remote && isRedisEnabled()) {
-    return sendRpcToReplica<DeviceRpcCommand, unknown>(
-      remote.replicaId,
-      deviceRpcChannel(remote.replicaId),
-      { action: "callDeviceTool", deviceId, toolName, args },
-    );
-  }
+  const rpc = rpcIfRemote(deviceId, { action: "callDeviceTool", deviceId, toolName, args });
+  if (rpc) return rpc;
   throw Object.assign(new Error("Device offline"), { code: "device_offline" });
 }
 

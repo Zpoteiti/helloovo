@@ -56,7 +56,7 @@ import type {
   Workspace,
 } from "./types";
 
-import { ApiError, asArray, normalizeConversation, normalizeMessage, normalizeMessagesWithToolResults, parseError, request } from "./api-core";
+import { ApiError, asArray, fetchResponse, getList, normalizeConversation, normalizeMessage, normalizeMessagesWithToolResults, request } from "./api-core";
 export { ApiError, errorText } from "./api-core";
 
 export const api = {
@@ -273,15 +273,11 @@ export const api = {
     ),
 
   // Models & credentials
-  getCatalog: async (capability: ModelCapability): Promise<CatalogEntry[]> => {
-    const raw = await request<unknown>(
+  getCatalog: (capability: ModelCapability) =>
+    getList<CatalogEntry>(
       `/api/models/catalog?capability=${encodeURIComponent(capability)}`,
-    );
-    if (Array.isArray(raw)) return raw as CatalogEntry[];
-    const obj = (raw ?? {}) as Record<string, unknown>;
-    const list = obj.models ?? obj.catalog ?? obj.entries ?? [];
-    return asArray<CatalogEntry>(list);
-  },
+      ["models", "catalog", "entries"],
+    ),
   getCredentials: async (): Promise<CredentialsResponse> => {
     const raw = await request<Partial<CredentialsResponse>>("/api/models/credentials");
     return {
@@ -424,38 +420,29 @@ export const api = {
     ),
 
   // Workspaces
-  getWorkspaces: async (): Promise<Workspace[]> => {
-    const raw = await request<unknown>("/api/workspaces");
-    if (Array.isArray(raw)) return raw as Workspace[];
-    const obj = (raw ?? {}) as Record<string, unknown>;
-    return asArray<Workspace>(obj.workspaces ?? []);
-  },
+  getWorkspaces: () => getList<Workspace>("/api/workspaces", ["workspaces"]),
   createWorkspace: (input: { name: string; orgId?: string | null }) =>
     request<Workspace>("/api/workspaces", { method: "POST", body: input }),
   deleteWorkspace: (id: string) =>
     request<{ ok: boolean }>(`/api/workspaces/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
-  listFiles: async (workspaceId: string, path = "", q = ""): Promise<FileEntry[]> => {
+  listFiles: (workspaceId: string, path = "", q = "") => {
     const params = new URLSearchParams();
     if (path) params.set("path", path);
     if (q) params.set("q", q);
     const suffix = params.toString() ? `?${params.toString()}` : "";
-    const raw = await request<unknown>(
+    return getList<FileEntry>(
       `/api/workspaces/${encodeURIComponent(workspaceId)}/files${suffix}`,
+      ["entries", "files", "items"],
     );
-    if (Array.isArray(raw)) return raw as FileEntry[];
-    const obj = (raw ?? {}) as Record<string, unknown>;
-    return asArray<FileEntry>(obj.entries ?? obj.files ?? obj.items ?? []);
   },
   getFileRawUrl: (workspaceId: string, path: string, download = false): string =>
     `/api/workspaces/${encodeURIComponent(workspaceId)}/files/raw?path=${encodeURIComponent(path)}${download ? "&download=1" : ""}`,
   getFileContent: async (workspaceId: string, path: string): Promise<FileContentResponse> => {
-    const res = await fetch(
+    const res = await fetchResponse(
       `/api/workspaces/${encodeURIComponent(workspaceId)}/files/content?path=${encodeURIComponent(path)}`,
-      { credentials: "include" },
     );
-    if (!res.ok) throw await parseError(res);
     const contentType = res.headers.get("content-type") ?? "";
     if (contentType.includes("application/json")) {
       const data = (await res.json()) as Record<string, unknown>;
@@ -514,14 +501,8 @@ export const api = {
   },
 
   // MCP & skills
-  getMcpServers: async (scope: "personal" | string): Promise<McpServer[]> => {
-    const raw = await request<unknown>(
-      `/api/mcp/servers?scope=${encodeURIComponent(scope)}`,
-    );
-    if (Array.isArray(raw)) return raw as McpServer[];
-    const obj = (raw ?? {}) as Record<string, unknown>;
-    return asArray<McpServer>(obj.servers ?? []);
-  },
+  getMcpServers: (scope: "personal" | string) =>
+    getList<McpServer>(`/api/mcp/servers?scope=${encodeURIComponent(scope)}`, ["servers"]),
   createMcpServer: (input: {
     name: string;
     url: string;
@@ -543,10 +524,7 @@ export const api = {
     }),
   getSkills: async (): Promise<Skill[]> => {
     try {
-      const raw = await request<unknown>("/api/skills");
-      if (Array.isArray(raw)) return raw as Skill[];
-      const obj = (raw ?? {}) as Record<string, unknown>;
-      return asArray<Skill>(obj.skills ?? []);
+      return await getList<Skill>("/api/skills", ["skills"]);
     } catch {
       return [];
     }
@@ -627,12 +605,7 @@ export const api = {
     }),
 
   // Organizations
-  getOrganizations: async (): Promise<Organization[]> => {
-    const raw = await request<unknown>("/api/organizations");
-    if (Array.isArray(raw)) return raw as Organization[];
-    const obj = (raw ?? {}) as Record<string, unknown>;
-    return asArray<Organization>(obj.organizations ?? obj.orgs ?? []);
-  },
+  getOrganizations: () => getList<Organization>("/api/organizations", ["organizations", "orgs"]),
   createOrganization: (name: string) =>
     request<Organization>("/api/organizations", { method: "POST", body: { name } }),
   updateOrganization: (id: string, patch: { name?: string }) =>
@@ -654,18 +627,10 @@ export const api = {
       `/api/organizations/${encodeURIComponent(id)}/invites`,
       { method: "POST", body: { role } },
     ),
-  getOrgMembers: async (id: string): Promise<OrgMember[]> => {
-    const raw = await request<unknown>(`/api/organizations/${encodeURIComponent(id)}/members`);
-    if (Array.isArray(raw)) return raw as OrgMember[];
-    const obj = (raw ?? {}) as Record<string, unknown>;
-    return asArray<OrgMember>(obj.members ?? []);
-  },
-  getOrgGroups: async (id: string): Promise<OrgGroup[]> => {
-    const raw = await request<unknown>(`/api/organizations/${encodeURIComponent(id)}/groups`);
-    if (Array.isArray(raw)) return raw as OrgGroup[];
-    const obj = (raw ?? {}) as Record<string, unknown>;
-    return asArray<OrgGroup>(obj.groups ?? []);
-  },
+  getOrgMembers: (id: string) =>
+    getList<OrgMember>(`/api/organizations/${encodeURIComponent(id)}/members`, ["members"]),
+  getOrgGroups: (id: string) =>
+    getList<OrgGroup>(`/api/organizations/${encodeURIComponent(id)}/groups`, ["groups"]),
   createOrgGroup: (id: string, name: string) =>
     request<OrgGroup>(`/api/organizations/${encodeURIComponent(id)}/groups`, {
       method: "POST",

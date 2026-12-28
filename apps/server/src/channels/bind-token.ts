@@ -1,5 +1,5 @@
 import { hmacSign, hmacVerify } from "../lib/crypto.js";
-import { getRedisClient, isRedisEnabled } from "../infra/redis.js";
+import { getRedisClient } from "../infra/redis.js";
 import type { ChannelKind } from "./types.js";
 
 export interface BindTokenPayload {
@@ -30,41 +30,18 @@ export interface BindTokenVerifyResult {
 }
 
 const DEFAULT_BIND_TTL_SECONDS = 15 * 60;
-const consumedNonces = new Map<string, number>();
 
 /**
- * Mark a bind-token nonce as consumed until its expiry timestamp.
- * Returns false if the nonce was already redeemed (replay attempt).
+ * Atomically mark a bind-token nonce as consumed in Redis until its expiry timestamp.
+ * Returns false if the nonce is empty or was already redeemed (replay attempt).
  */
-export function consumeBindTokenNonce(
-  nonce: string,
-  expSeconds: number,
-  nowMs = Date.now(),
-): boolean {
-  const nowSeconds = Math.floor(nowMs / 1000);
-  for (const [key, exp] of consumedNonces) {
-    if (exp <= nowSeconds) consumedNonces.delete(key);
-  }
-  if (!nonce || consumedNonces.has(nonce)) {
-    return false;
-  }
-  consumedNonces.set(nonce, expSeconds);
-  return true;
-}
-
 export async function consumeBindTokenNonceAsync(
   nonce: string,
   expSeconds: number,
   nowMs = Date.now(),
 ): Promise<boolean> {
   if (!nonce) return false;
-  if (!isRedisEnabled()) {
-    return consumeBindTokenNonce(nonce, expSeconds, nowMs);
-  }
   const client = getRedisClient();
-  if (!client) {
-    return consumeBindTokenNonce(nonce, expSeconds, nowMs);
-  }
   const nowSeconds = Math.floor(nowMs / 1000);
   const ttlSeconds = Math.max(1, Math.floor(expSeconds - nowSeconds));
   const res = await client.set(

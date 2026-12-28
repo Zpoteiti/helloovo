@@ -10,7 +10,6 @@ import {
 } from "../db/schema.js";
 import {
   REDIS_CHANNELS,
-  isRedisEnabled,
   registerRpcHandler,
   sendRpcToChannel,
 } from "../infra/redis.js";
@@ -151,7 +150,7 @@ export class ChannelManager {
   }
 
   private bindLeaderRpc(): void {
-    if (this.rpcUnsubscribe || !this.isLeader || !isRedisEnabled()) return;
+    if (this.rpcUnsubscribe || !this.isLeader) return;
     this.rpcUnsubscribe = registerRpcHandler<ChannelManagerRpcCommand, unknown>(
       REDIS_CHANNELS.CHANNELS_CMD,
       async (cmd) => {
@@ -203,11 +202,11 @@ export class ChannelManager {
   }
 
   private scheduleLeaderRetry(): void {
-    if (!this.started || !isRedisEnabled() || this.leaderRetryTimer || this.isLeader) {
+    if (!this.started || this.leaderRetryTimer || this.isLeader) {
       return;
     }
     this.leaderRetryTimer = setInterval(() => {
-      if (!this.started || this.isLeader || !isRedisEnabled()) {
+      if (!this.started || this.isLeader) {
         this.clearLeaderRetryTimer();
         return;
       }
@@ -223,14 +222,14 @@ export class ChannelManager {
     this.unbindLeaderRpc();
     await client.end().catch(() => undefined);
     await this.stopLocalAdapters();
-    if (this.started && isRedisEnabled()) {
+    if (this.started) {
       console.warn("[channels] leader advisory lock connection lost; stepping down");
       this.scheduleLeaderRetry();
     }
   }
 
   private async tryAcquireLeadership(): Promise<void> {
-    if (!this.started || this.isLeader || !isRedisEnabled()) return;
+    if (!this.started || this.isLeader) return;
     const client = new pg.Client({
       connectionString: config.databaseUrl,
       keepAlive: true,
@@ -302,14 +301,9 @@ export class ChannelManager {
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
-    if (isRedisEnabled()) {
-      this.isLeader = false;
-      this.initChannelManagerCluster();
-      await this.tryAcquireLeadership();
-      return;
-    }
-    this.isLeader = true;
-    await this.launchAllEnabledConnections();
+    this.isLeader = false;
+    this.initChannelManagerCluster();
+    await this.tryAcquireLeadership();
   }
 
   private launch(
@@ -402,20 +396,38 @@ export class ChannelManager {
     ]);
   }
 
-  async stopConnection(connectionId: string): Promise<void> {
-    if (!this.isLeader && isRedisEnabled()) {
-      try {
-        await sendRpcToChannel<ChannelManagerRpcCommand, unknown>(
-          REDIS_CHANNELS.CHANNELS_CMD,
-          { action: "stopConnection", connectionId },
-        );
-      } catch (error) {
-        if (!isRpcNoListenerError(error)) {
-          console.warn(
-            `[channels] forward stopConnection failed: ${sanitizeErrorMessage(error)}`,
-          );
-        }
+  private async forwardToLeader<T>(
+    cmd: ChannelManagerRpcCommand,
+    opts: {
+      action: string;
+      swallowNoListener?: boolean;
+      fallback?: () => Promise<T>;
+    },
+  ): Promise<T | undefined> {
+    try {
+      return await sendRpcToChannel<ChannelManagerRpcCommand, T>(
+        REDIS_CHANNELS.CHANNELS_CMD,
+        cmd,
+      );
+    } catch (error) {
+      if (opts.fallback) {
+        return opts.fallback();
       }
+      if (!(opts.swallowNoListener && isRpcNoListenerError(error))) {
+        console.warn(
+          `[channels] forward ${opts.action} failed: ${sanitizeErrorMessage(error)}`,
+        );
+      }
+      return undefined;
+    }
+  }
+
+  async stopConnection(connectionId: string): Promise<void> {
+    if (!this.isLeader) {
+      await this.forwardToLeader(
+        { action: "stopConnection", connectionId },
+        { action: "stopConnection", swallowNoListener: true },
+      );
       return;
     }
     await this.stopConnectionLocal(connectionId);
@@ -444,19 +456,11 @@ export class ChannelManager {
   }
 
   async refreshConnection(connectionId: string): Promise<void> {
-    if (!this.isLeader && isRedisEnabled()) {
-      try {
-        await sendRpcToChannel<ChannelManagerRpcCommand, unknown>(
-          REDIS_CHANNELS.CHANNELS_CMD,
-          { action: "refreshConnection", connectionId },
-        );
-      } catch (error) {
-        if (!isRpcNoListenerError(error)) {
-          console.warn(
-            `[channels] forward refreshConnection failed: ${sanitizeErrorMessage(error)}`,
-          );
-        }
-      }
+    if (!this.isLeader) {
+      await this.forwardToLeader(
+        { action: "refreshConnection", connectionId },
+        { action: "refreshConnection", swallowNoListener: true },
+      );
       return;
     }
     await this.refreshConnectionLocal(connectionId);
@@ -482,7 +486,7 @@ export class ChannelManager {
     await this.stopLocalAdapters();
     const client = this.leaderClient;
     this.leaderClient = null;
-    this.isLeader = !isRedisEnabled();
+    this.isLeader = false;
     if (client) {
       await client
         .query("SELECT pg_advisory_unlock(hashtext($1))", [LEADER_LOCK_KEY])
@@ -563,15 +567,14 @@ export class ChannelManager {
       credentials?: Record<string, unknown>;
     } = {},
   ): Promise<ChannelSendResult> {
-    if (!this.isLeader && isRedisEnabled()) {
-      try {
-        return await sendRpcToChannel<ChannelManagerRpcCommand, ChannelSendResult>(
-          REDIS_CHANNELS.CHANNELS_CMD,
-          { action: "sendToConnection", connectionId, outbound, options },
-        );
-      } catch {
-        // Fall back to DB-backed send if leader RPC is unavailable.
-      }
+    if (!this.isLeader) {
+      return (await this.forwardToLeader<ChannelSendResult>(
+        { action: "sendToConnection", connectionId, outbound, options },
+        {
+          action: "sendToConnection",
+          fallback: () => this.sendToConnectionLocal(connectionId, outbound, options),
+        },
+      ))!;
     }
     return this.sendToConnectionLocal(connectionId, outbound, options);
   }
@@ -649,15 +652,14 @@ export class ChannelManager {
   }
 
   async notifyApproval(approval: PendingApproval): Promise<ChannelSendResult> {
-    if (!this.isLeader && isRedisEnabled()) {
-      try {
-        return await sendRpcToChannel<ChannelManagerRpcCommand, ChannelSendResult>(
-          REDIS_CHANNELS.CHANNELS_CMD,
-          { action: "notifyApproval", approval },
-        );
-      } catch {
-        // Fall back to DB-backed send if leader RPC is unavailable.
-      }
+    if (!this.isLeader) {
+      return (await this.forwardToLeader<ChannelSendResult>(
+        { action: "notifyApproval", approval },
+        {
+          action: "notifyApproval",
+          fallback: () => this.notifyApprovalLocal(approval),
+        },
+      ))!;
     }
     return this.notifyApprovalLocal(approval);
   }

@@ -1,11 +1,9 @@
 import { and, eq } from "drizzle-orm";
 import { ToolLoopAgent, stepCountIs, type ModelMessage } from "ai";
 import {
-  findProviderPresetForCredential,
   isReservedCloudTarget,
   type ModelRef,
   type PermissionMode,
-  type ProviderKind,
   type ReasoningTier,
   type RunStreamEvent,
   type TriggerSource,
@@ -14,9 +12,7 @@ import { db } from "../db/index.js";
 import {
   backgroundTasks,
   conversations,
-  modelEndpoints,
   providerCredentials,
-  usageLedger,
 } from "../db/schema.js";
 import {
   appendMessagesAtomic,
@@ -45,87 +41,35 @@ import {
 import { hasActiveRunHandle } from "./active-runs.js";
 import { partsToModelMessages } from "./message-mapping.js";
 import { normalizeMessagesForProvider, resolveReasoningOption } from "./message-normalizer.js";
-import { computeUsageCost, findCatalogEntry, resolveUsageRates } from "../models/catalog.js";
 import { createLanguageModel } from "../models/registry.js";
 import {
-  fetchPricingOverride,
   resolveSubagentModel,
   validateReasoningForModel,
 } from "./run-resources.js";
 import { clampSubagentMode, type SavedApproval } from "../security/permission-engine.js";
-import {
-  canAccessModelCredential,
-  listAccessibleWorkspacesForUser,
-} from "../security/access.js";
-import { invalidateSkillsIndex, shouldInvalidateSkillsForPath } from "../skills/registry.js";
+import { canAccessModelCredential } from "../security/access.js";
 import type { SandboxInstance, SandboxProvider } from "./sandbox.js";
-import { SandboxSyncSession, resolveSandboxMountPlans } from "./sandbox-sync.js";
 import type { WorkspaceStorage } from "../storage/index.js";
 import {
   SUBAGENT_TOOL_NAMES,
   createFrozenTools,
   type ToolContext,
 } from "./tools.js";
-import { serializeToolOutputForPersistence } from "./tool-output-persistence.js";
+import {
+  buildStepMessageBatch,
+  computeStepUsageCost,
+  createManagedSandbox,
+  recordStepUsageLedger,
+  resolveChatModelCapabilities,
+  resolvePdfSupport,
+  resolveVisionSupport,
+  unwrapMcpPayload,
+  type ManagedSandbox,
+  type PersistedStepToolCall,
+} from "./execution-helpers.js";
 import { hasActiveVoiceCallAsync } from "../voice/registry.js";
 
-export function resolveVisionSupport(input: {
-  isCustom: boolean;
-  catalogSupportsVision?: boolean;
-  endpointSupportsVision?: boolean;
-}): boolean {
-  if (input.isCustom && input.endpointSupportsVision !== undefined) {
-    return input.endpointSupportsVision;
-  }
-  if (input.catalogSupportsVision !== undefined) {
-    return input.catalogSupportsVision;
-  }
-  if (input.endpointSupportsVision !== undefined) {
-    return input.endpointSupportsVision;
-  }
-  return input.isCustom ? false : true;
-}
-
-/**
- * Resolve native `application/pdf` capability separately from vision.
- * OpenAI-compatible `/chat/completions` and custom gateways always default to
- * `false` so incompatible proxies never enter an HTTP 400 loop on `type: "file"`.
- */
-export function resolvePdfSupport(input: {
-  provider: ProviderKind;
-  isCustom: boolean;
-  supportsVision: boolean;
-  catalogSupportsPdf?: boolean;
-}): boolean {
-  if (input.provider === "openai_compatible" || input.isCustom) {
-    return false;
-  }
-  if (input.catalogSupportsPdf !== undefined) {
-    return input.catalogSupportsPdf;
-  }
-  return input.supportsVision;
-}
-
-export function unwrapMcpPayload(res: unknown): Record<string, unknown> {
-  if (!res || typeof res !== "object") return {};
-  const obj = res as Record<string, unknown>;
-  if (Array.isArray(obj.content)) {
-    for (const item of obj.content) {
-      if (item && typeof item === "object" && (item as { type?: unknown }).type === "text") {
-        const txt = (item as { text?: unknown }).text;
-        if (typeof txt === "string") {
-          try {
-            const parsed = JSON.parse(txt);
-            if (parsed && typeof parsed === "object") return parsed as Record<string, unknown>;
-          } catch {
-            // ignore non-JSON text payloads
-          }
-        }
-      }
-    }
-  }
-  return obj;
-}
+export { resolveVisionSupport, resolvePdfSupport, unwrapMcpPayload };
 
 function buildSubagentInstructions(input: {
   roleLabel: string;
@@ -333,42 +277,27 @@ async function executeSubagentTurn(input: {
   let subSupportsVision = false;
   let subSupportsPdf = false;
   let subLanguageModel: ReturnType<typeof createLanguageModel>;
-  let subOverride: Awaited<ReturnType<typeof fetchPricingOverride>>;
-  let subCatalog: ReturnType<typeof findCatalogEntry>;
+  let subOverride: Awaited<ReturnType<typeof resolveChatModelCapabilities>>["pricingOverride"];
+  let subCatalog: Awaited<ReturnType<typeof resolveChatModelCapabilities>>["catalogEntry"];
   let subTools: Record<string, ReturnType<typeof createFrozenTools>[string]> = {};
-  let ownedSandbox: SandboxInstance | null = null;
-  let ownedSyncSession: SandboxSyncSession | null = null;
-  let ownedSandboxPromise: Promise<SandboxInstance> | null = null;
-  let cleanupOwnedSandbox = async () => {};
+  let managedSandbox: ManagedSandbox | null = null;
+  const cleanupOwnedSandbox = async () => {
+    if (managedSandbox) {
+      await managedSandbox.cleanup();
+      managedSandbox = null;
+    }
+  };
 
   try {
-    subCatalog = findCatalogEntry(subModelId);
-    const subPreset = findProviderPresetForCredential(
-      subCred.provider,
-      subCred.baseUrl,
-    );
-    const subEndpoints = await db
-      .select({
-        modelId: modelEndpoints.modelId,
-        supportsVision: modelEndpoints.supportsVision,
-      })
-      .from(modelEndpoints)
-      .where(eq(modelEndpoints.credentialId, subCred.id));
-    const subExplicitEndpoint =
-      subEndpoints.find((row) => row.modelId === subModelId) ??
-      subEndpoints.find((row) => row.modelId === "*");
-    subSupportsVision = resolveVisionSupport({
-      isCustom: Boolean(subPreset?.isCustom),
-      catalogSupportsVision: subCatalog?.supportsVision,
-      endpointSupportsVision: subExplicitEndpoint?.supportsVision,
+    const caps = await resolveChatModelCapabilities({
+      credential: subCred,
+      modelId: subModelId,
+      userId: ctx.userId,
     });
-    subSupportsPdf = resolvePdfSupport({
-      provider: subCred.provider,
-      isCustom: Boolean(subPreset?.isCustom),
-      supportsVision: subSupportsVision,
-      catalogSupportsPdf: subCatalog?.supportsPdf,
-    });
-    subOverride = await fetchPricingOverride(subModelId, ctx.userId);
+    subCatalog = caps.catalogEntry;
+    subSupportsVision = caps.supportsVision;
+    subSupportsPdf = caps.supportsPdf;
+    subOverride = caps.pricingOverride;
     subLanguageModel = createLanguageModel(
       {
         id: subCred.id,
@@ -381,112 +310,29 @@ async function executeSubagentTurn(input: {
       { capability: "chat" },
     );
 
-    // When caller does not own a sandbox lifecycle (e.g. voice-dispatched subagents),
-    // manage a lazy per-subagent sandbox and tear it down when the subagent completes.
-    cleanupOwnedSandbox = async () => {
-      if (ownedSyncSession) {
-        try {
-          const finalPush = await ownedSyncSession.pushAll();
-          if (finalPush.skillsChanged) {
-            const defaultPlan = ownedSyncSession.plans.find((p) => p.isDefault);
-            if (defaultPlan) {
-              await invalidateSkillsIndex(
-                ctx.userId,
-                ctx.storage,
-                defaultPlan.storagePrefix,
-              );
-            }
-          }
-        } catch (err) {
-          console.warn("[subagent-sandbox] final push failed", err);
-        }
-        ownedSyncSession = null;
-      }
-      if (!ownedSandbox) return;
-      try {
-        await ownedSandbox.kill();
-      } catch {
-        // best effort
-      }
-      try {
-        await ownedSandbox.close();
-      } catch {
-        // best effort
-      }
-      ownedSandbox = null;
-    };
-
     // Background subagents outlive their parent chat run, so they MUST manage
     // their own lazy sandbox lifecycle instead of reusing a parent closure that
     // may already be killed or cleaned up mid-exec.
     const reuseParentSandbox = !input.isBackground && Boolean(ctx.getSandbox);
-    const getSandbox: () => Promise<SandboxInstance> =
-      reuseParentSandbox
-        ? ctx.getSandbox!
-        : async () => {
-        if (ownedSandbox) return ownedSandbox;
-        if (!ownedSandboxPromise) {
-          const accessibleWorkspaces = await listAccessibleWorkspacesForUser(
-            ctx.userId,
-          );
-          const sandboxPlans = resolveSandboxMountPlans(accessibleWorkspaces);
-          ownedSandboxPromise = ctx.sandboxProvider
-            .create({
-              workspaceId: ctx.workspaceId,
-              env: { OVO_WORKSPACE: "/workspace" },
-            })
-            .then(async (instance) => {
-              ownedSandbox = instance;
-              const session = new SandboxSyncSession(
-                instance,
-                ctx.storage,
-                sandboxPlans,
-              );
-              ownedSyncSession = session;
-              await session.pullAll().catch((err) => {
-                console.warn("[subagent-sandbox] initial pull failed", err);
-              });
-              return instance;
-            })
-          .catch((error) => {
-            ownedSandboxPromise = null;
-            throw error;
-          });
-      }
-      return ownedSandboxPromise;
-    };
-
-    const onCloudFileWrite: ToolContext["onCloudFileWrite"] =
+    if (!reuseParentSandbox) {
+      managedSandbox = createManagedSandbox({
+        userId: ctx.userId,
+        workspaceId: ctx.workspaceId,
+        workspacePrefix: ctx.workspacePrefix,
+        storage: ctx.storage,
+        sandboxProvider: ctx.sandboxProvider,
+        logPrefix: "[subagent-sandbox]",
+      });
+    }
+    const getSandbox = reuseParentSandbox ? ctx.getSandbox! : managedSandbox!.getSandbox;
+    const onCloudFileWrite =
       reuseParentSandbox && ctx.onCloudFileWrite
         ? ctx.onCloudFileWrite
-        : async (relPath, data) => {
-            if (ownedSyncSession) {
-              await ownedSyncSession.mirrorWrite(ctx.workspacePrefix, relPath, data);
-              if (shouldInvalidateSkillsForPath(relPath)) {
-                await invalidateSkillsIndex(
-                  ctx.userId,
-                  ctx.storage,
-                  ctx.workspacePrefix,
-                );
-              }
-            }
-          };
-
-    const afterSandboxExec: ToolContext["afterSandboxExec"] =
+        : managedSandbox!.onCloudFileWrite;
+    const afterSandboxExec =
       reuseParentSandbox && ctx.afterSandboxExec
         ? ctx.afterSandboxExec
-        : async () => {
-            if (ownedSyncSession) {
-              const pushed = await ownedSyncSession.pushAll();
-              if (pushed.skillsChanged) {
-                await invalidateSkillsIndex(
-                  ctx.userId,
-                  ctx.storage,
-                  ctx.workspacePrefix,
-                );
-              }
-            }
-          };
+        : managedSandbox!.afterSandboxExec;
 
     const ownerTag = ctx.runId ?? ctx.voiceCallId ?? ctx.conversationId;
     const subCtx: ToolContext = {
@@ -558,125 +404,63 @@ async function executeSubagentTurn(input: {
       const cacheReadTokens = usage.inputTokenDetails?.cacheReadTokens ?? 0;
       const cacheWriteTokens = usage.inputTokenDetails?.cacheWriteTokens ?? 0;
       const reasoningTokens = usage.outputTokenDetails?.reasoningTokens ?? 0;
-      let costUsd: number;
-      if (subOverride) {
-        const rates = resolveUsageRates({
-          pricing: subCatalog,
-          override: subOverride,
-          inputTokens,
-        });
-        const uncached = Math.max(
-          0,
-          inputTokens - cacheReadTokens - cacheWriteTokens,
-        );
-        costUsd =
-          (uncached * rates.inputCostPerMillion +
-            cacheReadTokens * rates.cacheReadCostPerMillion +
-            cacheWriteTokens * rates.cacheWriteCostPerMillion +
-            outputTokens * rates.outputCostPerMillion) /
-          1_000_000;
-      } else {
-        costUsd = computeUsageCost({
-          modelId: subModelId,
-          inputTokens,
-          outputTokens,
-          cacheReadTokens,
-          cacheWriteTokens,
-        });
-      }
+      const costUsd = computeStepUsageCost({
+        modelId: subModelId,
+        catalogEntry: subCatalog,
+        pricingOverride: subOverride,
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+      });
       totalSteps += 1;
       totalToolCalls += step.toolCalls?.length ?? 0;
 
       // Persist completed step assistant + paired tool messages atomically
       // so kill/timeout/crash preserves prior steps without orphan tool-calls.
-      const assistantParts: unknown[] = [];
-      if (step.text?.trim()) {
-        assistantParts.push({ type: "text", text: step.text });
-      }
-      const stepToolCalls = step.toolCalls ?? [];
-      const stepToolResults = step.toolResults ?? [];
-      for (const tc of stepToolCalls) {
-        const meta = (tc as { providerMetadata?: Record<string, unknown> }).providerMetadata;
-        assistantParts.push({
-          type: "tool-call",
-          toolCallId: tc.toolCallId,
-          toolName: tc.toolName,
-          input: tc.input ?? {},
-          ...(meta ? { providerOptions: meta } : {}),
-        });
-      }
-      const resultIds = new Set<string>();
-      const toolParts: unknown[] = [];
-      for (const tr of stepToolResults) {
-        resultIds.add(tr.toolCallId);
-        toolParts.push({
-          type: "tool-result",
+      const itemsToPersist = buildStepMessageBatch({
+        text: step.text,
+        toolCalls: (step.toolCalls ?? []).map(
+          (tc): PersistedStepToolCall => ({
+            toolCallId: tc.toolCallId,
+            toolName: tc.toolName,
+            input: tc.input,
+            providerMetadata: (tc as { providerMetadata?: Record<string, unknown> })
+              .providerMetadata,
+          }),
+        ),
+        toolResults: (step.toolResults ?? []).map((tr) => ({
           toolCallId: tr.toolCallId,
           toolName: tr.toolName,
-          output: serializeToolOutputForPersistence(tr.output),
-        });
-      }
-      for (const tc of stepToolCalls) {
-        if (resultIds.has(tc.toolCallId)) continue;
-        toolParts.push({
-          type: "tool-result",
-          toolCallId: tc.toolCallId,
-          toolName: tc.toolName,
-          output: {
-            type: "error-text",
-            value: "Tool execution did not produce a result.",
-          },
-        });
-      }
-      const itemsToPersist: Array<{
-        role: "assistant" | "tool";
-        partsJson: unknown[];
-        userId: string;
-      }> = [];
-      if (assistantParts.length > 0) {
-        itemsToPersist.push({
-          role: "assistant",
-          partsJson: assistantParts,
-          userId: ctx.userId,
-        });
-      }
-      if (toolParts.length > 0) {
-        itemsToPersist.push({
-          role: "tool",
-          partsJson: toolParts,
-          userId: ctx.userId,
-        });
-      }
+          output: tr.output,
+        })),
+        userId: ctx.userId,
+      });
       if (itemsToPersist.length > 0) {
         await queuePersist(async () => {
           await appendMessagesAtomic(subagentConversationId, itemsToPersist);
         });
       }
 
-      await db
-        .insert(usageLedger)
-        .values({
-          userId: ctx.userId,
-          orgId: subCred.orgId ?? null,
-          conversationId: ctx.conversationId,
-          runId: ctx.runId,
-          credentialId: subCred.id,
-          stepIndex: step.stepNumber,
-          provider: step.model.provider,
-          modelId: step.model.modelId,
-          capability: "chat",
-          source:
-            ctx.triggerSource === "web" || ctx.triggerSource === "im"
-              ? "chat"
-              : ctx.triggerSource,
+      await recordStepUsageLedger({
+        userId: ctx.userId,
+        orgId: subCred.orgId ?? null,
+        conversationId: ctx.conversationId,
+        runId: ctx.runId,
+        credentialId: subCred.id,
+        stepNumber: step.stepNumber,
+        provider: step.model.provider,
+        modelId: step.model.modelId,
+        triggerSource: ctx.triggerSource,
+        metrics: {
           inputTokens,
           outputTokens,
           cacheReadTokens,
           cacheWriteTokens,
           reasoningTokens,
           costUsd,
-        })
-        .catch(() => undefined);
+        },
+      }).catch(() => undefined);
     },
     prepareStep: async ({ messages: stepMessages }) => {
       const freshSteers = drainSubagentSteers(taskId);
@@ -967,6 +751,102 @@ async function executeSubagentTurn(input: {
   };
 }
 
+async function reserveOrDeleteSubagentConversation(input: {
+  slot: Parameters<typeof reserveBackgroundTaskSlot>[0];
+  subagentConversationId: string;
+}): Promise<Awaited<ReturnType<typeof reserveBackgroundTaskSlot>>> {
+  try {
+    const reserved = await reserveBackgroundTaskSlot(input.slot);
+    if (!reserved.ok) {
+      await db
+        .delete(conversations)
+        .where(eq(conversations.id, input.subagentConversationId))
+        .catch(() => undefined);
+    }
+    return reserved;
+  } catch (error) {
+    await db
+      .delete(conversations)
+      .where(eq(conversations.id, input.subagentConversationId))
+      .catch(() => undefined);
+    throw error;
+  }
+}
+
+async function prepareContinuationHistory(
+  subagentConversationId: string,
+  userId: string,
+  userMessage: string,
+): Promise<ModelMessage[]> {
+  const rawHistory = await listMessages(subagentConversationId);
+  const repaired = repairDanglingToolCalls(rawHistory);
+  const toPersist: Array<{
+    role: "tool" | "user";
+    partsJson: unknown[];
+    userId: string;
+  }> = [];
+  if (repaired.tailSyntheticToolResults.length > 0) {
+    toPersist.push({
+      role: "tool",
+      partsJson: repaired.tailSyntheticToolResults.map((call) => ({
+        type: "tool-result",
+        toolCallId: call.toolCallId,
+        toolName: call.toolName,
+        output: {
+          type: "text",
+          value:
+            "Tool execution was interrupted before a result was recorded. Verify state before retrying.",
+        },
+      })),
+      userId,
+    });
+  }
+  toPersist.push({
+    role: "user",
+    partsJson: [{ type: "text", text: userMessage }],
+    userId,
+  });
+  await appendMessagesAtomic(subagentConversationId, toPersist);
+  return [
+    ...partsToModelMessages(repaired.messages as typeof rawHistory),
+    { role: "user", content: userMessage },
+  ];
+}
+
+async function resolveBranchModelOrError(input: {
+  ctx: SubagentSessionContext;
+  savedCredentialId?: string | null;
+  savedModelId?: string | null;
+  savedReasoning?: string | null;
+  requestedModel?: string | null;
+  requestedReasoning?: string | null;
+}): Promise<
+  | { ok: true; resolved: ResolvedSubagentModelInfo }
+  | { ok: false; error: { code: string; message: string } }
+> {
+  try {
+    return {
+      ok: true,
+      resolved: await resolveSavedOrOverrideSubagentModel(input),
+    };
+  } catch (error) {
+    const code =
+      error &&
+      typeof error === "object" &&
+      "code" in error &&
+      typeof (error as { code?: unknown }).code === "string"
+        ? (error as { code: string }).code
+        : "model_error";
+    return {
+      ok: false,
+      error: {
+        code,
+        message: error instanceof Error ? error.message : String(error),
+      },
+    };
+  }
+}
+
 /**
  * Shared subagent execution & background-task scheduling handler used by BOTH
  * `executeRun` (chat turns) and Realtime Voice tool calls.
@@ -1025,9 +905,9 @@ export function createRunSubagentHandler(
       permissionMode: subagentMode,
     });
 
-    let reserved: Awaited<ReturnType<typeof reserveBackgroundTaskSlot>>;
-    try {
-      reserved = await reserveBackgroundTaskSlot({
+    const reserved = await reserveOrDeleteSubagentConversation({
+      subagentConversationId,
+      slot: {
         taskId,
         conversationId: ctx.conversationId,
         parentRunId: ctx.runId,
@@ -1043,19 +923,9 @@ export function createRunSubagentHandler(
         systemInstructions: instructions,
         permissionMode: subagentMode,
         triggerSource: ctx.triggerSource,
-      });
-    } catch (error) {
-      await db
-        .delete(conversations)
-        .where(eq(conversations.id, subagentConversationId))
-        .catch(() => undefined);
-      throw error;
-    }
+      },
+    });
     if (!reserved.ok) {
-      await db
-        .delete(conversations)
-        .where(eq(conversations.id, subagentConversationId))
-        .catch(() => undefined);
       return {
         ok: false,
         role: roleLabel,
@@ -1261,32 +1131,18 @@ export function createManageTasksHandler(
 
       // Double-clamp so a downgraded conversation never re-escalates a resumed subagent.
       const effectiveMode = clampSubagentMode(ctx.permissionMode, row.permissionMode);
-      let resolved: ResolvedSubagentModelInfo;
-      try {
-        resolved = await resolveSavedOrOverrideSubagentModel({
-          ctx,
-          savedCredentialId: row.credentialId,
-          savedModelId: row.modelId,
-          savedReasoning: row.reasoning,
-          requestedModel: model,
-          requestedReasoning: reasoning,
-        });
-      } catch (error) {
-        const code =
-          error &&
-          typeof error === "object" &&
-          "code" in error &&
-          typeof (error as { code?: unknown }).code === "string"
-            ? (error as { code: string }).code
-            : "model_error";
-        return {
-          ok: false,
-          error: {
-            code,
-            message: error instanceof Error ? error.message : String(error),
-          },
-        };
+      const modelRes = await resolveBranchModelOrError({
+        ctx,
+        savedCredentialId: row.credentialId,
+        savedModelId: row.modelId,
+        savedReasoning: row.reasoning,
+        requestedModel: model,
+        requestedReasoning: reasoning,
+      });
+      if (!modelRes.ok) {
+        return { ok: false, error: modelRes.error };
       }
+      const resolved = modelRes.resolved;
 
       const slot = await reserveSubagentResumeSlot({
         taskId,
@@ -1309,39 +1165,11 @@ export function createManageTasksHandler(
 
       let history: ModelMessage[];
       try {
-        const rawHistory = await listMessages(row.subagentConversationId);
-        const repaired = repairDanglingToolCalls(rawHistory);
-        const toPersist: Array<{
-          role: "tool" | "user";
-          partsJson: unknown[];
-          userId: string;
-        }> = [];
-        if (repaired.tailSyntheticToolResults.length > 0) {
-          toPersist.push({
-            role: "tool",
-            partsJson: repaired.tailSyntheticToolResults.map((call) => ({
-              type: "tool-result",
-              toolCallId: call.toolCallId,
-              toolName: call.toolName,
-              output: {
-                type: "text",
-                value:
-                  "Tool execution was interrupted before a result was recorded. Verify state before retrying.",
-              },
-            })),
-            userId: ctx.userId,
-          });
-        }
-        toPersist.push({
-          role: "user",
-          partsJson: [{ type: "text", text: trimmedMessage }],
-          userId: ctx.userId,
-        });
-        await appendMessagesAtomic(row.subagentConversationId, toPersist);
-        history = [
-          ...partsToModelMessages(repaired.messages as typeof rawHistory),
-          { role: "user", content: trimmedMessage },
-        ];
+        history = await prepareContinuationHistory(
+          row.subagentConversationId,
+          ctx.userId,
+          trimmedMessage,
+        );
       } catch (error) {
         return markSubagentSetupFailed(taskId, row.role ?? "Subagent", error);
       }
@@ -1394,32 +1222,18 @@ export function createManageTasksHandler(
         ctx.permissionMode,
         source.permissionMode,
       );
-      let resolved: ResolvedSubagentModelInfo;
-      try {
-        resolved = await resolveSavedOrOverrideSubagentModel({
-          ctx,
-          savedCredentialId: source.credentialId,
-          savedModelId: source.modelId,
-          savedReasoning: source.reasoning,
-          requestedModel: model,
-          requestedReasoning: reasoning,
-        });
-      } catch (error) {
-        const code =
-          error &&
-          typeof error === "object" &&
-          "code" in error &&
-          typeof (error as { code?: unknown }).code === "string"
-            ? (error as { code: string }).code
-            : "model_error";
-        return {
-          ok: false,
-          error: {
-            code,
-            message: error instanceof Error ? error.message : String(error),
-          },
-        };
+      const modelRes = await resolveBranchModelOrError({
+        ctx,
+        savedCredentialId: source.credentialId,
+        savedModelId: source.modelId,
+        savedReasoning: source.reasoning,
+        requestedModel: model,
+        requestedReasoning: reasoning,
+      });
+      if (!modelRes.ok) {
+        return { ok: false, error: modelRes.error };
       }
+      const resolved = modelRes.resolved;
 
       const roleLabel = source.role ?? "Subagent";
       const instructions =
@@ -1486,9 +1300,9 @@ export function createManageTasksHandler(
         };
       }
 
-      let reserved: Awaited<ReturnType<typeof reserveBackgroundTaskSlot>>;
-      try {
-        reserved = await reserveBackgroundTaskSlot({
+      const reserved = await reserveOrDeleteSubagentConversation({
+        subagentConversationId: newConvId,
+        slot: {
           taskId: newTaskId,
           conversationId: ctx.conversationId,
           parentRunId: ctx.runId,
@@ -1504,19 +1318,9 @@ export function createManageTasksHandler(
           systemInstructions: instructions,
           permissionMode: effectiveMode,
           triggerSource: ctx.triggerSource,
-        });
-      } catch (error) {
-        await db
-          .delete(conversations)
-          .where(eq(conversations.id, newConvId))
-          .catch(() => undefined);
-        throw error;
-      }
+        },
+      });
       if (!reserved.ok) {
-        await db
-          .delete(conversations)
-          .where(eq(conversations.id, newConvId))
-          .catch(() => undefined);
         return {
           ok: false,
           error: { code: reserved.code, message: reserved.message },
@@ -1525,39 +1329,11 @@ export function createManageTasksHandler(
 
       let history: ModelMessage[];
       try {
-        const rawHistory = await listMessages(newConvId);
-        const repaired = repairDanglingToolCalls(rawHistory);
-        const toPersist: Array<{
-          role: "tool" | "user";
-          partsJson: unknown[];
-          userId: string;
-        }> = [];
-        if (repaired.tailSyntheticToolResults.length > 0) {
-          toPersist.push({
-            role: "tool",
-            partsJson: repaired.tailSyntheticToolResults.map((call) => ({
-              type: "tool-result",
-              toolCallId: call.toolCallId,
-              toolName: call.toolName,
-              output: {
-                type: "text",
-                value:
-                  "Tool execution was interrupted before a result was recorded. Verify state before retrying.",
-              },
-            })),
-            userId: ctx.userId,
-          });
-        }
-        toPersist.push({
-          role: "user",
-          partsJson: [{ type: "text", text: trimmedMessage }],
-          userId: ctx.userId,
-        });
-        await appendMessagesAtomic(newConvId, toPersist);
-        history = [
-          ...partsToModelMessages(repaired.messages as typeof rawHistory),
-          { role: "user", content: trimmedMessage },
-        ];
+        history = await prepareContinuationHistory(
+          newConvId,
+          ctx.userId,
+          trimmedMessage,
+        );
       } catch (error) {
         return markSubagentSetupFailed(newTaskId, roleLabel, error);
       }

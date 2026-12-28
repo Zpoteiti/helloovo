@@ -9,6 +9,7 @@ import {
   findActiveRun,
   listMessages,
   listPendingApprovalsForConversation,
+  repairDanglingToolCalls,
 } from "../db/conversation-repo.js";
 import { approvalManager } from "./approvals.js";
 import { eventBus } from "./event-bus.js";
@@ -16,7 +17,10 @@ import {
   getActiveRunHandle,
   unregisterActiveRun,
 } from "./active-runs.js";
-import { reapStaleBackgroundTasks } from "./background-tasks.js";
+import {
+  countDividerSinceLastUser,
+  reapStaleBackgroundTasks,
+} from "./background-tasks.js";
 import { reapStaleVoiceCalls } from "../voice/registry.js";
 
 const LEASE_DURATION_MS = 60_000;
@@ -41,25 +45,7 @@ export function isRestartResumeEligible(run: {
 export function countRestartResumesSinceLastUser(
   rows: ReadonlyArray<{ role: string; partsJson?: unknown; supersededBySeq?: number | null }>,
 ): number {
-  let count = 0;
-  for (let i = rows.length - 1; i >= 0; i -= 1) {
-    const row = rows[i]!;
-    if (row.supersededBySeq !== null && row.supersededBySeq !== undefined) continue;
-    if (row.role === "user") break;
-    if (
-      row.role === "system_divider" &&
-      Array.isArray(row.partsJson) &&
-      row.partsJson.some(
-        (part) =>
-          part &&
-          typeof part === "object" &&
-          (part as { type?: unknown }).type === "restart-resume-notice",
-      )
-    ) {
-      count += 1;
-    }
-  }
-  return count;
+  return countDividerSinceLastUser(rows, "restart-resume-notice");
 }
 
 export interface DanglingToolCall {
@@ -68,43 +54,14 @@ export interface DanglingToolCall {
 }
 
 /**
- * Find assistant tool-call parts that have no matching tool-result part.
- * The reaper closes these with a synthetic result instead of retrying.
+ * Find assistant tool-call parts that have no matching tool-result part in
+ * immediately contiguous following `tool` messages. The reaper closes these
+ * with a synthetic result instead of retrying.
  */
 export function collectDanglingToolCalls(
   rows: Array<{ role: string; partsJson: unknown[]; supersededBySeq?: number | null }>,
 ): DanglingToolCall[] {
-  const calls = new Map<string, DanglingToolCall>();
-  const results = new Set<string>();
-  for (const row of rows) {
-    if (row.supersededBySeq !== null && row.supersededBySeq !== undefined) continue;
-    const parts = Array.isArray(row.partsJson) ? row.partsJson : [];
-    if (row.role === "assistant") {
-      for (const part of parts) {
-        if (!part || typeof part !== "object") continue;
-        const item = part as { type?: unknown; toolCallId?: unknown; toolName?: unknown };
-        if (
-          item.type === "tool-call" &&
-          typeof item.toolCallId === "string" &&
-          typeof item.toolName === "string"
-        ) {
-          calls.set(item.toolCallId, {
-            toolCallId: item.toolCallId,
-            toolName: item.toolName,
-          });
-        }
-      }
-    } else if (row.role === "tool") {
-      for (const part of parts) {
-        if (!part || typeof part !== "object") continue;
-        const item = part as { type?: unknown; toolCallId?: unknown };
-        if (item.type === "tool-result" && typeof item.toolCallId === "string") {
-          results.add(item.toolCallId);
-        }
-      }
-    }
-  }
-  return [...calls.values()].filter((call) => !results.has(call.toolCallId));
+  return repairDanglingToolCalls(rows).syntheticToolResults;
 }
 
 /**

@@ -70,11 +70,7 @@ export function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> 
   });
 }
 
-export function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object"
-    ? (value as Record<string, unknown>)
-    : {};
-}
+export { asRecord } from "../../lib/value.js";
 
 export function asArray(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];

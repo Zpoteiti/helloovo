@@ -1,30 +1,36 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
-  clearTransferTicketsForTests,
-  consumeTransferTicket,
-  issueTransferTicket,
+  consumeTransferTicketAsync,
+  issueTransferTicketAsync,
 } from "../src/mcp/transfer-tickets.js";
 import { executeFileTransfer } from "../src/agent/file-transfer.js";
 import { FROZEN_TOOL_NAMES } from "../src/agent/tools.js";
 import { PermissionEngine } from "../src/security/permission-engine.js";
 import { InMemoryWorkspaceStorage } from "./helpers/memory-storage.js";
 
-afterEach(() => {
-  clearTransferTicketsForTests();
-});
-
 describe("cross-device file_transfer & tickets", () => {
-  it("enforces single-use, device binding, and direction binding on transfer tickets", () => {
-    const ticket = issueTransferTicket({
+  it("enforces single-use, device binding, and direction binding on transfer tickets", async () => {
+    const ticket = await issueTransferTicketAsync({
       deviceId: "dev-a",
       direction: "download",
       storageKey: "users/u1/workspace/a.txt",
     });
-    expect(consumeTransferTicket(ticket, "dev-b", "download")).toBeNull();
-    expect(consumeTransferTicket(ticket, "dev-a", "upload")).toBeNull();
-    const ok = consumeTransferTicket(ticket, "dev-a", "download");
+    expect(await consumeTransferTicketAsync(ticket, "dev-b", "download")).toBeNull();
+    // GETDEL consumes on first read (even mismatch); issue fresh tickets for each check.
+    const ticket2 = await issueTransferTicketAsync({
+      deviceId: "dev-a",
+      direction: "download",
+      storageKey: "users/u1/workspace/a.txt",
+    });
+    expect(await consumeTransferTicketAsync(ticket2, "dev-a", "upload")).toBeNull();
+    const ticket3 = await issueTransferTicketAsync({
+      deviceId: "dev-a",
+      direction: "download",
+      storageKey: "users/u1/workspace/a.txt",
+    });
+    const ok = await consumeTransferTicketAsync(ticket3, "dev-a", "download");
     expect(ok?.storageKey).toBe("users/u1/workspace/a.txt");
-    expect(consumeTransferTicket(ticket, "dev-a", "download")).toBeNull();
+    expect(await consumeTransferTicketAsync(ticket3, "dev-a", "download")).toBeNull();
   });
 
   it("exposes file_transfer as a single frozen write tool (replacing skill)", () => {
@@ -72,7 +78,7 @@ describe("cross-device file_transfer & tickets", () => {
       if (tool === "file_push_batch") {
         const items = args.items as Array<{ ticket: string; relPath: string }>;
         for (const item of items) {
-          const rec = consumeTransferTicket(item.ticket, "dev-a", "upload");
+          const rec = await consumeTransferTicketAsync(item.ticket, "dev-a", "upload");
           if (rec) await storage.write(rec.storageKey, "relay-data");
         }
         return { content: [{ type: "text", text: JSON.stringify({ transferredFiles: items.length, transferredBytes: 10 }) }] };

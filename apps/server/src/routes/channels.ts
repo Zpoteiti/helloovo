@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { and, desc, eq, inArray, isNull, or } from "drizzle-orm";
 import { z } from "zod";
 import { ErrorCodes, GroupPolicySchema } from "@helloovo/shared";
@@ -27,8 +27,11 @@ import {
   type ChannelKind,
 } from "../channels/types.js";
 import {
+  getOrgRole,
+  requireOrgAdminRole,
+} from "../security/access.js";
+import {
   ApiHttpError,
-  handleRouteError,
   parseJsonBody,
   requireUser,
 } from "./helpers.js";
@@ -104,21 +107,14 @@ async function requireOrgAdmin(
   userId: string,
   orgId: string,
 ): Promise<string> {
-  const [row] = await db
-    .select({ role: members.role })
-    .from(members)
-    .where(
-      and(eq(members.userId, userId), eq(members.organizationId, orgId)),
-    )
-    .limit(1);
-  if (!row || !["owner", "admin"].includes(row.role)) {
+  if (!(await requireOrgAdminRole(userId, orgId))) {
     throw new ApiHttpError(
       403,
       ErrorCodes.FORBIDDEN,
       "Organization admin or owner access required",
     );
   }
-  return row.role;
+  return (await getOrgRole(userId, orgId)) ?? "admin";
 }
 
 function normalizeCredentials(
@@ -162,179 +158,163 @@ function defaultConfig(
 // ── Org-level channels (admin/owner only) ────────────────────────────────
 
 channelRoutes.get("/api/orgs/:orgId/channels", async (c) => {
-  try {
-    const user = await requireUser(c);
-    const orgId = c.req.param("orgId");
-    await requireOrgAdmin(user.id, orgId);
-    const rows = await db
-      .select()
-      .from(channelConnections)
-      .where(eq(channelConnections.orgId, orgId))
-      .orderBy(desc(channelConnections.createdAt));
-    const bindings = await db
-      .select()
-      .from(channelConversationBindings)
-      .where(eq(channelConversationBindings.orgId, orgId))
-      .orderBy(desc(channelConversationBindings.createdAt));
-    const conversationIds = bindings.map((binding) => binding.conversationId);
-    const conversationRows =
-      conversationIds.length > 0
-        ? await db
-            .select({
-              id: conversations.id,
-              title: conversations.title,
-            })
-            .from(conversations)
-            .where(inArray(conversations.id, conversationIds))
-        : [];
-    const titleMap = new Map(conversationRows.map((row) => [row.id, row.title]));
-    return c.json({
-      channels: rows.map(sanitizeConnection),
-      bindings: bindings.map((binding) => {
-        return {
-          id: binding.id,
-          conversationId: binding.conversationId,
-          conversationTitle: titleMap.get(binding.conversationId) ?? null,
-          channelConnectionId: binding.channelConnectionId,
-          channelType: binding.channelType,
-          platformConversationId: binding.platformConversationId,
-          orgId: binding.orgId,
-          groupPolicy: binding.groupPolicy,
-          createdAt: binding.createdAt,
-          updatedAt: binding.updatedAt,
-        };
-      }),
-    });
-  } catch (error) {
-    return handleRouteError(c, error);
-  }
+  const user = await requireUser(c);
+  const orgId = c.req.param("orgId");
+  await requireOrgAdmin(user.id, orgId);
+  const rows = await db
+    .select()
+    .from(channelConnections)
+    .where(eq(channelConnections.orgId, orgId))
+    .orderBy(desc(channelConnections.createdAt));
+  const bindings = await db
+    .select()
+    .from(channelConversationBindings)
+    .where(eq(channelConversationBindings.orgId, orgId))
+    .orderBy(desc(channelConversationBindings.createdAt));
+  const conversationIds = bindings.map((binding) => binding.conversationId);
+  const conversationRows =
+    conversationIds.length > 0
+      ? await db
+          .select({
+            id: conversations.id,
+            title: conversations.title,
+          })
+          .from(conversations)
+          .where(inArray(conversations.id, conversationIds))
+      : [];
+  const titleMap = new Map(conversationRows.map((row) => [row.id, row.title]));
+  return c.json({
+    channels: rows.map(sanitizeConnection),
+    bindings: bindings.map((binding) => {
+      return {
+        id: binding.id,
+        conversationId: binding.conversationId,
+        conversationTitle: titleMap.get(binding.conversationId) ?? null,
+        channelConnectionId: binding.channelConnectionId,
+        channelType: binding.channelType,
+        platformConversationId: binding.platformConversationId,
+        orgId: binding.orgId,
+        groupPolicy: binding.groupPolicy,
+        createdAt: binding.createdAt,
+        updatedAt: binding.updatedAt,
+      };
+    }),
+  });
 });
 
 channelRoutes.post("/api/orgs/:orgId/channels", async (c) => {
-  try {
-    const user = await requireUser(c);
-    const orgId = c.req.param("orgId");
-    await requireOrgAdmin(user.id, orgId);
-    const body = await parseJsonBody(c, createOrgChannelSchema);
-    const credentials = normalizeCredentials(body.channelType, body.credentials);
-    assertRequiredCredentials(body.channelType, credentials);
-    const cfg = defaultConfig(body.config);
-    const [created] = await db
-      .insert(channelConnections)
-      .values({
-        userId: user.id,
-        orgId,
-        channelType: body.channelType,
-        name: body.name.trim(),
-        status: "disconnected",
-        configJson: cfg,
-        encryptedCredentials: encryptAtRest(JSON.stringify(credentials)),
-      })
-      .returning();
-    void channelManager.refreshConnection(created!.id);
-    return c.json(sanitizeConnection(created!), 201);
-  } catch (error) {
-    return handleRouteError(c, error);
-  }
+  const user = await requireUser(c);
+  const orgId = c.req.param("orgId");
+  await requireOrgAdmin(user.id, orgId);
+  const body = await parseJsonBody(c, createOrgChannelSchema);
+  const credentials = normalizeCredentials(body.channelType, body.credentials);
+  assertRequiredCredentials(body.channelType, credentials);
+  const cfg = defaultConfig(body.config);
+  const [created] = await db
+    .insert(channelConnections)
+    .values({
+      userId: user.id,
+      orgId,
+      channelType: body.channelType,
+      name: body.name.trim(),
+      status: "disconnected",
+      configJson: cfg,
+      encryptedCredentials: encryptAtRest(JSON.stringify(credentials)),
+    })
+    .returning();
+  void channelManager.refreshConnection(created!.id);
+  return c.json(sanitizeConnection(created!), 201);
 });
 
 channelRoutes.patch("/api/orgs/:orgId/channels/:connectionId", async (c) => {
-  try {
-    const user = await requireUser(c);
-    const orgId = c.req.param("orgId");
-    const connectionId = c.req.param("connectionId");
-    await requireOrgAdmin(user.id, orgId);
-    const [row] = await db
-      .select()
-      .from(channelConnections)
-      .where(
-        and(
-          eq(channelConnections.id, connectionId),
-          eq(channelConnections.orgId, orgId),
-        ),
-      )
-      .limit(1);
-    if (!row) {
-      throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Channel connection not found");
-    }
-    const body = await parseJsonBody(c, updateOrgChannelSchema);
-    const updates: Record<string, unknown> = { updatedAt: new Date() };
-    if (body.name !== undefined) updates.name = body.name.trim();
-    if (!isChannelKind(row.channelType)) {
-      throw new ApiHttpError(
-        400,
-        ErrorCodes.VALIDATION_ERROR,
-        "Unsupported channel type",
-      );
-    }
-    if (body.credentials !== undefined) {
-      const existing = decryptConnectionCredentials(row.encryptedCredentials);
-      const merged = normalizeCredentials(row.channelType, {
-        ...existing,
-        ...body.credentials,
-      });
-      assertRequiredCredentials(row.channelType, merged);
-      updates.encryptedCredentials = encryptAtRest(JSON.stringify(merged));
-    }
-    let nextConfig = row.configJson ?? {};
-    if (body.config !== undefined) {
-      nextConfig = { ...nextConfig, ...body.config };
-      updates.configJson = nextConfig;
-      if (body.config.groupPolicy) {
-        await db
-          .update(channelConversationBindings)
-          .set({
-            groupPolicy: body.config.groupPolicy,
-            updatedAt: new Date(),
-          })
-          .where(
-            eq(channelConversationBindings.channelConnectionId, connectionId),
-          );
-      }
-    }
-    const [updated] = await db
-      .update(channelConnections)
-      .set(updates)
-      .where(eq(channelConnections.id, connectionId))
-      .returning();
-    void channelManager.refreshConnection(connectionId);
-    return c.json(sanitizeConnection(updated!));
-  } catch (error) {
-    return handleRouteError(c, error);
+  const user = await requireUser(c);
+  const orgId = c.req.param("orgId");
+  const connectionId = c.req.param("connectionId");
+  await requireOrgAdmin(user.id, orgId);
+  const [row] = await db
+    .select()
+    .from(channelConnections)
+    .where(
+      and(
+        eq(channelConnections.id, connectionId),
+        eq(channelConnections.orgId, orgId),
+      ),
+    )
+    .limit(1);
+  if (!row) {
+    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Channel connection not found");
   }
+  const body = await parseJsonBody(c, updateOrgChannelSchema);
+  const updates: Record<string, unknown> = { updatedAt: new Date() };
+  if (body.name !== undefined) updates.name = body.name.trim();
+  if (!isChannelKind(row.channelType)) {
+    throw new ApiHttpError(
+      400,
+      ErrorCodes.VALIDATION_ERROR,
+      "Unsupported channel type",
+    );
+  }
+  if (body.credentials !== undefined) {
+    const existing = decryptConnectionCredentials(row.encryptedCredentials);
+    const merged = normalizeCredentials(row.channelType, {
+      ...existing,
+      ...body.credentials,
+    });
+    assertRequiredCredentials(row.channelType, merged);
+    updates.encryptedCredentials = encryptAtRest(JSON.stringify(merged));
+  }
+  let nextConfig = row.configJson ?? {};
+  if (body.config !== undefined) {
+    nextConfig = { ...nextConfig, ...body.config };
+    updates.configJson = nextConfig;
+    if (body.config.groupPolicy) {
+      await db
+        .update(channelConversationBindings)
+        .set({
+          groupPolicy: body.config.groupPolicy,
+          updatedAt: new Date(),
+        })
+        .where(
+          eq(channelConversationBindings.channelConnectionId, connectionId),
+        );
+    }
+  }
+  const [updated] = await db
+    .update(channelConnections)
+    .set(updates)
+    .where(eq(channelConnections.id, connectionId))
+    .returning();
+  void channelManager.refreshConnection(connectionId);
+  return c.json(sanitizeConnection(updated!));
 });
 
 channelRoutes.delete("/api/orgs/:orgId/channels/:connectionId", async (c) => {
-  try {
-    const user = await requireUser(c);
-    const orgId = c.req.param("orgId");
-    const connectionId = c.req.param("connectionId");
-    await requireOrgAdmin(user.id, orgId);
-    const [row] = await db
-      .select({ id: channelConnections.id })
-      .from(channelConnections)
-      .where(
-        and(
-          eq(channelConnections.id, connectionId),
-          eq(channelConnections.orgId, orgId),
-        ),
-      )
-      .limit(1);
-    if (!row) {
-      throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Channel connection not found");
-    }
-    await channelManager.stopConnection(connectionId);
-    await db
-      .delete(channelConnections)
-      .where(eq(channelConnections.id, connectionId));
-    return c.json({ ok: true });
-  } catch (error) {
-    return handleRouteError(c, error);
+  const user = await requireUser(c);
+  const orgId = c.req.param("orgId");
+  const connectionId = c.req.param("connectionId");
+  await requireOrgAdmin(user.id, orgId);
+  const [row] = await db
+    .select({ id: channelConnections.id })
+    .from(channelConnections)
+    .where(
+      and(
+        eq(channelConnections.id, connectionId),
+        eq(channelConnections.orgId, orgId),
+      ),
+    )
+    .limit(1);
+  if (!row) {
+    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Channel connection not found");
   }
+  await channelManager.stopConnection(connectionId);
+  await db
+    .delete(channelConnections)
+    .where(eq(channelConnections.id, connectionId));
+  return c.json({ ok: true });
 });
 
 async function patchBindingPolicy(
-  c: Parameters<typeof handleRouteError>[0],
+  c: Context,
   orgId: string,
   bindingId: string,
   expectedConnectionId?: string,
@@ -382,211 +362,183 @@ async function patchBindingPolicy(
 channelRoutes.patch(
   "/api/orgs/:orgId/channels/:connectionId/bindings/:bindingId",
   async (c) => {
-    try {
-      const orgId = c.req.param("orgId");
-      const connectionId = c.req.param("connectionId");
-      const bindingId = c.req.param("bindingId");
-      return await patchBindingPolicy(c, orgId, bindingId, connectionId);
-    } catch (error) {
-      return handleRouteError(c, error);
-    }
+    const orgId = c.req.param("orgId");
+    const connectionId = c.req.param("connectionId");
+    const bindingId = c.req.param("bindingId");
+    return await patchBindingPolicy(c, orgId, bindingId, connectionId);
   },
 );
 
 channelRoutes.patch(
   "/api/orgs/:orgId/channel-bindings/:bindingId",
   async (c) => {
-    try {
-      const orgId = c.req.param("orgId");
-      const bindingId = c.req.param("bindingId");
-      return await patchBindingPolicy(c, orgId, bindingId);
-    } catch (error) {
-      return handleRouteError(c, error);
-    }
+    const orgId = c.req.param("orgId");
+    const bindingId = c.req.param("bindingId");
+    return await patchBindingPolicy(c, orgId, bindingId);
   },
 );
 
 // ── Personal-level channels (WeChat iLink 1:1) ───────────────────────────
 
 channelRoutes.get("/api/channels/personal", async (c) => {
-  try {
-    const user = await requireUser(c);
-    const connections = await db
-      .select()
-      .from(channelConnections)
-      .where(
-        and(
-          eq(channelConnections.userId, user.id),
-          isNull(channelConnections.orgId),
-        ),
-      )
-      .orderBy(desc(channelConnections.createdAt));
-    const connectionIds = connections.map((row) => row.id);
-    const identityConditions = [eq(channelIdentities.userId, user.id)];
-    if (connectionIds.length > 0) {
-      identityConditions.push(
-        inArray(channelIdentities.channelConnectionId, connectionIds),
-      );
-    }
-    const identities = await db
-      .select()
-      .from(channelIdentities)
-      .where(or(...identityConditions))
-      .orderBy(desc(channelIdentities.updatedAt));
-    const allConnectionIds = Array.from(
-      new Set([
-        ...connectionIds,
-        ...identities.map((row) => row.channelConnectionId),
-      ]),
+  const user = await requireUser(c);
+  const connections = await db
+    .select()
+    .from(channelConnections)
+    .where(
+      and(
+        eq(channelConnections.userId, user.id),
+        isNull(channelConnections.orgId),
+      ),
+    )
+    .orderBy(desc(channelConnections.createdAt));
+  const connectionIds = connections.map((row) => row.id);
+  const identityConditions = [eq(channelIdentities.userId, user.id)];
+  if (connectionIds.length > 0) {
+    identityConditions.push(
+      inArray(channelIdentities.channelConnectionId, connectionIds),
     );
-    const allConnections =
-      allConnectionIds.length > 0
-        ? await db
-            .select()
-            .from(channelConnections)
-            .where(inArray(channelConnections.id, allConnectionIds))
-        : [];
-    const connectionMap = new Map(
-      allConnections.map((row) => [row.id, row]),
-    );
-    return c.json({
-      connections: connections.map(sanitizeConnection),
-      identities: identities.map((identity) => {
-        const connection = connectionMap.get(identity.channelConnectionId);
-        return {
-          id: identity.id,
-          channelConnectionId: identity.channelConnectionId,
-          channelType: connection?.channelType ?? null,
-          connectionName: connection?.name ?? null,
-          platformUserId: identity.platformUserId,
-          displayName: identity.displayName,
-          userId: identity.userId,
-          linked: Boolean(identity.userId),
-          createdAt: identity.createdAt,
-          updatedAt: identity.updatedAt,
-        };
-      }),
-    });
-  } catch (error) {
-    return handleRouteError(c, error);
   }
+  const identities = await db
+    .select()
+    .from(channelIdentities)
+    .where(or(...identityConditions))
+    .orderBy(desc(channelIdentities.updatedAt));
+  const allConnectionIds = Array.from(
+    new Set([
+      ...connectionIds,
+      ...identities.map((row) => row.channelConnectionId),
+    ]),
+  );
+  const allConnections =
+    allConnectionIds.length > 0
+      ? await db
+          .select()
+          .from(channelConnections)
+          .where(inArray(channelConnections.id, allConnectionIds))
+      : [];
+  const connectionMap = new Map(
+    allConnections.map((row) => [row.id, row]),
+  );
+  return c.json({
+    connections: connections.map(sanitizeConnection),
+    identities: identities.map((identity) => {
+      const connection = connectionMap.get(identity.channelConnectionId);
+      return {
+        id: identity.id,
+        channelConnectionId: identity.channelConnectionId,
+        channelType: connection?.channelType ?? null,
+        connectionName: connection?.name ?? null,
+        platformUserId: identity.platformUserId,
+        displayName: identity.displayName,
+        userId: identity.userId,
+        linked: Boolean(identity.userId),
+        createdAt: identity.createdAt,
+        updatedAt: identity.updatedAt,
+      };
+    }),
+  });
 });
 
 channelRoutes.post("/api/channels/personal", async (c) => {
-  try {
-    const user = await requireUser(c);
-    const body = await parseJsonBody(c, createPersonalChannelSchema);
-    const [existing] = await db
-      .select()
-      .from(channelConnections)
-      .where(
-        and(
-          eq(channelConnections.userId, user.id),
-          eq(channelConnections.channelType, body.channelType),
-          isNull(channelConnections.orgId),
-        ),
-      )
-      .orderBy(desc(channelConnections.createdAt))
-      .limit(1);
-    if (existing) {
-      return c.json(sanitizeConnection(existing));
-    }
-    const [created] = await db
-      .insert(channelConnections)
-      .values({
-        userId: user.id,
-        orgId: null,
-        channelType: body.channelType,
-        name: body.name?.trim() || "Personal WeChat",
-        status: "disconnected",
-        configJson: {},
-        encryptedCredentials: null,
-      })
-      .returning();
-    return c.json(sanitizeConnection(created!), 201);
-  } catch (error) {
-    return handleRouteError(c, error);
+  const user = await requireUser(c);
+  const body = await parseJsonBody(c, createPersonalChannelSchema);
+  const [existing] = await db
+    .select()
+    .from(channelConnections)
+    .where(
+      and(
+        eq(channelConnections.userId, user.id),
+        eq(channelConnections.channelType, body.channelType),
+        isNull(channelConnections.orgId),
+      ),
+    )
+    .orderBy(desc(channelConnections.createdAt))
+    .limit(1);
+  if (existing) {
+    return c.json(sanitizeConnection(existing));
   }
+  const [created] = await db
+    .insert(channelConnections)
+    .values({
+      userId: user.id,
+      orgId: null,
+      channelType: body.channelType,
+      name: body.name?.trim() || "Personal WeChat",
+      status: "disconnected",
+      configJson: {},
+      encryptedCredentials: null,
+    })
+    .returning();
+  return c.json(sanitizeConnection(created!), 201);
 });
 
 channelRoutes.delete("/api/channels/personal/:id", async (c) => {
-  try {
-    const user = await requireUser(c);
-    const id = c.req.param("id");
-    const [row] = await db
-      .select()
-      .from(channelConnections)
-      .where(
-        and(
-          eq(channelConnections.id, id),
-          eq(channelConnections.userId, user.id),
-          isNull(channelConnections.orgId),
-        ),
-      )
-      .limit(1);
-    if (!row) {
-      throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Personal channel not found");
-    }
-    await channelManager.stopConnection(id);
-    wechatQrManager.clearSessionsForUser(user.id);
-    await db.delete(channelConnections).where(eq(channelConnections.id, id));
-    return c.json({ ok: true });
-  } catch (error) {
-    return handleRouteError(c, error);
+  const user = await requireUser(c);
+  const id = c.req.param("id");
+  const [row] = await db
+    .select()
+    .from(channelConnections)
+    .where(
+      and(
+        eq(channelConnections.id, id),
+        eq(channelConnections.userId, user.id),
+        isNull(channelConnections.orgId),
+      ),
+    )
+    .limit(1);
+  if (!row) {
+    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Personal channel not found");
   }
+  await channelManager.stopConnection(id);
+  wechatQrManager.clearSessionsForUser(user.id);
+  await db.delete(channelConnections).where(eq(channelConnections.id, id));
+  return c.json({ ok: true });
 });
 
 channelRoutes.post("/api/channels/wechat/qr", async (c) => {
+  const user = await requireUser(c);
   try {
-    const user = await requireUser(c);
-    try {
-      const result = await wechatQrManager.startQr(user.id);
-      return c.json(result);
-    } catch (error) {
-      throw new ApiHttpError(
-        502,
-        ErrorCodes.INTERNAL_ERROR,
-        `Failed to start WeChat QR login: ${sanitizeErrorMessage(error)}`,
-      );
-    }
+    const result = await wechatQrManager.startQr(user.id);
+    return c.json(result);
   } catch (error) {
-    return handleRouteError(c, error);
+    throw new ApiHttpError(
+      502,
+      ErrorCodes.INTERNAL_ERROR,
+      `Failed to start WeChat QR login: ${sanitizeErrorMessage(error)}`,
+    );
   }
 });
 
 channelRoutes.get("/api/channels/wechat/qr/:sessionId", async (c) => {
+  const user = await requireUser(c);
+  const sessionId = c.req.param("sessionId");
+  let result: Awaited<ReturnType<typeof wechatQrManager.pollQr>>;
   try {
-    const user = await requireUser(c);
-    const sessionId = c.req.param("sessionId");
-    let result: Awaited<ReturnType<typeof wechatQrManager.pollQr>>;
-    try {
-      result = await wechatQrManager.pollQr(user.id, sessionId);
-    } catch (error) {
-      throw new ApiHttpError(
-        502,
-        ErrorCodes.INTERNAL_ERROR,
-        `Failed to poll WeChat QR login: ${sanitizeErrorMessage(error)}`,
-      );
-    }
-    if (result.status === "not_found") {
-      throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "QR session not found");
-    }
-    if (result.status === "confirmed" && result.connectionId) {
-      void channelManager.refreshConnection(result.connectionId);
-    }
-    return c.json({
-      status: result.status,
-      connectionId: result.connectionId ?? null,
-      connection: result.connection
-        ? {
-            ...result.connection,
-            config: sanitizeChannelConfig(result.connection.configJson),
-          }
-        : null,
-    });
+    result = await wechatQrManager.pollQr(user.id, sessionId);
   } catch (error) {
-    return handleRouteError(c, error);
+    throw new ApiHttpError(
+      502,
+      ErrorCodes.INTERNAL_ERROR,
+      `Failed to poll WeChat QR login: ${sanitizeErrorMessage(error)}`,
+    );
   }
+  if (result.status === "not_found") {
+    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "QR session not found");
+  }
+  if (result.status === "confirmed" && result.connectionId) {
+    void channelManager.refreshConnection(result.connectionId);
+  }
+  return c.json({
+    status: result.status,
+    connectionId: result.connectionId ?? null,
+    connection: result.connection
+      ? {
+          ...result.connection,
+          config: sanitizeChannelConfig(result.connection.configJson),
+        }
+      : null,
+  });
 });
 
 // ── Signed bind confirmation (Web) ───────────────────────────────────────
@@ -643,134 +595,126 @@ async function assertCanBindChannelConnection(
 }
 
 channelRoutes.get("/api/channels/bind", async (c) => {
-  try {
-    const user = await requireUser(c);
-    const token = c.req.query("token") ?? "";
-    const payload = requireValidBindToken(token);
-    const [connection] = await db
-      .select()
-      .from(channelConnections)
-      .where(eq(channelConnections.id, payload.connectionId))
-      .limit(1);
-    if (!connection) {
-      throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Channel connection not found");
-    }
-    await assertCanBindChannelConnection(user.id, connection, payload.orgId);
-    let orgName: string | null = null;
-    if (payload.orgId) {
-      const [org] = await db
-        .select({ name: organizations.name })
-        .from(organizations)
-        .where(eq(organizations.id, payload.orgId))
-        .limit(1);
-      orgName = org?.name ?? null;
-    }
-    return c.json({
-      valid: true,
-      channelConnectionId: connection.id,
-      channelType: payload.channelType ?? connection.channelType,
-      connectionName: connection.name,
-      orgId: payload.orgId ?? connection.orgId,
-      orgName,
-      platformUserId: payload.platformUserId,
-      displayName: payload.displayName ?? null,
-      expiresAt: new Date(payload.exp * 1000).toISOString(),
-    });
-  } catch (error) {
-    return handleRouteError(c, error);
+  const user = await requireUser(c);
+  const token = c.req.query("token") ?? "";
+  const payload = requireValidBindToken(token);
+  const [connection] = await db
+    .select()
+    .from(channelConnections)
+    .where(eq(channelConnections.id, payload.connectionId))
+    .limit(1);
+  if (!connection) {
+    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Channel connection not found");
   }
+  await assertCanBindChannelConnection(user.id, connection, payload.orgId);
+  let orgName: string | null = null;
+  if (payload.orgId) {
+    const [org] = await db
+      .select({ name: organizations.name })
+      .from(organizations)
+      .where(eq(organizations.id, payload.orgId))
+      .limit(1);
+    orgName = org?.name ?? null;
+  }
+  return c.json({
+    valid: true,
+    channelConnectionId: connection.id,
+    channelType: payload.channelType ?? connection.channelType,
+    connectionName: connection.name,
+    orgId: payload.orgId ?? connection.orgId,
+    orgName,
+    platformUserId: payload.platformUserId,
+    displayName: payload.displayName ?? null,
+    expiresAt: new Date(payload.exp * 1000).toISOString(),
+  });
 });
 
 channelRoutes.post("/api/channels/bind", async (c) => {
-  try {
-    const user = await requireUser(c);
-    const body = await parseJsonBody(c, bindConfirmSchema);
-    const payload = requireValidBindToken(body.token);
-    const [connection] = await db
-      .select()
-      .from(channelConnections)
-      .where(eq(channelConnections.id, payload.connectionId))
-      .limit(1);
-    if (!connection) {
-      throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Channel connection not found");
-    }
-    await assertCanBindChannelConnection(user.id, connection, payload.orgId);
-    const [existing] = await db
-      .select()
-      .from(channelIdentities)
+  const user = await requireUser(c);
+  const body = await parseJsonBody(c, bindConfirmSchema);
+  const payload = requireValidBindToken(body.token);
+  const [connection] = await db
+    .select()
+    .from(channelConnections)
+    .where(eq(channelConnections.id, payload.connectionId))
+    .limit(1);
+  if (!connection) {
+    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Channel connection not found");
+  }
+  await assertCanBindChannelConnection(user.id, connection, payload.orgId);
+  const [existing] = await db
+    .select()
+    .from(channelIdentities)
+    .where(
+      and(
+        eq(channelIdentities.channelConnectionId, connection.id),
+        eq(channelIdentities.platformUserId, payload.platformUserId),
+      ),
+    )
+    .limit(1);
+  if (existing && existing.userId && existing.userId !== user.id) {
+    throw new ApiHttpError(
+      409,
+      ErrorCodes.CONFLICT,
+      "This platform identity is already linked to another user",
+    );
+  }
+  if (!(await consumeBindTokenNonceAsync(payload.nonce, payload.exp))) {
+    throw new ApiHttpError(
+      409,
+      ErrorCodes.CONFLICT,
+      "Bind link has already been used",
+    );
+  }
+  if (existing) {
+    const [updated] = await db
+      .update(channelIdentities)
+      .set({
+        userId: user.id,
+        displayName:
+          payload.displayName ?? existing.displayName ?? null,
+        metadataJson: {
+          ...(existing.metadataJson ?? {}),
+          linkedAt: new Date().toISOString(),
+          linkedVia: "bind_token",
+        },
+        updatedAt: new Date(),
+      })
       .where(
         and(
-          eq(channelIdentities.channelConnectionId, connection.id),
-          eq(channelIdentities.platformUserId, payload.platformUserId),
+          eq(channelIdentities.id, existing.id),
+          or(
+            isNull(channelIdentities.userId),
+            eq(channelIdentities.userId, user.id),
+          ),
         ),
       )
-      .limit(1);
-    if (existing && existing.userId && existing.userId !== user.id) {
+      .returning({ id: channelIdentities.id });
+    if (!updated) {
       throw new ApiHttpError(
         409,
         ErrorCodes.CONFLICT,
         "This platform identity is already linked to another user",
       );
     }
-    if (!(await consumeBindTokenNonceAsync(payload.nonce, payload.exp))) {
-      throw new ApiHttpError(
-        409,
-        ErrorCodes.CONFLICT,
-        "Bind link has already been used",
-      );
-    }
-    if (existing) {
-      const [updated] = await db
-        .update(channelIdentities)
-        .set({
-          userId: user.id,
-          displayName:
-            payload.displayName ?? existing.displayName ?? null,
-          metadataJson: {
-            ...(existing.metadataJson ?? {}),
-            linkedAt: new Date().toISOString(),
-            linkedVia: "bind_token",
-          },
-          updatedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(channelIdentities.id, existing.id),
-            or(
-              isNull(channelIdentities.userId),
-              eq(channelIdentities.userId, user.id),
-            ),
-          ),
-        )
-        .returning({ id: channelIdentities.id });
-      if (!updated) {
-        throw new ApiHttpError(
-          409,
-          ErrorCodes.CONFLICT,
-          "This platform identity is already linked to another user",
-        );
-      }
-    } else {
-      await db.insert(channelIdentities).values({
-        channelConnectionId: connection.id,
-        platformUserId: payload.platformUserId,
-        displayName: payload.displayName ?? null,
-        userId: user.id,
-        metadataJson: {
-          linkedAt: new Date().toISOString(),
-          linkedVia: "bind_token",
-        },
-      });
-    }
-    return c.json({
-      ok: true,
+  } else {
+    await db.insert(channelIdentities).values({
       channelConnectionId: connection.id,
-      channelType: payload.channelType ?? connection.channelType,
       platformUserId: payload.platformUserId,
-      orgId: payload.orgId ?? connection.orgId,
-      linkedUserId: user.id,
+      displayName: payload.displayName ?? null,
+      userId: user.id,
+      metadataJson: {
+        linkedAt: new Date().toISOString(),
+        linkedVia: "bind_token",
+      },
     });
-  } catch (error) {
-    return handleRouteError(c, error);
   }
+  return c.json({
+    ok: true,
+    channelConnectionId: connection.id,
+    channelType: payload.channelType ?? connection.channelType,
+    platformUserId: payload.platformUserId,
+    orgId: payload.orgId ?? connection.orgId,
+    linkedUserId: user.id,
+  });
 });

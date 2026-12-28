@@ -10,16 +10,16 @@ export const healthRoutes = new Hono();
 healthRoutes.get("/health", (c) => c.json({ ok: true }));
 
 healthRoutes.get("/ready", async (c) => {
-  const [db, redisHealth] = await Promise.all([
+  const [db, redis] = await Promise.all([
     checkDbHealth(),
     checkRedisHealth(),
   ]);
-  const ok = db && redisHealth !== false;
+  const ok = db && redis;
   return c.json(
     {
       ok,
       db,
-      redis: redisHealth === null ? "disabled" : redisHealth,
+      redis,
       sandbox: config.openSandbox ? "enabled" : "disabled",
       search: isSearchEnabled() ? "enabled" : "disabled",
     },

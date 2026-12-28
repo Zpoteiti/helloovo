@@ -31,6 +31,7 @@ export function computeCobrowserLayout(input: {
   windowHeight: number;
   widthPercent: number;
   visible: boolean;
+  viewportBounds?: CoBrowserBounds | null;
 }): CobrowserLayout {
   const windowWidth = Math.max(0, Math.round(input.windowWidth));
   const windowHeight = Math.max(0, Math.round(input.windowHeight));
@@ -44,6 +45,26 @@ export function computeCobrowserLayout(input: {
       panel: empty,
       toolbar: empty,
       page: empty,
+    };
+  }
+  if (input.viewportBounds) {
+    const panelWidth = Math.round(input.viewportBounds.width);
+    const panelX = Math.round(input.viewportBounds.x);
+    const panelY = Math.round(input.viewportBounds.y);
+    const panelHeight = Math.round(input.viewportBounds.height);
+    const toolbarHeight = Math.min(panelHeight, COBROWSER_TOOLBAR_HEIGHT);
+    return {
+      visible: true,
+      panelWidthPx: panelWidth,
+      reservedRightPx: Math.max(0, windowWidth - panelX),
+      panel: { x: panelX, y: panelY, width: panelWidth, height: panelHeight },
+      toolbar: { x: panelX, y: panelY, width: panelWidth, height: toolbarHeight },
+      page: {
+        x: panelX,
+        y: panelY + toolbarHeight,
+        width: panelWidth,
+        height: Math.max(0, panelHeight - toolbarHeight),
+      },
     };
   }
   const panelWidth = Math.min(windowWidth, Math.max(0, Math.round((windowWidth * widthPercent) / 100)));

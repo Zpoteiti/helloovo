@@ -3,7 +3,6 @@ import {
   REDIS_CHANNELS,
   REPLICA_ID,
   getRedisClient,
-  isRedisEnabled,
   publishJson,
   subscribeJson,
 } from "../infra/redis.js";
@@ -134,12 +133,10 @@ export class RunEventBus {
   }
 
   private enqueueRedisAppend(runId: string, event: RunStreamEvent): void {
-    if (!isRedisEnabled()) return;
     const prev = this.writeChains.get(runId) ?? Promise.resolve();
     const next = prev
       .then(async () => {
         const client = getRedisClient();
-        if (!client) return;
         const streamKey = runEventsKey(runId);
         const ttl =
           event.type === "done"
@@ -221,12 +218,11 @@ export class RunEventBus {
   }
 
   async getSinceAsync(runId: string, afterSeq = 0): Promise<BufferedEvents> {
-    if (!isRedisEnabled() || this.hasLocalState(runId)) {
+    if (this.hasLocalState(runId)) {
       return this.getSince(runId, afterSeq);
     }
-    const client = getRedisClient();
-    if (!client) return this.getSince(runId, afterSeq);
     try {
+      const client = getRedisClient();
       const entries = await client.xrange(runEventsKey(runId), "-", "+");
       return parseStreamEntries(entries, afterSeq);
     } catch {
@@ -240,10 +236,8 @@ export class RunEventBus {
 
   async isDoneAsync(runId: string): Promise<boolean> {
     if (this.isDone(runId)) return true;
-    if (!isRedisEnabled()) return false;
-    const client = getRedisClient();
-    if (!client) return false;
     try {
+      const client = getRedisClient();
       return (await client.exists(runDoneKey(runId))) > 0;
     } catch {
       return false;
@@ -253,10 +247,8 @@ export class RunEventBus {
   async getDoneStatusAsync(runId: string): Promise<RunStatus | null> {
     const localDone = this.runs.get(runId)?.events.find((e) => e.type === "done");
     if (localDone && localDone.type === "done") return localDone.status;
-    if (!isRedisEnabled()) return null;
-    const client = getRedisClient();
-    if (!client) return null;
     try {
+      const client = getRedisClient();
       const status = await client.get(runDoneKey(runId));
       if (
         status === "completed" ||
@@ -366,23 +358,21 @@ export class RunEventBus {
         finish(localRefresh);
         return;
       }
-      if (isRedisEnabled()) {
-        void Promise.all([
-          this.getSinceAsync(runId, afterSeq),
-          this.isDoneAsync(runId),
-        ])
-          .then(([refresh, done]) => {
-            if (settled) return;
-            if (refresh.events.length > 0) {
-              finish(refresh);
-            } else if (done) {
-              void this.getSinceAsync(runId, afterSeq)
-                .then((recheck) => finish(recheck))
-                .catch(() => finish(refresh));
-            }
-          })
-          .catch(() => undefined);
-      }
+      void Promise.all([
+        this.getSinceAsync(runId, afterSeq),
+        this.isDoneAsync(runId),
+      ])
+        .then(([refresh, done]) => {
+          if (settled) return;
+          if (refresh.events.length > 0) {
+            finish(refresh);
+          } else if (done) {
+            void this.getSinceAsync(runId, afterSeq)
+              .then((recheck) => finish(recheck))
+              .catch(() => finish(refresh));
+          }
+        })
+        .catch(() => undefined);
     });
   }
 

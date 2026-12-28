@@ -7,7 +7,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api, errorText } from "../../lib/api";
-import { useAuth } from "../../lib/auth";
+import { clearClientSession, useAuth } from "../../lib/auth";
 import { useI18n } from "../../lib/i18n";
 import {
   Avatar,
@@ -68,15 +68,17 @@ export function SettingsAccount() {
     }
   };
 
-  const handleAvatarSelected = async (file: File | undefined) => {
-    if (!file) return;
+  const mutateAvatar = async (
+    action: () => Promise<string | null>,
+    resetInput = false,
+  ) => {
     setUploadingAvatar(true);
     setProfileError(null);
     setProfileNotice(null);
     try {
-      const res = await api.uploadAvatar(file);
+      const nextImage = await action();
       if (me) {
-        setMe({ ...me, user: { ...me.user, image: res.image } });
+        setMe({ ...me, user: { ...me.user, image: nextImage } });
       }
       await queryClient.invalidateQueries({ queryKey: ["me"] });
       setProfileNotice(t("settings.avatarUpdated"));
@@ -85,27 +87,20 @@ export function SettingsAccount() {
       setProfileError(errorText(err, t("common.error")));
     } finally {
       setUploadingAvatar(false);
-      if (avatarInputRef.current) avatarInputRef.current.value = "";
+      if (resetInput && avatarInputRef.current) avatarInputRef.current.value = "";
     }
   };
 
+  const handleAvatarSelected = async (file: File | undefined) => {
+    if (!file) return;
+    await mutateAvatar(async () => (await api.uploadAvatar(file)).image, true);
+  };
+
   const handleRemoveAvatar = async () => {
-    setUploadingAvatar(true);
-    setProfileError(null);
-    setProfileNotice(null);
-    try {
+    await mutateAvatar(async () => {
       await api.deleteAvatar();
-      if (me) {
-        setMe({ ...me, user: { ...me.user, image: null } });
-      }
-      await queryClient.invalidateQueries({ queryKey: ["me"] });
-      setProfileNotice(t("settings.avatarUpdated"));
-      window.setTimeout(() => setProfileNotice(null), 2500);
-    } catch (err) {
-      setProfileError(errorText(err, t("common.error")));
-    } finally {
-      setUploadingAvatar(false);
-    }
+      return null;
+    });
   };
 
   const handleSignOut = async () => {
@@ -131,14 +126,7 @@ export function SettingsAccount() {
     try {
       await api.deleteMe(confirmEmail.trim());
       setDeleteOpen(false);
-      try {
-        window.sessionStorage.removeItem(`ovo:desktop-autopair:${window.location.origin}`);
-      } catch {
-        // ignore
-      }
-      await queryClient.cancelQueries();
-      queryClient.clear();
-      setMe(undefined);
+      await clearClientSession(queryClient);
       window.location.replace("/auth");
     } catch (err) {
       setDeleteError(errorText(err, t("common.error")));

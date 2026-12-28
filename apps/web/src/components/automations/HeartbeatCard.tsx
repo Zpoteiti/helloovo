@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { HeartPulse } from "lucide-react";
 import { api, errorText } from "../../lib/api";
 import { useI18n } from "../../lib/i18n";
+import { PERMISSION_MODES, permissionLabelKey } from "../../lib/models";
 import type {
   HeartbeatConfig,
   HeartbeatInterval,
@@ -150,9 +151,11 @@ export function HeartbeatCard({ config }: { config?: HeartbeatConfig | null }) {
                 onChange={(event) => setPermissionMode(event.target.value as PermissionMode)}
                 className="h-8 w-auto min-w-[130px] text-xs"
               >
-                <option value="read_only">{t("chat.permissionReadOnly")}</option>
-                <option value="ask">{t("chat.permissionAsk")}</option>
-                <option value="turbo">{t("chat.permissionTurbo")}</option>
+                {PERMISSION_MODES.map((mode) => (
+                  <option key={mode} value={mode}>
+                    {t(permissionLabelKey(mode))}
+                  </option>
+                ))}
               </Select>
             </div>
           </div>

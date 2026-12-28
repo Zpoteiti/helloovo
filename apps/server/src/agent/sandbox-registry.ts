@@ -1,7 +1,6 @@
 import {
   REDIS_CHANNELS,
   REPLICA_ID,
-  isRedisEnabled,
   publishJson,
   subscribeJson,
 } from "../infra/redis.js";
@@ -90,27 +89,23 @@ export async function evictSandboxesForWorkspace(
   opts: { excludeUserIds?: ReadonlySet<string>; onlyUserIds?: ReadonlySet<string> } = {},
 ): Promise<number> {
   const localCount = await evictLocalSandboxesForWorkspace(workspaceId, opts);
-  if (isRedisEnabled()) {
-    await publishJson(REDIS_CHANNELS.CTRL_EVICT_SANDBOX, {
-      scope: "workspace",
-      workspaceId,
-      excludeUserIds: opts.excludeUserIds ? [...opts.excludeUserIds] : undefined,
-      onlyUserIds: opts.onlyUserIds ? [...opts.onlyUserIds] : undefined,
-      originReplicaId: REPLICA_ID,
-    } satisfies EvictSandboxMessage);
-  }
+  await publishJson(REDIS_CHANNELS.CTRL_EVICT_SANDBOX, {
+    scope: "workspace",
+    workspaceId,
+    excludeUserIds: opts.excludeUserIds ? [...opts.excludeUserIds] : undefined,
+    onlyUserIds: opts.onlyUserIds ? [...opts.onlyUserIds] : undefined,
+    originReplicaId: REPLICA_ID,
+  } satisfies EvictSandboxMessage);
   return localCount;
 }
 
 export async function evictSandboxesForUser(userId: string): Promise<number> {
   const localCount = await evictLocalSandboxesForUser(userId);
-  if (isRedisEnabled()) {
-    await publishJson(REDIS_CHANNELS.CTRL_EVICT_SANDBOX, {
-      scope: "user",
-      userId,
-      originReplicaId: REPLICA_ID,
-    } satisfies EvictSandboxMessage);
-  }
+  await publishJson(REDIS_CHANNELS.CTRL_EVICT_SANDBOX, {
+    scope: "user",
+    userId,
+    originReplicaId: REPLICA_ID,
+  } satisfies EvictSandboxMessage);
   return localCount;
 }
 

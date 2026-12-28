@@ -1,16 +1,10 @@
 import { Phone } from "lucide-react";
+import { formatDuration } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import type { VoiceModelOption } from "../../lib/types";
 import { cn } from "../ui";
 
 export type VoiceButtonStatus = "idle" | "connecting" | "active" | "ending" | "error";
-
-function formatCallDuration(seconds: number): string {
-  const safe = Math.max(0, Math.floor(seconds));
-  const mins = Math.floor(safe / 60);
-  const secs = safe % 60;
-  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
-}
 
 export function VoiceCallButton({
   models,
@@ -64,7 +58,7 @@ export function VoiceCallButton({
       ) : null}
       {status === "active" || (hasError && durationSeconds > 0) ? (
         <span className="font-mono text-[11px] tabular-nums">
-          {formatCallDuration(durationSeconds)}
+          {formatDuration(durationSeconds)}
         </span>
       ) : status === "connecting" || status === "ending" ? (
         <span className="hidden sm:inline">{label}</span>

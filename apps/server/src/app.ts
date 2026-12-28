@@ -4,7 +4,6 @@ import { fileURLToPath } from "node:url";
 import { Hono } from "hono";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { auth } from "./auth/index.js";
-import { config } from "./config.js";
 import { authSecurityMiddleware } from "./auth/middleware.js";
 import {
   deviceWebSocketHandler,
@@ -27,7 +26,7 @@ import { shareRoutes } from "./routes/shares.js";
 import { pushRoutes } from "./routes/push.js";
 import { voiceRoutes } from "./routes/voice.js";
 import { deviceTransferRoutes } from "./mcp/transfer-tickets.js";
-import { errorResponse } from "./routes/helpers.js";
+import { handleRouteError, errorResponse } from "./routes/helpers.js";
 
 const SECURITY_HEADERS: Record<string, string> = {
   "strict-transport-security": "max-age=31536000; includeSubDomains",
@@ -108,15 +107,7 @@ export function createApp(): Hono {
     errorResponse(c, 404, "not_found", `Route not found: ${c.req.method} ${c.req.path}`),
   );
 
-  app.onError((error, c) => {
-    console.error("[app] unhandled error", error);
-    return errorResponse(
-      c,
-      500,
-      "internal_error",
-      !config.isProduction && error instanceof Error ? error.message : "Internal server error",
-    );
-  });
+  app.onError((error, c) => handleRouteError(c, error));
 
   return app;
 }

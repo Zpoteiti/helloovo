@@ -4,13 +4,40 @@ import {
   findProviderPresetForCredential,
   type ProviderPreset,
 } from "@helloovo/shared";
-import type { ModelCapability } from "./types";
+import type { ModelCapability, PermissionMode } from "./types";
 import type { TranslationKey } from "./i18n-en";
 
 export { PROVIDER_PRESETS, findProviderPreset, findProviderPresetForCredential };
 export type { ProviderPreset };
 
 export const CAPABILITIES: ModelCapability[] = ["chat", "voice_realtime"];
+
+export const PERMISSION_MODES: readonly PermissionMode[] = [
+  "read_only",
+  "ask",
+  "turbo",
+];
+
+export const PERMISSION_RANK: Record<PermissionMode, number> = {
+  read_only: 0,
+  ask: 1,
+  turbo: 2,
+};
+
+export function clampPermissionMode(
+  requested: PermissionMode,
+  cap: PermissionMode,
+): PermissionMode {
+  return PERMISSION_RANK[requested] <= PERMISSION_RANK[cap] ? requested : cap;
+}
+
+export function permissionLabelKey(
+  mode: PermissionMode,
+): "chat.permissionReadOnly" | "chat.permissionAsk" | "chat.permissionTurbo" {
+  if (mode === "read_only") return "chat.permissionReadOnly";
+  if (mode === "turbo") return "chat.permissionTurbo";
+  return "chat.permissionAsk";
+}
 
 export function providerLabel(
   provider: string | null | undefined,

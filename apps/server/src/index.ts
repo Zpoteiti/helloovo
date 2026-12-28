@@ -17,7 +17,6 @@ import {
   closeRedis,
   hasAnyOtherAliveReplica,
   initRedis,
-  isRedisEnabled,
 } from "./infra/redis.js";
 import { initClusterListeners } from "./infra/cluster.js";
 
@@ -27,21 +26,19 @@ if (nodeMajor < 24) {
   process.exit(1);
 }
 
-if (config.redisUrl) {
-  try {
-    await initRedis(config.redisUrl);
-    initClusterListeners();
-  } catch (error) {
-    console.error("[redis] initialization failed — refusing to start", error);
-    process.exit(1);
-  }
+try {
+  await initRedis(config.redisUrl);
+  initClusterListeners();
+} catch (error) {
+  console.error("[redis] initialization failed — refusing to start", error);
+  process.exit(1);
 }
 
 if (config.databaseUrl) {
   try {
     await runMigrations();
     console.log("[db] migrations applied");
-    const peerAlive = isRedisEnabled() ? await hasAnyOtherAliveReplica() : false;
+    const peerAlive = await hasAnyOtherAliveReplica();
     const reapedTasks = await reapStaleBackgroundTasks({ startup: !peerAlive }).catch(() => 0);
     if (reapedTasks > 0) {
       console.log(`[tasks] marked ${reapedTasks} orphaned background task(s) interrupted`);

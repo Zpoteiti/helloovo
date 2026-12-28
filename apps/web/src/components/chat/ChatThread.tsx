@@ -98,21 +98,6 @@ export function groupDisplayMessages(
         if (message.source === "voice") prev.source = "voice";
         continue;
       }
-      items.push({
-        key: message.id,
-        role: "assistant",
-        authorName: message.authorName,
-        content,
-        thinking,
-        toolCalls: [...toolCalls],
-        error: message.error ?? null,
-        failed: message.status === "failed",
-        streaming: false,
-        thinkingActive: false,
-        timestamp: message.createdAt,
-        source: message.source,
-      });
-      continue;
     }
     items.push({
       key: message.id,

@@ -1,5 +1,5 @@
-import { and, eq, inArray, or } from "drizzle-orm";
-import type { ResourceRole, ResourceType } from "@helloovo/shared";
+import { and, desc, eq, inArray, or } from "drizzle-orm";
+import type { ModelCapability, ResourceRole, ResourceType } from "@helloovo/shared";
 import { db, type Database } from "../db/index.js";
 import {
   devices,
@@ -410,6 +410,97 @@ export async function requireOrgAdminRole(
  * personal credentials also accept explicit `resource_shares` grants.
  * Credentials missing both `userId` and `orgId` fail closed.
  */
+export interface AccessibleProviderCredentials {
+  personal: Array<typeof providerCredentials.$inferSelect>;
+  orgs: Array<typeof providerCredentials.$inferSelect>;
+  shared: Array<typeof providerCredentials.$inferSelect>;
+  sharedRoleMap: Map<string, ResourceRole>;
+  all: Array<typeof providerCredentials.$inferSelect>;
+  orgMemberships: Array<{ orgId: string; orgName: string }>;
+  orgNameById: Map<string, string>;
+  seenIds: Set<string>;
+}
+
+/**
+ * Single source of truth for loading provider credentials visible to a user
+ * across Personal, joined Organizations, and optional explicit shares.
+ */
+export async function listAccessibleProviderCredentials(
+  userId: string,
+  options: {
+    capability?: ModelCapability;
+    includeShared?: boolean;
+    database?: Database;
+  } = {},
+): Promise<AccessibleProviderCredentials> {
+  const database = options.database ?? db;
+  const includeShared = options.includeShared !== false;
+  const capCond = options.capability
+    ? [eq(providerCredentials.capability, options.capability)]
+    : [];
+
+  const personal = await database
+    .select()
+    .from(providerCredentials)
+    .where(and(eq(providerCredentials.userId, userId), ...capCond))
+    .orderBy(desc(providerCredentials.createdAt));
+
+  const orgMemberships = await database
+    .select({
+      orgId: organizations.id,
+      orgName: organizations.name,
+    })
+    .from(members)
+    .innerJoin(organizations, eq(organizations.id, members.organizationId))
+    .where(eq(members.userId, userId));
+  const orgNameById = new Map(orgMemberships.map((m) => [m.orgId, m.orgName]));
+  const orgIds = orgMemberships.map((m) => m.orgId);
+
+  const orgs =
+    orgIds.length > 0
+      ? await database
+          .select()
+          .from(providerCredentials)
+          .where(and(inArray(providerCredentials.orgId, orgIds), ...capCond))
+          .orderBy(desc(providerCredentials.createdAt))
+      : [];
+
+  const seenIds = new Set<string>([
+    ...personal.map((r) => r.id),
+    ...orgs.map((r) => r.id),
+  ]);
+
+  let shared: Array<typeof providerCredentials.$inferSelect> = [];
+  let sharedRoleMap = new Map<string, ResourceRole>();
+  if (includeShared) {
+    sharedRoleMap = await listSharedResourceIds(
+      userId,
+      "provider_credential",
+      database,
+    );
+    const sharedIds = [...sharedRoleMap.keys()].filter((id) => !seenIds.has(id));
+    if (sharedIds.length > 0) {
+      shared = await database
+        .select()
+        .from(providerCredentials)
+        .where(and(inArray(providerCredentials.id, sharedIds), ...capCond))
+        .orderBy(desc(providerCredentials.createdAt));
+      for (const row of shared) seenIds.add(row.id);
+    }
+  }
+
+  return {
+    personal,
+    orgs,
+    shared,
+    sharedRoleMap,
+    all: [...personal, ...orgs, ...shared],
+    orgMemberships,
+    orgNameById,
+    seenIds,
+  };
+}
+
 export async function canAccessModelCredential(
   userId: string,
   credential: { id?: string; userId: string | null; orgId: string | null },

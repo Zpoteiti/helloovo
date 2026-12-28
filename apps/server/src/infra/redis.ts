@@ -114,11 +114,13 @@ const rpcHandlers = new Map<string, (payload: unknown) => Promise<unknown>>();
 const pendingRpcs = new Map<string, PendingRpc>();
 const heartbeatCallbacks = new Set<() => void | Promise<void>>();
 
-export function isRedisEnabled(): boolean {
-  return cmdClient !== null;
-}
-
-export function getRedisClient(): RedisLikeClient | null {
+export function getRedisClient(): RedisLikeClient {
+  if (!cmdClient) {
+    throw Object.assign(
+      new Error("Redis client is not initialized; call initRedis() first"),
+      { code: "redis_unavailable" },
+    );
+  }
   return cmdClient;
 }
 
@@ -263,12 +265,12 @@ function startHeartbeat(): void {
   heartbeatTimer.unref?.();
 }
 
-export async function initRedis(redisUrl = config.redisUrl): Promise<boolean> {
-  if (initialized) return isRedisEnabled();
+export async function initRedis(redisUrl = config.redisUrl): Promise<void> {
+  if (initialized) return;
   const url = redisUrl?.trim();
   if (!url) {
-    initialized = true;
-    return false;
+    if (config.nodeEnv === "test") return;
+    throw new Error("REDIS_URL is required to initialize Redis");
   }
 
   const options = {
@@ -299,7 +301,6 @@ export async function initRedis(redisUrl = config.redisUrl): Promise<boolean> {
   await resubscribeAll();
   startHeartbeat();
   console.log(`[redis] connected (replica=${REPLICA_ID})`);
-  return true;
 }
 
 export function setRedisClientsForTests(
@@ -359,8 +360,7 @@ export async function closeRedis(): Promise<void> {
   ]);
 }
 
-export async function checkRedisHealth(): Promise<boolean | null> {
-  if (!config.redisUrl?.trim()) return null;
+export async function checkRedisHealth(): Promise<boolean> {
   if (!cmdClient) return false;
   try {
     const res = await cmdClient.ping();
@@ -493,21 +493,21 @@ export async function sendRpcToReplica<TReq, TRes>(
 
 export async function isReplicaAlive(replicaId: string): Promise<boolean> {
   if (replicaId === REPLICA_ID) return true;
-  if (!cmdClient) return false;
+  const client = getRedisClient();
   try {
-    return (await cmdClient.exists(replicaAliveKey(replicaId))) > 0;
+    return (await client.exists(replicaAliveKey(replicaId))) > 0;
   } catch {
     return false;
   }
 }
 
 export async function listAliveReplicaIds(): Promise<string[]> {
-  if (!cmdClient) return [REPLICA_ID];
+  const client = getRedisClient();
   const alive = new Set<string>([REPLICA_ID]);
   let cursor = "0";
   try {
     do {
-      const [nextCursor, keys] = await cmdClient.scan(
+      const [nextCursor, keys] = await client.scan(
         cursor,
         "MATCH",
         "ovo:replica:*:alive",
@@ -530,7 +530,6 @@ export async function listAliveReplicaIds(): Promise<string[]> {
 }
 
 export async function hasAnyOtherAliveReplica(): Promise<boolean> {
-  if (!cmdClient) return false;
   const ids = await listAliveReplicaIds();
   return ids.some((id) => id !== REPLICA_ID);
 }
@@ -540,7 +539,7 @@ export async function withRedisLock<T>(
   fn: () => Promise<T>,
   options: { ttlSeconds?: number; waitMs?: number; retryMs?: number } = {},
 ): Promise<T> {
-  if (!cmdClient) return fn();
+  const client = getRedisClient();
   const ttlSeconds = options.ttlSeconds ?? 60;
   const waitMs = options.waitMs ?? 30_000;
   const retryMs = options.retryMs ?? 150;
@@ -548,7 +547,7 @@ export async function withRedisLock<T>(
   const deadline = Date.now() + waitMs;
   let acquired = false;
   while (Date.now() < deadline) {
-    const res = await cmdClient.set(lockKey, token, "NX", "EX", ttlSeconds);
+    const res = await client.set(lockKey, token, "NX", "EX", ttlSeconds);
     if (res === "OK") {
       acquired = true;
       break;
@@ -563,6 +562,6 @@ export async function withRedisLock<T>(
   try {
     return await fn();
   } finally {
-    await cmdClient.eval(RELEASE_LOCK_LUA, 1, lockKey, token).catch(() => undefined);
+    await client.eval(RELEASE_LOCK_LUA, 1, lockKey, token).catch(() => undefined);
   }
 }

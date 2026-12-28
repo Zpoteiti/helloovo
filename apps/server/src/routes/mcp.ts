@@ -13,7 +13,7 @@ import {
   routeMcpOAuthCallback,
   startMcpOAuth,
 } from "../mcp/oauth.js";
-import { handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
+import { ApiHttpError, parseJsonBody, requireUser } from "./helpers.js";
 import {
   getOrgRole,
   listSharedResourceIds,
@@ -59,122 +59,110 @@ function sanitizeServer(
 }
 
 mcpRoutes.get("/api/mcp/servers", async (c) => {
-  try {
-    const user = await requireUser(c);
-    const scope = c.req.query("scope") ?? "personal";
-    const connectedIds = await listUserConnectedOAuthServerIds(user.id);
-    if (scope === "personal") {
-      const ownRows = await db
-        .select()
-        .from(mcpServers)
-        .where(eq(mcpServers.ownerUserId, user.id));
-      const sharedRoles = await listSharedResourceIds(user.id, "mcp_server");
-      const ownIds = new Set(ownRows.map((r) => r.id));
-      const extraIds = [...sharedRoles.keys()].filter((id) => !ownIds.has(id));
-      const sharedRows =
-        extraIds.length > 0
-          ? await db.select().from(mcpServers).where(inArray(mcpServers.id, extraIds))
-          : [];
-      return c.json({
-        servers: [
-          ...ownRows.map((r) => sanitizeServer(r, connectedIds)),
-          ...sharedRows.map((r) =>
-            sanitizeServer(r, connectedIds, {
-              isShared: true,
-              shareRole: sharedRoles.get(r.id) ?? "viewer",
-            }),
-          ),
-        ],
-      });
-    }
-    if (!(await requireOrgMember(user.id, scope))) {
-      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Not a member of that organization" } }, 403);
-    }
-    const rows = await db
+  const user = await requireUser(c);
+  const scope = c.req.query("scope") ?? "personal";
+  const connectedIds = await listUserConnectedOAuthServerIds(user.id);
+  if (scope === "personal") {
+    const ownRows = await db
       .select()
       .from(mcpServers)
-      .where(eq(mcpServers.orgId, scope));
-    return c.json({ servers: rows.map((r) => sanitizeServer(r, connectedIds)) });
-  } catch (error) {
-    return handleRouteError(c, error);
+      .where(eq(mcpServers.ownerUserId, user.id));
+    const sharedRoles = await listSharedResourceIds(user.id, "mcp_server");
+    const ownIds = new Set(ownRows.map((r) => r.id));
+    const extraIds = [...sharedRoles.keys()].filter((id) => !ownIds.has(id));
+    const sharedRows =
+      extraIds.length > 0
+        ? await db.select().from(mcpServers).where(inArray(mcpServers.id, extraIds))
+        : [];
+    return c.json({
+      servers: [
+        ...ownRows.map((r) => sanitizeServer(r, connectedIds)),
+        ...sharedRows.map((r) =>
+          sanitizeServer(r, connectedIds, {
+            isShared: true,
+            shareRole: sharedRoles.get(r.id) ?? "viewer",
+          }),
+        ),
+      ],
+    });
   }
+  if (!(await requireOrgMember(user.id, scope))) {
+    throw new ApiHttpError(403, ErrorCodes.FORBIDDEN, "Not a member of that organization");
+  }
+  const rows = await db
+    .select()
+    .from(mcpServers)
+    .where(eq(mcpServers.orgId, scope));
+  return c.json({ servers: rows.map((r) => sanitizeServer(r, connectedIds)) });
 });
 
 mcpRoutes.post("/api/mcp/servers", async (c) => {
-  try {
-    const user = await requireUser(c);
-    const body = await parseJsonBody(c, createServerSchema);
-    assertSafeOutboundUrl(body.url);
-    if (body.orgId && !(await requireOrgMember(user.id, body.orgId))) {
-      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Not a member of that organization" } }, 403);
-    }
-    const oauthMetadataJson =
-      body.authType === "oauth" && (body.clientId || body.clientSecret)
-        ? {
-            ...(body.clientId ? { clientId: body.clientId } : {}),
-            ...(body.clientSecret
-              ? { encryptedClientSecret: encryptAtRest(body.clientSecret) }
-              : {}),
-          }
-        : null;
-    const [created] = await db
-      .insert(mcpServers)
-      .values({
-        ownerUserId: body.orgId ? null : user.id,
-        orgId: body.orgId ?? null,
-        name: body.name,
-        url: body.url,
-        transport: body.transport,
-        authType: body.authType,
-        oauthMetadataJson,
-        encryptedSecret:
-          body.authType === "none" || body.authType === "oauth" || !body.secret
-            ? null
-            : encryptAtRest(body.secret),
-      })
-      .returning();
-    return c.json(sanitizeServer(created!, new Set()), 201);
-  } catch (error) {
-    return handleRouteError(c, error);
+  const user = await requireUser(c);
+  const body = await parseJsonBody(c, createServerSchema);
+  assertSafeOutboundUrl(body.url);
+  if (body.orgId && !(await requireOrgMember(user.id, body.orgId))) {
+    throw new ApiHttpError(403, ErrorCodes.FORBIDDEN, "Not a member of that organization");
   }
+  const oauthMetadataJson =
+    body.authType === "oauth" && (body.clientId || body.clientSecret)
+      ? {
+          ...(body.clientId ? { clientId: body.clientId } : {}),
+          ...(body.clientSecret
+            ? { encryptedClientSecret: encryptAtRest(body.clientSecret) }
+            : {}),
+        }
+      : null;
+  const [created] = await db
+    .insert(mcpServers)
+    .values({
+      ownerUserId: body.orgId ? null : user.id,
+      orgId: body.orgId ?? null,
+      name: body.name,
+      url: body.url,
+      transport: body.transport,
+      authType: body.authType,
+      oauthMetadataJson,
+      encryptedSecret:
+        body.authType === "none" || body.authType === "oauth" || !body.secret
+          ? null
+          : encryptAtRest(body.secret),
+    })
+    .returning();
+  return c.json(sanitizeServer(created!, new Set()), 201);
 });
 
 mcpRoutes.post("/api/mcp/:id/oauth/start", async (c) => {
-  try {
-    const user = await requireUser(c);
-    const id = c.req.param("id");
-    const [server] = await db
-      .select()
-      .from(mcpServers)
-      .where(eq(mcpServers.id, id))
-      .limit(1);
-    if (!server) {
-      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "MCP server not found" } }, 404);
-    }
-    const role = await resolveResourceRole(user.id, "mcp_server", server.id);
-    if (!role) {
-      return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "MCP server not accessible" } }, 403);
-    }
-    if (server.authType !== "oauth") {
-      return c.json(
-        { error: { code: ErrorCodes.VALIDATION_ERROR, message: "MCP server does not use OAuth authentication" } },
-        400,
-      );
-    }
-    const orgRole = server.orgId ? await getOrgRole(user.id, server.orgId) : null;
-    const canConfigureMetadata =
-      server.ownerUserId === user.id || orgRole === "owner" || orgRole === "admin";
-    const redirectUri = `${config.publicBaseUrl.replace(/\/+$/, "")}/api/mcp/oauth/callback`;
-    const { authorizeUrl } = await startMcpOAuth({
-      userId: user.id,
-      server,
-      redirectUri,
-      allowMetadataUpdate: canConfigureMetadata,
-    });
-    return c.json({ authorizeUrl });
-  } catch (error) {
-    return handleRouteError(c, error);
+  const user = await requireUser(c);
+  const id = c.req.param("id");
+  const [server] = await db
+    .select()
+    .from(mcpServers)
+    .where(eq(mcpServers.id, id))
+    .limit(1);
+  if (!server) {
+    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "MCP server not found");
   }
+  const role = await resolveResourceRole(user.id, "mcp_server", server.id);
+  if (!role) {
+    throw new ApiHttpError(403, ErrorCodes.FORBIDDEN, "MCP server not accessible");
+  }
+  if (server.authType !== "oauth") {
+    return c.json(
+      { error: { code: ErrorCodes.VALIDATION_ERROR, message: "MCP server does not use OAuth authentication" } },
+      400,
+    );
+  }
+  const orgRole = server.orgId ? await getOrgRole(user.id, server.orgId) : null;
+  const canConfigureMetadata =
+    server.ownerUserId === user.id || orgRole === "owner" || orgRole === "admin";
+  const redirectUri = `${config.publicBaseUrl.replace(/\/+$/, "")}/api/mcp/oauth/callback`;
+  const { authorizeUrl } = await startMcpOAuth({
+    userId: user.id,
+    server,
+    redirectUri,
+    allowMetadataUpdate: canConfigureMetadata,
+  });
+  return c.json({ authorizeUrl });
 });
 
 mcpRoutes.get("/api/mcp/oauth/callback", async (c) => {
@@ -222,34 +210,30 @@ mcpRoutes.get("/api/mcp/oauth/callback", async (c) => {
 });
 
 mcpRoutes.delete("/api/mcp/servers/:id", async (c) => {
-  try {
-    const user = await requireUser(c);
-    const id = c.req.param("id");
-    const [row] = await db
-      .select()
-      .from(mcpServers)
-      .where(eq(mcpServers.id, id))
-      .limit(1);
-    if (!row) {
-      return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "MCP server not found" } }, 404);
-    }
-    if (row.ownerUserId !== user.id) {
-      if (!row.orgId) {
-        return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Forbidden" } }, 403);
-      }
-      const [member] = await db
-        .select({ role: members.role })
-        .from(members)
-        .where(and(eq(members.userId, user.id), eq(members.organizationId, row.orgId)))
-        .limit(1);
-      if (!member || !["owner", "admin"].includes(member.role)) {
-        return c.json({ error: { code: ErrorCodes.FORBIDDEN, message: "Organization admin required" } }, 403);
-      }
-    }
-    await db.delete(mcpServers).where(eq(mcpServers.id, id));
-    await cloudMcpHub.invalidateServer(id);
-    return c.json({ ok: true });
-  } catch (error) {
-    return handleRouteError(c, error);
+  const user = await requireUser(c);
+  const id = c.req.param("id");
+  const [row] = await db
+    .select()
+    .from(mcpServers)
+    .where(eq(mcpServers.id, id))
+    .limit(1);
+  if (!row) {
+    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "MCP server not found");
   }
+  if (row.ownerUserId !== user.id) {
+    if (!row.orgId) {
+      throw new ApiHttpError(403, ErrorCodes.FORBIDDEN, "Forbidden");
+    }
+    const [member] = await db
+      .select({ role: members.role })
+      .from(members)
+      .where(and(eq(members.userId, user.id), eq(members.organizationId, row.orgId)))
+      .limit(1);
+    if (!member || !["owner", "admin"].includes(member.role)) {
+      throw new ApiHttpError(403, ErrorCodes.FORBIDDEN, "Organization admin required");
+    }
+  }
+  await db.delete(mcpServers).where(eq(mcpServers.id, id));
+  await cloudMcpHub.invalidateServer(id);
+  return c.json({ ok: true });
 });

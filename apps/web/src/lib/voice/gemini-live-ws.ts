@@ -3,7 +3,11 @@ import {
   PcmMicRecorder,
   PcmPlayer,
 } from "./pcm-audio";
-import type { VoiceTransport, VoiceTransportConnectParams } from "./types";
+import {
+  formatVoiceBackgroundNoticePrompt,
+  type VoiceTransport,
+  type VoiceTransportConnectParams,
+} from "./types";
 
 const KEEPALIVE_INTERVAL_MS = 60_000;
 
@@ -58,13 +62,6 @@ function normalizeGeminiFunctionResponse(value: unknown): Record<string, unknown
   return { result: value };
 }
 
-async function decodeWsMessage(data: unknown): Promise<string | null> {
-  if (typeof data === "string") return data;
-  if (data instanceof Blob) return await data.text();
-  if (data instanceof ArrayBuffer) return new TextDecoder().decode(data);
-  return null;
-}
-
 export async function connectGeminiLiveWs(
   params: VoiceTransportConnectParams,
 ): Promise<VoiceTransport> {
@@ -99,7 +96,7 @@ export async function connectGeminiLiveWs(
             role: "user",
             parts: [
               {
-                text: `[Background task update] ${combined}\nPlease briefly tell the user in 1-2 short spoken sentences.`,
+                text: formatVoiceBackgroundNoticePrompt(combined),
               },
             ],
           },
@@ -381,7 +378,7 @@ export async function connectGeminiLiveWs(
           .then(async () => {
             if (typeof data === "string") return data;
             if (data instanceof ArrayBuffer) return textDecoder.decode(data);
-            return decodeWsMessage(data);
+            return data instanceof Blob ? data.text() : null;
           })
           .then((raw) => processMessage(raw))
           .catch(() => {})

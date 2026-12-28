@@ -1,7 +1,6 @@
 import {
   REDIS_CHANNELS,
   REPLICA_ID,
-  isRedisEnabled,
   publishJson,
   subscribeJson,
 } from "../infra/redis.js";
@@ -466,12 +465,10 @@ export async function invalidateSkillsIndex(
   if (storage && workspacePrefix) {
     await storage.delete(`${workspacePrefix}/${SKILLS_INDEX_REL}`).catch(() => undefined);
   }
-  if (isRedisEnabled()) {
-    await publishJson(REDIS_CHANNELS.CTRL_SKILLS_INVALIDATE, {
-      userId,
-      originReplicaId: REPLICA_ID,
-    });
-  }
+  await publishJson(REDIS_CHANNELS.CTRL_SKILLS_INVALIDATE, {
+    userId,
+    originReplicaId: REPLICA_ID,
+  });
 }
 
 async function loadManifest(

@@ -1,8 +1,19 @@
 import { createContext, useCallback, useContext, useMemo } from "react";
 import type { ReactNode } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { api, ApiError } from "./api";
 import type { MeResponse } from "./types";
+
+export async function clearClientSession(queryClient: QueryClient): Promise<void> {
+  try {
+    window.sessionStorage.removeItem(`ovo:desktop-autopair:${window.location.origin}`);
+  } catch {
+    // ignore
+  }
+  await queryClient.cancelQueries();
+  queryClient.setQueryData(["me"], undefined);
+  queryClient.clear();
+}
 
 interface AuthContextValue {
   me: MeResponse | undefined;
@@ -67,14 +78,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } catch {
       // Clear local state regardless.
     }
-    try {
-      window.sessionStorage.removeItem(`ovo:desktop-autopair:${window.location.origin}`);
-    } catch {
-      // ignore
-    }
-    await queryClient.cancelQueries();
-    queryClient.setQueryData(["me"], undefined);
-    queryClient.clear();
+    await clearClientSession(queryClient);
   }, [queryClient]);
 
   const isUnauthorized =

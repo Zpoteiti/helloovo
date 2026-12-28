@@ -11,25 +11,16 @@ import {
 } from "lucide-react";
 import { formatDuration } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
+import {
+  PERMISSION_MODES,
+  PERMISSION_RANK,
+  clampPermissionMode,
+  permissionLabelKey,
+} from "../../lib/models";
 import { useVoiceCall } from "../../lib/voice/useVoiceCall";
 import type { PermissionMode, VoiceModelOption } from "../../lib/types";
 import { Badge, Button, Field, InlineAlert, Select, Spinner, cn } from "../ui";
 import type { VoiceButtonStatus } from "./VoiceCallButton";
-
-const PERMISSION_RANK: Record<PermissionMode, number> = {
-  read_only: 0,
-  ask: 1,
-  turbo: 2,
-};
-
-const PERMISSION_OPTIONS: PermissionMode[] = ["read_only", "ask", "turbo"];
-
-function clampPermissionMode(
-  requested: PermissionMode,
-  cap: PermissionMode,
-): PermissionMode {
-  return PERMISSION_RANK[requested] <= PERMISSION_RANK[cap] ? requested : cap;
-}
 
 export interface VoiceCallDrawerState {
   status: VoiceButtonStatus;
@@ -120,15 +111,11 @@ export function VoiceCallDrawer({
   const isEnding = status === "ending";
   const isInCall = isConnecting || isActive || isEnding;
 
-  const allowedModes = PERMISSION_OPTIONS.filter(
+  const allowedModes = PERMISSION_MODES.filter(
     (mode) => PERMISSION_RANK[mode] <= PERMISSION_RANK[conversationPermissionMode],
   );
 
-  const permissionLabel = (mode: PermissionMode): string => {
-    if (mode === "read_only") return t("chat.permissionReadOnly");
-    if (mode === "turbo") return t("chat.permissionTurbo");
-    return t("chat.permissionAsk");
-  };
+  const permissionLabel = (mode: PermissionMode): string => t(permissionLabelKey(mode));
 
   const protocolLabel = (protocol: VoiceModelOption["protocol"]): string =>
     protocol === "gemini_live_ws"

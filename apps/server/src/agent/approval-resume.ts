@@ -26,7 +26,8 @@ import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
 import { approvalSignaturePayload } from "./approvals.js";
 import { isGroupChannelConversation } from "../channels/formatting.js";
 import { eventBus } from "./event-bus.js";
-import { createSandboxProvider, type SandboxInstance } from "./sandbox.js";
+import { createManagedSandbox } from "./execution-helpers.js";
+import { createSandboxProvider } from "./sandbox.js";
 import {
   FROZEN_TOOL_NAMES,
   executeFrozenTool,
@@ -168,22 +169,14 @@ async function executeApprovedTool(
     .where(eq(savedApprovals.userId, run.userId));
 
   const sandboxProvider = createSandboxProvider();
-  let sandbox: SandboxInstance | null = null;
-  let sandboxPromise: Promise<SandboxInstance> | null = null;
-  const cleanupSandbox = async () => {
-    if (!sandbox) return;
-    try {
-      await sandbox.kill();
-    } catch {
-      // best effort
-    }
-    try {
-      await sandbox.close();
-    } catch {
-      // best effort
-    }
-    sandbox = null;
-  };
+  const managedSandbox = createManagedSandbox({
+    userId: run.userId,
+    workspaceId: defaultWs.id,
+    workspacePrefix,
+    storage: workspaceStorage,
+    sandboxProvider,
+    logPrefix: "[approval-resume-sandbox]",
+  });
 
   const conversation = await findConversationById(approval.conversationId);
   const isGroupChannel = conversation
@@ -227,25 +220,9 @@ async function executeApprovedTool(
     workspacePrefix,
     storage: workspaceStorage,
     sandboxProvider,
-    getSandbox: async () => {
-      if (sandbox) return sandbox;
-      if (!sandboxPromise) {
-        sandboxPromise = sandboxProvider
-          .create({
-            workspaceId: defaultWs.id,
-            env: { OVO_WORKSPACE: "/workspace" },
-          })
-          .then((instance) => {
-            sandbox = instance;
-            return instance;
-          })
-          .catch((error) => {
-            sandboxPromise = null;
-            throw error;
-          });
-      }
-      return sandboxPromise;
-    },
+    getSandbox: managedSandbox.getSandbox,
+    onCloudFileWrite: managedSandbox.onCloudFileWrite,
+    afterSandboxExec: managedSandbox.afterSandboxExec,
     emit: (payload) => eventBus.append(run.id, payload),
     requestApproval: async () => ({
       approved: false,
@@ -312,7 +289,7 @@ async function executeApprovedTool(
       },
     };
   } finally {
-    await cleanupSandbox();
+    await managedSandbox.cleanup();
   }
 }
 

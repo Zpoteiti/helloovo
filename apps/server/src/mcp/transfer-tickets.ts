@@ -5,7 +5,7 @@ import { ErrorCodes } from "@helloovo/shared";
 import { db } from "../db/index.js";
 import { devices } from "../db/schema.js";
 import { sha256Hex } from "../lib/crypto.js";
-import { getRedisClient, isRedisEnabled } from "../infra/redis.js";
+import { getRedisClient } from "../infra/redis.js";
 import { workspaceStorage } from "../storage/index.js";
 
 export const TRANSFER_TICKET_TTL_MS = 5 * 60 * 1000;
@@ -15,6 +15,13 @@ export const TRANSFER_MAX_TOTAL_BYTES = 50 * 1024 * 1024;
 
 export type TransferTicketDirection = "download" | "upload";
 
+export interface TransferTicketInput {
+  deviceId: string;
+  direction: TransferTicketDirection;
+  storageKey: string;
+  maxBytes?: number;
+}
+
 interface TransferTicketRecord {
   deviceId: string;
   direction: TransferTicketDirection;
@@ -23,68 +30,16 @@ interface TransferTicketRecord {
   expiresAt: number;
 }
 
-const ticketStore = new Map<string, TransferTicketRecord>();
-
-function pruneExpired(now = Date.now()): void {
-  if (ticketStore.size < 200) return;
-  for (const [id, rec] of ticketStore.entries()) {
-    if (rec.expiresAt <= now) ticketStore.delete(id);
-  }
-}
-
-export function issueTransferTicket(input: {
-  deviceId: string;
-  direction: TransferTicketDirection;
-  storageKey: string;
-  maxBytes?: number;
-}): string {
-  pruneExpired();
-  const ticket = randomBytes(24).toString("base64url");
-  ticketStore.set(ticket, {
-    deviceId: input.deviceId,
-    direction: input.direction,
-    storageKey: input.storageKey,
-    maxBytes: input.maxBytes ?? TRANSFER_MAX_FILE_BYTES,
-    expiresAt: Date.now() + TRANSFER_TICKET_TTL_MS,
-  });
-  return ticket;
-}
-
-export function consumeTransferTicket(
-  ticket: string,
-  expectedDeviceId: string,
-  expectedDirection: TransferTicketDirection,
-): TransferTicketRecord | null {
-  const rec = ticketStore.get(ticket);
-  if (!rec) return null;
-  if (rec.expiresAt <= Date.now()) {
-    ticketStore.delete(ticket);
-    return null;
-  }
-  if (rec.deviceId !== expectedDeviceId || rec.direction !== expectedDirection) {
-    return null;
-  }
-  ticketStore.delete(ticket);
-  return rec;
-}
-
 const TRANSFER_TICKET_TTL_SECONDS = Math.ceil(TRANSFER_TICKET_TTL_MS / 1000);
 
 function transferTicketKey(ticket: string): string {
   return `ovo:transfer:${ticket}`;
 }
 
-export async function issueTransferTicketAsync(input: {
-  deviceId: string;
-  direction: TransferTicketDirection;
-  storageKey: string;
-  maxBytes?: number;
-}): Promise<string> {
-  if (!isRedisEnabled()) {
-    return issueTransferTicket(input);
-  }
+export async function issueTransferTicketAsync(
+  input: TransferTicketInput,
+): Promise<string> {
   const client = getRedisClient();
-  if (!client) return issueTransferTicket(input);
   const ticket = randomBytes(24).toString("base64url");
   const record: TransferTicketRecord = {
     deviceId: input.deviceId,
@@ -107,13 +62,7 @@ export async function consumeTransferTicketAsync(
   expectedDeviceId: string,
   expectedDirection: TransferTicketDirection,
 ): Promise<TransferTicketRecord | null> {
-  if (!isRedisEnabled()) {
-    return consumeTransferTicket(ticket, expectedDeviceId, expectedDirection);
-  }
   const client = getRedisClient();
-  if (!client) {
-    return consumeTransferTicket(ticket, expectedDeviceId, expectedDirection);
-  }
   const raw = await client.getdel(transferTicketKey(ticket));
   if (!raw) return null;
   let rec: TransferTicketRecord;
@@ -129,10 +78,6 @@ export async function consumeTransferTicketAsync(
     return null;
   }
   return rec;
-}
-
-export function clearTransferTicketsForTests(): void {
-  ticketStore.clear();
 }
 
 async function authenticateDeviceBearer(

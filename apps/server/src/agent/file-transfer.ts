@@ -5,7 +5,7 @@ import {
   TRANSFER_MAX_FILE_BYTES,
   TRANSFER_MAX_TOTAL_BYTES,
   issueTransferTicketAsync,
-  type issueTransferTicket,
+  type TransferTicketInput,
 } from "../mcp/transfer-tickets.js";
 import {
   callDeviceTool,
@@ -131,7 +131,7 @@ export interface FileTransferDeps {
     target: string,
   ) => Promise<{ deviceId: string; name: string }>;
   issueTicket?: (
-    input: Parameters<typeof issueTransferTicket>[0],
+    input: TransferTicketInput,
   ) => string | Promise<string>;
 }
 

@@ -1,12 +1,10 @@
-import { and, desc, eq, gt, inArray, isNull, lte, or } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, lte } from "drizzle-orm";
 import { ToolLoopAgent, stepCountIs, type ModelMessage } from "ai";
 import {
   OVO_TARGET_DEVICE_PARAM,
-  findProviderPresetForCredential,
   isReservedCloudTarget,
   type ModelRef,
   type PermissionMode,
-  type ProviderKind,
   type RunStreamEvent,
   type SendMessageInput,
   type ToolResultImage,
@@ -20,16 +18,11 @@ import {
   deviceStatusEvents,
   devices,
   mcpServers,
-  members,
-  modelEndpoints,
   pendingApprovals,
   pendingMessages,
-  resourceShares,
   savedApprovals,
   userPreferences,
-  usageLedger,
   users,
-  workspaces,
 } from "../db/schema.js";
 import {
   appendMessage,
@@ -49,10 +42,10 @@ import {
   type ToolContext,
 } from "./tools.js";
 import { createSharedToolCallbacks } from "./tool-context.js";
-import { serializeToolOutputForPersistence } from "./tool-output-persistence.js";
 import {
   BACKGROUND_EXEC_TIMEOUT_MS,
   MAX_BACKGROUND_WAKEUP_DEPTH,
+  buildBackgroundTaskNoticeParts,
   cancelBackgroundTasksForParentRun,
   clearRunWakeups,
   countWakeupDepth,
@@ -68,44 +61,43 @@ import {
 import {
   createManageTasksHandler,
   createRunSubagentHandler,
+} from "./subagent-runner.js";
+import {
+  buildStepMessageBatch,
+  computeStepUsageCost,
+  createManagedSandbox,
+  recordStepUsageLedger,
+  resolveChatModelCapabilities,
   resolvePdfSupport,
   resolveVisionSupport,
   unwrapMcpPayload,
-} from "./subagent-runner.js";
+  type PersistedStepToolCall,
+  type PersistedStepToolResult,
+} from "./execution-helpers.js";
 import { hasActiveVoiceCallAsync } from "../voice/registry.js";
 import {
   REDIS_CHANNELS,
   REPLICA_ID,
-  isRedisEnabled,
   isReplicaAlive,
   publishJson,
 } from "../infra/redis.js";
 import {
   SELF_CONFIG_TOOLS,
-  isSelfConfigTool,
   searchSelfConfigTools,
 } from "./self-tools.js";
 import {
   filterSkillsForPrompt,
-  invalidateSkillsIndex,
   listWorkspaceSkills,
-  shouldInvalidateSkillsForPath,
 } from "../skills/registry.js";
-import { createSandboxProvider, type SandboxInstance } from "./sandbox.js";
+import { createSandboxProvider } from "./sandbox.js";
 import {
-  SandboxSyncSession,
   resolveSandboxMountPlans,
   type SandboxMountPlan,
 } from "./sandbox-sync.js";
-import {
-  registerActiveSandbox,
-  unregisterActiveSandbox,
-} from "./sandbox-registry.js";
 import { normalizeMessagesForProvider, resolveReasoningOption } from "./message-normalizer.js";
-import { computeUsageCost, findCatalogEntry, resolveUsageRates } from "../models/catalog.js";
 import { createLanguageModel } from "../models/registry.js";
 import { workspaceStorage } from "../storage/index.js";
-import { decryptAtRest, signApprovalPayload } from "../lib/crypto.js";
+import { signApprovalPayload } from "../lib/crypto.js";
 import {
   INTERNAL_DEVICE_RPC_TOOLS,
   getOnlineDeviceSnapshot,
@@ -139,7 +131,6 @@ import {
 import { isGroupChannelConversation } from "../channels/formatting.js";
 import { READ_CHANNEL_ATTACHMENT_TOOL } from "../channels/attachments.js";
 import {
-  fetchPricingOverride,
   resolveChatCredential,
   resolveModelRef,
   searchCloudToolsForUser,
@@ -377,48 +368,23 @@ async function executeRun(runId: string): Promise<void> {
   }, LEASE_HEARTBEAT_MS);
   leaseTimer.unref?.();
 
-  let sandbox: SandboxInstance | null = null;
-  let sandboxEvicted = false;
-  let syncSession: SandboxSyncSession | null = null;
-  let sandboxPromise: Promise<SandboxInstance> | null = null;
   let lastAssistantText = "";
   const sandboxProvider = createSandboxProvider();
-  const cleanupSandbox = async () => {
-    unregisterActiveSandbox(runId);
-    if (syncSession && !sandboxEvicted) {
-      try {
-        const finalPush = await syncSession.pushAll();
-        if (finalPush.skillsChanged) {
-          const defaultPlan = syncSession.plans.find((p) => p.isDefault);
-          if (defaultPlan) {
-            await invalidateSkillsIndex(run.userId, workspaceStorage, defaultPlan.storagePrefix);
-          }
-        }
-      } catch (err) {
-        console.warn("[sandbox-sync] final push failed", err);
-      }
-      syncSession = null;
-    } else {
-      syncSession = null;
-    }
-    if (!sandbox) return;
-    try {
-      await sandbox.kill();
-    } catch {
-      // best effort
-    }
-    try {
-      await sandbox.close();
-    } catch {
-      // best effort
-    }
-    sandbox = null;
-    sandboxPromise = null;
-  };
+  const defaultWs = await getOrCreateDefaultWorkspace(run.userId);
+  const workspacePrefix = defaultWs.storagePrefix;
+  const managedSandbox = createManagedSandbox({
+    userId: run.userId,
+    workspaceId: defaultWs.id,
+    workspacePrefix,
+    storage: workspaceStorage,
+    sandboxProvider,
+    registerRunId: runId,
+    logPrefix: "[sandbox-sync]",
+  });
   registerActiveRun(runId, {
     abort,
     leaseTimer,
-    killSandbox: cleanupSandbox,
+    killSandbox: managedSandbox.cleanup,
   });
 
   const finish = async (
@@ -427,7 +393,7 @@ async function executeRun(runId: string): Promise<void> {
   ) => {
     unregisterActiveRun(runId);
     clearRunWakeups(runId);
-    await cleanupSandbox();
+    await managedSandbox.cleanup();
     await db
       .update(agentRuns)
       .set({
@@ -528,33 +494,17 @@ async function executeRun(runId: string): Promise<void> {
       modelId,
       { capability: "chat" },
     );
-    const catalogEntry = findCatalogEntry(modelId);
-    const preset = findProviderPresetForCredential(credential.provider, credential.baseUrl);
-    const endpointRows = await db
-      .select({
-        modelId: modelEndpoints.modelId,
-        supportsVision: modelEndpoints.supportsVision,
-      })
-      .from(modelEndpoints)
-      .where(eq(modelEndpoints.credentialId, credential.id));
-    const endpointExact = endpointRows.find((row) => row.modelId === modelId);
-    const endpointWildcard = endpointRows.find((row) => row.modelId === "*");
-    const explicitEndpoint = endpointExact ?? endpointWildcard;
-    const supportsVision = resolveVisionSupport({
-      isCustom: Boolean(preset?.isCustom),
-      catalogSupportsVision: catalogEntry?.supportsVision,
-      endpointSupportsVision: explicitEndpoint?.supportsVision,
-    });
-    const supportsPdf = resolvePdfSupport({
-      provider: credential.provider,
-      isCustom: Boolean(preset?.isCustom),
+    const {
+      catalogEntry,
       supportsVision,
-      catalogSupportsPdf: catalogEntry?.supportsPdf,
+      supportsPdf,
+      pricingOverride: override,
+    } = await resolveChatModelCapabilities({
+      credential,
+      modelId,
+      userId: run.userId,
     });
-    const override = await fetchPricingOverride(modelId, run.userId);
 
-    const defaultWs = await getOrCreateDefaultWorkspace(run.userId);
-    const workspacePrefix = defaultWs.storagePrefix;
     const accessibleWorkspaces = await listAccessibleWorkspacesForUser(run.userId);
     const accessiblePrefixes = accessibleWorkspaces.map((ws) => ws.storagePrefix);
     const sandboxPlans = resolveSandboxMountPlans(accessibleWorkspaces);
@@ -626,73 +576,9 @@ async function executeRun(runId: string): Promise<void> {
         commandPattern: row.commandPattern ?? undefined,
         targetDevice: row.targetDevice,
       })),
-      getSandbox: async () => {
-        if (sandbox) return sandbox;
-        if (!sandboxPromise) {
-          sandboxPromise = sandboxProvider
-            .create({
-              workspaceId: defaultWs.id,
-              env: { OVO_WORKSPACE: "/workspace" },
-            })
-            .then(async (instance) => {
-              sandbox = instance;
-              registerActiveSandbox({
-                runId,
-                userId: run.userId,
-                mountedWorkspaceIds: new Set(sandboxPlans.map((p) => p.workspaceId)),
-                evict: async () => {
-                  sandboxEvicted = true;
-                  syncSession = null;
-                  const current = sandbox;
-                  sandbox = null;
-                  if (current) {
-                    await current.kill().catch(() => undefined);
-                    await current.close().catch(() => undefined);
-                  }
-                },
-              });
-              const session = new SandboxSyncSession(
-                instance,
-                workspaceStorage,
-                sandboxPlans,
-              );
-              syncSession = session;
-              try {
-                const pulled = await session.pullAll();
-                if (pulled.warnings.length > 0) {
-                  console.warn("[sandbox-sync] pull warnings", pulled.warnings);
-                }
-              } catch (err) {
-                console.warn("[sandbox-sync] initial pull failed", err);
-              }
-              return instance;
-            })
-            .catch((error) => {
-              sandboxPromise = null;
-              throw error;
-            });
-        }
-        return sandboxPromise;
-      },
-      onCloudFileWrite: async (relPath, data) => {
-        if (syncSession) {
-          await syncSession.mirrorWrite(workspacePrefix, relPath, data);
-          if (shouldInvalidateSkillsForPath(relPath)) {
-            await invalidateSkillsIndex(run.userId, workspaceStorage, workspacePrefix);
-          }
-        }
-      },
-      afterSandboxExec: async () => {
-        if (syncSession) {
-          const pushed = await syncSession.pushAll();
-          if (pushed.skillsChanged) {
-            await invalidateSkillsIndex(run.userId, workspaceStorage, workspacePrefix);
-          }
-          if (pushed.warnings.length > 0) {
-            console.warn("[sandbox-sync] push warnings", pushed.warnings);
-          }
-        }
-      },
+      getSandbox: managedSandbox.getSandbox,
+      onCloudFileWrite: managedSandbox.onCloudFileWrite,
+      afterSandboxExec: managedSandbox.afterSandboxExec,
       emit: (payload) => emit(runId, payload),
       recordToolImages: (toolCallId, images) => {
         toolImagesByCallId.set(toolCallId, images);
@@ -800,7 +686,7 @@ async function executeRun(runId: string): Promise<void> {
             : decision.reason === "approval_timeout"
               ? "expired"
               : "rejected";
-        await db
+        const [clearedPending] = await db
           .update(pendingApprovals)
           .set({
             status,
@@ -808,8 +694,9 @@ async function executeRun(runId: string): Promise<void> {
             secretValuesEncrypted: null,
             resolvedAt: new Date(),
           })
-          .where(and(eq(pendingApprovals.id, approvalId), eq(pendingApprovals.status, "pending")));
-        if (decision.secretValues) {
+          .where(and(eq(pendingApprovals.id, approvalId), eq(pendingApprovals.status, "pending")))
+          .returning({ id: pendingApprovals.id });
+        if (!clearedPending && decision.secretValues) {
           await db
             .update(pendingApprovals)
             .set({ secretValuesEncrypted: null })
@@ -1279,47 +1166,34 @@ async function executeRun(runId: string): Promise<void> {
         const cacheReadTokens = usage.inputTokenDetails?.cacheReadTokens ?? 0;
         const cacheWriteTokens = usage.inputTokenDetails?.cacheWriteTokens ?? 0;
         const reasoningTokens = usage.outputTokenDetails?.reasoningTokens ?? 0;
-        let costUsd: number;
-        if (override) {
-          const rates = resolveUsageRates({
-            pricing: catalogEntry,
-            override,
-            inputTokens,
-          });
-          const uncached = Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens);
-          costUsd =
-            (uncached * rates.inputCostPerMillion +
-              cacheReadTokens * rates.cacheReadCostPerMillion +
-              cacheWriteTokens * rates.cacheWriteCostPerMillion +
-              outputTokens * rates.outputCostPerMillion) /
-            1_000_000;
-        } else {
-          costUsd = computeUsageCost({
-            modelId,
-            inputTokens,
-            outputTokens,
-            cacheReadTokens,
-            cacheWriteTokens,
-          });
-        }
+        const costUsd = computeStepUsageCost({
+          modelId,
+          catalogEntry,
+          pricingOverride: override,
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+        });
         totalSteps += 1;
-        await db.insert(usageLedger).values({
+        await recordStepUsageLedger({
           userId: run.userId,
           orgId: credential.orgId ?? null,
           conversationId: run.conversationId,
           runId,
           credentialId: credential.id,
-          stepIndex: step.stepNumber,
+          stepNumber: step.stepNumber,
           provider: step.model.provider,
           modelId: step.model.modelId,
-          capability: "chat",
-          source: run.triggerSource === "web" || run.triggerSource === "im" ? "chat" : run.triggerSource,
-          inputTokens,
-          outputTokens,
-          cacheReadTokens,
-          cacheWriteTokens,
-          reasoningTokens,
-          costUsd,
+          triggerSource: run.triggerSource,
+          metrics: {
+            inputTokens,
+            outputTokens,
+            cacheReadTokens,
+            cacheWriteTokens,
+            reasoningTokens,
+            costUsd,
+          },
         });
         await db
           .update(agentRuns)
@@ -1335,68 +1209,30 @@ async function executeRun(runId: string): Promise<void> {
           contextLimit: catalogEntry?.contextWindow ?? null,
         });
         // Persist each completed step atomically so restarts/approvals never lose prior tool steps.
-        const stepAssistantParts: unknown[] = [];
         if (step.text?.trim()) {
           lastAssistantText = step.text.trim();
-          stepAssistantParts.push({ type: "text", text: step.text });
         }
-        const stepToolCalls = step.toolCalls ?? [];
-        const stepToolResults = step.toolResults ?? [];
-        for (const tc of stepToolCalls) {
-          const meta = (tc as { providerMetadata?: Record<string, unknown> }).providerMetadata;
-          stepAssistantParts.push({
-            type: "tool-call",
-            toolCallId: tc.toolCallId,
-            toolName: tc.toolName,
-            input: tc.input ?? {},
-            ...(meta ? { providerOptions: meta } : {}),
-          });
-        }
-        const stepResultIds = new Set<string>();
-        const stepToolParts: unknown[] = [];
-        for (const tr of stepToolResults) {
-          stepResultIds.add(tr.toolCallId);
-          stepToolParts.push({
-            type: "tool-result",
-            toolCallId: tr.toolCallId,
-            toolName: tr.toolName,
-            output: serializeToolOutputForPersistence(
-              tr.output,
-              toolImagesByCallId.get(tr.toolCallId),
-            ),
-          });
-        }
-        for (const tc of stepToolCalls) {
-          if (stepResultIds.has(tc.toolCallId)) continue;
-          stepToolParts.push({
-            type: "tool-result",
-            toolCallId: tc.toolCallId,
-            toolName: tc.toolName,
-            output: {
-              type: "error-text",
-              value: "Tool execution did not produce a result.",
-            },
-          });
-        }
-        const batch: Array<{
-          role: "assistant" | "tool";
-          partsJson: unknown[];
-          userId?: string | null;
-        }> = [];
-        if (stepAssistantParts.length > 0) {
-          batch.push({
-            role: "assistant",
-            partsJson: stepAssistantParts,
-            userId: run.userId,
-          });
-        }
-        if (stepToolParts.length > 0) {
-          batch.push({
-            role: "tool",
-            partsJson: stepToolParts,
-            userId: run.userId,
-          });
-        }
+        const batch = buildStepMessageBatch({
+          text: step.text,
+          toolCalls: (step.toolCalls ?? []).map(
+            (tc): PersistedStepToolCall => ({
+              toolCallId: tc.toolCallId,
+              toolName: tc.toolName,
+              input: tc.input,
+              providerMetadata: (tc as { providerMetadata?: Record<string, unknown> })
+                .providerMetadata,
+            }),
+          ),
+          toolResults: (step.toolResults ?? []).map(
+            (tr): PersistedStepToolResult => ({
+              toolCallId: tr.toolCallId,
+              toolName: tr.toolName,
+              output: tr.output,
+            }),
+          ),
+          getToolImages: (callId) => toolImagesByCallId.get(callId),
+          userId: run.userId,
+        });
         if (batch.length > 0) {
           await persistStepItems(batch);
           persistedSteps += 1;
@@ -1448,19 +1284,7 @@ async function executeRun(runId: string): Promise<void> {
           await persistStepItems([
             {
               role: "system_divider",
-              partsJson: fresh.map((item) => ({
-                type: "background-task-notice",
-                taskId: item.taskId,
-                kind: item.kind,
-                role: item.role,
-                modelId: item.modelId ?? null,
-                status: item.status,
-                steps: item.steps,
-                toolCallCount: item.toolCallCount,
-                summary: item.summary.slice(0, 300),
-                errorMessage: item.errorMessage ?? null,
-                text: formatBackgroundTaskNotice(item),
-              })),
+              partsJson: buildBackgroundTaskNoticeParts(fresh),
               userId: run.userId,
             },
           ]).catch(() => undefined);
@@ -1496,8 +1320,8 @@ async function executeRun(runId: string): Promise<void> {
           abortSignal: abort.signal,
         });
         let stepIndex = 0;
-        const assistantParts: unknown[] = [];
-        const toolResultParts: unknown[] = [];
+        const fallbackCalls: PersistedStepToolCall[] = [];
+        const fallbackResults: PersistedStepToolResult[] = [];
         let assistantText = "";
         let streamError: { code: string; message: string } | null = null;
 
@@ -1515,12 +1339,7 @@ async function executeRun(runId: string): Promise<void> {
               emit(runId, { type: "reasoning_delta", text: part.text });
               break;
             case "tool-call": {
-              const toolCall = part as unknown as {
-                toolCallId: string;
-                toolName: string;
-                input?: unknown;
-                providerMetadata?: Record<string, unknown>;
-              };
+              const toolCall = part as unknown as PersistedStepToolCall;
               const targetDevice =
                 toolCall.input &&
                 typeof toolCall.input === "object" &&
@@ -1532,15 +1351,7 @@ async function executeRun(runId: string): Promise<void> {
                       OVO_TARGET_DEVICE_PARAM
                     ]!.trim() || null
                   : null;
-              assistantParts.push({
-                type: "tool-call",
-                toolCallId: toolCall.toolCallId,
-                toolName: toolCall.toolName,
-                input: toolCall.input ?? {},
-                ...(toolCall.providerMetadata
-                  ? { providerOptions: toolCall.providerMetadata }
-                  : {}),
-              });
+              if (persistedSteps === 0) fallbackCalls.push(toolCall);
               emit(runId, {
                 type: "tool_call",
                 toolCallId: toolCall.toolCallId,
@@ -1551,39 +1362,31 @@ async function executeRun(runId: string): Promise<void> {
               break;
             }
             case "tool-result": {
-              const toolResult = part as unknown as {
-                toolCallId: string;
-                toolName: string;
-                output?: unknown;
-              };
-              const images = toolImagesByCallId.get(toolResult.toolCallId);
-              const persistedOutput = serializeToolOutputForPersistence(
-                toolResult.output,
-                images,
-              );
-              toolResultParts.push({
-                type: "tool-result",
-                toolCallId: toolResult.toolCallId,
-                toolName: toolResult.toolName,
-                output: persistedOutput,
-              });
+              if (persistedSteps === 0) {
+                const toolResult = part as unknown as PersistedStepToolResult;
+                fallbackResults.push(toolResult);
+              }
               break;
             }
             case "tool-error": {
-              const toolError = part as unknown as {
-                toolCallId: string;
-                toolName: string;
-                error?: unknown;
-              };
-              toolResultParts.push({
-                type: "tool-result",
-                toolCallId: toolError.toolCallId,
-                toolName: toolError.toolName,
-                output: {
-                  type: "error-text",
-                  value: toolError.error instanceof Error ? toolError.error.message : String(toolError.error),
-                },
-              });
+              if (persistedSteps === 0) {
+                const toolError = part as unknown as {
+                  toolCallId: string;
+                  toolName: string;
+                  error?: unknown;
+                };
+                fallbackResults.push({
+                  toolCallId: toolError.toolCallId,
+                  toolName: toolError.toolName,
+                  output: {
+                    type: "error-text",
+                    value:
+                      toolError.error instanceof Error
+                        ? toolError.error.message
+                        : String(toolError.error),
+                  },
+                });
+              }
               break;
             }
             case "error": {
@@ -1598,7 +1401,7 @@ async function executeRun(runId: string): Promise<void> {
           }
         }
         await Promise.resolve(stream.text).catch(() => assistantText);
-        return { assistantText, assistantParts, toolResultParts, streamError };
+        return { assistantText, fallbackCalls, fallbackResults, streamError };
       },
     );
 
@@ -1606,44 +1409,17 @@ async function executeRun(runId: string): Promise<void> {
     if (!lastAssistantText && result.assistantText.trim()) {
       lastAssistantText = result.assistantText.trim();
     }
-    if (persistedSteps === 0 && (result.assistantText.trim() || result.assistantParts.length > 0)) {
-      const parts: unknown[] = [];
-      if (result.assistantText.trim()) {
-        parts.push({ type: "text", text: result.assistantText });
+    if (persistedSteps === 0 && (result.assistantText.trim() || result.fallbackCalls.length > 0)) {
+      const fallbackItems = buildStepMessageBatch({
+        text: result.assistantText,
+        toolCalls: result.fallbackCalls,
+        toolResults: result.fallbackResults,
+        getToolImages: (callId) => toolImagesByCallId.get(callId),
+        userId: run.userId,
+      });
+      if (fallbackItems.length > 0) {
+        await appendMessagesAtomic(run.conversationId, fallbackItems);
       }
-      parts.push(...result.assistantParts);
-      const fallbackItems: Array<{
-        role: "assistant" | "tool";
-        partsJson: unknown[];
-        userId?: string | null;
-      }> = [{ role: "assistant", partsJson: parts, userId: run.userId }];
-      const resultIds = new Set(
-        result.toolResultParts
-          .map((item) => (item as { toolCallId?: unknown }).toolCallId)
-          .filter((id): id is string => typeof id === "string"),
-      );
-      const synthesizedMissing = result.assistantParts
-        .filter((item) => (item as { type?: unknown }).type === "tool-call")
-        .map((item) => item as { toolCallId: string; toolName: string })
-        .filter((call) => !resultIds.has(call.toolCallId))
-        .map((call) => ({
-          type: "tool-result",
-          toolCallId: call.toolCallId,
-          toolName: call.toolName,
-          output: {
-            type: "error-text",
-            value: "Tool execution did not produce a result.",
-          },
-        }));
-      const allToolResults = [...result.toolResultParts, ...synthesizedMissing];
-      if (allToolResults.length > 0) {
-        fallbackItems.push({
-          role: "tool",
-          partsJson: allToolResults,
-          userId: run.userId,
-        });
-      }
-      await appendMessagesAtomic(run.conversationId, fallbackItems);
     }
 
     if (run.cancelRequested || abort.signal.aborted) {
@@ -1670,6 +1446,21 @@ async function executeRun(runId: string): Promise<void> {
     await drainPendingAndContinue(run.conversationId).catch(() => undefined);
     await triggerBackgroundWakeupRun(run.conversationId).catch(() => undefined);
   }
+}
+
+async function enqueueRun(
+  values: Omit<typeof agentRuns.$inferInsert, "id" | "status">,
+): Promise<string> {
+  const runId = crypto.randomUUID();
+  await db.insert(agentRuns).values({
+    id: runId,
+    status: "queued",
+    ...values,
+  });
+  setImmediate(() => {
+    void executeRun(runId).catch(() => undefined);
+  });
+  return runId;
 }
 
 export async function triggerBackgroundWakeupRun(conversationId: string): Promise<void> {
@@ -1713,8 +1504,8 @@ export async function triggerBackgroundWakeupRun(conversationId: string): Promis
   await appendMessage({
     conversationId,
     role: "system_divider",
-    partsJson: claimed.map((row) => {
-      const notice: BackgroundTaskNotice = {
+    partsJson: buildBackgroundTaskNoticeParts(
+      claimed.map((row) => ({
         taskId: row.id,
         kind: row.kind,
         role: row.role ?? "Subagent",
@@ -1725,38 +1516,19 @@ export async function triggerBackgroundWakeupRun(conversationId: string): Promis
         summary: row.resultSummary ?? "",
         errorCode: row.errorCode,
         errorMessage: row.errorMessage,
-      };
-      return {
-        type: "background-task-notice",
-        taskId: row.id,
-        kind: row.kind,
-        role: notice.role,
-        modelId: row.modelId ?? null,
-        status: row.status,
-        steps: row.steps,
-        toolCallCount: row.toolCallCount,
-        summary: notice.summary.slice(0, 300),
-        errorMessage: row.errorMessage ?? null,
-        text: formatBackgroundTaskNotice(notice),
-      };
-    }),
+      })),
+    ),
     userId: claimed[0]!.userId,
   });
   const latest = claimed[claimed.length - 1]!;
-  const runId = crypto.randomUUID();
-  await db.insert(agentRuns).values({
-    id: runId,
+  // Automatic wakeups run unattended (cannot execute interactive HITL or
+  // unapproved destructive actions on paired devices).
+  await enqueueRun({
     conversationId,
     userId: latest.userId,
-    status: "queued",
-    // Automatic wakeups run unattended (cannot execute interactive HITL or
-    // unapproved destructive actions on paired devices).
     triggerSource: "heartbeat",
     modelJson: conversation.lastUsedModelJson,
     permissionMode: conversation.permissionMode,
-  });
-  setImmediate(() => {
-    void executeRun(runId).catch(() => undefined);
   });
 }
 
@@ -1779,47 +1551,16 @@ async function drainPendingAndContinue(conversationId: string): Promise<void> {
     .where(eq(pendingMessages.conversationId, conversationId));
   const conversation = await findConversationById(conversationId);
   if (!conversation) return;
-  const runId = crypto.randomUUID();
-  await db.insert(agentRuns).values({
-    id: runId,
+  await enqueueRun({
     conversationId,
     userId: nextPending.userId,
-    status: "queued",
     triggerSource: conversation.kind === "automation" ? "heartbeat" : "web",
     modelJson: nextPending.modelJson ?? conversation.lastUsedModelJson,
     permissionMode: conversation.permissionMode,
   });
-  setImmediate(() => {
-    void executeRun(runId).catch(() => undefined);
-  });
 }
 
 export { resolveVisionSupport, resolvePdfSupport, unwrapMcpPayload };
-
-async function listAccessibleWorkspacePrefixes(userId: string): Promise<string[]> {
-  const memberRows = await db
-    .select({ orgId: members.organizationId })
-    .from(members)
-    .where(eq(members.userId, userId));
-  const orgIds = memberRows.map((row) => row.orgId);
-  const shareTargets = [and(eq(resourceShares.targetType, "user"), eq(resourceShares.targetId, userId))];
-  if (orgIds.length > 0) {
-    shareTargets.push(and(eq(resourceShares.targetType, "org"), inArray(resourceShares.targetId, orgIds)));
-  }
-  const shares = await db
-    .select({ resourceId: resourceShares.resourceId })
-    .from(resourceShares)
-    .where(and(eq(resourceShares.resourceType, "workspace"), or(...shareTargets)));
-  const sharedIds = shares.map((row) => row.resourceId);
-  const wsConds = [eq(workspaces.ownerUserId, userId)];
-  if (orgIds.length > 0) wsConds.push(inArray(workspaces.orgId, orgIds));
-  if (sharedIds.length > 0) wsConds.push(inArray(workspaces.id, sharedIds));
-  const rows = await db
-    .select({ storagePrefix: workspaces.storagePrefix })
-    .from(workspaces)
-    .where(wsConds.length === 1 ? wsConds[0] : or(...wsConds));
-  return rows.map((row) => row.storagePrefix);
-}
 
 export interface DispatchMessageResult {
   runId: string;
@@ -1852,7 +1593,7 @@ export async function dispatchUserMessage(input: {
   if (input.content.trim()) userParts.push({ type: "text", text: input.content });
   const allowedPrefixes =
     (input.attachments ?? []).length > 0
-      ? await listAccessibleWorkspacePrefixes(input.userId)
+      ? (await listAccessibleWorkspacesForUser(input.userId)).map((ws) => ws.storagePrefix)
       : [];
   for (const attachment of input.attachments ?? []) {
     if (attachment.mimeType.startsWith("image/")) {
@@ -1957,18 +1698,12 @@ export async function dispatchUserMessage(input: {
     return { runId: active.id, messageId: userMessage.id, queued: true };
   }
 
-  const runId = crypto.randomUUID();
-  await db.insert(agentRuns).values({
-    id: runId,
+  const runId = await enqueueRun({
     conversationId: input.conversationId,
     userId: input.userId,
-    status: "queued",
     triggerSource: input.triggerSource ?? "web",
     modelJson: input.model ?? conversation.lastUsedModelJson,
     permissionMode: input.permissionMode ?? conversation.permissionMode,
-  });
-  setImmediate(() => {
-    void executeRun(runId).catch(() => undefined);
   });
   return { runId, messageId: userMessage.id, queued: false };
 }
@@ -1990,21 +1725,14 @@ export async function startAutomationRun(input: {
       userId: input.userId,
     });
   }
-  const runId = crypto.randomUUID();
-  await db.insert(agentRuns).values({
-    id: runId,
+  return enqueueRun({
     conversationId: input.conversationId,
     userId: input.userId,
-    status: "queued",
     triggerSource: input.triggerSource,
     sourceRef: input.sourceRef ?? null,
     modelJson: input.model ?? null,
     permissionMode: input.permissionMode ?? "read_only",
   });
-  setImmediate(() => {
-    void executeRun(runId).catch(() => undefined);
-  });
-  return runId;
 }
 
 export async function startChannelRun(input: {
@@ -2021,21 +1749,15 @@ export async function startChannelRun(input: {
       code: "not_found",
     });
   }
-  const runId = crypto.randomUUID();
   const modelJson: ModelRef | null = input.model
     ? { ...input.model, reasoning: "provider-default" }
     : null;
-  await db.insert(agentRuns).values({
-    id: runId,
+  const runId = await enqueueRun({
     conversationId: input.conversationId,
     userId: input.userId,
-    status: "queued",
     triggerSource: input.triggerSource ?? "im",
     modelJson,
     permissionMode: input.permissionMode ?? conversation.permissionMode,
-  });
-  setImmediate(() => {
-    void executeRun(runId).catch(() => undefined);
   });
   return { runId };
 }
@@ -2067,22 +1789,15 @@ export async function startRestartResumeRun(input: {
   permissionMode?: PermissionMode;
 }): Promise<string> {
   const conversation = await findConversationById(input.conversationId);
-  const runId = crypto.randomUUID();
-  await db.insert(agentRuns).values({
-    id: runId,
+  return enqueueRun({
     conversationId: input.conversationId,
     userId: input.userId,
-    status: "queued",
     triggerSource: input.triggerSource,
     sourceRef: "restart_resume",
     modelJson: input.model ?? conversation?.lastUsedModelJson ?? null,
     permissionMode:
       input.permissionMode ?? conversation?.permissionMode ?? "ask",
   });
-  setImmediate(() => {
-    void executeRun(runId).catch(() => undefined);
-  });
-  return runId;
 }
 
 export async function startApprovalResumeRun(input: {
@@ -2092,21 +1807,14 @@ export async function startApprovalResumeRun(input: {
   permissionMode?: PermissionMode;
 }): Promise<string> {
   const conversation = await findConversationById(input.conversationId);
-  const runId = crypto.randomUUID();
-  await db.insert(agentRuns).values({
-    id: runId,
+  return enqueueRun({
     conversationId: input.conversationId,
     userId: input.userId,
-    status: "queued",
     triggerSource: "approval_resume",
     modelJson: input.model ?? conversation?.lastUsedModelJson ?? null,
     permissionMode:
       input.permissionMode ?? conversation?.permissionMode ?? "ask",
   });
-  setImmediate(() => {
-    void executeRun(runId).catch(() => undefined);
-  });
-  return runId;
 }
 
 export async function cancelRun(runId: string): Promise<boolean> {
@@ -2126,7 +1834,7 @@ export async function cancelRun(runId: string): Promise<boolean> {
   const localHandle = getActiveRunHandle(runId);
   localHandle?.abort.abort(new Error("cancelled"));
   let remoteOwnerAlive = false;
-  if (!localHandle && isRedisEnabled() && run.leaseOwner && run.leaseOwner !== REPLICA_ID) {
+  if (!localHandle && run.leaseOwner && run.leaseOwner !== REPLICA_ID) {
     await publishJson(REDIS_CHANNELS.CTRL_CANCEL_RUN, { runId });
     remoteOwnerAlive = await isReplicaAlive(run.leaseOwner);
   }

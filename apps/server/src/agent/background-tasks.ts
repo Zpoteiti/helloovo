@@ -4,7 +4,6 @@ import { backgroundTasks } from "../db/schema.js";
 import {
   REDIS_CHANNELS,
   getRedisClient,
-  isRedisEnabled,
   publishJson,
   registerHeartbeatCallback,
   subscribeJson,
@@ -58,20 +57,16 @@ function taskAliveKey(taskId: string): string {
 }
 
 async function mirrorTaskAliveToRedis(taskId: string): Promise<void> {
-  const cmd = getRedisClient();
-  if (!cmd) return;
   try {
-    await cmd.set(taskAliveKey(taskId), String(Date.now()), "EX", TASK_ALIVE_TTL_SECONDS);
+    await getRedisClient().set(taskAliveKey(taskId), String(Date.now()), "EX", TASK_ALIVE_TTL_SECONDS);
   } catch {
     // Best-effort heartbeat; next tick retries.
   }
 }
 
 async function removeTaskAliveFromRedis(taskId: string): Promise<void> {
-  const cmd = getRedisClient();
-  if (!cmd) return;
   try {
-    await cmd.del(taskAliveKey(taskId));
+    await getRedisClient().del(taskAliveKey(taskId));
   } catch {
     // Best-effort cleanup; TTL expires orphaned keys.
   }
@@ -83,7 +78,6 @@ export function initBackgroundTasksCluster(): void {
   unsubscribeSteerTask?.();
 
   unregisterTaskHeartbeat = registerHeartbeatCallback(async () => {
-    if (!isRedisEnabled()) return;
     await Promise.all([...activeTasks.keys()].map((id) => mirrorTaskAliveToRedis(id)));
   });
 
@@ -131,17 +125,13 @@ export function countSubagentSteers(taskId: string): number {
 
 export function registerBackgroundTask(handle: ActiveBackgroundTaskHandle): void {
   activeTasks.set(handle.taskId, handle);
-  if (isRedisEnabled()) {
-    void mirrorTaskAliveToRedis(handle.taskId);
-  }
+  void mirrorTaskAliveToRedis(handle.taskId);
 }
 
 export function unregisterBackgroundTask(taskId: string): void {
   activeTasks.delete(taskId);
   pendingSteersByTask.delete(taskId);
-  if (isRedisEnabled()) {
-    void removeTaskAliveFromRedis(taskId);
-  }
+  void removeTaskAliveFromRedis(taskId);
 }
 
 export function hasActiveBackgroundTask(taskId: string): boolean {
@@ -150,10 +140,8 @@ export function hasActiveBackgroundTask(taskId: string): boolean {
 
 export async function hasActiveBackgroundTaskAsync(taskId: string): Promise<boolean> {
   if (activeTasks.has(taskId)) return true;
-  const cmd = getRedisClient();
-  if (!cmd) return false;
   try {
-    return (await cmd.exists(taskAliveKey(taskId))) > 0;
+    return (await getRedisClient().exists(taskAliveKey(taskId))) > 0;
   } catch {
     return false;
   }
@@ -167,7 +155,7 @@ export async function sendSteerToBackgroundTaskAsync(
     return enqueueSubagentSteer(taskId, message);
   }
   const trimmed = message.trim();
-  if (!trimmed || !isRedisEnabled()) return 0;
+  if (!trimmed) return 0;
   await publishJson(REDIS_CHANNELS.CTRL_STEER_TASK, { taskId, message: trimmed });
   return 1;
 }
@@ -178,6 +166,70 @@ export function countActiveBackgroundTasks(conversationId: string): number {
     if (handle.conversationId === conversationId) count += 1;
   }
   return count;
+}
+
+type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+async function lockTaskSlots(
+  tx: DbTransaction,
+  conversationId: string,
+  userId: string,
+): Promise<void> {
+  // Lock conversation and user keys in sorted order to avoid deadlocks across
+  // parallel tool calls in one step and across multiple server replicas.
+  const lockKeys = [`bg:conv:${conversationId}`, `bg:user:${userId}`].sort();
+  for (const key of lockKeys) {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`);
+  }
+}
+
+async function checkTaskSlotLimits(
+  tx: DbTransaction,
+  conversationId: string,
+  userId: string,
+): Promise<{ ok: true } | { ok: false; code: "task_limit_reached"; message: string }> {
+  const [convCountRow] = await tx
+    .select({ value: count() })
+    .from(backgroundTasks)
+    .where(
+      and(
+        eq(backgroundTasks.conversationId, conversationId),
+        eq(backgroundTasks.status, "running"),
+      ),
+    );
+  if (Number(convCountRow?.value ?? 0) >= MAX_BACKGROUND_TASKS_PER_CONVERSATION) {
+    return {
+      ok: false,
+      code: "task_limit_reached",
+      message: `Maximum ${MAX_BACKGROUND_TASKS_PER_CONVERSATION} concurrent background subagents reached for this conversation. Wait for one to finish or kill it via manage_task.`,
+    };
+  }
+  const [userCountRow] = await tx
+    .select({ value: count() })
+    .from(backgroundTasks)
+    .where(
+      and(
+        eq(backgroundTasks.userId, userId),
+        eq(backgroundTasks.status, "running"),
+      ),
+    );
+  if (Number(userCountRow?.value ?? 0) >= MAX_BACKGROUND_TASKS_PER_USER) {
+    return {
+      ok: false,
+      code: "task_limit_reached",
+      message: `Maximum ${MAX_BACKGROUND_TASKS_PER_USER} concurrent background subagents reached for your account. Wait for one to finish or kill it via manage_task.`,
+    };
+  }
+  return { ok: true };
+}
+
+async function lockAndCheckTaskSlots(
+  tx: DbTransaction,
+  conversationId: string,
+  userId: string,
+): Promise<{ ok: true } | { ok: false; code: "task_limit_reached"; message: string }> {
+  await lockTaskSlots(tx, conversationId, userId);
+  return checkTaskSlotLimits(tx, conversationId, userId);
 }
 
 export async function reserveBackgroundTaskSlot(input: {
@@ -201,49 +253,8 @@ export async function reserveBackgroundTaskSlot(input: {
   triggerSource: TriggerSource;
 }): Promise<{ ok: true } | { ok: false; code: "task_limit_reached"; message: string }> {
   return db.transaction(async (tx) => {
-    // Lock conversation and user keys in sorted order to avoid deadlocks across
-    // parallel tool calls in one step and across multiple server replicas.
-    const lockKeys = [
-      `bg:conv:${input.conversationId}`,
-      `bg:user:${input.userId}`,
-    ].sort();
-    for (const key of lockKeys) {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`);
-    }
-    const [convCountRow] = await tx
-      .select({ value: count() })
-      .from(backgroundTasks)
-      .where(
-        and(
-          eq(backgroundTasks.conversationId, input.conversationId),
-          eq(backgroundTasks.status, "running"),
-        ),
-      );
-    const convRunning = Number(convCountRow?.value ?? 0);
-    if (convRunning >= MAX_BACKGROUND_TASKS_PER_CONVERSATION) {
-      return {
-        ok: false,
-        code: "task_limit_reached",
-        message: `Maximum ${MAX_BACKGROUND_TASKS_PER_CONVERSATION} concurrent background subagents reached for this conversation. Wait for one to finish or kill it via manage_task.`,
-      };
-    }
-    const [userCountRow] = await tx
-      .select({ value: count() })
-      .from(backgroundTasks)
-      .where(
-        and(
-          eq(backgroundTasks.userId, input.userId),
-          eq(backgroundTasks.status, "running"),
-        ),
-      );
-    const userRunning = Number(userCountRow?.value ?? 0);
-    if (userRunning >= MAX_BACKGROUND_TASKS_PER_USER) {
-      return {
-        ok: false,
-        code: "task_limit_reached",
-        message: `Maximum ${MAX_BACKGROUND_TASKS_PER_USER} concurrent background subagents reached for your account. Wait for one to finish or kill it via manage_task.`,
-      };
-    }
+    const slot = await lockAndCheckTaskSlots(tx, input.conversationId, input.userId);
+    if (!slot.ok) return slot;
     await tx.insert(backgroundTasks).values({
       id: input.taskId,
       conversationId: input.conversationId,
@@ -303,13 +314,7 @@ export async function reserveSubagentResumeSlot(
   database: Pick<typeof db, "transaction"> = db,
 ): Promise<ResumeSlotResult> {
   return database.transaction(async (tx) => {
-    const lockKeys = [
-      `bg:conv:${input.conversationId}`,
-      `bg:user:${input.userId}`,
-    ].sort();
-    for (const key of lockKeys) {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`);
-    }
+    await lockTaskSlots(tx, input.conversationId, input.userId);
     const [existing] = await tx
       .select()
       .from(backgroundTasks)
@@ -349,38 +354,8 @@ export async function reserveSubagentResumeSlot(
         message: `Subagent ${input.taskId} has no saved session history to resume`,
       };
     }
-    const [convCountRow] = await tx
-      .select({ value: count() })
-      .from(backgroundTasks)
-      .where(
-        and(
-          eq(backgroundTasks.conversationId, input.conversationId),
-          eq(backgroundTasks.status, "running"),
-        ),
-      );
-    if (Number(convCountRow?.value ?? 0) >= MAX_BACKGROUND_TASKS_PER_CONVERSATION) {
-      return {
-        ok: false,
-        code: "task_limit_reached",
-        message: `Maximum ${MAX_BACKGROUND_TASKS_PER_CONVERSATION} concurrent background subagents reached for this conversation. Wait for one to finish or kill it via manage_task.`,
-      };
-    }
-    const [userCountRow] = await tx
-      .select({ value: count() })
-      .from(backgroundTasks)
-      .where(
-        and(
-          eq(backgroundTasks.userId, input.userId),
-          eq(backgroundTasks.status, "running"),
-        ),
-      );
-    if (Number(userCountRow?.value ?? 0) >= MAX_BACKGROUND_TASKS_PER_USER) {
-      return {
-        ok: false,
-        code: "task_limit_reached",
-        message: `Maximum ${MAX_BACKGROUND_TASKS_PER_USER} concurrent background subagents reached for your account. Wait for one to finish or kill it via manage_task.`,
-      };
-    }
+    const slot = await checkTaskSlotLimits(tx, input.conversationId, input.userId);
+    if (!slot.ok) return slot;
     const now = new Date();
     const [updated] = await tx
       .update(backgroundTasks)
@@ -446,31 +421,33 @@ export async function cancelBackgroundTasksForParentRun(
     handle.abort.abort(new Error(reason));
     activeTasks.delete(taskId);
     abortedLocalIds.add(taskId);
-    if (isRedisEnabled()) {
-      void removeTaskAliveFromRedis(taskId);
-    }
+    void removeTaskAliveFromRedis(taskId);
     aborted += 1;
   }
-  if (isRedisEnabled()) {
-    for (const row of updated) {
-      if (!abortedLocalIds.has(row.id)) {
-        void publishJson(REDIS_CHANNELS.CTRL_KILL_TASK, { taskId: row.id });
-      }
+  for (const row of updated) {
+    if (!abortedLocalIds.has(row.id)) {
+      void publishJson(REDIS_CHANNELS.CTRL_KILL_TASK, { taskId: row.id });
     }
   }
   return Math.max(updated.length, aborted);
 }
 
 /**
- * Pure helper counting consecutive background wakeup divider messages since
- * the most recent user message to bound automatic wakeup chains.
+ * Pure helper counting active `system_divider` messages matching `partType`
+ * since the most recent active user message (bounds wakeup/restart loops).
  */
-export function countWakeupDepth(
-  recentMessages: Array<{ role: string; partsJson?: unknown }>,
+export function countDividerSinceLastUser(
+  recentMessages: ReadonlyArray<{
+    role: string;
+    partsJson?: unknown;
+    supersededBySeq?: number | null;
+  }>,
+  partType: string,
 ): number {
   let depth = 0;
   for (let i = recentMessages.length - 1; i >= 0; i -= 1) {
     const msg = recentMessages[i]!;
+    if (msg.supersededBySeq !== null && msg.supersededBySeq !== undefined) continue;
     if (msg.role === "user") break;
     if (
       msg.role === "system_divider" &&
@@ -479,13 +456,37 @@ export function countWakeupDepth(
         (part) =>
           part &&
           typeof part === "object" &&
-          (part as { type?: unknown }).type === "background-task-notice",
+          (part as { type?: unknown }).type === partType,
       )
     ) {
       depth += 1;
     }
   }
   return depth;
+}
+
+export function countWakeupDepth(
+  recentMessages: Array<{ role: string; partsJson?: unknown; supersededBySeq?: number | null }>,
+): number {
+  return countDividerSinceLastUser(recentMessages, "background-task-notice");
+}
+
+export function buildBackgroundTaskNoticeParts(
+  notices: ReadonlyArray<BackgroundTaskNotice>,
+) {
+  return notices.map((item) => ({
+    type: "background-task-notice",
+    taskId: item.taskId,
+    kind: item.kind,
+    role: item.role,
+    modelId: item.modelId ?? null,
+    status: item.status,
+    steps: item.steps,
+    toolCallCount: item.toolCallCount,
+    summary: item.summary.slice(0, 300),
+    errorMessage: item.errorMessage ?? null,
+    text: formatBackgroundTaskNotice(item),
+  }));
 }
 
 export function enqueueRunWakeup(runId: string, notice: BackgroundTaskNotice): void {
@@ -597,10 +598,8 @@ export async function killBackgroundTask(
   if (handle) {
     handle.abort.abort(new Error("cancelled"));
     activeTasks.delete(taskId);
-    if (isRedisEnabled()) {
-      void removeTaskAliveFromRedis(taskId);
-    }
-  } else if (isRedisEnabled()) {
+    void removeTaskAliveFromRedis(taskId);
+  } else {
     await publishJson(REDIS_CHANNELS.CTRL_KILL_TASK, { taskId });
   }
   return { ok: true, status: "cancelled" };
@@ -629,10 +628,9 @@ export async function reapStaleBackgroundTasks(
     .where(and(...conds));
   if (rows.length === 0) return 0;
   let ids = rows.map((row) => row.id);
-  const cmd = !options.startup ? getRedisClient() : null;
-  if (cmd && ids.length > 0) {
+  if (!options.startup && ids.length > 0) {
     try {
-      const aliveValues = await cmd.mget(...ids.map(taskAliveKey));
+      const aliveValues = await getRedisClient().mget(...ids.map(taskAliveKey));
       ids = ids.filter((_, idx) => aliveValues[idx] === null || aliveValues[idx] === undefined);
     } catch {
       // Transient Redis error: skip reaping so healthy remote tasks are not interrupted.

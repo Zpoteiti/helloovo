@@ -8,11 +8,14 @@ import type {
   PermissionMode,
   ProviderKind,
   ReasoningTier,
+  ResourceRole,
   RunStreamEvent,
   SendMessageInput,
+  ShareTargetType,
   TestConnectionInput,
   TodoItem,
   ToolResultImage,
+  VoiceCallStatus,
   VoiceProtocol,
 } from "@helloovo/shared";
 
@@ -26,11 +29,14 @@ export type {
   PermissionMode,
   ProviderKind,
   ReasoningTier,
+  ResourceRole,
   RunStreamEvent,
   SendMessageInput,
+  ShareTargetType,
   TestConnectionInput,
   TodoItem,
   ToolResultImage,
+  VoiceCallStatus,
   VoiceProtocol,
 };
 
@@ -150,12 +156,7 @@ export interface MessagesResponse {
   conversation?: Conversation;
 }
 
-export interface Attachment {
-  storageKey: string;
-  filename: string;
-  mimeType: string;
-  sizeBytes: number;
-}
+export type Attachment = SendMessageInput["attachments"][number];
 
 export interface ProviderCredential {
   id: string;
@@ -456,9 +457,9 @@ export interface ChannelBindInfo {
 
 export interface ResourceShareEntry {
   id?: string;
-  targetType: "user" | "org" | "org_group";
+  targetType: ShareTargetType;
   targetId: string;
-  role: "viewer" | "editor" | "operator" | "admin";
+  role: ResourceRole;
   targetLabel?: string;
   createdAt?: string;
 }
@@ -615,7 +616,7 @@ export interface VoiceCallRecord {
   protocol: VoiceProtocol;
   voice: string | null;
   permissionMode: PermissionMode;
-  status: "active" | "ended" | "failed";
+  status: VoiceCallStatus;
   startedAt: string;
   endedAt?: string | null;
   durationSeconds?: number | null;

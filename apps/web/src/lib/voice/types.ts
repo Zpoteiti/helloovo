@@ -85,4 +85,8 @@ export interface UseVoiceCallState {
   toggleMute: () => void;
 }
 
+export function formatVoiceBackgroundNoticePrompt(combined: string): string {
+  return `[Background task update] ${combined}\nPlease briefly tell the user in 1-2 short spoken sentences.`;
+}
+
 export type { VoiceActiveTask, VoiceTaskNotice };

@@ -1,4 +1,8 @@
-import type { VoiceTransport, VoiceTransportConnectParams } from "./types";
+import {
+  formatVoiceBackgroundNoticePrompt,
+  type VoiceTransport,
+  type VoiceTransportConnectParams,
+} from "./types";
 
 const OPENAI_TRANSCRIPTION_MODEL = "gpt-4o-mini-transcribe";
 
@@ -88,7 +92,7 @@ export async function connectOpenAiWebRtc(
           content: [
             {
               type: "input_text",
-              text: `[Background task update] ${combined}\nPlease briefly tell the user in 1-2 short spoken sentences.`,
+              text: formatVoiceBackgroundNoticePrompt(combined),
             },
           ],
         },

@@ -93,6 +93,14 @@ function readString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
+function readInviteCode(c: { req: { header(name: string): string | undefined } }, body: AuthBody): string | undefined {
+  return (
+    readString(body.inviteCode) ??
+    readString(body.invite_code) ??
+    readString(c.req.header("x-ovo-invite-code"))
+  );
+}
+
 function errorJson(code: string, message: string, status: 400 | 403): Response {
   return new Response(
     JSON.stringify({ error: { code, message } }),
@@ -133,10 +141,7 @@ export const authSecurityMiddleware: MiddlewareHandler = async (c, next) => {
 
   let pendingInviteCookie: string | null = null;
   if (isSocialSignIn && config.signupInviteCode) {
-    const supplied =
-      readString(body.inviteCode) ??
-      readString(body.invite_code) ??
-      readString(c.req.header("x-ovo-invite-code"));
+    const supplied = readInviteCode(c, body);
     if (supplied) {
       if (!safeEqualString(supplied, config.signupInviteCode)) {
         return errorJson(
@@ -157,10 +162,7 @@ export const authSecurityMiddleware: MiddlewareHandler = async (c, next) => {
   }
 
   if (needsInvite && config.signupInviteCode) {
-    const supplied =
-      readString(body.inviteCode) ??
-      readString(body.invite_code) ??
-      readString(c.req.header("x-ovo-invite-code"));
+    const supplied = readInviteCode(c, body);
     if (!supplied || !safeEqualString(supplied, config.signupInviteCode)) {
       return errorJson(
         "invalid_invite_code",
