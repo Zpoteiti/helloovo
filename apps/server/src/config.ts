@@ -68,6 +68,7 @@ const envSchema = z.object({
   OVO_SEARXNG_URL: optionalString,
 
   OVO_OPENSANDBOX_DOMAIN: optionalString,
+  OVO_OPENSANDBOX_NODES: optionalString,
   OVO_OPENSANDBOX_API_KEY: optionalString,
   OVO_OPENSANDBOX_IMAGE: optionalString,
   OVO_OPENSANDBOX_MAX_ACTIVE: numberFromEnv(1).pipe(z.number().int().min(0)),
@@ -85,6 +86,36 @@ const envSchema = z.object({
 });
 
 export type RawEnv = z.infer<typeof envSchema>;
+
+export interface OpenSandboxNodeConfig {
+  id: string;
+  domain: string;
+  apiKey?: string;
+  image: string;
+  maxActive: number;
+  timeoutSeconds: number;
+  warmTtlSeconds: number;
+  useServerProxy?: boolean;
+  cpu: string;
+  memory: string;
+  cfAccessClientId?: string;
+  cfAccessClientSecret?: string;
+}
+
+const openSandboxNodeEnvSchema = z.object({
+  id: z.string().min(1).max(64),
+  domain: z.string().min(1),
+  apiKey: z.string().min(1).optional(),
+  image: z.string().min(1).optional(),
+  maxActive: z.number().int().min(0).optional(),
+  timeoutSeconds: z.number().int().min(30).optional(),
+  warmTtlSeconds: z.number().int().min(0).optional(),
+  useServerProxy: z.boolean().optional(),
+  cpu: z.string().min(1).optional(),
+  memory: z.string().min(1).optional(),
+  cfAccessClientId: z.string().min(1).optional(),
+  cfAccessClientSecret: z.string().min(1).optional(),
+});
 
 export interface AppConfig {
   nodeEnv: "development" | "test" | "production";
@@ -124,18 +155,8 @@ export interface AppConfig {
     enabled: boolean;
     url?: string;
   };
-  openSandbox?: {
-    domain: string;
-    apiKey?: string;
-    image: string;
-    maxActive: number;
-    timeoutSeconds: number;
-    warmTtlSeconds: number;
-    useServerProxy?: boolean;
-    cpu: string;
-    memory: string;
-    cfAccessClientId?: string;
-    cfAccessClientSecret?: string;
+  openSandbox?: OpenSandboxNodeConfig & {
+    nodes?: OpenSandboxNodeConfig[];
   };
   workspaceQuotaBytes: number;
   redisUrl?: string;
@@ -177,8 +198,56 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         }
       : undefined;
 
-  const openSandbox = raw.OVO_OPENSANDBOX_DOMAIN
-    ? {
+  const defaultUseServerProxy =
+    raw.OVO_OPENSANDBOX_USE_SERVER_PROXY !== undefined
+      ? ["1", "true", "yes", "on"].includes(
+          raw.OVO_OPENSANDBOX_USE_SERVER_PROXY.trim().toLowerCase(),
+        )
+      : undefined;
+
+  const parseSandboxNodes = (): OpenSandboxNodeConfig[] => {
+    if (raw.OVO_OPENSANDBOX_NODES) {
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(raw.OVO_OPENSANDBOX_NODES);
+      } catch {
+        throw new Error("Invalid OVO_OPENSANDBOX_NODES: must be valid JSON array");
+      }
+      const checked = z.array(openSandboxNodeEnvSchema).min(1).safeParse(decoded);
+      if (!checked.success) {
+        const msg = checked.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ");
+        throw new Error(`Invalid OVO_OPENSANDBOX_NODES: ${msg}`);
+      }
+      const seenIds = new Set<string>();
+      return checked.data.map((item) => {
+        if (seenIds.has(item.id)) {
+          throw new Error(`Invalid OVO_OPENSANDBOX_NODES: duplicate node id "${item.id}"`);
+        }
+        seenIds.add(item.id);
+        return {
+          id: item.id,
+          domain: item.domain,
+          apiKey: item.apiKey ?? raw.OVO_OPENSANDBOX_API_KEY,
+          image: item.image ?? raw.OVO_OPENSANDBOX_IMAGE ?? "ubuntu:24.04",
+          maxActive: item.maxActive ?? raw.OVO_OPENSANDBOX_MAX_ACTIVE,
+          timeoutSeconds: item.timeoutSeconds ?? raw.OVO_OPENSANDBOX_TIMEOUT_SECONDS,
+          warmTtlSeconds: item.warmTtlSeconds ?? raw.OVO_OPENSANDBOX_WARM_TTL_SECONDS,
+          useServerProxy:
+            item.useServerProxy ??
+            defaultUseServerProxy ??
+            item.domain.trim().toLowerCase().startsWith("https://"),
+          cpu: item.cpu ?? raw.OVO_OPENSANDBOX_CPU ?? "1",
+          memory: item.memory ?? raw.OVO_OPENSANDBOX_MEMORY ?? "1Gi",
+          cfAccessClientId: item.cfAccessClientId ?? raw.OVO_OPENSANDBOX_CF_ACCESS_CLIENT_ID,
+          cfAccessClientSecret:
+            item.cfAccessClientSecret ?? raw.OVO_OPENSANDBOX_CF_ACCESS_CLIENT_SECRET,
+        };
+      });
+    }
+    if (!raw.OVO_OPENSANDBOX_DOMAIN) return [];
+    return [
+      {
+        id: "default",
         domain: raw.OVO_OPENSANDBOX_DOMAIN,
         apiKey: raw.OVO_OPENSANDBOX_API_KEY,
         image: raw.OVO_OPENSANDBOX_IMAGE ?? "ubuntu:24.04",
@@ -186,15 +255,26 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         timeoutSeconds: raw.OVO_OPENSANDBOX_TIMEOUT_SECONDS,
         warmTtlSeconds: raw.OVO_OPENSANDBOX_WARM_TTL_SECONDS,
         useServerProxy:
-          raw.OVO_OPENSANDBOX_USE_SERVER_PROXY !== undefined
-            ? ["1", "true", "yes", "on"].includes(
-                raw.OVO_OPENSANDBOX_USE_SERVER_PROXY.trim().toLowerCase(),
-              )
-            : raw.OVO_OPENSANDBOX_DOMAIN.trim().toLowerCase().startsWith("https://"),
+          defaultUseServerProxy ??
+          raw.OVO_OPENSANDBOX_DOMAIN.trim().toLowerCase().startsWith("https://"),
         cpu: raw.OVO_OPENSANDBOX_CPU ?? "1",
         memory: raw.OVO_OPENSANDBOX_MEMORY ?? "1Gi",
         cfAccessClientId: raw.OVO_OPENSANDBOX_CF_ACCESS_CLIENT_ID,
         cfAccessClientSecret: raw.OVO_OPENSANDBOX_CF_ACCESS_CLIENT_SECRET,
+      },
+    ];
+  };
+
+  const sandboxNodes = parseSandboxNodes();
+  const primarySandbox = sandboxNodes[0];
+  const totalMaxActive = sandboxNodes.some((n) => n.maxActive <= 0)
+    ? 0
+    : sandboxNodes.reduce((sum, n) => sum + n.maxActive, 0);
+  const openSandbox = primarySandbox
+    ? {
+        ...primarySandbox,
+        maxActive: totalMaxActive,
+        nodes: sandboxNodes,
       }
     : undefined;
 

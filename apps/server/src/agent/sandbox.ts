@@ -17,6 +17,7 @@ export interface SandboxFileEntry {
 
 export interface SandboxInstance {
   readonly id: string;
+  readonly nodeId?: string;
   exec(
     command: string,
     opts?: {
@@ -49,8 +50,8 @@ export interface SandboxProvider {
   readonly maxActive?: number;
   readonly warmTtlSeconds?: number;
   create(opts: SandboxCreateOptions): Promise<SandboxInstance>;
-  /** Reconnect to an existing warm sandbox container by ID. */
-  connect?: (sandboxId: string) => Promise<SandboxInstance>;
+  /** Reconnect to an existing warm sandbox container by ID (and optional pool node ID). */
+  connect?: (sandboxId: string, nodeId?: string) => Promise<SandboxInstance>;
   /** Optional fast reachability probe; throws SandboxOfflineError when unreachable. */
   ensureReachable?: () => Promise<void>;
   readonly createdAt?: number;
@@ -163,10 +164,12 @@ export function buildSandboxHeaders(
 
 class OpenSandboxInstanceHandle implements SandboxInstance {
   readonly id: string;
+  readonly nodeId?: string;
   private disposed = false;
 
-  constructor(private readonly sandbox: OpenSandboxInstance) {
+  constructor(private readonly sandbox: OpenSandboxInstance, nodeId?: string) {
     this.id = String(sandbox.id);
+    this.nodeId = nodeId;
   }
 
   async exec(
@@ -293,8 +296,22 @@ export class OpenSandboxProvider implements SandboxProvider {
     this.offlineCooldownMs = deps.offlineCooldownMs ?? SANDBOX_OFFLINE_COOLDOWN_MS;
   }
 
-  static fromConfig(cfg: AppConfig = config): OpenSandboxProvider | null {
-    return cfg.openSandbox ? new OpenSandboxProvider(cfg.openSandbox) : null;
+  static fromConfig(cfg: AppConfig = config): SandboxProvider | null {
+    if (!cfg.openSandbox) return null;
+    const nodes = cfg.openSandbox.nodes;
+    if (nodes && nodes.length > 1) {
+      return new OpenSandboxPoolProvider(
+        nodes.map((node) => new OpenSandboxProvider(node)),
+      );
+    }
+    if (nodes && nodes.length === 1) {
+      return new OpenSandboxProvider(nodes[0]!);
+    }
+    return new OpenSandboxProvider(cfg.openSandbox);
+  }
+
+  get nodeId(): string {
+    return this.cfg.id ?? "default";
   }
 
   get canCreate(): boolean {
@@ -330,7 +347,7 @@ export class OpenSandboxProvider implements SandboxProvider {
       connectionConfig: this.buildConnectionConfig(),
       sandboxId,
     });
-    return new OpenSandboxInstanceHandle(sandbox);
+    return new OpenSandboxInstanceHandle(sandbox, this.nodeId);
   }
 
   private probeUrl(): string {
@@ -406,7 +423,7 @@ export class OpenSandboxProvider implements SandboxProvider {
       });
       this.offlineUntil = 0;
       this.lastProbeError = undefined;
-      const handle = new OpenSandboxInstanceHandle(sandbox);
+      const handle = new OpenSandboxInstanceHandle(sandbox, this.nodeId);
       const originalKill = handle.kill.bind(handle);
       const originalClose = handle.close.bind(handle);
       let released = false;
@@ -439,6 +456,72 @@ export class OpenSandboxProvider implements SandboxProvider {
       }
       throw error;
     }
+  }
+}
+
+/**
+ * Multi-node OpenSandbox pool with round-robin placement, per-node offline
+ * circuit breaking, and sticky `nodeId` routing for warm reconnect/kill.
+ */
+export class OpenSandboxPoolProvider implements SandboxProvider {
+  readonly enabled = true;
+  readonly kind = "opensandbox" as const;
+  private cursor = 0;
+  private readonly nodesById = new Map<string, OpenSandboxProvider>();
+
+  constructor(private readonly nodes: OpenSandboxProvider[]) {
+    if (nodes.length === 0) {
+      throw new Error("OpenSandboxPoolProvider requires at least one node");
+    }
+    for (const node of nodes) {
+      this.nodesById.set(node.nodeId, node);
+    }
+  }
+
+  get maxActive(): number {
+    if (this.nodes.some((n) => n.maxActive <= 0)) return 0;
+    return this.nodes.reduce((sum, n) => sum + n.maxActive, 0);
+  }
+
+  get warmTtlSeconds(): number {
+    return this.nodes[0]!.warmTtlSeconds;
+  }
+
+  async ensureReachable(): Promise<void> {
+    let lastError: unknown;
+    for (const node of this.nodes) {
+      try {
+        await node.ensureReachable();
+        return;
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    throw lastError instanceof Error
+      ? lastError
+      : new SandboxOfflineError("all sandbox nodes offline");
+  }
+
+  async connect(sandboxId: string, nodeId?: string): Promise<SandboxInstance> {
+    const target = (nodeId ? this.nodesById.get(nodeId) : undefined) ?? this.nodes[0]!;
+    return target.connect(sandboxId);
+  }
+
+  async create(opts: SandboxCreateOptions): Promise<SandboxInstance> {
+    const start = this.cursor % this.nodes.length;
+    this.cursor = (this.cursor + 1) % this.nodes.length;
+    let lastError: unknown;
+    for (let i = 0; i < this.nodes.length; i += 1) {
+      const node = this.nodes[(start + i) % this.nodes.length]!;
+      try {
+        return await node.create(opts);
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    throw lastError instanceof Error
+      ? lastError
+      : new SandboxOfflineError("all sandbox nodes unavailable");
   }
 }
 

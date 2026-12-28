@@ -1,0 +1,85 @@
+name: helloovo-prod
+
+# Production 2-replica HA stack sharing postgres + searxng containers with dev
+# over the external `helloovo_default` network, with strict logical isolation:
+#   - Database: `helloovo_prod` (separate DB inside postgres container)
+#   - Object storage: `helloovo-prod` (separate Cloudflare R2 bucket)
+#   - Redis: dedicated `redis-prod` container (zero Pub/Sub / lock cross-talk)
+#   - Traffic: cloudflared -> caddy (127.0.0.1:8082:8080) -> prod-app-1 / prod-app-2
+
+x-prod-app-common: &prod-app-common
+  image: ${OVO_IMAGE:-ghcr.io/zpoteiti/helloovo:main}
+  restart: unless-stopped
+  depends_on:
+    redis-prod:
+      condition: service_healthy
+  env_file:
+    - path: ../.env
+      required: false
+  networks:
+    - prod_internal
+    - helloovo_default
+  stop_grace_period: 25s
+  healthcheck:
+    test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8080/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+    interval: 10s
+    timeout: 5s
+    retries: 6
+    start_period: 20s
+
+services:
+  redis-prod:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "64mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis_prod_data:/data
+    networks:
+      - prod_internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  prod-app-1:
+    <<: *prod-app-common
+    environment:
+      PORT: "8080"
+      HOST: "0.0.0.0"
+      REDIS_URL: redis://redis-prod:6379
+      OVO_REPLICA_ID: prod-app-1
+
+  prod-app-2:
+    <<: *prod-app-common
+    environment:
+      PORT: "8080"
+      HOST: "0.0.0.0"
+      REDIS_URL: redis://redis-prod:6379
+      OVO_REPLICA_ID: prod-app-2
+
+  caddy-prod:
+    image: caddy:2.9-alpine
+    restart: unless-stopped
+    depends_on:
+      - prod-app-1
+      - prod-app-2
+    ports:
+      - "127.0.0.1:${OVO_BIND_PORT:-8082}:8080"
+    volumes:
+      - ./Caddyfile.prod:/etc/caddy/Caddyfile:ro
+    networks:
+      - prod_internal
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8080/health >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+networks:
+  prod_internal:
+  helloovo_default:
+    external: true
+
+volumes:
+  redis_prod_data:

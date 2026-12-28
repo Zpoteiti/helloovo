@@ -15,6 +15,7 @@ export interface ActiveSandboxEntry {
 
 export interface WarmSandboxRecord {
   sandboxId: string;
+  nodeId?: string;
   conversationId: string;
   userId: string;
   mountedWorkspaceIds: string[];
@@ -54,10 +55,10 @@ function warmBusyKey(sandboxId: string): string {
 
 const activeSandboxes = new Map<string, ActiveSandboxEntry>();
 let unsubscribeEvict: (() => void) | null = null;
-let warmSandboxKiller: ((sandboxId: string) => Promise<void>) | null = null;
+let warmSandboxKiller: ((sandboxId: string, nodeId?: string) => Promise<void>) | null = null;
 
 export function setWarmSandboxKiller(
-  killer: ((sandboxId: string) => Promise<void>) | null,
+  killer: ((sandboxId: string, nodeId?: string) => Promise<void>) | null,
 ): void {
   warmSandboxKiller = killer;
 }
@@ -191,7 +192,7 @@ export async function removeWarmSandbox(
 export async function evictLruWarmSandboxIfNeeded(opts: {
   maxActive: number;
   warmTtlSeconds: number;
-  killById: (sandboxId: string) => Promise<void>;
+  killById: (sandboxId: string, nodeId?: string) => Promise<void>;
 }): Promise<void> {
   if (opts.maxActive <= 0) return;
   const now = Date.now();
@@ -208,7 +209,7 @@ export async function evictLruWarmSandboxIfNeeded(opts: {
       }
       try {
         await removeWarmSandbox(rec.sandboxId, rec.conversationId);
-        await opts.killById(rec.sandboxId).catch(() => undefined);
+        await opts.killById(rec.sandboxId, rec.nodeId).catch(() => undefined);
       } finally {
         await releaseWarmSandboxLock(rec.sandboxId, probeLock);
       }
@@ -227,7 +228,7 @@ export async function evictLruWarmSandboxIfNeeded(opts: {
     if (!locked) continue;
     try {
       await removeWarmSandbox(candidate.sandboxId, candidate.conversationId);
-      await opts.killById(candidate.sandboxId).catch(() => undefined);
+      await opts.killById(candidate.sandboxId, candidate.nodeId).catch(() => undefined);
       remaining -= 1;
     } finally {
       await releaseWarmSandboxLock(candidate.sandboxId, probeLock);
@@ -247,7 +248,10 @@ async function evictIdleWarmSandboxesMatching(
     if (!predicate(rec)) continue;
     await removeWarmSandbox(rec.sandboxId, rec.conversationId);
     if (warmSandboxKiller) {
-      await warmSandboxKiller(rec.sandboxId).catch(() => undefined);
+      await (rec.nodeId !== undefined
+        ? warmSandboxKiller(rec.sandboxId, rec.nodeId)
+        : warmSandboxKiller(rec.sandboxId)
+      ).catch(() => undefined);
     }
     count += 1;
   }

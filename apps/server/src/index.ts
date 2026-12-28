@@ -39,8 +39,8 @@ try {
 const warmSandboxProvider = createSandboxProvider();
 if (warmSandboxProvider.connect) {
   const connect = warmSandboxProvider.connect.bind(warmSandboxProvider);
-  setWarmSandboxKiller(async (sandboxId) => {
-    const handle = await connect(sandboxId);
+  setWarmSandboxKiller(async (sandboxId, nodeId) => {
+    const handle = await connect(sandboxId, nodeId);
     try {
       await handle.kill();
     } finally {

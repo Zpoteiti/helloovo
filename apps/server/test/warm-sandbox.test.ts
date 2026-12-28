@@ -29,6 +29,8 @@ import {
   type WarmSandboxRecord,
 } from "../src/agent/sandbox-registry.js";
 import { createManagedSandbox } from "../src/agent/execution-helpers.js";
+import { loadConfig } from "../src/config.js";
+import { OpenSandboxPoolProvider, createSandboxProvider } from "../src/agent/sandbox.js";
 
 function makeRecord(overrides: Partial<WarmSandboxRecord> = {}): WarmSandboxRecord {
   const now = Date.now();
@@ -433,5 +435,49 @@ describe("warm sandbox registry and lifecycle", () => {
     expect(ephemeralEnv.created[0]!.kill).toHaveBeenCalledTimes(1);
     expect(ephemeralEnv.created[0]!.renew).not.toHaveBeenCalled();
     expect(await getWarmSandboxForConversation("conv-ephemeral")).toBeNull();
+  });
+
+  it("supports OVO_OPENSANDBOX_NODES pool config, round-robin failover, and sticky nodeId connect", async () => {
+    const cfg = loadConfig({
+      NODE_ENV: "test",
+      OVO_OPENSANDBOX_NODES: JSON.stringify([
+        { id: "home", domain: "https://sbx1.example.com", maxActive: 2 },
+        { id: "e5", domain: "https://sbx2.example.com", maxActive: 8 },
+      ]),
+    });
+    expect(cfg.openSandbox?.nodes).toHaveLength(2);
+    expect(cfg.openSandbox?.maxActive).toBe(10);
+    expect(createSandboxProvider(cfg)).toBeInstanceOf(OpenSandboxPoolProvider);
+
+    const nodeA = {
+      nodeId: "home",
+      maxActive: 2,
+      warmTtlSeconds: 900,
+      ensureReachable: vi.fn(async () => {
+        throw new Error("home offline");
+      }),
+      create: vi.fn(async () => {
+        throw new Error("home offline");
+      }),
+      connect: vi.fn(async (id: string) => ({ ...makeFakeSandboxInstance(id).instance, nodeId: "home" })),
+    };
+    const nodeB = {
+      nodeId: "e5",
+      maxActive: 8,
+      warmTtlSeconds: 900,
+      ensureReachable: vi.fn(async () => undefined),
+      create: vi.fn(async () => ({ ...makeFakeSandboxInstance("sbx-e5").instance, nodeId: "e5" })),
+      connect: vi.fn(async (id: string) => ({ ...makeFakeSandboxInstance(id).instance, nodeId: "e5" })),
+    };
+    const pool = new OpenSandboxPoolProvider([nodeA as never, nodeB as never]);
+    expect(pool.maxActive).toBe(10);
+    await expect(pool.ensureReachable()).resolves.toBeUndefined();
+    const created = await pool.create({ workspaceId: "ws-1" });
+    expect(created.id).toBe("sbx-e5");
+    expect(created.nodeId).toBe("e5");
+    const reconnected = await pool.connect("sbx-e5", "e5");
+    expect(reconnected.nodeId).toBe("e5");
+    expect(nodeB.connect).toHaveBeenCalledWith("sbx-e5");
+    expect(nodeA.connect).not.toHaveBeenCalled();
   });
 });

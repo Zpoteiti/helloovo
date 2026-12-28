@@ -362,9 +362,9 @@ export function createManagedSandbox(input: {
     await invalidateSkillsIndex(input.userId, input.storage, targetPrefix);
   };
 
-  const killById = async (sandboxId: string) => {
+  const killById = async (sandboxId: string, nodeId?: string) => {
     if (!input.sandboxProvider.connect) return;
-    const handle = await input.sandboxProvider.connect(sandboxId);
+    const handle = await input.sandboxProvider.connect(sandboxId, nodeId);
     try {
       await handle.kill();
     } finally {
@@ -428,7 +428,7 @@ export function createManagedSandbox(input: {
                 if (mismatchLocked) {
                   try {
                     await removeWarmSandbox(existing.sandboxId, existing.conversationId);
-                    await killById(existing.sandboxId).catch(() => undefined);
+                    await killById(existing.sandboxId, existing.nodeId).catch(() => undefined);
                   } finally {
                     await releaseWarmSandboxLock(existing.sandboxId, lockToken);
                   }
@@ -445,7 +445,10 @@ export function createManagedSandbox(input: {
                 } else {
                   hasWarmLock = true;
                   try {
-                    const reconnected = await input.sandboxProvider.connect!(existing.sandboxId);
+                    const reconnected = await input.sandboxProvider.connect!(
+                      existing.sandboxId,
+                      existing.nodeId,
+                    );
                     try {
                       await reconnected.renew(targetTimeoutSeconds);
                       instance = reconnected;
@@ -485,6 +488,7 @@ export function createManagedSandbox(input: {
               const isEphemeral = !(warmForThisRun && input.conversationId);
               const rec: WarmSandboxRecord = {
                 sandboxId: instance.id,
+                ...(instance.nodeId ? { nodeId: instance.nodeId } : {}),
                 conversationId: isEphemeral ? "" : input.conversationId!,
                 userId: input.userId,
                 mountedWorkspaceIds: mountedIds,
