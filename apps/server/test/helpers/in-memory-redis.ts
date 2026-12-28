@@ -21,6 +21,17 @@ export class InMemoryRedis implements RedisLikeClient, RedisSubLikeClient {
     return "OK";
   }
 
+  async incr(key: string): Promise<number> {
+    return this.incrby(key, 1);
+  }
+
+  async incrby(key: string, increment: number): Promise<number> {
+    const cur = Number.parseInt(this.strings.get(key) ?? "0", 10);
+    const next = (Number.isFinite(cur) ? cur : 0) + increment;
+    this.strings.set(key, String(next));
+    return next;
+  }
+
   async del(...keys: string[]): Promise<number> {
     let deleted = 0;
     for (const key of keys) {

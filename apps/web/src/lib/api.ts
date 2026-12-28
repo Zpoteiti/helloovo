@@ -310,6 +310,7 @@ export const api = {
         orgName: org.orgName,
         credentials: asArray<ProviderCredential>(org.credentials),
       })),
+      global: asArray<ProviderCredential>(raw.global),
     };
   },
   createCredential: (input: CreateProviderCredentialInput) =>

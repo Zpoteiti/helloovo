@@ -196,6 +196,10 @@ export interface ProviderCredential {
   apiKeyMasked?: string | null;
   isShared?: boolean;
   shareRole?: string;
+  isGlobal?: boolean;
+  isSystemFree?: boolean;
+  dailyTokenLimit?: number;
+  dailyTokensUsed?: number;
   createdAt?: string | null;
 }
 
@@ -208,6 +212,7 @@ export interface OrgCredentials {
 export interface CredentialsResponse {
   personal: ProviderCredential[];
   orgs: OrgCredentials[];
+  global?: ProviderCredential[];
 }
 
 export interface CatalogEntry {

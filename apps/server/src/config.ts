@@ -83,6 +83,20 @@ const envSchema = z.object({
   OVO_WORKSPACE_QUOTA_MB: numberFromEnv(500).pipe(z.number().int().min(1)),
   REDIS_URL: optionalString,
   OVO_DESKTOP_SERVER_URL: optionalString,
+
+  OVO_FREE_MODEL_ENABLED: booleanFromEnv.default(false),
+  OVO_FREE_MODEL_LABEL: optionalString,
+  OVO_FREE_MODEL_PROVIDER: z
+    .enum(["openai", "anthropic", "google", "openai_compatible"])
+    .default("openai_compatible"),
+  OVO_FREE_MODEL_BASE_URL: optionalString,
+  OVO_FREE_MODEL_API_KEY: optionalString,
+  OVO_FREE_MODEL_ID: optionalString,
+  OVO_FREE_MODEL_SUPPORTS_VISION: booleanFromEnv.default(false),
+  OVO_FREE_MODEL_CONTEXT_WINDOW: optionalString,
+  OVO_FREE_MODEL_REASONING_LEVELS: optionalString,
+  OVO_FREE_MODEL_DAILY_TOKENS: numberFromEnv(10_000_000).pipe(z.number().int().min(0)),
+  OVO_FREE_MODEL_MAX_CONCURRENCY: numberFromEnv(1).pipe(z.number().int().min(1)),
 });
 
 export type RawEnv = z.infer<typeof envSchema>;
@@ -161,6 +175,20 @@ export interface AppConfig {
   workspaceQuotaBytes: number;
   redisUrl?: string;
   desktopServerUrl: string;
+  freeModel?: {
+    label: string;
+    provider: "openai" | "anthropic" | "google" | "openai_compatible";
+    baseUrl: string | null;
+    apiKey: string;
+    modelId: string;
+    supportsVision: boolean;
+    contextWindow: number | null;
+    reasoningLevels: Array<
+      "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    > | null;
+    dailyTokens: number;
+    maxConcurrency: number;
+  };
 }
 
 function parseBaseUrl(value: string | undefined, port: number): string {
@@ -299,6 +327,48 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     );
   }
 
+  const VALID_REASONING_TIERS = new Set([
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+  ]);
+  const freeModel = (() => {
+    if (!raw.OVO_FREE_MODEL_ENABLED) return undefined;
+    if (!raw.OVO_FREE_MODEL_API_KEY || !raw.OVO_FREE_MODEL_ID) return undefined;
+    if (
+      raw.OVO_FREE_MODEL_PROVIDER === "openai_compatible" &&
+      !raw.OVO_FREE_MODEL_BASE_URL
+    ) {
+      return undefined;
+    }
+    const parsedCtx = raw.OVO_FREE_MODEL_CONTEXT_WINDOW
+      ? Number.parseInt(raw.OVO_FREE_MODEL_CONTEXT_WINDOW, 10)
+      : NaN;
+    const levels = raw.OVO_FREE_MODEL_REASONING_LEVELS
+      ? raw.OVO_FREE_MODEL_REASONING_LEVELS.split(",")
+          .map((item) => item.trim().toLowerCase())
+          .filter((item): item is "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" =>
+            VALID_REASONING_TIERS.has(item),
+          )
+      : [];
+    return {
+      label: raw.OVO_FREE_MODEL_LABEL ?? "OvO Free",
+      provider: raw.OVO_FREE_MODEL_PROVIDER,
+      baseUrl: raw.OVO_FREE_MODEL_BASE_URL ?? null,
+      apiKey: raw.OVO_FREE_MODEL_API_KEY,
+      modelId: raw.OVO_FREE_MODEL_ID,
+      supportsVision: raw.OVO_FREE_MODEL_SUPPORTS_VISION,
+      contextWindow: Number.isFinite(parsedCtx) && parsedCtx > 0 ? parsedCtx : null,
+      reasoningLevels: levels.length > 0 ? Array.from(new Set(levels)) : null,
+      dailyTokens: raw.OVO_FREE_MODEL_DAILY_TOKENS,
+      maxConcurrency: raw.OVO_FREE_MODEL_MAX_CONCURRENCY,
+    };
+  })();
+
   return {
     nodeEnv: raw.NODE_ENV,
     isProduction,
@@ -337,6 +407,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       raw.OVO_DESKTOP_SERVER_URL ?? raw.OVO_PUBLIC_BASE_URL,
       raw.PORT,
     ),
+    freeModel,
   };
 }
 

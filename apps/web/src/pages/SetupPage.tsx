@@ -107,6 +107,41 @@ export function SetupPage() {
     [credentialsQuery.data],
   );
 
+  const freeCredential = useMemo(() => {
+    const globalCreds = credentialsQuery.data?.global ?? [];
+    return (
+      globalCreds.find((cred) => cred.isSystemFree && Boolean(cred.modelIds?.[0])) ??
+      globalCreds.find((cred) => Boolean(cred.modelIds?.[0])) ??
+      null
+    );
+  }, [credentialsQuery.data]);
+
+  const formatTokenLimit = (value: number) =>
+    value >= 1_000_000
+      ? `${(value / 1_000_000) % 1 === 0 ? (value / 1_000_000).toFixed(0) : (value / 1_000_000).toFixed(1)}M`
+      : value.toLocaleString("en-US");
+
+  const handleStartFreeModel = async () => {
+    const modelId = freeCredential?.modelIds?.[0];
+    if (!freeCredential || !modelId) return;
+    setError(null);
+    setSavingModel(freeCredential.id);
+    try {
+      await api.patchMe({
+        lastUsedModel: {
+          credentialId: freeCredential.id,
+          modelId,
+          reasoning: "provider-default",
+        },
+      });
+      await queryClient.invalidateQueries({ queryKey: ["me"] });
+      navigate("/", { replace: true });
+    } catch (err) {
+      setError(errorText(err, t("common.error")));
+      setSavingModel(null);
+    }
+  };
+
   const activeCredential = useMemo(
     () =>
       selectedCredentialId
@@ -268,7 +303,80 @@ export function SetupPage() {
                   />
                 </Field>
 
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="space-y-2.5 border-t border-border pt-4">
+                  <div className="space-y-1">
+                    <h3 className="text-sm font-semibold text-text">
+                      {t("setup.telemetrySectionTitle")}
+                    </h3>
+                    <p className="text-xs leading-relaxed text-muted">
+                      {t("settings.telemetryDesc")}
+                    </p>
+                  </div>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <button
+                      type="button"
+                      disabled={telemetrySaving}
+                      onClick={() => void handleToggleTelemetry(false)}
+                      className={cn(
+                        "flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors disabled:opacity-60",
+                        !me?.telemetryOptIn
+                          ? "border-accent/50 bg-accent/10"
+                          : "border-border bg-surface2/30 hover:bg-surface2/60",
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border",
+                          !me?.telemetryOptIn
+                            ? "border-accent bg-accent text-bg"
+                            : "border-border-strong",
+                        )}
+                      >
+                        {!me?.telemetryOptIn ? <Check className="h-2.5 w-2.5" /> : null}
+                      </span>
+                      <span className="min-w-0">
+                        <span className="block text-xs font-medium text-text">
+                          {t("setup.telemetryKeepOff")}
+                        </span>
+                        <span className="mt-0.5 block text-[11px] leading-snug text-muted">
+                          {t("setup.telemetryKeepOffDesc")}
+                        </span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={telemetrySaving}
+                      onClick={() => void handleToggleTelemetry(true)}
+                      className={cn(
+                        "flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors disabled:opacity-60",
+                        me?.telemetryOptIn
+                          ? "border-accent/50 bg-accent/10"
+                          : "border-border bg-surface2/30 hover:bg-surface2/60",
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border",
+                          me?.telemetryOptIn
+                            ? "border-accent bg-accent text-bg"
+                            : "border-border-strong",
+                        )}
+                      >
+                        {me?.telemetryOptIn ? <Check className="h-2.5 w-2.5" /> : null}
+                      </span>
+                      <span className="min-w-0">
+                        <span className="block text-xs font-medium text-text">
+                          {t("setup.telemetryOptIn")}
+                        </span>
+                        <span className="mt-0.5 block text-[11px] leading-snug text-muted">
+                          {t("setup.telemetryOptInDesc")}
+                        </span>
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
                   <Button
                     variant="primary"
                     onClick={() => void handleJoin()}
@@ -415,12 +523,70 @@ export function SetupPage() {
                 ) : null}
                 {error ? <InlineAlert tone="error">{error}</InlineAlert> : null}
 
+                {freeCredential ? (
+                  <div className="space-y-3 rounded-xl border border-accent/30 bg-accent/5 p-4">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Sparkles className="h-4 w-4 shrink-0 text-accent" />
+                          <h3 className="text-sm font-semibold text-text">
+                            {t("setup.freeTrialTitle")}
+                          </h3>
+                        </div>
+                        <p className="font-mono text-xs text-muted">
+                          {freeCredential.label} · {freeCredential.modelIds?.[0]}
+                          {freeCredential.dailyTokenLimit && freeCredential.dailyTokenLimit > 0
+                            ? ` · ${t("freeModel.dailyQuotaShort", {
+                                limit: formatTokenLimit(freeCredential.dailyTokenLimit),
+                              })}`
+                            : ` · ${t("freeModel.unlimitedQuota")}`}
+                        </p>
+                      </div>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={Boolean(savingModel)}
+                        onClick={() => void handleStartFreeModel()}
+                      >
+                        {savingModel === freeCredential.id ? (
+                          <Spinner className="h-3.5 w-3.5" />
+                        ) : null}
+                        {t("setup.freeTrialStartBtn")}
+                      </Button>
+                    </div>
+                    <p className="text-xs leading-relaxed text-muted">
+                      {t("freeModel.disclaimer")}
+                    </p>
+                    {!me?.telemetryOptIn ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-surface/60 px-3 py-2 text-[11px] text-muted">
+                        <span>{t("freeModel.telemetryNudge")}</span>
+                        <button
+                          type="button"
+                          disabled={telemetrySaving}
+                          onClick={() => void handleToggleTelemetry(true)}
+                          className="cursor-pointer font-medium text-accent hover:underline disabled:opacity-50"
+                        >
+                          {t("freeModel.telemetryTurnOn")}
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {freeCredential ? (
+                  <div className="flex items-center gap-3 text-[11px] font-medium text-faint">
+                    <span className="h-px flex-1 bg-border" />
+                    <span>{t("setup.orByok")}</span>
+                    <span className="h-px flex-1 bg-border" />
+                  </div>
+                ) : null}
+
                 <ModelProviderPanel
                   capability="chat"
                   orgId={null}
                   credentials={chatCredentials}
                   defaultOpen
-                  startWithFormOpen={chatCredentials.length === 0}
+                  startWithFormOpen={chatCredentials.length === 0 && !freeCredential}
                   oauthReturnTo="/setup"
                   onSaved={(created) => void handleProviderSaved(created)}
                 />
@@ -429,24 +595,6 @@ export function SetupPage() {
                   <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" />
                   {t("setup.addModelDesc")}
                 </p>
-
-                <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border bg-surface2/30 px-3 py-2.5 text-left transition-colors hover:bg-surface2/50">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(me?.telemetryOptIn)}
-                    disabled={telemetrySaving}
-                    onChange={(event) => void handleToggleTelemetry(event.target.checked)}
-                    className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-accent"
-                  />
-                  <span className="min-w-0 space-y-0.5">
-                    <span className="block text-xs font-medium text-text">
-                      {t("settings.telemetryTitle")}
-                    </span>
-                    <span className="block text-[11px] leading-relaxed text-muted">
-                      {t("settings.telemetryDesc")}
-                    </span>
-                  </span>
-                </label>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4">
                   <Button variant="ghost" size="sm" onClick={() => setStep(1)}>

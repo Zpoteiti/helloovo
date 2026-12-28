@@ -788,7 +788,7 @@ export function ChatPage() {
       </div>
       <ChatComposerBar
         readOnly={isChannelMirror}
-        hasNoModel={me?.hasAnyModel === false}
+        hasNoModel={me?.hasAnyModel === false && !model}
         onSend={handleSend}
         onStop={() => void handleStop()}
         streaming={streaming}

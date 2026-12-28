@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, or } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or } from "drizzle-orm";
 import { db } from "../db/index.js";
 import {
   members,
@@ -18,6 +18,10 @@ import {
 import { findCatalogEntry, getModelCatalog } from "../models/catalog.js";
 import { parseReasoningLevelsJson } from "../models/connection-test.js";
 import { CapabilityMismatchError } from "../models/registry.js";
+import {
+  isSystemFreeCredentialId,
+  isSystemFreeModelEnabled,
+} from "../models/system-free.js";
 import { decryptAtRest } from "../lib/crypto.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
 import {
@@ -124,9 +128,18 @@ export async function resolveChatCredential(
     let usable = false;
     if (!row) {
       if (!options.allowFallback) {
-        throw Object.assign(new Error("Model credential not found"), {
-          code: "not_found",
-        });
+        throw Object.assign(
+          new Error(
+            isSystemFreeCredentialId(modelRef.credentialId)
+              ? "The free trial model is currently offline. Add your own API key in Settings → Models to continue."
+              : "Model credential not found",
+          ),
+          {
+            code: isSystemFreeCredentialId(modelRef.credentialId)
+              ? "free_model_unavailable"
+              : "not_found",
+          },
+        );
       }
     } else if (row.capability !== "chat") {
       if (!options.allowFallback) {
@@ -134,9 +147,18 @@ export async function resolveChatCredential(
       }
     } else if (!(await canAccessModelCredential(userId, row))) {
       if (!options.allowFallback) {
-        throw Object.assign(new Error("Model credential not accessible"), {
-          code: "forbidden",
-        });
+        throw Object.assign(
+          new Error(
+            isSystemFreeCredentialId(row.id)
+              ? "The free trial model is currently offline. Add your own API key in Settings → Models to continue."
+              : "Model credential not accessible",
+          ),
+          {
+            code: isSystemFreeCredentialId(row.id)
+              ? "free_model_unavailable"
+              : "forbidden",
+          },
+        );
       }
     } else {
       usable = true;
@@ -185,6 +207,26 @@ export async function resolveChatCredential(
         modelId: pickDefaultModelIdForCredential(shared),
       };
     }
+  }
+  const globalRows = await db
+    .select()
+    .from(providerCredentials)
+    .where(
+      and(
+        isNull(providerCredentials.userId),
+        isNull(providerCredentials.orgId),
+        eq(providerCredentials.capability, "chat"),
+      ),
+    )
+    .orderBy(desc(providerCredentials.createdAt));
+  const globalRow = globalRows.find(
+    (row) => !isSystemFreeCredentialId(row.id) || isSystemFreeModelEnabled(),
+  );
+  if (globalRow) {
+    return {
+      credential: globalRow,
+      modelId: pickDefaultModelIdForCredential(globalRow),
+    };
   }
   throw Object.assign(new Error("No chat model credential configured"), {
     code: "no_model_configured",
@@ -367,15 +409,21 @@ export async function resolveSubagentModel(input: {
       .from(members)
       .where(eq(members.userId, input.userId));
     const orgIds = memberRows.map((row) => row.orgId);
-    const scopeConds = [eq(providerCredentials.userId, input.userId)];
+    const scopeConds = [
+      eq(providerCredentials.userId, input.userId),
+      and(isNull(providerCredentials.userId), isNull(providerCredentials.orgId)),
+    ];
     if (orgIds.length > 0) {
       scopeConds.push(inArray(providerCredentials.orgId, orgIds));
     }
-    const creds = await db
+    const rawCreds = await db
       .select()
       .from(providerCredentials)
       .where(and(eq(providerCredentials.capability, "chat"), or(...scopeConds)))
       .orderBy(desc(providerCredentials.createdAt));
+    const creds = rawCreds.filter(
+      (cred) => !isSystemFreeCredentialId(cred.id) || isSystemFreeModelEnabled(),
+    );
     const credIds = creds.map((cred) => cred.id);
     const endpointMap = new Map<string, string[]>();
     if (credIds.length > 0) {

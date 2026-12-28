@@ -38,6 +38,8 @@ export function replicaAliveKey(replicaId: string): string {
 export interface RedisLikeClient {
   get(key: string): Promise<string | null>;
   set(key: string, value: string, ...args: (string | number)[]): Promise<unknown>;
+  incr(key: string): Promise<number>;
+  incrby(key: string, increment: number): Promise<number>;
   del(...keys: string[]): Promise<number>;
   exists(...keys: string[]): Promise<number>;
   getdel(key: string): Promise<string | null>;

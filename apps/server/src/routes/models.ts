@@ -33,6 +33,11 @@ import {
 } from "../security/access.js";
 import { findCatalogEntry, getModelCatalog, getCatalogUpdatedAt } from "../models/catalog.js";
 import {
+  getGlobalFreeQuotaMetadata,
+  isGlobalProviderCredential,
+  isSystemFreeCredentialId,
+} from "../models/system-free.js";
+import {
   parseReasoningLevelsJson,
   serializeReasoningLevelsJson,
   testModelConnection,
@@ -183,6 +188,7 @@ modelRoutes.get("/api/models/credentials", async (c) => {
     personal: personalRows,
     orgs: orgCredentialRows,
     shared: extraSharedRows,
+    global: globalRows,
     sharedRoleMap,
     orgMemberships,
     all,
@@ -212,6 +218,19 @@ modelRoutes.get("/api/models/credentials", async (c) => {
       .filter((row) => row.orgId === org.orgId)
       .map(formatCred),
   }));
+  const hasFreeRow = globalRows.some((row) => isSystemFreeCredentialId(row.id));
+  const freeQuota = hasFreeRow
+    ? await getGlobalFreeQuotaMetadata(user.id)
+    : null;
+  const global = globalRows.map((row) => {
+    const isSystemFree = isSystemFreeCredentialId(row.id);
+    return {
+      ...formatCred(row),
+      isGlobal: true,
+      isSystemFree,
+      ...(isSystemFree && freeQuota ? freeQuota : {}),
+    };
+  });
   return c.json({
     personal: [
       ...personalRows.map(formatCred),
@@ -222,6 +241,7 @@ modelRoutes.get("/api/models/credentials", async (c) => {
       })),
     ],
     orgs,
+    global,
   });
 });
 
@@ -504,6 +524,13 @@ modelRoutes.patch("/api/models/credentials/:id", async (c) => {
   if (!existing) {
     throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Credential not found");
   }
+  if (isGlobalProviderCredential(existing)) {
+    throw new ApiHttpError(
+      403,
+      ErrorCodes.FORBIDDEN,
+      "Global provider credentials are read-only and managed by server configuration.",
+    );
+  }
   if (existing.userId !== user.id) {
     if (!existing.orgId) {
       throw new ApiHttpError(403, ErrorCodes.FORBIDDEN, "Forbidden");
@@ -637,6 +664,13 @@ modelRoutes.delete("/api/models/credentials/:id", async (c) => {
     .limit(1);
   if (!row) {
     throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Credential not found");
+  }
+  if (isGlobalProviderCredential(row)) {
+    throw new ApiHttpError(
+      403,
+      ErrorCodes.FORBIDDEN,
+      "Global provider credentials are read-only and managed by server configuration.",
+    );
   }
   if (row.userId !== user.id) {
     if (!row.orgId) {

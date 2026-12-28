@@ -17,6 +17,7 @@ import {
 import { listAccessibleProviderCredentials } from "../security/access.js";
 import { findCatalogEntry, getModelCatalog } from "../models/catalog.js";
 import { parseReasoningLevelsJson } from "../models/connection-test.js";
+import { isGlobalProviderCredential } from "../models/system-free.js";
 import { pickDefaultModelIdForCredential } from "../agent/run-resources.js";
 import type { ChannelKind } from "./types.js";
 
@@ -30,7 +31,7 @@ export interface ModelCandidate {
   provider: ProviderKind;
   providerLabel: string;
   providerId: string;
-  scope: "personal" | "org";
+  scope: "personal" | "org" | "global";
   orgId: string | null;
   orgName: string | null;
   sourceId: string;
@@ -50,7 +51,7 @@ export interface ProviderBucket {
 export interface SourceBucket {
   sourceId: string;
   sourceLabel: string;
-  scope: "personal" | "org";
+  scope: "personal" | "org" | "global";
   providers: ProviderBucket[];
   modelCount: number;
 }
@@ -131,7 +132,7 @@ export function buildModelTree(
     string,
     {
       label: string;
-      scope: "personal" | "org";
+      scope: "personal" | "org" | "global";
       orgId: string | null;
       providers: Map<string, ProviderBucket>;
     }
@@ -161,8 +162,9 @@ export function buildModelTree(
     provider.models.push(candidate);
   }
   const sourceSortKey = (entry: [string, { scope: string; label: string; orgId: string | null }]) => {
-    const [sourceId, value] = entry;
+    const [, value] = entry;
     if (value.scope === "personal") return [0, ""] as const;
+    if (value.scope === "global") return [3, value.label.toLowerCase()] as const;
     if (activeOrgId && value.orgId === activeOrgId) return [1, ""] as const;
     return [2, value.label.toLowerCase()] as const;
   };
@@ -937,8 +939,8 @@ export async function listCallableModelsForUser(
   const favSet = new Set(favList);
 
   const orderedCredentials = [...credentialRows].sort((a, b) => {
-    const aScope = a.orgId ? 1 : 0;
-    const bScope = b.orgId ? 1 : 0;
+    const aScope = a.orgId ? 1 : isGlobalProviderCredential(a) ? 2 : 0;
+    const bScope = b.orgId ? 1 : isGlobalProviderCredential(b) ? 2 : 0;
     if (aScope !== bScope) return aScope - bScope;
     if (a.orgId && b.orgId) {
       const aActive = options.activeOrgId && a.orgId === options.activeOrgId ? 0 : 1;
@@ -1002,11 +1004,17 @@ export async function listCallableModelsForUser(
     const providerLabel = credential.label.trim() || preset?.label || credential.provider;
     const providerId = providerLabel.toLowerCase();
     const isOrg = Boolean(credential.orgId);
+    const isGlobal = isGlobalProviderCredential(credential);
     const orgName = credential.orgId
       ? (orgNameById.get(credential.orgId) ?? credential.orgId)
       : null;
-    const sourceId = isOrg ? `org:${credential.orgId}` : "personal";
-    const sourceLabel = isOrg ? (orgName ?? "Organization") : "Personal";
+    const scope: "personal" | "org" | "global" = isOrg
+      ? "org"
+      : isGlobal
+        ? "global"
+        : "personal";
+    const sourceId = isOrg ? `org:${credential.orgId}` : isGlobal ? "global" : "personal";
+    const sourceLabel = isOrg ? (orgName ?? "Organization") : isGlobal ? "Global" : "Personal";
     for (const modelId of modelIds) {
       const key = `${credential.id}::${modelId}`;
       if (seen.has(key)) continue;
@@ -1024,7 +1032,7 @@ export async function listCallableModelsForUser(
         provider: credential.provider,
         providerLabel,
         providerId,
-        scope: isOrg ? "org" : "personal",
+        scope,
         orgId: credential.orgId ?? null,
         orgName,
         sourceId,

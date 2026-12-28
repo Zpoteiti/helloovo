@@ -1,11 +1,11 @@
 import { useEffect } from "react";
 import { useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Cpu } from "lucide-react";
+import { Cpu, Globe, Sparkles } from "lucide-react";
 import { api } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { useI18n } from "../../lib/i18n";
-import { CAPABILITIES } from "../../lib/models";
+import { CAPABILITIES, providerLabel } from "../../lib/models";
 import type { ModelRef } from "../../lib/types";
 import { ModelPicker } from "../ModelPicker";
 import { ModelProviderPanel } from "../ModelProviderPanel";
@@ -29,6 +29,7 @@ export function SettingsModels() {
     }
   }, [openrouterStatus, queryClient]);
   const personal = credentialsQuery.data?.personal ?? [];
+  const globalCreds = credentialsQuery.data?.global ?? [];
 
   const handleDefaultModel = (next: ModelRef | null) => {
     if (me) setMe({ ...me, lastUsedModel: next });
@@ -148,6 +149,65 @@ export function SettingsModels() {
               }
             />
           ))}
+
+          {globalCreds.length > 0 ? (
+            <div className="space-y-2.5 rounded-xl border border-border bg-surface p-4">
+              <div className="flex items-center gap-2">
+                <Globe className="h-4 w-4 shrink-0 text-accent" />
+                <h3 className="text-xs font-semibold text-text">
+                  {t("chat.modelPickerGlobal")}
+                </h3>
+                <span className="rounded-full border border-border bg-surface2 px-2 py-0.5 text-[10px] font-medium text-muted">
+                  {t("chat.readOnlyBadge")}
+                </span>
+              </div>
+              <div className="space-y-2">
+                {globalCreds.map((cred) => (
+                  <div
+                    key={cred.id}
+                    className="space-y-1.5 rounded-lg border border-border bg-surface2/40 p-3"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      {cred.isSystemFree ? (
+                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent" />
+                      ) : (
+                        <Globe className="h-3.5 w-3.5 shrink-0 text-accent" />
+                      )}
+                      <span className="text-xs font-semibold text-text">{cred.label}</span>
+                      <span className="text-[11px] text-faint">
+                        {providerLabel(cred.provider, cred.baseUrl)}
+                      </span>
+                      {cred.isSystemFree ? (
+                        <span className="rounded-full border border-accent/30 bg-accent/10 px-2 py-0.5 text-[10px] font-medium text-accent">
+                          {t("chat.modelPickerFreeTier")}
+                        </span>
+                      ) : null}
+                    </div>
+                    {cred.modelIds && cred.modelIds.length > 0 ? (
+                      <p className="font-mono text-[11px] text-muted">
+                        {cred.modelIds.join(", ")}
+                      </p>
+                    ) : null}
+                    {cred.isSystemFree ? (
+                      <>
+                        <p className="text-[11px] leading-relaxed text-muted">
+                          {t("freeModel.disclaimer")}
+                        </p>
+                        <p className="font-mono text-[10px] text-faint">
+                          {cred.dailyTokenLimit && cred.dailyTokenLimit > 0
+                            ? t("freeModel.dailyQuota", {
+                                used: (cred.dailyTokensUsed ?? 0).toLocaleString("en-US"),
+                                limit: cred.dailyTokenLimit.toLocaleString("en-US"),
+                              })
+                            : t("freeModel.unlimitedQuota")}
+                        </p>
+                      </>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
         </div>
       )}
     </div>

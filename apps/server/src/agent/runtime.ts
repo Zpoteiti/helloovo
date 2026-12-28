@@ -97,6 +97,11 @@ import {
 } from "./sandbox-sync.js";
 import { normalizeMessagesForProvider, resolveReasoningOption } from "./message-normalizer.js";
 import { createLanguageModel } from "../models/registry.js";
+import {
+  acquireSystemFreeRunSlot,
+  isSystemFreeCredentialId,
+  recordSystemFreeTokenUsage,
+} from "../models/system-free.js";
 import { workspaceStorage } from "../storage/index.js";
 import { signApprovalPayload } from "../lib/crypto.js";
 import {
@@ -361,6 +366,7 @@ async function executeRun(runId: string): Promise<void> {
   if (!conversation) return;
 
   const abort = new AbortController();
+  let releaseFreeSlot: (() => Promise<void>) | null = null;
   const leaseTimer = setInterval(() => {
     void db
       .update(agentRuns)
@@ -491,6 +497,10 @@ async function executeRun(runId: string): Promise<void> {
       modelRef,
       { allowFallback: !run.modelJson },
     );
+    const usingFreeModel = isSystemFreeCredentialId(credential.id);
+    if (usingFreeModel) {
+      releaseFreeSlot = await acquireSystemFreeRunSlot(run.userId);
+    }
     const languageModel = createLanguageModel(
       {
         id: credential.id,
@@ -1191,6 +1201,9 @@ async function executeRun(runId: string): Promise<void> {
           cacheWriteTokens,
         });
         totalSteps += 1;
+        if (usingFreeModel) {
+          await recordSystemFreeTokenUsage(run.userId, inputTokens + outputTokens);
+        }
         await recordStepUsageLedger({
           userId: run.userId,
           orgId: credential.orgId ?? null,
@@ -1537,6 +1550,9 @@ async function executeRun(runId: string): Promise<void> {
       });
     }
   } finally {
+    if (releaseFreeSlot) {
+      await releaseFreeSlot().catch(() => undefined);
+    }
     await drainPendingAndContinue(run.conversationId).catch(() => undefined);
     await triggerBackgroundWakeupRun(run.conversationId).catch(() => undefined);
   }
