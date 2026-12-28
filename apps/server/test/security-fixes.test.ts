@@ -36,9 +36,13 @@ describe("P0/P2 security guards", () => {
     expect(
       await canAccessModelCredential("u1", { userId: null, orgId: "org-1" }, makeFakeMemberDb(true)),
     ).toBe(true);
-    // Orphan credential (neither userId nor orgId) fails closed.
+    // Global provider credential (userId === null && orgId === null) is readable by all users,
+    // while disabled system:ovo-free fails closed.
     expect(
-      await canAccessModelCredential("u1", { userId: null, orgId: null }, makeFakeMemberDb(true)),
+      await canAccessModelCredential("u1", { id: "global:corp", userId: null, orgId: null }, makeFakeMemberDb(false)),
+    ).toBe(true);
+    expect(
+      await canAccessModelCredential("u1", { id: "system:ovo-free", userId: null, orgId: null }, makeFakeMemberDb(true)),
     ).toBe(false);
   });
 

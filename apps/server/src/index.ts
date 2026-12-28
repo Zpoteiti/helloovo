@@ -6,6 +6,7 @@ import { closeDb } from "./db/index.js";
 import { runMigrations } from "./db/migrate.js";
 import { initLangfuse, shutdownLangfuse } from "./observability/langfuse.js";
 import { startCatalogRefreshTimer, stopCatalogRefreshTimer } from "./models/catalog.js";
+import { syncGlobalFreeProviderFromEnv } from "./models/system-free.js";
 import { startScheduler, stopScheduler } from "./scheduler/boss.js";
 import { cloudMcpHub } from "./mcp/cloud-hub.js";
 import { channelManager } from "./channels/manager.js";
@@ -53,6 +54,14 @@ if (config.databaseUrl) {
   try {
     await runMigrations();
     console.log("[db] migrations applied");
+    const freeStatus = await syncGlobalFreeProviderFromEnv();
+    if (freeStatus === "synced" && config.freeModel) {
+      console.log(
+        `[models] global free provider synced (${config.freeModel.provider}/${config.freeModel.modelId})`,
+      );
+    } else if (freeStatus === "removed") {
+      console.log("[models] global free provider disabled; removed row");
+    }
     const peerAlive = await hasAnyOtherAliveReplica();
     const reapedTasks = await reapStaleBackgroundTasks({ startup: !peerAlive }).catch(() => 0);
     if (reapedTasks > 0) {

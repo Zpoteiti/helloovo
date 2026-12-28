@@ -52,10 +52,12 @@ import {
   unscheduleCron,
 } from "../scheduler/boss.js";
 import {
+  canAccessModelCredential,
   getOrgRole,
   listAccessibleDeviceIds,
   requireOrgAdminRole,
 } from "../security/access.js";
+import { isGlobalProviderCredential } from "../models/system-free.js";
 import {
   SKILLS_DIR,
   invalidateSkillsIndex,
@@ -198,9 +200,8 @@ async function resolveAccessibleChatModelRef(
   if (cred.capability !== "chat") {
     return fail("capability_mismatch", `Credential capability is ${cred.capability}, expected chat`);
   }
-  if (cred.userId !== userId) {
-    const role = cred.orgId ? await getOrgRole(userId, cred.orgId) : null;
-    if (!role) return fail("forbidden", "Credential is not accessible");
+  if (!(await canAccessModelCredential(userId, cred))) {
+    return fail("forbidden", "Credential is not accessible");
   }
   const isCustom = Boolean(
     findProviderPresetForCredential(cred.provider, cred.baseUrl)?.isCustom,
@@ -609,6 +610,12 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
         .where(eq(providerCredentials.id, body.credentialId))
         .limit(1);
       if (!row) return fail("not_found", "Credential not found");
+      if (isGlobalProviderCredential(row)) {
+        return fail(
+          "forbidden",
+          "Global provider credentials are read-only and managed by server configuration.",
+        );
+      }
       const auth = await requireOwnedOrOrgAdmin(
         userId,
         row.userId,

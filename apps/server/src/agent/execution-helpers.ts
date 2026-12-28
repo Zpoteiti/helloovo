@@ -10,6 +10,7 @@ import { db } from "../db/index.js";
 import { modelEndpoints, providerCredentials, usageLedger } from "../db/schema.js";
 import { computeUsageCost, findCatalogEntry, resolveUsageRates } from "../models/catalog.js";
 import { parseReasoningLevelsJson } from "../models/connection-test.js";
+import { isSystemFreeCredentialId } from "../models/system-free.js";
 import { listAccessibleWorkspacesForUser } from "../security/access.js";
 import { invalidateSkillsIndex, shouldInvalidateSkillsForPath } from "../skills/registry.js";
 import type { WorkspaceStorage } from "../storage/index.js";
@@ -350,12 +351,14 @@ export async function recordStepUsageLedger(input: {
   conversationId: string;
   runId: string | null;
   credentialId: string;
+  isGlobal?: boolean;
   stepNumber: number;
   provider: string;
   modelId: string;
   triggerSource: string;
   metrics: StepUsageMetrics;
 }): Promise<void> {
+  const isFree = Boolean(input.isGlobal) || isSystemFreeCredentialId(input.credentialId);
   await db.insert(usageLedger).values({
     userId: input.userId,
     orgId: input.orgId,
@@ -375,7 +378,7 @@ export async function recordStepUsageLedger(input: {
     cacheReadTokens: input.metrics.cacheReadTokens,
     cacheWriteTokens: input.metrics.cacheWriteTokens,
     reasoningTokens: input.metrics.reasoningTokens,
-    costUsd: input.metrics.costUsd,
+    costUsd: isFree ? 0 : input.metrics.costUsd,
   });
 }
 

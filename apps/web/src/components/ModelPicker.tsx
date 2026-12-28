@@ -6,7 +6,9 @@ import {
   Check,
   ChevronDown,
   Cpu,
+  Globe,
   Search,
+  Sparkles,
   Star,
 } from "lucide-react";
 import { api } from "../lib/api";
@@ -30,17 +32,33 @@ import type {
 } from "../lib/types";
 import { cn } from "./ui";
 
+function formatCompactTokens(value: number): string {
+  if (value >= 1_000_000) {
+    const num = value / 1_000_000;
+    return `${num % 1 === 0 ? num.toFixed(0) : num.toFixed(1)}M`;
+  }
+  if (value >= 1_000) {
+    const num = value / 1_000;
+    return `${num % 1 === 0 ? num.toFixed(0) : num.toFixed(1)}K`;
+  }
+  return String(value);
+}
+
 function SelectTriggerContent({
   value,
   isOrg,
+  isGlobal,
+  isFree,
   reasoningChip,
 }: {
   value?: ModelRef | null;
   isOrg: boolean;
+  isGlobal: boolean;
+  isFree: boolean;
   reasoningChip: string | null;
 }) {
   const { t } = useI18n();
-  const Icon = isOrg ? Building2 : Cpu;
+  const Icon = isFree ? Sparkles : isGlobal ? Globe : isOrg ? Building2 : Cpu;
   return (
     <>
       <Icon className="h-3.5 w-3.5 shrink-0 text-accent" />
@@ -92,6 +110,7 @@ export function ModelPicker({
     me?.favoriteModels?.length ? new Set(me.favoriteModels) : readFavorites(),
   );
   const [customModel, setCustomModel] = useState("");
+  const [telemetrySaving, setTelemetrySaving] = useState(false);
   const [reasoningTarget, setReasoningTarget] = useState<{
     credential: ProviderCredential;
     modelId: string;
@@ -157,6 +176,16 @@ export function ModelPicker({
         ),
       });
     }
+    const globalCreds = (data.global ?? []).filter(
+      (cred) => (cred.capability ?? "chat") === filterCapability,
+    );
+    if (globalCreds.length > 0) {
+      list.push({
+        id: "global",
+        name: t("chat.modelPickerGlobal"),
+        credentials: globalCreds,
+      });
+    }
     return list.filter((source) => source.credentials.length > 0);
   }, [credentialsQuery.data, filterCapability, t]);
 
@@ -202,6 +231,7 @@ export function ModelPicker({
     return [
       ...data.personal,
       ...data.orgs.flatMap((org) => org.credentials),
+      ...(data.global ?? []),
     ];
   }, [credentialsQuery.data]);
 
@@ -212,6 +242,9 @@ export function ModelPicker({
   const sourceNameForValue = useMemo(() => {
     const data = credentialsQuery.data;
     if (!data || !selectedCredentialForValue) return null;
+    if (selectedCredentialForValue.isGlobal || selectedCredentialForValue.isSystemFree) {
+      return t("chat.modelPickerGlobal");
+    }
     if (selectedCredentialForValue.orgId) {
       return (
         data.orgs.find((org) => org.orgId === selectedCredentialForValue.orgId)?.orgName ??
@@ -290,6 +323,18 @@ export function ModelPicker({
     const list = Array.from(next);
     if (me) setMe({ ...me, favoriteModels: list });
     void api.patchMe({ favoriteModels: list }).catch(() => undefined);
+  };
+
+  const handleEnableTelemetry = async () => {
+    setTelemetrySaving(true);
+    try {
+      await api.patchMe({ telemetryOptIn: true });
+      if (me) setMe({ ...me, telemetryOptIn: true });
+    } catch {
+      // Non-blocking optional nudge.
+    } finally {
+      setTelemetrySaving(false);
+    }
   };
 
   const selectModel = (credential: ProviderCredential, modelId: string) => {
@@ -472,6 +517,8 @@ export function ModelPicker({
           <SelectTriggerContent
             value={value}
             isOrg={Boolean(selectedCredentialForValue?.orgId)}
+            isGlobal={Boolean(selectedCredentialForValue?.isGlobal)}
+            isFree={Boolean(selectedCredentialForValue?.isSystemFree)}
             reasoningChip={reasoningChip}
           />
         </button>
@@ -637,6 +684,7 @@ export function ModelPicker({
                     </span>
                     <span className="truncate text-[10px] text-faint">
                       {providerLabel(credential.provider, credential.baseUrl)}
+                      {credential.isSystemFree ? ` · ${t("chat.modelPickerFreeTier")}` : ""}
                     </span>
                   </button>
                 ))}
@@ -658,7 +706,34 @@ export function ModelPicker({
                     )
                   )}
                 </div>
-                {selectedCredential ? (
+                {selectedCredential?.isSystemFree ? (
+                  <div className="space-y-2 border-t border-border/70 bg-surface2/40 p-2.5 text-[11px] leading-relaxed text-muted">
+                    <p>{t("freeModel.disclaimer")}</p>
+                    <p className="font-mono text-[10px] text-faint">
+                      {selectedCredential.dailyTokenLimit && selectedCredential.dailyTokenLimit > 0
+                        ? t("freeModel.dailyQuota", {
+                            used: formatCompactTokens(selectedCredential.dailyTokensUsed ?? 0),
+                            limit: formatCompactTokens(selectedCredential.dailyTokenLimit),
+                          })
+                        : t("freeModel.unlimitedQuota")}
+                    </p>
+                    {!me?.telemetryOptIn ? (
+                      <div className="flex items-center justify-between gap-2 rounded-md border border-border/80 bg-surface/60 px-2 py-1.5">
+                        <span className="min-w-0 text-[10px] text-muted">
+                          {t("freeModel.telemetryNudge")}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={telemetrySaving}
+                          onClick={() => void handleEnableTelemetry()}
+                          className="shrink-0 cursor-pointer rounded bg-accent/12 px-2 py-0.5 text-[10px] font-medium text-accent transition-colors hover:bg-accent/20 disabled:opacity-50"
+                        >
+                          {t("freeModel.telemetryTurnOn")}
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : selectedCredential && !selectedCredential.isGlobal ? (
                   <div className="border-t border-border/70 p-2">
                     <p className="mb-1 px-1 text-[10px] text-faint">
                       {t("chat.modelPickerAddHint")}

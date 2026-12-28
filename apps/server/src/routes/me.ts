@@ -26,6 +26,10 @@ import {
 } from "../security/access.js";
 import { getServerFingerprint } from "../security/server-identity.js";
 import {
+  isSystemFreeCredentialId,
+  isSystemFreeModelEnabled,
+} from "../models/system-free.js";
+import {
   getMemoryDocuments,
   rollbackMemoryDocument,
   updateMemoryDocument,
@@ -211,6 +215,7 @@ async function hasAnyAccessibleChatModel(userId: string): Promise<boolean> {
   const { all } = await listAccessibleProviderCredentials(userId, {
     capability: "chat",
     includeShared: false,
+    includeGlobal: false,
   });
   return all.length > 0;
 }
@@ -236,6 +241,11 @@ meRoutes.get("/api/me", async (c) => {
     .where(eq(members.userId, user.id));
   const hasAnyOrg = memberRows.length > 0;
   const hasAnyModel = await hasAnyAccessibleChatModel(user.id);
+  const hasSelectedFreeModel =
+    isSystemFreeModelEnabled() &&
+    isSystemFreeCredentialId(
+      (prefs?.lastUsedModelJson as { credentialId?: string } | null)?.credentialId,
+    );
   return c.json({
     user: {
       id: userRow.id,
@@ -253,7 +263,7 @@ meRoutes.get("/api/me", async (c) => {
     telemetryOptIn: Boolean(prefs?.telemetryOptIn),
     hasAnyModel,
     hasAnyOrg,
-    needsSetup: !hasAnyModel && !hasAnyOrg,
+    needsSetup: !hasAnyModel && !hasAnyOrg && !hasSelectedFreeModel,
     serverFingerprint: await getServerFingerprint(),
   });
 });

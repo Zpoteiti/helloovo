@@ -43,6 +43,10 @@ import { partsToModelMessages } from "./message-mapping.js";
 import { normalizeMessagesForProvider, resolveReasoningOption } from "./message-normalizer.js";
 import { createLanguageModel } from "../models/registry.js";
 import {
+  isSystemFreeCredentialId,
+  recordSystemFreeTokenUsage,
+} from "../models/system-free.js";
+import {
   resolveSubagentModel,
   validateReasoningForModel,
 } from "./run-resources.js";
@@ -452,6 +456,10 @@ async function executeSubagentTurn(input: {
         await queuePersist(async () => {
           await appendMessagesAtomic(subagentConversationId, itemsToPersist);
         });
+      }
+
+      if (isSystemFreeCredentialId(subCred.id)) {
+        await recordSystemFreeTokenUsage(ctx.userId, inputTokens + outputTokens);
       }
 
       await recordStepUsageLedger({

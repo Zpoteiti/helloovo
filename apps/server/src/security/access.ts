@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, or } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or } from "drizzle-orm";
 import type { ModelCapability, ResourceRole, ResourceType } from "@helloovo/shared";
 import { db, type Database } from "../db/index.js";
 import {
@@ -13,6 +13,11 @@ import {
   users,
   workspaces,
 } from "../db/schema.js";
+import {
+  isGlobalProviderCredential,
+  isSystemFreeCredentialId,
+  isSystemFreeModelEnabled,
+} from "../models/system-free.js";
 
 export class AccessDeniedError extends Error {
   readonly code = "forbidden";
@@ -408,12 +413,14 @@ export async function requireOrgAdminRole(
  * Ownership/membership/share check for a model credential row.
  * Org-scoped credentials (`orgId != null`) always require active membership;
  * personal credentials also accept explicit `resource_shares` grants.
- * Credentials missing both `userId` and `orgId` fail closed.
+ * Global credentials (`userId == null && orgId == null`) are readable by all
+ * authenticated users (with `system:ovo-free` gated by `isSystemFreeModelEnabled()`).
  */
 export interface AccessibleProviderCredentials {
   personal: Array<typeof providerCredentials.$inferSelect>;
   orgs: Array<typeof providerCredentials.$inferSelect>;
   shared: Array<typeof providerCredentials.$inferSelect>;
+  global: Array<typeof providerCredentials.$inferSelect>;
   sharedRoleMap: Map<string, ResourceRole>;
   all: Array<typeof providerCredentials.$inferSelect>;
   orgMemberships: Array<{ orgId: string; orgName: string }>;
@@ -423,18 +430,20 @@ export interface AccessibleProviderCredentials {
 
 /**
  * Single source of truth for loading provider credentials visible to a user
- * across Personal, joined Organizations, and optional explicit shares.
+ * across Personal, joined Organizations, optional explicit shares, and Global.
  */
 export async function listAccessibleProviderCredentials(
   userId: string,
   options: {
     capability?: ModelCapability;
     includeShared?: boolean;
+    includeGlobal?: boolean;
     database?: Database;
   } = {},
 ): Promise<AccessibleProviderCredentials> {
   const database = options.database ?? db;
   const includeShared = options.includeShared !== false;
+  const includeGlobal = options.includeGlobal !== false;
   const capCond = options.capability
     ? [eq(providerCredentials.capability, options.capability)]
     : [];
@@ -489,12 +498,36 @@ export async function listAccessibleProviderCredentials(
     }
   }
 
+  let global: Array<typeof providerCredentials.$inferSelect> = [];
+  if (includeGlobal) {
+    const rawGlobal = await database
+      .select()
+      .from(providerCredentials)
+      .where(
+        and(
+          isNull(providerCredentials.userId),
+          isNull(providerCredentials.orgId),
+          ...capCond,
+        ),
+      )
+      .orderBy(desc(providerCredentials.createdAt));
+    global = rawGlobal.filter((row) => {
+      if (seenIds.has(row.id)) return false;
+      if (isSystemFreeCredentialId(row.id) && !isSystemFreeModelEnabled()) {
+        return false;
+      }
+      return true;
+    });
+    for (const row of global) seenIds.add(row.id);
+  }
+
   return {
     personal,
     orgs,
     shared,
+    global,
     sharedRoleMap,
-    all: [...personal, ...orgs, ...shared],
+    all: [...personal, ...orgs, ...shared, ...global],
     orgMemberships,
     orgNameById,
     seenIds,
@@ -506,6 +539,12 @@ export async function canAccessModelCredential(
   credential: { id?: string; userId: string | null; orgId: string | null },
   database: Database = db,
 ): Promise<boolean> {
+  if (isGlobalProviderCredential(credential)) {
+    if (isSystemFreeCredentialId(credential.id)) {
+      return isSystemFreeModelEnabled();
+    }
+    return true;
+  }
   if (credential.orgId) {
     return requireOrgMember(userId, credential.orgId, database);
   }
