@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from "node:crypto";
 import { Hono } from "hono";
 import { and, eq, gte, inArray, isNull, or } from "drizzle-orm";
 import { z } from "zod";
@@ -7,6 +8,7 @@ import {
   ModelCapabilitySchema,
   TestConnectionSchema,
 } from "@helloovo/shared";
+import { config } from "../config.js";
 import { db } from "../db/index.js";
 import {
   members,
@@ -18,7 +20,8 @@ import {
   users,
 } from "../db/schema.js";
 import { encryptAtRest } from "../lib/crypto.js";
-import { assertSafeOutboundUrl } from "../lib/safe-fetch.js";
+import { assertSafeOutboundUrl, safeFetch } from "../lib/safe-fetch.js";
+import { getRedisClient } from "../infra/redis.js";
 import {
   listAccessibleProviderCredentials,
   requireOrgAdminRole as requireOrgAdmin,
@@ -154,6 +157,156 @@ modelRoutes.get("/api/models/credentials", async (c) => {
     ],
     orgs,
   });
+});
+
+const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+const OPENROUTER_AUTH_URL = "https://openrouter.ai/auth";
+const OPENROUTER_KEY_EXCHANGE_URL = "https://openrouter.ai/api/v1/auth/keys";
+const OPENROUTER_PKCE_TTL_SECONDS = 600;
+const OPENROUTER_RETURN_ALLOWLIST = new Set(["/setup", "/settings?tab=models"]);
+
+const openRouterStartSchema = z.object({
+  orgId: z.string().min(1).nullable().optional(),
+  returnTo: z.string().optional(),
+});
+
+function sanitizeOpenRouterReturnTo(raw: string | null | undefined): string {
+  if (raw && OPENROUTER_RETURN_ALLOWLIST.has(raw)) return raw;
+  return "/settings?tab=models";
+}
+
+function appendQuery(path: string, params: Record<string, string>): string {
+  const sep = path.includes("?") ? "&" : "?";
+  const qs = new URLSearchParams(params).toString();
+  return `${path}${sep}${qs}`;
+}
+
+export function buildOpenRouterPkceAuthorizeUrl(input: {
+  callbackUrl: string;
+  codeVerifier: string;
+  state: string;
+}): string {
+  const codeChallenge = createHash("sha256")
+    .update(input.codeVerifier)
+    .digest("base64url");
+  const url = new URL(OPENROUTER_AUTH_URL);
+  url.searchParams.set("callback_url", input.callbackUrl);
+  url.searchParams.set("code_challenge", codeChallenge);
+  url.searchParams.set("code_challenge_method", "S256");
+  url.searchParams.set("state", input.state);
+  return url.toString();
+}
+
+modelRoutes.post("/api/models/openrouter/start", async (c) => {
+  const user = await requireUser(c);
+  const body = await parseJsonBody(c, openRouterStartSchema);
+  if (body.orgId) {
+    const isAdmin = await requireOrgAdmin(user.id, body.orgId);
+    if (!isAdmin) {
+      throw new ApiHttpError(403, ErrorCodes.FORBIDDEN, "Organization admin required");
+    }
+  }
+  const returnTo = sanitizeOpenRouterReturnTo(body.returnTo);
+  const state = randomBytes(24).toString("base64url");
+  const codeVerifier = randomBytes(48).toString("base64url");
+  const redis = getRedisClient();
+  await redis.set(
+    `ovo:or-pkce:${state}`,
+    JSON.stringify({
+      userId: user.id,
+      orgId: body.orgId ?? null,
+      codeVerifier,
+      returnTo,
+    }),
+    "EX",
+    OPENROUTER_PKCE_TTL_SECONDS,
+  );
+  const callbackUrl = `${config.publicBaseUrl}/api/models/openrouter/callback`;
+  const authorizeUrl = buildOpenRouterPkceAuthorizeUrl({
+    callbackUrl,
+    codeVerifier,
+    state,
+  });
+  return c.json({ authorizeUrl });
+});
+
+modelRoutes.get("/api/models/openrouter/callback", async (c) => {
+  const state = c.req.query("state")?.trim() ?? "";
+  const code = c.req.query("code")?.trim() ?? "";
+  if (!state) {
+    return c.redirect(appendQuery("/settings?tab=models", { openrouter: "error" }), 302);
+  }
+  const redis = getRedisClient();
+  const raw = await redis.getdel(`ovo:or-pkce:${state}`);
+  if (!raw) {
+    return c.redirect(appendQuery("/settings?tab=models", { openrouter: "error" }), 302);
+  }
+  let record: {
+    userId: string;
+    orgId: string | null;
+    codeVerifier: string;
+    returnTo?: string;
+  };
+  try {
+    record = JSON.parse(raw) as typeof record;
+  } catch {
+    return c.redirect(appendQuery("/settings?tab=models", { openrouter: "error" }), 302);
+  }
+  const returnTo = sanitizeOpenRouterReturnTo(record.returnTo);
+  if (!code || !record.codeVerifier || !record.userId) {
+    return c.redirect(appendQuery(returnTo, { openrouter: "error" }), 302);
+  }
+  try {
+    const user = await requireUser(c);
+    if (user.id !== record.userId) {
+      return c.redirect(appendQuery(returnTo, { openrouter: "error" }), 302);
+    }
+    if (record.orgId) {
+      const isAdmin = await requireOrgAdmin(user.id, record.orgId);
+      if (!isAdmin) {
+        return c.redirect(appendQuery(returnTo, { openrouter: "error" }), 302);
+      }
+    }
+    const res = await safeFetch(OPENROUTER_KEY_EXCHANGE_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        code,
+        code_verifier: record.codeVerifier,
+        code_challenge_method: "S256",
+      }),
+    });
+    if (!res.ok) {
+      return c.redirect(appendQuery(returnTo, { openrouter: "error" }), 302);
+    }
+    const data = (await res.json()) as { key?: unknown };
+    if (typeof data.key !== "string" || !data.key.trim()) {
+      return c.redirect(appendQuery(returnTo, { openrouter: "error" }), 302);
+    }
+    const [created] = await db
+      .insert(providerCredentials)
+      .values({
+        userId: record.orgId ? null : user.id,
+        orgId: record.orgId ?? null,
+        label: "OpenRouter",
+        provider: "openai_compatible",
+        baseUrl: OPENROUTER_BASE_URL,
+        encryptedApiKey: encryptAtRest(data.key.trim()),
+        capability: "chat",
+        modelIdsJson: [],
+        createdByUserId: user.id,
+      })
+      .returning();
+    return c.redirect(
+      appendQuery(returnTo, {
+        openrouter: "connected",
+        credentialId: created!.id,
+      }),
+      302,
+    );
+  } catch {
+    return c.redirect(appendQuery(returnTo, { openrouter: "error" }), 302);
+  }
 });
 
 modelRoutes.post("/api/models/credentials", async (c) => {

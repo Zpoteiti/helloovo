@@ -1,3 +1,5 @@
+import { useEffect } from "react";
+import { useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Cpu } from "lucide-react";
 import { api } from "../../lib/api";
@@ -12,12 +14,20 @@ import { InlineAlert, Spinner } from "../ui";
 export function SettingsModels() {
   const { t } = useI18n();
   const { me, setMe } = useAuth();
+  const [searchParams] = useSearchParams();
+  const openrouterStatus = searchParams.get("openrouter");
   const queryClient = useQueryClient();
   const credentialsQuery = useQuery({
     queryKey: ["credentials"],
     queryFn: api.getCredentials,
     retry: false,
   });
+  useEffect(() => {
+    if (openrouterStatus === "connected") {
+      void queryClient.invalidateQueries({ queryKey: ["credentials"] });
+      void queryClient.invalidateQueries({ queryKey: ["catalog", "chat"] });
+    }
+  }, [openrouterStatus, queryClient]);
   const personal = credentialsQuery.data?.personal ?? [];
 
   const handleDefaultModel = (next: ModelRef | null) => {
@@ -40,6 +50,12 @@ export function SettingsModels() {
     <div className="space-y-4">
       <p className="text-xs leading-relaxed text-muted">{t("settings.modelsDesc")}</p>
 
+      {openrouterStatus === "connected" ? (
+        <InlineAlert tone="success">{t("settings.openrouterConnected")}</InlineAlert>
+      ) : openrouterStatus === "error" ? (
+        <InlineAlert tone="error">{t("settings.openrouterFailed")}</InlineAlert>
+      ) : null}
+
       {credentialsQuery.isError ? (
         <InlineAlert tone="error">{t("common.networkError")}</InlineAlert>
       ) : null}
@@ -60,6 +76,7 @@ export function SettingsModels() {
                 (cred) => (cred.capability ?? "chat") === capability,
               )}
               defaultOpen={false}
+              oauthReturnTo={capability === "chat" ? "/settings?tab=models" : undefined}
               topContent={
                 capability === "chat" ? (
                   <div className="space-y-2.5">

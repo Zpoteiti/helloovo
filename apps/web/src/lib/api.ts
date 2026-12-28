@@ -291,6 +291,14 @@ export const api = {
   },
   createCredential: (input: CreateProviderCredentialInput) =>
     request<ProviderCredential>("/api/models/credentials", { method: "POST", body: input }),
+  startOpenRouterOAuth: (input: {
+    orgId?: string | null;
+    returnTo?: "/setup" | "/settings?tab=models";
+  }) =>
+    request<{ authorizeUrl: string }>("/api/models/openrouter/start", {
+      method: "POST",
+      body: input,
+    }),
   updateCredential: (
     id: string,
     patch: Partial<CreateProviderCredentialInput> & { apiKey?: string },

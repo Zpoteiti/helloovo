@@ -170,6 +170,8 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `POST /api/models/credentials`
 - `DELETE /api/models/credentials/:id`
 - `PATCH /api/models/credentials/:id`
+- `GET /api/models/openrouter/callback`
+- `POST /api/models/openrouter/start`
 - `GET /api/models/pricing-overrides`
 - `PUT /api/models/pricing-overrides`
 - `DELETE /api/models/pricing-overrides/:id`

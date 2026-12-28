@@ -61,6 +61,15 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     modelPlaceholder: "anthropic/claude-sonnet-4.5, openai/gpt-4.1",
   },
   {
+    id: "vercel_ai_gateway",
+    label: "Vercel AI Gateway",
+    provider: "openai_compatible",
+    baseUrl: "https://ai-gateway.vercel.sh/v1",
+    displayBaseUrl: "https://ai-gateway.vercel.sh/v1",
+    litellmProviders: ["vercel_ai_gateway"],
+    modelPlaceholder: "openai/gpt-4o, anthropic/claude-sonnet-4-5, google/gemini-3.5-flash-lite",
+  },
+  {
     id: "xai",
     label: "xAI (Grok)",
     provider: "openai_compatible",

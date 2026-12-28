@@ -54,6 +54,7 @@ export function ModelProviderPanel({
   credentials,
   defaultOpen = false,
   startWithFormOpen = false,
+  oauthReturnTo,
   topContent,
   onSaved,
 }: {
@@ -62,8 +63,9 @@ export function ModelProviderPanel({
   credentials: ProviderCredential[];
   defaultOpen?: boolean;
   startWithFormOpen?: boolean;
+  oauthReturnTo?: "/setup" | "/settings?tab=models";
   topContent?: ReactNode;
-  onSaved?: () => void;
+  onSaved?: (credential?: ProviderCredential) => void;
 }) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
@@ -84,6 +86,7 @@ export function ModelProviderPanel({
     latencyMs?: number;
   } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [connectingOAuth, setConnectingOAuth] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [shareCred, setShareCred] = useState<ProviderCredential | null>(null);
@@ -207,16 +210,33 @@ export function ModelProviderPanel({
         modelIds: parseModelIds(modelIdsRaw),
         ...(isCustom ? { supportsVision } : {}),
       };
-      await api.createCredential(input);
+      const created = await api.createCredential(input);
       resetForm();
       setShowForm(false);
       setNotice(t("settings.providerSaved"));
       await refresh();
-      onSaved?.();
+      onSaved?.(created);
     } catch (error) {
       setFormError(error instanceof Error ? error.message : t("common.error"));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleOpenRouterOAuth = async () => {
+    if (!oauthReturnTo) return;
+    setFormError(null);
+    setNotice(null);
+    setConnectingOAuth(true);
+    try {
+      const { authorizeUrl } = await api.startOpenRouterOAuth({
+        orgId: orgId ?? null,
+        returnTo: oauthReturnTo,
+      });
+      window.location.assign(authorizeUrl);
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : t("common.error"));
+      setConnectingOAuth(false);
     }
   };
 
@@ -409,6 +429,24 @@ export function ModelProviderPanel({
                   />
                 </Field>
               </>
+            ) : null}
+
+            {!isVoice && preset.id === "openrouter" && oauthReturnTo ? (
+              <div className="space-y-2.5 rounded-lg border border-accent/25 bg-accent/[0.04] p-3">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  className="w-full justify-center"
+                  onClick={() => void handleOpenRouterOAuth()}
+                  disabled={connectingOAuth || saving || testing}
+                >
+                  {connectingOAuth ? <Spinner className="h-3.5 w-3.5" /> : null}
+                  {t("settings.connectOpenRouter")}
+                </Button>
+                <p className="text-center text-[11px] text-faint">
+                  {t("settings.openrouterOrApiKey")}
+                </p>
+              </div>
             ) : null}
 
             <Field label={t("settings.apiKey")}>

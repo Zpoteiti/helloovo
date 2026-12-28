@@ -1,30 +1,46 @@
-import { useState } from "react";
-import { useNavigate } from "react-router";
+import { useMemo, useState } from "react";
+import { useNavigate, useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, ArrowRight, Building2, Check, Cpu, Sparkles } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Building2,
+  Check,
+  Cpu,
+  Search,
+  Sparkles,
+} from "lucide-react";
 import { api, errorText } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useI18n } from "../lib/i18n";
-import type { ModelRef } from "../lib/types";
+import { mergeCatalogModels } from "../lib/modelPicker";
+import type { ProviderCredential } from "../lib/types";
 import { OvOLogo } from "../components/Logo";
-import { ModelPicker } from "../components/ModelPicker";
 import { ModelProviderPanel } from "../components/ModelProviderPanel";
 import { Button, Card, Field, InlineAlert, Input, Spinner, cn } from "../components/ui";
 
 export function SetupPage() {
   const { t } = useI18n();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const queryClient = useQueryClient();
   const { me, refetch } = useAuth();
-  const [step, setStep] = useState<1 | 2>(1);
+
+  const oauthStatus = searchParams.get("openrouter");
+  const oauthCredentialId = searchParams.get("credentialId");
+
+  const [step, setStep] = useState<1 | 2>(() => (oauthStatus ? 2 : 1));
   const [inviteCode, setInviteCode] = useState("");
   const [joining, setJoining] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [joinedName, setJoinedName] = useState<string | null>(null);
-  const [defaultModel, setDefaultModel] = useState<ModelRef | null>(
-    () => me?.lastUsedModel ?? null,
+  const [error, setError] = useState<string | null>(() =>
+    oauthStatus === "error" ? t("settings.openrouterFailed") : null,
   );
-  const [finishing, setFinishing] = useState(false);
+  const [joinedName, setJoinedName] = useState<string | null>(null);
+  const [selectedCredentialId, setSelectedCredentialId] = useState<string | null>(() =>
+    oauthStatus === "connected" && oauthCredentialId ? oauthCredentialId : null,
+  );
+  const [modelQuery, setModelQuery] = useState("");
+  const [savingModel, setSavingModel] = useState<string | null>(null);
 
   const credentialsQuery = useQuery({
     queryKey: ["credentials"],
@@ -33,10 +49,44 @@ export function SetupPage() {
     staleTime: 15_000,
     retry: false,
   });
-  const chatCredentials = [
-    ...(credentialsQuery.data?.personal ?? []),
-    ...(credentialsQuery.data?.orgs ?? []).flatMap((org) => org.credentials),
-  ].filter((cred) => cred.capability === "chat");
+  const catalogQuery = useQuery({
+    queryKey: ["catalog", "chat"],
+    queryFn: () => api.getCatalog("chat"),
+    enabled: step === 2 && Boolean(selectedCredentialId),
+    staleTime: 10 * 60_000,
+    retry: false,
+  });
+
+  const chatCredentials = useMemo(
+    () =>
+      [
+        ...(credentialsQuery.data?.personal ?? []),
+        ...(credentialsQuery.data?.orgs ?? []).flatMap((org) => org.credentials),
+      ].filter((cred) => cred.capability === "chat"),
+    [credentialsQuery.data],
+  );
+
+  const activeCredential = useMemo(
+    () =>
+      selectedCredentialId
+        ? chatCredentials.find((cred) => cred.id === selectedCredentialId) ?? null
+        : null,
+    [chatCredentials, selectedCredentialId],
+  );
+
+  const scopedModels = useMemo(() => {
+    if (!activeCredential) return [];
+    return mergeCatalogModels(activeCredential, catalogQuery.data ?? []);
+  }, [activeCredential, catalogQuery.data]);
+
+  const filteredModels = useMemo(() => {
+    const tokens = modelQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return scopedModels;
+    return scopedModels.filter((item) => {
+      const hay = `${item.modelId} ${item.name}`.toLowerCase();
+      return tokens.every((tok) => hay.includes(tok));
+    });
+  }, [scopedModels, modelQuery]);
 
   const handleJoin = async () => {
     setError(null);
@@ -57,27 +107,47 @@ export function SetupPage() {
     }
   };
 
-  const handleProviderSaved = async () => {
+  const handleProviderSaved = async (created?: ProviderCredential) => {
+    setError(null);
     await Promise.all([
       refetch(),
       queryClient.invalidateQueries({ queryKey: ["credentials"] }),
     ]);
+    if (created?.id) {
+      setSelectedCredentialId(created.id);
+      setModelQuery("");
+    }
   };
 
-  const handleFinish = async () => {
-    setFinishing(true);
+  const handlePickModel = async (modelId: string) => {
+    if (!activeCredential || !modelId.trim()) return;
+    setError(null);
+    setSavingModel(modelId);
     try {
-      if (defaultModel) {
-        await api.patchMe({ lastUsedModel: defaultModel });
-      }
+      await api.patchMe({
+        lastUsedModel: {
+          credentialId: activeCredential.id,
+          modelId: modelId.trim(),
+          reasoning: "provider-default",
+        },
+      });
       await queryClient.invalidateQueries({ queryKey: ["me"] });
       navigate("/", { replace: true });
     } catch (err) {
       setError(errorText(err, t("common.error")));
-    } finally {
-      setFinishing(false);
+      setSavingModel(null);
     }
   };
+
+  const handleSkipToChat = async () => {
+    await queryClient.invalidateQueries({ queryKey: ["me"] });
+    navigate("/", { replace: true });
+  };
+
+  const trimmedQuery = modelQuery.trim();
+  const hasExactMatch = filteredModels.some(
+    (item) => item.modelId.toLowerCase() === trimmedQuery.toLowerCase(),
+  );
 
   return (
     <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-bg px-4 py-10 text-text">
@@ -172,6 +242,117 @@ export function SetupPage() {
                   </Button>
                 </div>
               </div>
+            ) : selectedCredentialId && activeCredential ? (
+              <div className="space-y-4">
+                <div className="flex items-start gap-3">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-accent/25 bg-accent/10 text-accent">
+                    <Cpu className="h-4 w-4" />
+                  </span>
+                  <div>
+                    <h2 className="text-base font-semibold text-text">
+                      {t("setup.pickModelTitle")}
+                    </h2>
+                    <p className="mt-1 text-sm leading-relaxed text-muted">
+                      {t("setup.pickModelHint")} ({activeCredential.label})
+                    </p>
+                  </div>
+                </div>
+
+                {error ? <InlineAlert tone="error">{error}</InlineAlert> : null}
+
+                <div className="relative">
+                  <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
+                  <Input
+                    autoFocus
+                    value={modelQuery}
+                    onChange={(event) => setModelQuery(event.target.value)}
+                    placeholder={t("setup.searchModelsPlaceholder")}
+                    className="pl-9"
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        const target = filteredModels[0]?.modelId ?? trimmedQuery;
+                        if (target) void handlePickModel(target);
+                      }
+                    }}
+                  />
+                </div>
+
+                <div className="max-h-72 overflow-y-auto rounded-xl border border-border bg-surface2/30 p-1.5">
+                  {catalogQuery.isLoading && scopedModels.length === 0 ? (
+                    <div className="flex items-center justify-center gap-2 py-8 text-xs text-muted">
+                      <Spinner className="h-3.5 w-3.5" />
+                      {t("common.loading")}
+                    </div>
+                  ) : filteredModels.length === 0 && !trimmedQuery ? (
+                    <p className="px-3 py-6 text-center text-xs text-muted">
+                      {t("setup.noMatchingModels")}
+                    </p>
+                  ) : (
+                    <div className="space-y-0.5">
+                      {filteredModels.map((item) => {
+                        const busy = savingModel === item.modelId;
+                        return (
+                          <button
+                            key={item.modelId}
+                            type="button"
+                            disabled={Boolean(savingModel)}
+                            onClick={() => void handlePickModel(item.modelId)}
+                            className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg px-3 py-2 text-left transition-colors hover:bg-accent/10 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <div className="min-w-0">
+                              <p className="truncate font-mono text-xs font-medium text-text">
+                                {item.modelId}
+                              </p>
+                              {item.name && item.name !== item.modelId ? (
+                                <p className="truncate text-[11px] text-faint">{item.name}</p>
+                              ) : null}
+                            </div>
+                            {busy ? (
+                              <Spinner className="h-3.5 w-3.5 shrink-0 text-accent" />
+                            ) : (
+                              <ArrowRight className="h-3.5 w-3.5 shrink-0 text-faint" />
+                            )}
+                          </button>
+                        );
+                      })}
+                      {trimmedQuery && !hasExactMatch ? (
+                        <button
+                          type="button"
+                          disabled={Boolean(savingModel)}
+                          onClick={() => void handlePickModel(trimmedQuery)}
+                          className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg border border-dashed border-accent/30 px-3 py-2 text-left text-xs text-accent transition-colors hover:bg-accent/10 disabled:opacity-50"
+                        >
+                          <span className="truncate">
+                            {t("setup.customModelPrompt")}:{" "}
+                            <span className="font-mono font-medium">{trimmedQuery}</span>
+                          </span>
+                          <ArrowRight className="h-3.5 w-3.5 shrink-0" />
+                        </button>
+                      ) : null}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setSelectedCredentialId(null)}
+                    disabled={Boolean(savingModel)}
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    {t("setup.back")}
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void handleSkipToChat()}
+                    disabled={Boolean(savingModel)}
+                  >
+                    {t("setup.skipToChat")}
+                  </Button>
+                </div>
+              </div>
             ) : (
               <div className="space-y-5">
                 <div className="flex items-start gap-3">
@@ -199,25 +380,9 @@ export function SetupPage() {
                   credentials={chatCredentials}
                   defaultOpen
                   startWithFormOpen={chatCredentials.length === 0}
-                  onSaved={() => void handleProviderSaved()}
+                  oauthReturnTo="/setup"
+                  onSaved={(created) => void handleProviderSaved(created)}
                 />
-
-                {chatCredentials.length > 0 ? (
-                  <div className="space-y-2 rounded-xl border border-accent/30 bg-accent/[0.04] p-3.5">
-                    <p className="text-xs font-semibold text-text">
-                      {t("setup.defaultModelLabel")}
-                    </p>
-                    <p className="text-[11px] leading-relaxed text-muted">
-                      {t("setup.defaultModelHint")}
-                    </p>
-                    <ModelPicker
-                      capability="chat"
-                      value={defaultModel}
-                      onChange={setDefaultModel}
-                      showCapabilityFilter={false}
-                    />
-                  </div>
-                ) : null}
 
                 <p className="flex items-start gap-2 rounded-lg border border-border bg-surface2/40 px-3 py-2 text-xs leading-relaxed text-muted">
                   <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" />
@@ -229,16 +394,13 @@ export function SetupPage() {
                     <ArrowLeft className="h-3.5 w-3.5" />
                     {t("setup.back")}
                   </Button>
-                  <div className="flex items-center gap-2">
-                    <Button variant="secondary" size="sm" onClick={() => void handleFinish()} disabled={finishing}>
-                      {t("setup.skipToChat")}
-                    </Button>
-                    <Button variant="primary" size="sm" onClick={() => void handleFinish()} disabled={finishing}>
-                      {finishing ? <Spinner className="h-3.5 w-3.5" /> : null}
-                      {t("setup.finish")}
-                      <ArrowRight className="h-3.5 w-3.5" />
-                    </Button>
-                  </div>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void handleSkipToChat()}
+                  >
+                    {t("setup.skipToChat")}
+                  </Button>
                 </div>
               </div>
             )}
