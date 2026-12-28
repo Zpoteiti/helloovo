@@ -254,6 +254,25 @@ html[data-theme="light"] .prose-ovo pre {
   animation: ovo-fade-up 0.22s ease-out both;
 }
 
+@keyframes ovo-plan-in {
+  from {
+    opacity: 0;
+    transform: translateX(-8px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+.ovo-plan-panel {
+  transform-origin: top left;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ovo-plan-panel {
+    animation: ovo-plan-in 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+}
+
 @keyframes ovo-pulse-dot {
   0%,
   100% {

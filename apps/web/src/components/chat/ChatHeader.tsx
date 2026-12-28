@@ -6,8 +6,9 @@ import { OvOLogo } from "../Logo";
 import { Badge, Switch } from "../ui";
 import { DevicesPopover } from "./DevicesPopover";
 import { BackgroundTasksPopover } from "./BackgroundTasksPopover";
+import { TodoHeaderTrigger } from "./TodoPanel";
 import { VoiceCallButton, type VoiceButtonStatus } from "./VoiceCallButton";
-import type { BackgroundTask, VoiceModelOption } from "../../lib/types";
+import type { BackgroundTask, TodoItem, VoiceModelOption } from "../../lib/types";
 
 export function ChatHeader({
   streaming,
@@ -25,6 +26,10 @@ export function ChatHeader({
   voiceStatus = "idle",
   voiceDurationSeconds = 0,
   onToggleVoice,
+  todos = null,
+  todoOpen = false,
+  onToggleTodos,
+  todoDrawerId = "",
 }: {
   streaming: boolean;
   isChannelMirror: boolean;
@@ -41,6 +46,10 @@ export function ChatHeader({
   voiceStatus?: VoiceButtonStatus;
   voiceDurationSeconds?: number;
   onToggleVoice?: () => void;
+  todos?: readonly TodoItem[] | null;
+  todoOpen?: boolean;
+  onToggleTodos?: () => void;
+  todoDrawerId?: string;
 }) {
   const { t } = useI18n();
   const { isMobile, drawerOpen, openMobileDrawer } = useMobileMenu();
@@ -84,7 +93,7 @@ export function ChatHeader({
             </Badge>
           ) : null}
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           {!isChannelMirror && onToggleVoice && voiceModels.length > 0 ? (
             <VoiceCallButton
               models={voiceModels}
@@ -92,6 +101,14 @@ export function ChatHeader({
               status={voiceStatus}
               durationSeconds={voiceDurationSeconds}
               onClick={onToggleVoice}
+            />
+          ) : null}
+          {onToggleTodos ? (
+            <TodoHeaderTrigger
+              todos={todos}
+              open={todoOpen}
+              onToggle={onToggleTodos}
+              controlsId={todoDrawerId}
             />
           ) : null}
           {onKillTask && backgroundTasks.length > 0 ? (

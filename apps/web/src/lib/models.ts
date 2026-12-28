@@ -30,6 +30,35 @@ export const CONCRETE_REASONING_TIERS: readonly ConcreteReasoningTier[] = [
   "max",
 ];
 
+export const REASONING_TIERS: ReadonlyArray<{
+  value: ReasoningTier;
+  labelKey:
+    | "chat.reasoningDefault"
+    | "chat.reasoningNone"
+    | "chat.reasoningMinimal"
+    | "chat.reasoningLow"
+    | "chat.reasoningMedium"
+    | "chat.reasoningHigh"
+    | "chat.reasoningXhigh"
+    | "chat.reasoningMax";
+}> = [
+  { value: "provider-default", labelKey: "chat.reasoningDefault" },
+  { value: "none", labelKey: "chat.reasoningNone" },
+  { value: "minimal", labelKey: "chat.reasoningMinimal" },
+  { value: "low", labelKey: "chat.reasoningLow" },
+  { value: "medium", labelKey: "chat.reasoningMedium" },
+  { value: "high", labelKey: "chat.reasoningHigh" },
+  { value: "xhigh", labelKey: "chat.reasoningXhigh" },
+  { value: "max", labelKey: "chat.reasoningMax" },
+];
+
+export function reasoningTierLabelKey(tier: ReasoningTier) {
+  return (
+    REASONING_TIERS.find((item) => item.value === tier)?.labelKey ??
+    "chat.reasoningDefault"
+  );
+}
+
 export function isCustomProviderCredential(
   credential: Pick<ProviderCredential, "provider" | "baseUrl"> | null | undefined,
 ): boolean {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
@@ -20,7 +20,7 @@ import { Button, Spinner } from "../components/ui";
 import { ChatComposerBar } from "../components/chat/ChatComposerBar";
 import { ChatHeader } from "../components/chat/ChatHeader";
 import { ChatThread } from "../components/chat/ChatThread";
-import { TodoPanel, extractLatestTodos } from "../components/chat/TodoPanel";
+import { TodoDrawer, extractLatestTodos } from "../components/chat/TodoPanel";
 import {
   VoiceCallDrawer,
   type VoiceCallDrawerState,
@@ -136,12 +136,15 @@ export function ChatPage() {
   const [typingDots, setTypingDots] = useState(false);
   const [soulSaving, setSoulSaving] = useState(false);
   const [soulDone, setSoulDone] = useState(false);
+  const [todoOpen, setTodoOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [voiceState, setVoiceState] = useState<VoiceCallDrawerState>({
     status: "idle",
     durationSeconds: 0,
     hasError: false,
   });
+  const pageRef = useRef<HTMLDivElement | null>(null);
+  const todoDrawerId = useId();
   const resumedRef = useRef<string | null>(null);
   const seedStartedRef = useRef<string | null>(null);
   const revealTimersRef = useRef<number[]>([]);
@@ -292,6 +295,7 @@ export function ChatPage() {
     setVisibleLimit(null);
     setTypingDots(false);
     setSoulDone(false);
+    setTodoOpen(false);
     setVoiceOpen(false);
     setVoiceState({ status: "idle", durationSeconds: 0, hasError: false });
     refreshSeqRef.current += 1;
@@ -669,6 +673,10 @@ export function ChatPage() {
     () => extractLatestTodos(visiblePersisted, live?.toolCalls),
     [visiblePersisted, live?.toolCalls],
   );
+  const hasTodos = Boolean(latestTodos && latestTodos.length > 0);
+  useEffect(() => {
+    if (!hasTodos) setTodoOpen(false);
+  }, [hasTodos]);
 
   const handleVoiceMessagesUpdated = useCallback(() => {
     void refreshMessages();
@@ -712,7 +720,7 @@ export function ChatPage() {
   }
 
   return (
-    <div className="relative flex h-full min-h-0 flex-col">
+    <div ref={pageRef} className="@container relative flex h-full min-h-0 flex-col">
       <ChatHeader
         streaming={streaming}
         isChannelMirror={isChannelMirror}
@@ -729,6 +737,10 @@ export function ChatPage() {
         voiceStatus={voiceState.hasError ? "error" : voiceState.status}
         voiceDurationSeconds={voiceState.durationSeconds}
         onToggleVoice={() => setVoiceOpen((prev) => !prev)}
+        todos={latestTodos}
+        todoOpen={todoOpen}
+        onToggleTodos={() => setTodoOpen((prev) => !prev)}
+        todoDrawerId={todoDrawerId}
       />
       {!isChannelMirror && (voiceModels.length > 0 || voiceOpen || voiceState.status === "active" || voiceState.status === "connecting" || voiceState.status === "ending") ? (
         <VoiceCallDrawer
@@ -742,30 +754,38 @@ export function ChatPage() {
           onStateChange={handleVoiceStateChange}
         />
       ) : null}
-      <ChatThread
-        currentUserName={currentUserName}
-        onStarter={starterPrompt}
-        onPairDevice={() => navigate("/devices")}
-        loading={messagesQuery.isLoading}
-        isError={messagesQuery.isError}
-        onRetry={() => void messagesQuery.refetch()}
-        persisted={visiblePersisted}
-        optimistic={optimistic}
-        live={live}
-        streaming={streaming}
-        typingDots={typingDots}
-        showSoulCard={isAtSoulStep}
-        soulSaving={soulSaving}
-        onSoulSave={handleSoulSave}
-        onSoulSkip={handleSoulSkip}
-        showStarterChips={showStarterChips}
-        approvals={approvals}
-        notice={notice}
-        sendError={sendError}
-        timezone={timezone}
-        onDecision={handleDecision}
-      />
-      <TodoPanel todos={latestTodos} streaming={streaming} />
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        <TodoDrawer
+          todos={latestTodos}
+          open={todoOpen}
+          onOpenChange={setTodoOpen}
+          containerRef={pageRef}
+          drawerId={todoDrawerId}
+        />
+        <ChatThread
+          currentUserName={currentUserName}
+          onStarter={starterPrompt}
+          onPairDevice={() => navigate("/devices")}
+          loading={messagesQuery.isLoading}
+          isError={messagesQuery.isError}
+          onRetry={() => void messagesQuery.refetch()}
+          persisted={visiblePersisted}
+          optimistic={optimistic}
+          live={live}
+          streaming={streaming}
+          typingDots={typingDots}
+          showSoulCard={isAtSoulStep}
+          soulSaving={soulSaving}
+          onSoulSave={handleSoulSave}
+          onSoulSkip={handleSoulSkip}
+          showStarterChips={showStarterChips}
+          approvals={approvals}
+          notice={notice}
+          sendError={sendError}
+          timezone={timezone}
+          onDecision={handleDecision}
+        />
+      </div>
       <ChatComposerBar
         readOnly={isChannelMirror}
         hasNoModel={me?.hasAnyModel === false}
