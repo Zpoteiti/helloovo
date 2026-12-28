@@ -9,6 +9,7 @@ import {
   sendMagicLinkEmail,
   sendPasswordResetEmail,
 } from "../lib/email.js";
+import { verifyOAuthInviteCookie } from "./middleware.js";
 
 const socialProviders: Record<string, { clientId: string; clientSecret: string }> = {};
 if (config.oauth.google) socialProviders.google = config.oauth.google;
@@ -44,6 +45,23 @@ export const auth = betterAuth({
     autoSignInAfterVerification: true,
   },
   socialProviders,
+  databaseHooks: {
+    user: {
+      create: {
+        before: async (_user, ctx) => {
+          if (!config.signupInviteCode) return;
+          const path = ctx?.path ?? "";
+          // /sign-up/email is already verified by authSecurityMiddleware.
+          if (path === "/sign-up/email") return;
+          const cookieHeader =
+            ctx?.headers?.get("cookie") ?? ctx?.request?.headers.get("cookie");
+          if (!verifyOAuthInviteCookie(cookieHeader)) {
+            return false;
+          }
+        },
+      },
+    },
+  },
   plugins: [
     magicLink({
       disableSignUp: Boolean(config.signupInviteCode),

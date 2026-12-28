@@ -225,6 +225,7 @@ export const zhCore = {
   "auth.verifySuccess": "邮箱验证成功，欢迎来到 helloovo！",
   "auth.oauthError": "无法使用 {provider} 登录。",
   "auth.inviteRequiredHint": "此服务器需要邀请码才能注册。",
+  "auth.oauthInviteRequired": "注册新账号需要邀请码。请在下方填写邀请码后，再点击「继续使用 Google」。",
   "auth.turnstileHint": "由 Cloudflare Turnstile 提供保护。",
   "auth.emailLabel": "邮箱地址",
 

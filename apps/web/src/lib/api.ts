@@ -83,10 +83,20 @@ export const api = {
       method: "POST",
       body: { email, redirectTo: "/auth?tab=login", turnstileToken },
     }),
-  oauthSignIn: (provider: string, callbackURL = "/") =>
+  oauthSignIn: (
+    provider: string,
+    callbackURL = "/",
+    errorCallbackURL?: string,
+    inviteCode?: string,
+  ) =>
     request<{ url?: string }>("/api/auth/sign-in/social", {
       method: "POST",
-      body: { provider, callbackURL },
+      body: {
+        provider,
+        callbackURL,
+        ...(errorCallbackURL ? { errorCallbackURL } : {}),
+        ...(inviteCode ? { inviteCode } : {}),
+      },
     }),
   signOut: () => request<unknown>("/api/auth/sign-out", { method: "POST", body: {} }),
   authorizeDesktop: (payload: {

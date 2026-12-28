@@ -1,7 +1,67 @@
 import type { MiddlewareHandler } from "hono";
 import { config } from "../config.js";
-import { safeEqualString } from "../lib/crypto.js";
+import { hmacSign, hmacVerify, safeEqualString, sha256Hex } from "../lib/crypto.js";
 import { verifyTurnstile } from "../security/turnstile.js";
+
+export const OAUTH_INVITE_COOKIE = "ovo_oauth_invite";
+const OAUTH_INVITE_TTL_SECONDS = 600;
+
+function oauthInvitePayload(inviteCode: string): string {
+  return `oauth-invite:${sha256Hex(inviteCode)}`;
+}
+
+export function signOAuthInviteCookie(inviteCode: string): string {
+  return hmacSign(oauthInvitePayload(inviteCode));
+}
+
+function readCookieValue(cookieHeader: string | null | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return null;
+}
+
+export function verifyOAuthInviteCookie(cookieHeader: string | null | undefined): boolean {
+  if (!config.signupInviteCode) return true;
+  const sig = readCookieValue(cookieHeader, OAUTH_INVITE_COOKIE);
+  if (!sig) return false;
+  return hmacVerify(oauthInvitePayload(config.signupInviteCode), sig);
+}
+
+function formatOAuthInviteCookie(value: string, maxAge: number): string {
+  const parts = [
+    `${OAUTH_INVITE_COOKIE}=${encodeURIComponent(value)}`,
+    "Path=/api/auth",
+    `Max-Age=${maxAge}`,
+    "HttpOnly",
+    "SameSite=Lax",
+  ];
+  if (config.isProduction) parts.push("Secure");
+  return parts.join("; ");
+}
+
+function appendSetCookie(
+  c: Parameters<MiddlewareHandler>[0],
+  cookie: string,
+): void {
+  try {
+    c.res.headers.append("Set-Cookie", cookie);
+  } catch {
+    const headers = new Headers(c.res.headers);
+    headers.append("Set-Cookie", cookie);
+    c.res = new Response(c.res.body, {
+      status: c.res.status,
+      statusText: c.res.statusText,
+      headers,
+    });
+  }
+}
 
 const TURNSTILE_PATHS = new Set([
   "/sign-up/email",
@@ -54,7 +114,9 @@ export const authSecurityMiddleware: MiddlewareHandler = async (c, next) => {
   const subPath = normalizeAuthSubPath(url.pathname.slice(prefix.length));
   const needsTurnstile = TURNSTILE_PATHS.has(subPath);
   const needsInvite = SIGNUP_PATHS.has(subPath);
-  if (!needsTurnstile && !needsInvite) {
+  const isSocialSignIn = subPath === "/sign-in/social";
+  const isOAuthCallback = subPath.startsWith("/callback/");
+  if (!needsTurnstile && !needsInvite && !isSocialSignIn && !isOAuthCallback) {
     await next();
     return;
   }
@@ -66,6 +128,31 @@ export const authSecurityMiddleware: MiddlewareHandler = async (c, next) => {
       body = (await c.req.raw.clone().json()) as AuthBody;
     } catch {
       body = {};
+    }
+  }
+
+  let pendingInviteCookie: string | null = null;
+  if (isSocialSignIn && config.signupInviteCode) {
+    const supplied =
+      readString(body.inviteCode) ??
+      readString(body.invite_code) ??
+      readString(c.req.header("x-ovo-invite-code"));
+    if (supplied) {
+      if (!safeEqualString(supplied, config.signupInviteCode)) {
+        return errorJson(
+          "invalid_invite_code",
+          "A valid signup invite code is required",
+          403,
+        );
+      }
+      pendingInviteCookie = formatOAuthInviteCookie(
+        signOAuthInviteCookie(supplied),
+        OAUTH_INVITE_TTL_SECONDS,
+      );
+    } else {
+      // Clear any stale invite authorization so new users must provide a fresh code,
+      // while existing users can still sign in seamlessly via Google without one.
+      pendingInviteCookie = formatOAuthInviteCookie("", 0);
     }
   }
 
@@ -105,4 +192,10 @@ export const authSecurityMiddleware: MiddlewareHandler = async (c, next) => {
   }
 
   await next();
+  if (pendingInviteCookie) {
+    appendSetCookie(c, pendingInviteCookie);
+  }
+  if (isOAuthCallback && config.signupInviteCode) {
+    appendSetCookie(c, formatOAuthInviteCookie("", 0));
+  }
 };

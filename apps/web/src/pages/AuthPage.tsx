@@ -62,6 +62,16 @@ export function AuthPage() {
   const oauthProviders = config?.oauthProviders ?? [];
 
   const nextPath = safeNextPath(searchParams.get("next"));
+  const oauthError = searchParams.get("error");
+
+  useEffect(() => {
+    if (oauthError === "unable_to_create_user" && inviteRequired) {
+      setTab("signup");
+      setError(t("auth.oauthInviteRequired"));
+    } else if (oauthError) {
+      setError(oauthError);
+    }
+  }, [oauthError, inviteRequired, t]);
 
   useEffect(() => {
     if (!isLoading && me) {
@@ -215,8 +225,17 @@ export function AuthPage() {
     const callbackURL = nextPath
       ? `/auth?next=${encodeURIComponent(nextPath)}`
       : "/auth";
+    const errorCallbackURL = nextPath
+      ? `/auth?tab=signup&next=${encodeURIComponent(nextPath)}`
+      : "/auth?tab=signup";
+    const suppliedInvite = inviteRequired ? inviteCode.trim() || undefined : undefined;
     try {
-      const res = await api.oauthSignIn(provider, callbackURL);
+      const res = await api.oauthSignIn(
+        provider,
+        callbackURL,
+        errorCallbackURL,
+        suppliedInvite,
+      );
       if (res?.url) {
         const parsed = new URL(res.url, window.location.origin);
         if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {

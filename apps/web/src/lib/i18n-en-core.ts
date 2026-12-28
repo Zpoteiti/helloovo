@@ -225,6 +225,7 @@ export const enCore = {
   "auth.verifySuccess": "Email verified. Welcome to helloovo!",
   "auth.oauthError": "Could not start sign-in with {provider}.",
   "auth.inviteRequiredHint": "An invite code is required to create an account on this server.",
+  "auth.oauthInviteRequired": "An invite code is required to create a new account. Enter your invite code below, then click Continue with Google.",
   "auth.turnstileHint": "Protected by Cloudflare Turnstile.",
   "auth.emailLabel": "Email address",
 
