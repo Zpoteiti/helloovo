@@ -5,6 +5,7 @@ export const ConversationKindSchema = z.enum([
   "side_quest",
   "automation",
   "channel_mirror",
+  "subagent",
 ]);
 export type ConversationKind = z.infer<typeof ConversationKindSchema>;
 
@@ -37,16 +38,17 @@ export const ApprovalDecisionChannelSchema = z.enum([
 ]);
 export type ApprovalDecisionChannel = z.infer<typeof ApprovalDecisionChannelSchema>;
 
-/**
- * Capability isolation: NO server STT-only Voice Step 1, NO server TTS.
- * OS dictation (e.g. Win+H) handles voice-to-text; Duplex voice uses `voice_realtime`.
- */
-export const ModelCapabilitySchema = z.enum([
-  "chat",
-  "fast_decision",
-  "voice_realtime",
-]);
+export const ModelCapabilitySchema = z.enum(["chat", "voice_realtime"]);
 export type ModelCapability = z.infer<typeof ModelCapabilitySchema>;
+
+export const VoiceProtocolSchema = z.enum([
+  "openai_webrtc",
+  "gemini_live_ws",
+]);
+export type VoiceProtocol = z.infer<typeof VoiceProtocolSchema>;
+
+export const VoiceCallStatusSchema = z.enum(["active", "ended", "failed"]);
+export type VoiceCallStatus = z.infer<typeof VoiceCallStatusSchema>;
 
 export const ProviderKindSchema = z.enum([
   "openai",
@@ -68,7 +70,7 @@ export const ReasoningTierSchema = z.enum([
 ]);
 export type ReasoningTier = z.infer<typeof ReasoningTierSchema>;
 
-export const PermissionModeSchema = z.enum(["read_only", "ask", "turbo"]);
+export const PermissionModeSchema = z.enum(["plan", "build", "unrestricted"]);
 export type PermissionMode = z.infer<typeof PermissionModeSchema>;
 
 export const PermissionVerdictSchema = z.enum(["allow", "ask", "deny"]);
@@ -118,7 +120,7 @@ export const ApprovalStatusSchema = z.enum([
 ]);
 export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>;
 
-export const GroupPolicySchema = z.enum(["mention_only", "smart_auto"]);
+export const GroupPolicySchema = z.enum(["mention_only"]);
 export type GroupPolicy = z.infer<typeof GroupPolicySchema>;
 
 export const HeartbeatIntervalSchema = z.enum(["off", "30m", "1h", "2h", "6h"]);
@@ -146,6 +148,38 @@ export function isReservedCloudTarget(name: string | null | undefined): boolean 
   const normalized = name.trim().toLowerCase();
   if (!normalized) return true;
   return (RESERVED_CLOUD_TARGETS as readonly string[]).includes(normalized);
+}
+
+/** LLM-facing routing parameter for paired devices (stripped before forwarding). */
+export const OVO_TARGET_DEVICE_PARAM = "ovo_target_device";
+
+/**
+ * Extract and remove the `ovo_target_device` routing parameter from tool input.
+ * Reserved cloud targets (server/cloud/sandbox) resolve to null so callers run
+ * in the cloud. The returned args never contain `ovo_target_device`.
+ */
+export function extractOvoTargetDevice(input: Record<string, unknown>): {
+  targetDevice: string | null;
+  args: Record<string, unknown>;
+} {
+  const rawValue = input[OVO_TARGET_DEVICE_PARAM];
+  const raw = typeof rawValue === "string" ? rawValue.trim() : "";
+  const args = { ...input };
+  delete args[OVO_TARGET_DEVICE_PARAM];
+  if (!raw || isReservedCloudTarget(raw)) {
+    return { targetDevice: null, args };
+  }
+  return { targetDevice: raw, args };
+}
+
+/** Remove `ovo_target_device` from arbitrary downstream MCP/device arguments. */
+export function stripOvoTargetDevice<T extends Record<string, unknown>>(
+  input: T,
+): Record<string, unknown> {
+  if (!(OVO_TARGET_DEVICE_PARAM in input)) return input;
+  const args = { ...input };
+  delete args[OVO_TARGET_DEVICE_PARAM];
+  return args;
 }
 
 /**

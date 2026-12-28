@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { streamRun } from "../../lib/sse";
 import type {
   MessageError,
@@ -24,6 +24,24 @@ interface RunStreamOptions {
   onApprovalResolved?: (approvalId: string) => void;
   onUsage?: (usage: { used: number; limit: number | null }) => void;
   onDone?: (runId: string, status: string, finalLive: LiveRun) => void;
+  onDisconnect?: (runId: string) => void;
+}
+
+const STREAM_RETRY_DELAYS_MS = [400, 800, 1500, 2500, 4000] as const;
+
+function waitWithSignal(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      resolve(false);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export function useRunStream(options: RunStreamOptions) {
@@ -101,6 +119,7 @@ export function useRunStream(options: RunStreamOptions) {
               durationMs: event.durationMs,
               summary: event.summary,
               status: event.ok ? "ok" : "error",
+              ...(event.images && event.images.length > 0 ? { images: event.images } : {}),
             };
             return {
               ...prev,
@@ -210,25 +229,57 @@ export function useRunStream(options: RunStreamOptions) {
       liveRef.current = initial;
       setLiveState(initial);
       setStreaming(true);
-      void streamRun(runId, afterSeq, handleEvent, controller.signal)
-        .then(() => {
-          if (!controller.signal.aborted) {
-            setStreaming(false);
-          }
-        })
-        .catch((error: unknown) => {
+      let sawDone = false;
+      let sawHttpError = false;
+      const onStreamEvent = (event: RunStreamEvent) => {
+        if (event.type === "done") sawDone = true;
+        if (event.type === "error" && event.code?.startsWith("http_")) {
+          sawHttpError = true;
+        }
+        handleEvent(event);
+      };
+      void (async () => {
+        let lastError: unknown = null;
+        for (let attempt = 0; attempt <= STREAM_RETRY_DELAYS_MS.length; attempt += 1) {
           if (controller.signal.aborted) return;
-          updateLive((prev) => ({
-            ...prev,
-            failed: true,
-            thinkingActive: false,
-            error: {
-              code: "stream_error",
-              message: error instanceof Error ? error.message : "Stream disconnected",
-            },
-          }));
-          setStreaming(false);
-        });
+          try {
+            lastError = null;
+            await streamRun(runId, seqRef.current, onStreamEvent, controller.signal);
+            if (controller.signal.aborted || sawDone || sawHttpError) {
+              if (!controller.signal.aborted) setStreaming(false);
+              return;
+            }
+          } catch (error) {
+            if (controller.signal.aborted) return;
+            lastError = error;
+          }
+          const delay = STREAM_RETRY_DELAYS_MS[attempt];
+          if (delay === undefined) break;
+          const keepGoing = await waitWithSignal(delay, controller.signal);
+          if (!keepGoing) return;
+        }
+        if (controller.signal.aborted) return;
+        setStreaming(false);
+        if (optionsRef.current.onDisconnect) {
+          optionsRef.current.onDisconnect(runId);
+        }
+        updateLive((prev) =>
+          prev.status !== "running"
+            ? prev
+            : {
+                ...prev,
+                failed: true,
+                thinkingActive: false,
+                error: {
+                  code: "stream_error",
+                  message:
+                    lastError instanceof Error
+                      ? lastError.message
+                      : "Stream disconnected",
+                },
+              },
+        );
+      })();
     },
     [handleEvent, updateLive],
   );
@@ -249,6 +300,13 @@ export function useRunStream(options: RunStreamOptions) {
     liveRef.current = null;
     setLiveState(null);
     setStreaming(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
   }, []);
 
   return { live, streaming, setLive, start, stop, clear };

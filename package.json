@@ -11,8 +11,8 @@
     "apps/*"
   ],
   "scripts": {
-    "build:packages": "npm run build --workspace @helloovo/shared --workspace @helloovo/mcp-ws-transport --workspace @helloovo/doc-parser",
-    "build:apps": "npm run build --workspace @helloovo/daemon --workspace @helloovo/server --workspace @helloovo/web",
+    "build:packages": "npm run build --workspace @helloovo/shared --workspace @helloovo/mcp-ws-transport",
+    "build:apps": "npm run build --workspace @helloovo/daemon --workspace @helloovo/server --workspace @helloovo/web && npm run build:main --workspace @helloovo/desktop",
     "build": "npm run build:packages && npm run build:apps",
     "typecheck": "npm run build:packages && npm run typecheck --workspaces --if-present",
     "test": "npm run build:packages && npm run test --workspaces --if-present",
@@ -21,6 +21,7 @@
     "dev:daemon": "npm run dev --workspace @helloovo/daemon"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "@types/node": "^26.6.12",
     "tsx": "^4.23.16",
     "typescript": "^5.9.3",

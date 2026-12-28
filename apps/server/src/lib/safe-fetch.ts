@@ -66,13 +66,57 @@ export function assertSafeOutboundUrl(rawUrl: string | URL): URL {
   if (url.username || url.password) {
     throw new SsrfBlockedError("Credentials in outbound URLs are not allowed");
   }
-  const hostname = url.hostname.replace(/^\[|\]$/g, "");
+  const hostname = url.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
   if (!hostname) throw new SsrfBlockedError("Outbound URL is missing a host");
   if (hostname === "localhost" || hostname.endsWith(".localhost")) {
     throw new SsrfBlockedError("Localhost outbound requests are blocked");
   }
   if (ipaddr.isValid(hostname)) {
     assertPublicAddress(hostname);
+  }
+  return url;
+}
+
+/**
+ * Validate an outbound endpoint URL at write time (e.g. model base URLs or
+ * MCP server URLs): enforces HTTPS when `requireHttps` is true (default),
+ * rejects URL-embedded credentials and localhost, and resolves DNS to reject
+ * any non-public unicast IP address.
+ */
+export async function assertSafeHttpsCredentialUrl(
+  rawUrl: string | URL,
+  options?: {
+    requireHttps?: boolean;
+    resolver?: (hostname: string) => Promise<LookupAddress[]>;
+  },
+): Promise<URL> {
+  const url = assertSafeOutboundUrl(rawUrl);
+  const requireHttps = options?.requireHttps ?? true;
+  if (requireHttps && url.protocol !== "https:") {
+    throw new SsrfBlockedError(
+      "HTTPS is required for external endpoints carrying credentials",
+    );
+  }
+  const hostname = url.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (!ipaddr.isValid(hostname)) {
+    const resolver =
+      options?.resolver ??
+      (async (host: string) => dnsLookup(host, { all: true, verbatim: true }));
+    let records: LookupAddress[];
+    try {
+      records = await resolver(hostname);
+    } catch (error) {
+      if (error instanceof SsrfBlockedError) throw error;
+      throw new SsrfBlockedError(
+        `Unable to resolve outbound host "${hostname}": ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (!records.length) {
+      throw new SsrfBlockedError(`No DNS records found for "${hostname}"`);
+    }
+    for (const record of records) {
+      assertPublicAddress(record.address);
+    }
   }
   return url;
 }
@@ -216,18 +260,4 @@ export async function safeFetch(
     if (timeout) clearTimeout(timeout);
     if (externalSignal) externalSignal.removeEventListener("abort", onAbort);
   }
-}
-
-export async function safeFetchJson<T = unknown>(
-  input: string | URL,
-  init: SafeFetchOptions = {},
-): Promise<T> {
-  const response = await safeFetch(input, init);
-  if (!response.ok) {
-    const body = await response.text().catch(() => "");
-    throw new Error(
-      `Outbound request failed with ${response.status}${body ? `: ${body.slice(0, 300)}` : ""}`,
-    );
-  }
-  return (await response.json()) as T;
 }

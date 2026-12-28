@@ -1,13 +1,15 @@
 import type { Context } from "hono";
 import type { ZodType } from "zod";
 import { ErrorCodes } from "@helloovo/shared";
+import { config } from "../config.js";
 import { resolveRequestUser, type AuthUser } from "../auth/context.js";
 import { AccessDeniedError, ResourceNotFoundError } from "../security/access.js";
 import { CapabilityMismatchError, ProviderConfigError } from "../models/registry.js";
 import { SsrfBlockedError } from "../lib/safe-fetch.js";
 import { StoragePathError } from "../storage/index.js";
 import { CryptoConfigError, DecryptionError } from "../lib/crypto.js";
-import { SandboxDisabledError } from "../agent/sandbox.js";
+import { SandboxDisabledError, SandboxOfflineError } from "../agent/sandbox.js";
+import { WorkspaceQuotaExceededError } from "../storage/quota.js";
 
 export class ApiHttpError extends Error {
   constructor(
@@ -56,8 +58,14 @@ export function handleRouteError(c: Context, error: unknown) {
   if (error instanceof StoragePathError) {
     return errorResponse(c, 400, ErrorCodes.VALIDATION_ERROR, error.message);
   }
+  if (error instanceof WorkspaceQuotaExceededError) {
+    return errorResponse(c, error.status, error.code, error.message);
+  }
   if (error instanceof SandboxDisabledError) {
     return errorResponse(c, 503, ErrorCodes.SANDBOX_DISABLED, error.message);
+  }
+  if (error instanceof SandboxOfflineError) {
+    return errorResponse(c, 503, ErrorCodes.SANDBOX_OFFLINE, error.message);
   }
   if (error instanceof CryptoConfigError || error instanceof DecryptionError) {
     return errorResponse(c, 500, ErrorCodes.INTERNAL_ERROR, error.message);
@@ -80,7 +88,7 @@ export function handleRouteError(c: Context, error: unknown) {
     c,
     500,
     ErrorCodes.INTERNAL_ERROR,
-    error instanceof Error ? error.message : "Internal server error",
+    !config.isProduction && error instanceof Error ? error.message : "Internal server error",
   );
 }
 
@@ -118,4 +126,31 @@ export function parseQueryInt(value: string | undefined, fallback: number): numb
   if (!value) return fallback;
   const parsed = Number.parseInt(value, 10);
   return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+export function sanitizeApproval<
+  T extends {
+    hmacSignature?: unknown;
+    secretValuesEncrypted?: unknown;
+    argumentsJson?: unknown;
+  },
+>(row: T) {
+  const { hmacSignature: _hmac, secretValuesEncrypted: _secrets, ...rest } = row;
+  const argsObj =
+    rest.argumentsJson && typeof rest.argumentsJson === "object" && !Array.isArray(rest.argumentsJson)
+      ? (rest.argumentsJson as Record<string, unknown>)
+      : undefined;
+  const requiresSecret = argsObj?.requiresSecret === true;
+  const secretFields =
+    Array.isArray(argsObj?.secretFields) && argsObj.secretFields.length > 0
+      ? argsObj.secretFields.map(String).filter(Boolean)
+      : requiresSecret
+        ? ["apiKey"]
+        : undefined;
+  return {
+    ...rest,
+    ...(argsObj ? { argsSummary: argsObj } : {}),
+    ...(requiresSecret ? { requiresSecret: true } : {}),
+    ...(secretFields ? { secretFields } : {}),
+  };
 }

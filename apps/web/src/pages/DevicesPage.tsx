@@ -1,10 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
-import { Link } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Apple,
-  AudioLines,
   Check,
   Clock,
   Copy,
@@ -14,10 +12,8 @@ import {
   RefreshCw,
   Server,
   Terminal,
-  TriangleAlert,
-  Zap,
 } from "lucide-react";
-import { api, ApiError } from "../lib/api";
+import { api, errorText } from "../lib/api";
 import { detectPlatform } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import type { PairingCodeResponse } from "../lib/types";
@@ -34,6 +30,16 @@ import {
 import { DeviceList } from "../components/devices/DeviceList";
 
 const RELEASES_URL = "https://github.com/Zpoteiti/helloovo/releases/latest";
+const DESKTOP_DOWNLOAD_ASSETS = {
+  win32: "helloovo-Windows-x64-setup.exe",
+  linux: "helloovo-Linux-x64.AppImage",
+  darwin: "helloovo-macOS-arm64.dmg",
+} as const;
+
+function desktopDownloadUrl(os: keyof typeof DESKTOP_DOWNLOAD_ASSETS): string {
+  const asset = DESKTOP_DOWNLOAD_ASSETS[os];
+  return asset ? `${RELEASES_URL}/download/${asset}` : RELEASES_URL;
+}
 
 function formatCountdown(ms: number): string {
   const totalSeconds = Math.max(0, Math.floor(ms / 1000));
@@ -54,7 +60,6 @@ export function DevicesPage() {
   const [generating, setGenerating] = useState(false);
   const [pairError, setPairError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
-  const generatedRef = useRef(false);
 
   const generateCode = useCallback(async () => {
     setGenerating(true);
@@ -64,17 +69,11 @@ export function DevicesPage() {
       setPairing(res);
       setNow(Date.now());
     } catch (err) {
-      setPairError(err instanceof ApiError ? err.message : t("common.error"));
+      setPairError(errorText(err, t("common.error")));
     } finally {
       setGenerating(false);
     }
   }, [t]);
-
-  useEffect(() => {
-    if (generatedRef.current) return;
-    generatedRef.current = true;
-    void generateCode();
-  }, [generateCode]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
@@ -86,12 +85,12 @@ export function DevicesPage() {
     (typeof window !== "undefined" ? window.location.origin : "https://app.helloovo.com");
   const serverUrl = rawServerUrl.replace(/\/+$/, "");
   const installCommand = `curl -fsSL ${serverUrl}/install.sh | bash`;
+  const pairCommand = pairing
+    ? pairing.command || `ovo pair --server ${serverUrl} --code ${pairing.code}`
+    : "";
   const expiresMs = pairing?.expiresAt ? new Date(pairing.expiresAt).getTime() : 0;
   const remaining = expiresMs - now;
   const expired = pairing ? remaining <= 0 : false;
-  const capabilities = devicesQuery.data?.capabilitiesAvailable ?? {};
-  const missingVoice = capabilities.voiceRealtime === false;
-  const missingFast = capabilities.fastDecision === false;
   const detected = detectPlatform();
   const detectedLabel =
     detected === "win32"
@@ -104,24 +103,28 @@ export function DevicesPage() {
     os: "win32" | "darwin" | "linux";
     label: string;
     files: string;
+    url: string;
     icon: ReactNode;
   }> = [
     {
       os: "win32",
       label: t("devices.windows"),
       files: t("devices.exe"),
+      url: desktopDownloadUrl("win32"),
       icon: <Monitor className="h-4 w-4" />,
     },
     {
       os: "linux",
       label: t("devices.linux"),
       files: `${t("devices.appImage")} / ${t("devices.deb")}`,
+      url: desktopDownloadUrl("linux"),
       icon: <Terminal className="h-4 w-4" />,
     },
     {
       os: "darwin",
       label: t("devices.macos"),
       files: t("devices.dmg"),
+      url: desktopDownloadUrl("darwin"),
       icon: <Apple className="h-4 w-4" />,
     },
   ];
@@ -144,47 +147,6 @@ export function DevicesPage() {
             </Button>
           }
         />
-
-        {missingVoice || missingFast ? (
-          <div className="rounded-xl border border-dashed border-border bg-surface2/40 p-4">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="space-y-2.5">
-                {missingVoice ? (
-                  <div className="flex items-start gap-2.5 text-muted opacity-80">
-                    <AudioLines className="mt-0.5 h-4 w-4 shrink-0 text-faint" />
-                    <div>
-                      <p className="text-xs font-medium text-text">
-                        {t("devices.voiceUnavailableTitle")}
-                      </p>
-                      <p className="mt-0.5 text-[11px] leading-relaxed text-faint">
-                        {t("devices.voiceUnavailableDesc")}
-                      </p>
-                    </div>
-                  </div>
-                ) : null}
-                {missingFast ? (
-                  <div className="flex items-start gap-2.5 text-muted opacity-80">
-                    <Zap className="mt-0.5 h-4 w-4 shrink-0 text-faint" />
-                    <div>
-                      <p className="text-xs font-medium text-text">
-                        {t("devices.fastUnavailableTitle")}
-                      </p>
-                      <p className="mt-0.5 text-[11px] leading-relaxed text-faint">
-                        {t("devices.fastUnavailableDesc")}
-                      </p>
-                    </div>
-                  </div>
-                ) : null}
-              </div>
-              <Link to="/settings">
-                <Button variant="secondary" size="sm">
-                  <TriangleAlert className="h-3.5 w-3.5" />
-                  {t("devices.configureModels")}
-                </Button>
-              </Link>
-            </div>
-          </div>
-        ) : null}
 
         <div className="grid gap-4 lg:grid-cols-2">
           <Card className="flex flex-col p-5">
@@ -230,7 +192,11 @@ export function DevicesPage() {
                     ) : (
                       <RefreshCw className="h-3.5 w-3.5" />
                     )}
-                    {generating ? t("devices.generating") : t("devices.refreshCode")}
+                    {generating
+                      ? t("devices.generating")
+                      : pairing
+                        ? t("devices.refreshCode")
+                        : t("devices.generateCode")}
                   </Button>
                 </div>
 
@@ -266,12 +232,12 @@ export function DevicesPage() {
                           : t("devices.expiresIn", { time: formatCountdown(remaining) })}
                       </span>
                     </div>
-                    {pairing.command ? (
+                    {pairCommand ? (
                       <div className="mt-2 flex items-center gap-2 rounded-lg border border-border bg-bg/60 px-2.5 py-1.5">
                         <code className="min-w-0 flex-1 overflow-x-auto font-mono text-[11px] whitespace-nowrap text-muted">
-                          {pairing.command}
+                          {pairCommand}
                         </code>
-                        <CopyButton text={pairing.command} />
+                        <CopyButton text={pairCommand} />
                       </div>
                     ) : null}
                   </div>
@@ -328,7 +294,11 @@ export function DevicesPage() {
                     </p>
                   </div>
                 </div>
-                <a href={RELEASES_URL} target="_blank" rel="noreferrer noopener">
+                <a
+                  href={detectedArtifact?.url ?? RELEASES_URL}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                >
                   <Button variant="primary" size="sm">
                     <Download className="h-3.5 w-3.5" />
                     {t("devices.downloadFor", { os: detectedLabel })}
@@ -341,7 +311,7 @@ export function DevicesPage() {
               {desktopArtifacts.map((artifact) => (
                 <a
                   key={artifact.os}
-                  href={RELEASES_URL}
+                  href={artifact.url}
                   target="_blank"
                   rel="noreferrer noopener"
                   className={cn(
@@ -413,10 +383,7 @@ export function DevicesPage() {
           ) : devicesQuery.isError ? (
             <InlineAlert tone="error">{t("common.networkError")}</InlineAlert>
           ) : (
-            <DeviceList
-              devices={devicesQuery.data?.devices ?? []}
-              capabilitiesAvailable={capabilities}
-            />
+            <DeviceList devices={devicesQuery.data?.devices ?? []} />
           )}
         </section>
       </div>

@@ -1,28 +1,117 @@
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, or } from "drizzle-orm";
 import { db } from "../db/index.js";
 import {
   members,
   mcpServers,
+  modelEndpoints,
   modelPricingOverrides,
   providerCredentials,
   type Conversation,
 } from "../db/schema.js";
-import type { ModelRef } from "@helloovo/shared";
+import {
+  findProviderPresetForCredential,
+  stripLitellmProviderPrefix,
+  type ModelRef,
+  type ReasoningTier,
+} from "@helloovo/shared";
+import { findCatalogEntry, getModelCatalog } from "../models/catalog.js";
 import { CapabilityMismatchError } from "../models/registry.js";
 import { decryptAtRest } from "../lib/crypto.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
+import {
+  listAccessibleMcpServers,
+  resolveUserMcpBearerToken,
+} from "../mcp/oauth.js";
+import { canAccessModelCredential } from "../security/access.js";
+import { scoreToolSearchMatch } from "./tool-search.js";
 
 export function resolveModelRef(input: {
   requested?: ModelRef | null;
   conversation: Conversation;
   preference?: ModelRef | null;
 }): ModelRef | null {
-  return input.requested ?? input.conversation.lastUsedModelJson ?? input.preference ?? null;
+  // Cross-channel default: user_preferences.lastUsedModelJson wins over a
+  // stale per-conversation selection unless the caller explicitly requests one.
+  return input.requested ?? input.preference ?? input.conversation.lastUsedModelJson ?? null;
+}
+
+const PREFERRED_DEFAULT_MODELS: Record<string, readonly string[]> = {
+  openai: ["gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini", "gpt-4o"],
+  anthropic: ["claude-sonnet-4-5", "claude-haiku-4-5", "claude-3-5-sonnet-latest"],
+  google: [
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-flash-lite-latest",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+  ],
+  deepseek: ["deepseek-chat", "deepseek-reasoner"],
+  xai: ["grok-3-mini", "grok-3"],
+  groq: ["llama-3.3-70b-versatile"],
+  mistral: ["mistral-large-latest"],
+  moonshot: ["kimi-k2", "moonshot-v1-auto"],
+  zhipu: ["glm-4.5", "glm-4.5-air"],
+  minimax: ["MiniMax-M1"],
+  dashscope: ["qwen-max", "qwen-plus"],
+};
+
+export function pickDefaultModelIdForCredential(credential: {
+  provider: string;
+  baseUrl?: string | null;
+  modelIdsJson?: string[] | null;
+}): string {
+  const configured = credential.modelIdsJson?.find((id) => Boolean(id?.trim()));
+  if (configured) return configured.trim();
+
+  const preset = findProviderPresetForCredential(
+    credential.provider,
+    credential.baseUrl,
+  );
+  if (preset?.isCustom) {
+    throw Object.assign(
+      new Error(
+        `No model selected for custom provider "${credential.baseUrl ?? credential.provider}". Please choose a model in the chat picker or configure Model IDs in Settings → Models.`,
+      ),
+      { code: "no_model_configured" },
+    );
+  }
+  const catalog = getModelCatalog("chat");
+  const matchingIds: string[] = [];
+  for (const entry of catalog) {
+    const matchesPreset =
+      preset && preset.litellmProviders.length > 0
+        ? entry.litellmProvider
+          ? preset.litellmProviders.includes(entry.litellmProvider.toLowerCase())
+          : entry.provider === preset.provider
+        : entry.provider === credential.provider;
+    if (!matchesPreset) continue;
+    matchingIds.push(stripLitellmProviderPrefix(entry.modelId, entry.litellmProvider));
+  }
+
+  const preferred = (preset && PREFERRED_DEFAULT_MODELS[preset.id]) ?? [];
+  for (const candidate of preferred) {
+    const exact = matchingIds.find((id) => id.toLowerCase() === candidate.toLowerCase());
+    if (exact) return exact;
+  }
+  const cleanFirst = matchingIds.find(
+    (id) => !/(robotics|deep-research|tts|embedding|whisper|imagen|veo)/i.test(id),
+  );
+  if (cleanFirst) return cleanFirst;
+  if (matchingIds[0]) return matchingIds[0];
+  if (preferred[0]) return preferred[0];
+
+  throw Object.assign(
+    new Error(
+      `No model selected for "${credential.provider}". Please choose a model in the chat picker or configure Model IDs in Settings → Models.`,
+    ),
+    { code: "no_model_configured" },
+  );
 }
 
 export async function resolveChatCredential(
   userId: string,
   modelRef: ModelRef | null,
+  options: { allowFallback?: boolean } = {},
 ) {
   if (modelRef) {
     const [row] = await db
@@ -30,28 +119,29 @@ export async function resolveChatCredential(
       .from(providerCredentials)
       .where(eq(providerCredentials.id, modelRef.credentialId))
       .limit(1);
+    let usable = false;
     if (!row) {
-      throw Object.assign(new Error("Model credential not found"), {
-        code: "not_found",
-      });
-    }
-    if (row.capability !== "chat") {
-      throw new CapabilityMismatchError(row.capability, "chat");
-    }
-    if (row.userId && row.userId !== userId) {
-      const memberOrgIds = (
-        await db
-          .select({ orgId: members.organizationId })
-          .from(members)
-          .where(eq(members.userId, userId))
-      ).map((item) => item.orgId);
-      if (!row.orgId || !memberOrgIds.includes(row.orgId)) {
+      if (!options.allowFallback) {
+        throw Object.assign(new Error("Model credential not found"), {
+          code: "not_found",
+        });
+      }
+    } else if (row.capability !== "chat") {
+      if (!options.allowFallback) {
+        throw new CapabilityMismatchError(row.capability, "chat");
+      }
+    } else if (!(await canAccessModelCredential(userId, row))) {
+      if (!options.allowFallback) {
         throw Object.assign(new Error("Model credential not accessible"), {
           code: "forbidden",
         });
       }
+    } else {
+      usable = true;
     }
-    return { credential: row, modelId: modelRef.modelId };
+    if (usable && row) {
+      return { credential: row, modelId: modelRef.modelId };
+    }
   }
   const [personal] = await db
     .select()
@@ -67,7 +157,7 @@ export async function resolveChatCredential(
   if (personal) {
     return {
       credential: personal,
-      modelId: personal.modelIdsJson[0] ?? "gpt-4o-mini",
+      modelId: pickDefaultModelIdForCredential(personal),
     };
   }
   const orgRows = await db
@@ -90,7 +180,7 @@ export async function resolveChatCredential(
     if (shared) {
       return {
         credential: shared,
-        modelId: shared.modelIdsJson[0] ?? "gpt-4o-mini",
+        modelId: pickDefaultModelIdForCredential(shared),
       };
     }
   }
@@ -99,26 +189,251 @@ export async function resolveChatCredential(
   });
 }
 
-export async function fetchPricingOverride(modelId: string) {
+export async function fetchPricingOverride(modelId: string, userId?: string) {
+  const conditions = [eq(modelPricingOverrides.modelId, modelId)];
+  if (userId) conditions.push(eq(modelPricingOverrides.userId, userId));
   const [row] = await db
     .select()
     .from(modelPricingOverrides)
-    .where(eq(modelPricingOverrides.modelId, modelId))
+    .where(and(...conditions))
     .limit(1);
   return row ?? null;
 }
 
+export function validateReasoningForModel(
+  modelId: string,
+  candidate?: string | null,
+): Exclude<ReasoningTier, "provider-default"> | undefined {
+  if (!candidate || candidate === "provider-default") return undefined;
+  const allowed = findCatalogEntry(modelId)?.reasoningLevels ?? [];
+  if (allowed.length === 0 || allowed.includes(candidate as ReasoningTier)) {
+    return candidate as Exclude<ReasoningTier, "provider-default">;
+  }
+  return undefined;
+}
+
+export interface SubagentCredentialLike {
+  id: string;
+  userId: string | null;
+  orgId: string | null;
+  provider: string;
+  baseUrl: string | null;
+  capability: string;
+  modelIdsJson: string[] | null;
+}
+
+/**
+ * Pure matcher for resolving a parent agent's optional `model` string on
+ * `delegate_subagent` across accessible chat credentials.
+ */
+export function matchSubagentModelCandidate<T extends SubagentCredentialLike>(input: {
+  requestedModel: string;
+  credentials: T[];
+  endpointModelIdsByCredential?: Map<string, string[]>;
+  parentCredentialId?: string | null;
+  parentModelId?: string | null;
+  userId: string;
+}): { credential: T; modelId: string } | null {
+  const raw = input.requestedModel.trim();
+  if (!raw) return null;
+
+  // Support explicit "<credentialId>:<modelId>" when the prefix matches a real
+  // accessible credential ID (so OpenRouter IDs like "meta-llama/x:free" stay intact).
+  const colonIdx = raw.indexOf(":");
+  if (colonIdx > 0) {
+    const maybeCredId = raw.slice(0, colonIdx).trim();
+    const maybeModelId = raw.slice(colonIdx + 1).trim();
+    const exactCred = input.credentials.find((cred) => cred.id === maybeCredId);
+    if (exactCred && maybeModelId) {
+      return { credential: exactCred, modelId: maybeModelId };
+    }
+  }
+
+  const needle = raw.toLowerCase();
+  const catalog = getModelCatalog("chat");
+  const ranked: Array<{ score: number; credential: T; modelId: string }> = [];
+
+  for (const cred of input.credentials) {
+    const scopeBonus = cred.userId === input.userId ? 20 : 0;
+    const parentBonus =
+      input.parentCredentialId && cred.id === input.parentCredentialId ? 10 : 0;
+
+    if (
+      input.parentCredentialId &&
+      input.parentModelId &&
+      cred.id === input.parentCredentialId &&
+      input.parentModelId.toLowerCase() === needle
+    ) {
+      ranked.push({ score: 100 + scopeBonus + parentBonus, credential: cred, modelId: input.parentModelId });
+      continue;
+    }
+
+    const explicitIds = [
+      ...(cred.modelIdsJson ?? []),
+      ...(input.endpointModelIdsByCredential?.get(cred.id) ?? []),
+    ].filter((id) => id && id !== "*");
+    const explicitHit = explicitIds.find((id) => id.trim().toLowerCase() === needle);
+    if (explicitHit) {
+      ranked.push({ score: 80 + scopeBonus + parentBonus, credential: cred, modelId: explicitHit.trim() });
+      continue;
+    }
+
+    const preset = findProviderPresetForCredential(cred.provider, cred.baseUrl);
+    if (preset?.isCustom) continue;
+
+    for (const entry of catalog) {
+      const matchesPreset =
+        preset && preset.litellmProviders.length > 0
+          ? entry.litellmProvider
+            ? preset.litellmProviders.includes(entry.litellmProvider.toLowerCase())
+            : entry.provider === preset.provider
+          : entry.provider === cred.provider;
+      if (!matchesPreset) continue;
+      const stripped = stripLitellmProviderPrefix(entry.modelId, entry.litellmProvider);
+      if (stripped.toLowerCase() === needle || entry.modelId.toLowerCase() === needle) {
+        ranked.push({ score: 40 + scopeBonus + parentBonus, credential: cred, modelId: stripped });
+        break;
+      }
+    }
+  }
+
+  if (ranked.length === 0) return null;
+  ranked.sort((a, b) => b.score - a.score);
+  return { credential: ranked[0]!.credential, modelId: ranked[0]!.modelId };
+}
+
+export async function resolveSubagentModel(input: {
+  userId: string;
+  requestedModel?: string | null;
+  requestedReasoning?: string | null;
+  userDefault?: ModelRef | null;
+  /** Optional fallback chat model ref used when no parent chat model exists (e.g. voice callers). */
+  fallbackModelRef?: ModelRef | null;
+  parent?: {
+    credential: typeof providerCredentials.$inferSelect;
+    modelId: string;
+    reasoning?: Exclude<ReasoningTier, "provider-default">;
+  } | null;
+}): Promise<{
+  credential: typeof providerCredentials.$inferSelect;
+  modelId: string;
+  reasoning?: Exclude<ReasoningTier, "provider-default">;
+  source: "override" | "user_default" | "parent" | "fallback";
+}> {
+  const requested = input.requestedModel?.trim();
+  if (requested) {
+    const memberRows = await db
+      .select({ orgId: members.organizationId })
+      .from(members)
+      .where(eq(members.userId, input.userId));
+    const orgIds = memberRows.map((row) => row.orgId);
+    const scopeConds = [eq(providerCredentials.userId, input.userId)];
+    if (orgIds.length > 0) {
+      scopeConds.push(inArray(providerCredentials.orgId, orgIds));
+    }
+    const creds = await db
+      .select()
+      .from(providerCredentials)
+      .where(and(eq(providerCredentials.capability, "chat"), or(...scopeConds)))
+      .orderBy(desc(providerCredentials.createdAt));
+    const credIds = creds.map((cred) => cred.id);
+    const endpointMap = new Map<string, string[]>();
+    if (credIds.length > 0) {
+      const epRows = await db
+        .select({ credentialId: modelEndpoints.credentialId, modelId: modelEndpoints.modelId })
+        .from(modelEndpoints)
+        .where(inArray(modelEndpoints.credentialId, credIds));
+      for (const ep of epRows) {
+        if (ep.modelId === "*") continue;
+        const list = endpointMap.get(ep.credentialId) ?? [];
+        list.push(ep.modelId);
+        endpointMap.set(ep.credentialId, list);
+      }
+    }
+    const matched = matchSubagentModelCandidate({
+      requestedModel: requested,
+      credentials: creds,
+      endpointModelIdsByCredential: endpointMap,
+      parentCredentialId: input.parent?.credential.id ?? null,
+      parentModelId: input.parent?.modelId ?? null,
+      userId: input.userId,
+    });
+    if (!matched) {
+      throw Object.assign(
+        new Error(
+          `Subagent model "${requested}" was not found under your accessible chat credentials. Omit "model" to use the default subagent model, or call tool_search("ovo_models_list") to inspect configured credentials.`,
+        ),
+        { code: "model_not_found" },
+      );
+    }
+    return {
+      credential: matched.credential,
+      modelId: matched.modelId,
+      reasoning: validateReasoningForModel(
+        matched.modelId,
+        input.requestedReasoning ?? undefined,
+      ),
+      source: "override",
+    };
+  }
+
+  if (input.userDefault) {
+    try {
+      const resolved = await resolveChatCredential(input.userId, input.userDefault, {
+        allowFallback: false,
+      });
+      return {
+        credential: resolved.credential,
+        modelId: resolved.modelId,
+        reasoning: validateReasoningForModel(
+          resolved.modelId,
+          input.requestedReasoning ?? input.userDefault.reasoning,
+        ),
+        source: "user_default",
+      };
+    } catch {
+      // Stale/deleted default subagent credential gracefully falls back to parent/chat fallback.
+    }
+  }
+
+  if (input.parent && input.parent.credential.capability === "chat") {
+    return {
+      credential: input.parent.credential,
+      modelId: input.parent.modelId,
+      reasoning: validateReasoningForModel(
+        input.parent.modelId,
+        input.requestedReasoning ?? input.parent.reasoning,
+      ),
+      source: "parent",
+    };
+  }
+
+  const fallback = await resolveChatCredential(
+    input.userId,
+    input.fallbackModelRef ?? null,
+    { allowFallback: true },
+  );
+  return {
+    credential: fallback.credential,
+    modelId: fallback.modelId,
+    reasoning: validateReasoningForModel(
+      fallback.modelId,
+      input.requestedReasoning ?? input.fallbackModelRef?.reasoning,
+    ),
+    source: "fallback",
+  };
+}
+
 export async function searchCloudToolsForUser(userId: string, query: string) {
-  const servers = await db
-    .select()
-    .from(mcpServers)
-    .where(and(eq(mcpServers.ownerUserId, userId), eq(mcpServers.enabled, true)));
-  const results: Array<{ name: string; description?: string; inputSchema?: unknown }> = [];
+  const servers = await listAccessibleMcpServers(userId);
+  const scored: Array<{
+    score: number;
+    tool: { name: string; description?: string; inputSchema?: unknown };
+  }> = [];
   for (const server of servers) {
     try {
-      const bearerToken = server.encryptedSecret
-        ? decryptAtRest(server.encryptedSecret)
-        : undefined;
+      const bearerToken = await resolveUserMcpBearerToken(userId, server);
+      if (server.authType === "oauth" && !bearerToken) continue;
       const tools = await cloudMcpHub.listTools({
         userId,
         serverId: server.id,
@@ -127,17 +442,23 @@ export async function searchCloudToolsForUser(userId: string, query: string) {
         bearerToken,
       });
       for (const tool of tools) {
-        const hay = `${tool.name} ${tool.description ?? ""}`.toLowerCase();
-        if (query && !hay.includes(query.toLowerCase())) continue;
-        results.push({
-          name: `${server.name}__${tool.name}`,
-          description: tool.description,
-          inputSchema: tool.inputSchema,
+        const hay = `${server.name} ${tool.name} ${tool.description ?? ""}`;
+        const score = scoreToolSearchMatch(hay, query);
+        if (score <= 0) continue;
+        scored.push({
+          score,
+          tool: {
+            name: `${server.name}__${tool.name}`,
+            description: tool.description,
+            inputSchema: tool.inputSchema,
+          },
         });
       }
     } catch {
       // Unreachable cloud server is ignored for search.
     }
   }
-  return results;
+  return scored
+    .sort((a, b) => b.score - a.score)
+    .map((entry) => entry.tool);
 }

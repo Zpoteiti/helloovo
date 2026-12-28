@@ -1,42 +1,7 @@
 import { and, eq, gt, isNull, or } from "drizzle-orm";
 import { db } from "../db/index.js";
 import { apiKeys, users } from "../db/schema.js";
-import { generateToken, sha256Hex } from "../lib/crypto.js";
-
-export interface PersonalApiKeyResult {
-  id: string;
-  token: string;
-  prefix: string;
-  name: string;
-  expiresAt: Date | null;
-}
-
-export async function createPersonalApiKey(input: {
-  userId: string;
-  name: string;
-  scopes?: string[];
-  expiresAt?: Date | null;
-}): Promise<PersonalApiKeyResult> {
-  const token = `ovo_pat_${generateToken(32)}`;
-  const prefix = token.slice(0, 16);
-  const id = crypto.randomUUID();
-  await db.insert(apiKeys).values({
-    id,
-    userId: input.userId,
-    name: input.name,
-    keyHash: sha256Hex(token),
-    keyPrefix: prefix,
-    scopes: input.scopes ?? ["*"],
-    expiresAt: input.expiresAt ?? null,
-  });
-  return {
-    id,
-    token,
-    prefix,
-    name: input.name,
-    expiresAt: input.expiresAt ?? null,
-  };
-}
+import { sha256Hex } from "../lib/crypto.js";
 
 export async function resolvePersonalApiKey(
   token: string,

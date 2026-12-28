@@ -8,12 +8,11 @@ import {
   sendEmail,
   sendMagicLinkEmail,
   sendPasswordResetEmail,
-  sendVerificationEmail,
 } from "../lib/email.js";
+import { verifyOAuthInviteCookie } from "./middleware.js";
 
 const socialProviders: Record<string, { clientId: string; clientSecret: string }> = {};
 if (config.oauth.google) socialProviders.google = config.oauth.google;
-if (config.oauth.discord) socialProviders.discord = config.oauth.discord;
 
 export const auth = betterAuth({
   appName: "helloovo",
@@ -44,13 +43,28 @@ export const auth = betterAuth({
   emailVerification: {
     sendOnSignUp: true,
     autoSignInAfterVerification: true,
-    sendVerificationEmail: async ({ user, url }) => {
-      await sendVerificationEmail(user.email, user.name, url);
-    },
   },
   socialProviders,
+  databaseHooks: {
+    user: {
+      create: {
+        before: async (_user, ctx) => {
+          if (!config.signupInviteCode) return;
+          const path = ctx?.path ?? "";
+          // /sign-up/email is already verified by authSecurityMiddleware.
+          if (path === "/sign-up/email") return;
+          const cookieHeader =
+            ctx?.headers?.get("cookie") ?? ctx?.request?.headers.get("cookie");
+          if (!verifyOAuthInviteCookie(cookieHeader)) {
+            return false;
+          }
+        },
+      },
+    },
+  },
   plugins: [
     magicLink({
+      disableSignUp: Boolean(config.signupInviteCode),
       sendMagicLink: async ({ email, url }) => {
         await sendMagicLinkEmail(email, url);
       },
@@ -59,8 +73,10 @@ export const auth = betterAuth({
       allowUserToCreateOrganization: true,
     }),
     emailOTP({
+      disableSignUp: Boolean(config.signupInviteCode),
       overrideDefaultEmailVerification: true,
       sendVerificationOnSignUp: true,
+      otpLength: 6,
       storeOTP: "hashed",
       sendVerificationOTP: async ({ email, otp, type }) => {
         const subject =
@@ -92,6 +108,5 @@ export type Auth = typeof auth;
 export function listConfiguredOAuthProviders(): string[] {
   const providers: string[] = [];
   if (config.oauth.google) providers.push("google");
-  if (config.oauth.discord) providers.push("discord");
   return providers;
 }

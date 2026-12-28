@@ -42,7 +42,7 @@ export interface CredentialMaterial {
 }
 
 export interface CreateModelOptions {
-  capability?: Extract<ModelCapability, "chat" | "fast_decision">;
+  capability?: ModelCapability;
   apiKey?: string;
   fetch?: typeof fetch;
 }
@@ -60,7 +60,7 @@ export function resolveCredentialApiKey(
 /**
  * Explicit AI SDK provider factory. There is no hidden gateway, and capability
  * isolation is enforced before any provider object is constructed:
- * a `voice_realtime` credential can NEVER instantiate a chat model.
+ * credentials must match the requested capability.
  */
 export function createLanguageModel(
   credential: CredentialMaterial,

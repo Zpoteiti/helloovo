@@ -10,7 +10,6 @@ import {
   importPrivateKeyPem,
   publicKeyFromPrivate,
   signWithPrivateKey,
-  verifyWithPublicKey,
   type Ed25519Keypair,
 } from "../lib/crypto.js";
 
@@ -93,22 +92,9 @@ export async function getServerFingerprint(): Promise<string> {
   return (await getServerIdentity()).fingerprint;
 }
 
-export function resetServerIdentityCacheForTests(): void {
-  cachedIdentity = null;
-  ephemeralIdentity = null;
-}
-
 export function signServerChallenge(
   identity: ServerIdentity,
   payload: string,
 ): string {
   return signWithPrivateKey(identity.privateKey, payload);
-}
-
-export function verifyServerChallenge(
-  identity: ServerIdentity,
-  payload: string,
-  signature: string,
-): boolean {
-  return verifyWithPublicKey(identity.publicKey, payload, signature);
 }

@@ -2,31 +2,30 @@ import { useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
-  AudioLines,
   CheckCircle2,
   ChevronDown,
   Cpu,
+  Phone,
   Plus,
+  Share2,
   Trash2,
   TriangleAlert,
-  Zap,
 } from "lucide-react";
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { ResourceShareDialog } from "./ResourceShareDialog";
 import { parseModelIds } from "../lib/format";
 import {
-  PROVIDER_OPTIONS,
+  PROVIDER_PRESETS,
   capabilityDescKey,
   capabilityTitleKey,
-  providerDefaultBaseUrl,
+  findProviderPreset,
   providerLabel,
-  providerModelPlaceholder,
 } from "../lib/models";
 import type {
   CreateProviderCredentialInput,
   ModelCapability,
   ProviderCredential,
-  ProviderKind,
 } from "../lib/types";
 import {
   Badge,
@@ -42,9 +41,11 @@ import {
 } from "./ui";
 
 function CapabilityIcon({ capability }: { capability: ModelCapability }) {
-  if (capability === "fast_decision") return <Zap className="h-4 w-4" />;
-  if (capability === "voice_realtime") return <AudioLines className="h-4 w-4" />;
-  return <Cpu className="h-4 w-4" />;
+  return capability === "voice_realtime" ? (
+    <Phone className="h-4 w-4" />
+  ) : (
+    <Cpu className="h-4 w-4" />
+  );
 }
 
 export function ModelProviderPanel({
@@ -53,6 +54,7 @@ export function ModelProviderPanel({
   credentials,
   defaultOpen = false,
   startWithFormOpen = false,
+  oauthReturnTo,
   topContent,
   onSaved,
 }: {
@@ -61,18 +63,20 @@ export function ModelProviderPanel({
   credentials: ProviderCredential[];
   defaultOpen?: boolean;
   startWithFormOpen?: boolean;
+  oauthReturnTo?: "/setup" | "/settings?tab=models";
   topContent?: ReactNode;
-  onSaved?: () => void;
+  onSaved?: (credential?: ProviderCredential) => void;
 }) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
   const [showForm, setShowForm] = useState(startWithFormOpen);
-  const [label, setLabel] = useState("");
-  const [provider, setProvider] = useState<ProviderKind>("openai");
-  const [baseUrl, setBaseUrl] = useState("");
+  const [presetId, setPresetId] = useState<string>("openai");
   const [apiKey, setApiKey] = useState("");
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [label, setLabel] = useState("");
+  const [baseUrl, setBaseUrl] = useState("");
   const [modelIdsRaw, setModelIdsRaw] = useState("");
-  const [budget, setBudget] = useState("");
+  const [supportsVision, setSupportsVision] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
@@ -82,13 +86,31 @@ export function ModelProviderPanel({
     latencyMs?: number;
   } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [connectingOAuth, setConnectingOAuth] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [shareCred, setShareCred] = useState<ProviderCredential | null>(null);
+
+  const isVoice = capability === "voice_realtime";
+  const availablePresets = useMemo(
+    () =>
+      isVoice
+        ? PROVIDER_PRESETS.filter(
+            (option) => option.provider === "openai" || option.provider === "google",
+          )
+        : PROVIDER_PRESETS,
+    [isVoice],
+  );
+  const preset =
+    availablePresets.find((option) => option.id === presetId) ??
+    availablePresets[0] ??
+    findProviderPreset(presetId);
+  const isCustom = !isVoice && Boolean(preset.isCustom);
 
   const grouped = useMemo(() => {
     const map = new Map<string, ProviderCredential[]>();
     for (const cred of credentials) {
-      const key = (cred.label || providerLabel(cred.provider)).trim();
+      const key = (cred.label || providerLabel(cred.provider, cred.baseUrl)).trim();
       const list = map.get(key) ?? [];
       list.push(cred);
       map.set(key, list);
@@ -97,28 +119,44 @@ export function ModelProviderPanel({
   }, [credentials]);
 
   const refresh = async () => {
-    await Promise.all([
+    const tasks = [
       queryClient.invalidateQueries({ queryKey: ["credentials"] }),
       queryClient.invalidateQueries({ queryKey: ["catalog", capability] }),
-    ]);
+    ];
+    if (isVoice) {
+      tasks.push(queryClient.invalidateQueries({ queryKey: ["voice-models"] }));
+    }
+    await Promise.all(tasks);
   };
 
   const resetForm = () => {
-    setLabel("");
-    setProvider("openai");
-    setBaseUrl("");
+    setPresetId("openai");
     setApiKey("");
+    setShowAdvanced(false);
+    setLabel("");
+    setBaseUrl("");
     setModelIdsRaw("");
-    setBudget("");
+    setSupportsVision(false);
     setTestResult(null);
     setFormError(null);
+  };
+
+  const effectiveBaseUrl = () => {
+    const trimmed = baseUrl.trim();
+    if (trimmed) return trimmed;
+    return preset.baseUrl;
   };
 
   const handleTest = async () => {
     setFormError(null);
     setNotice(null);
     if (!apiKey.trim()) {
-      setFormError(t("settings.modelsRequired"));
+      setFormError(t("settings.modelsApiKeyRequired"));
+      return;
+    }
+    const targetBaseUrl = effectiveBaseUrl();
+    if (isCustom && !targetBaseUrl) {
+      setFormError(t("settings.modelsCustomBaseUrlRequired"));
       return;
     }
     setTesting(true);
@@ -126,8 +164,8 @@ export function ModelProviderPanel({
     try {
       const modelIds = parseModelIds(modelIdsRaw);
       const result = await api.testConnection({
-        provider,
-        baseUrl: baseUrl.trim() || null,
+        provider: preset.provider,
+        baseUrl: targetBaseUrl,
         apiKey: apiKey.trim(),
         modelId: modelIds[0],
         capability,
@@ -150,37 +188,55 @@ export function ModelProviderPanel({
   const handleSave = async () => {
     setFormError(null);
     setNotice(null);
-    if (!label.trim() || !apiKey.trim()) {
-      setFormError(t("settings.modelsRequired"));
+    if (!apiKey.trim()) {
+      setFormError(t("settings.modelsApiKeyRequired"));
       return;
     }
-    const budgetNumber = budget.trim() ? Number(budget) : null;
-    if (budgetNumber != null && (Number.isNaN(budgetNumber) || budgetNumber < 0)) {
-      setFormError(t("settings.modelsRequired"));
+    const targetBaseUrl = effectiveBaseUrl();
+    if (isCustom && !targetBaseUrl) {
+      setFormError(t("settings.modelsCustomBaseUrlRequired"));
       return;
     }
+    const resolvedLabel = label.trim() || preset.label;
     setSaving(true);
     try {
       const input: CreateProviderCredentialInput = {
-        label: label.trim(),
+        label: resolvedLabel,
         orgId: orgId ?? null,
-        provider,
-        baseUrl: baseUrl.trim() || null,
+        provider: preset.provider,
+        baseUrl: targetBaseUrl,
         apiKey: apiKey.trim(),
         capability,
         modelIds: parseModelIds(modelIdsRaw),
-        monthlyBudgetUsd: budgetNumber,
+        ...(isCustom ? { supportsVision } : {}),
       };
-      await api.createCredential(input);
+      const created = await api.createCredential(input);
       resetForm();
       setShowForm(false);
       setNotice(t("settings.providerSaved"));
       await refresh();
-      onSaved?.();
+      onSaved?.(created);
     } catch (error) {
       setFormError(error instanceof Error ? error.message : t("common.error"));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleOpenRouterOAuth = async () => {
+    if (!oauthReturnTo) return;
+    setFormError(null);
+    setNotice(null);
+    setConnectingOAuth(true);
+    try {
+      const { authorizeUrl } = await api.startOpenRouterOAuth({
+        orgId: orgId ?? null,
+        returnTo: oauthReturnTo,
+      });
+      window.location.assign(authorizeUrl);
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : t("common.error"));
+      setConnectingOAuth(false);
     }
   };
 
@@ -214,6 +270,7 @@ export function ModelProviderPanel({
       description={t(capabilityDescKey(capability))}
     >
       <div className="space-y-4">
+        {isVoice ? <InlineAlert tone="info">{t("settings.voiceProvidersNote")}</InlineAlert> : null}
         {topContent}
         {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
         {formError && !showForm ? <InlineAlert tone="error">{formError}</InlineAlert> : null}
@@ -229,7 +286,7 @@ export function ModelProviderPanel({
                 <div className="flex items-center gap-2">
                   <h4 className="text-xs font-semibold tracking-wide text-text">{groupLabel}</h4>
                   <span className="text-[11px] text-faint">
-                    {providerLabel(items[0]?.provider)}
+                    {providerLabel(items[0]?.provider, items[0]?.baseUrl)}
                   </span>
                   <span className="ml-auto text-[11px] text-faint">
                     {t("settings.modelsInGroup", {
@@ -246,7 +303,7 @@ export function ModelProviderPanel({
                       <div className="min-w-0 flex-1 space-y-1.5">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-medium text-text">{cred.label}</span>
-                          <Badge tone="default">{providerLabel(cred.provider)}</Badge>
+                          <Badge tone="default">{providerLabel(cred.provider, cred.baseUrl)}</Badge>
                           {cred.baseUrl ? (
                             <span className="max-w-[260px] truncate font-mono text-[11px] text-faint">
                               {cred.baseUrl}
@@ -265,18 +322,20 @@ export function ModelProviderPanel({
                             ))
                           ) : (
                             <span className="text-[11px] text-faint">
-                              {t("chat.modelPickerEmpty")}
+                              {t("settings.catalogAutoHint")}
                             </span>
                           )}
                         </div>
                         <div className="flex flex-wrap items-center gap-3 text-[11px] text-faint">
                           <span>{cred.apiKeyMasked || t("settings.apiKeyMasked")}</span>
-                          {cred.monthlyBudgetUsd != null ? (
-                            <span>${cred.monthlyBudgetUsd}/mo</span>
+                          {cred.isShared ? (
+                            <span className="rounded bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                              {cred.shareRole ?? "shared"}
+                            </span>
                           ) : null}
                         </div>
                       </div>
-                      {confirmDeleteId === cred.id ? (
+                      {cred.isShared ? null : confirmDeleteId === cred.id ? (
                         <div className="flex shrink-0 items-center gap-1.5">
                           <Button
                             size="sm"
@@ -296,15 +355,28 @@ export function ModelProviderPanel({
                           </Button>
                         </div>
                       ) : (
-                        <Button
-                          size="iconSm"
-                          variant="ghost"
-                          onClick={() => setConfirmDeleteId(cred.id)}
-                          title={t("settings.deleteProvider")}
-                          aria-label={t("settings.deleteProvider")}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </Button>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {!orgId ? (
+                            <Button
+                              size="iconSm"
+                              variant="ghost"
+                              onClick={() => setShareCred(cred)}
+                              title="Share"
+                              aria-label="Share"
+                            >
+                              <Share2 className="h-3.5 w-3.5" />
+                            </Button>
+                          ) : null}
+                          <Button
+                            size="iconSm"
+                            variant="ghost"
+                            onClick={() => setConfirmDeleteId(cred.id)}
+                            title={t("settings.deleteProvider")}
+                            aria-label={t("settings.deleteProvider")}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
                       )}
                     </div>
                   </div>
@@ -321,43 +393,61 @@ export function ModelProviderPanel({
           </Button>
         ) : (
           <div className="space-y-3 rounded-xl border border-border bg-surface2/40 p-3.5">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label={t("settings.providerLabel")}>
-                <Input
-                  value={label}
-                  onChange={(event) => setLabel(event.target.value)}
-                  placeholder={t("settings.providerLabelPlaceholder")}
-                />
-              </Field>
-              <Field label={t("settings.provider")}>
-                <Select
-                  value={provider}
-                  onChange={(event) => {
-                    setProvider(event.target.value as ProviderKind);
-                    setTestResult(null);
-                  }}
-                >
-                  {PROVIDER_OPTIONS.map((option) => (
-                    <option key={option.value} value={option.value}>
-                      {option.label === "OpenAI-compatible"
-                        ? t("settings.openaiCompatible")
-                        : option.label}
-                    </option>
-                  ))}
-                </Select>
-              </Field>
-            </div>
-
-            <Field
-              label={`${t("settings.baseUrl")} (${t("common.optional")})`}
-              hint={providerDefaultBaseUrl(provider)}
-            >
-              <Input
-                value={baseUrl}
-                onChange={(event) => setBaseUrl(event.target.value)}
-                placeholder={providerDefaultBaseUrl(provider)}
-              />
+            <Field label={t("settings.provider")}>
+              <Select
+                value={presetId}
+                onChange={(event) => {
+                  const nextId = event.target.value;
+                  setPresetId(nextId);
+                  setBaseUrl("");
+                  setTestResult(null);
+                  setFormError(null);
+                }}
+              >
+                {availablePresets.map((option) => (
+                  <option key={option.id} value={option.id}>
+                    {option.isCustom ? t("settings.openaiCompatible") : option.label}
+                  </option>
+                ))}
+              </Select>
             </Field>
+
+            {isCustom ? (
+              <>
+                <Field label={t("settings.providerLabel")}>
+                  <Input
+                    value={label}
+                    onChange={(event) => setLabel(event.target.value)}
+                    placeholder={t("settings.providerLabelPlaceholder")}
+                  />
+                </Field>
+                <Field label={t("settings.baseUrl")} hint={preset.displayBaseUrl}>
+                  <Input
+                    value={baseUrl}
+                    onChange={(event) => setBaseUrl(event.target.value)}
+                    placeholder={preset.displayBaseUrl}
+                  />
+                </Field>
+              </>
+            ) : null}
+
+            {!isVoice && preset.id === "openrouter" && oauthReturnTo ? (
+              <div className="space-y-2.5 rounded-lg border border-accent/25 bg-accent/[0.04] p-3">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  className="w-full justify-center"
+                  onClick={() => void handleOpenRouterOAuth()}
+                  disabled={connectingOAuth || saving || testing}
+                >
+                  {connectingOAuth ? <Spinner className="h-3.5 w-3.5" /> : null}
+                  {t("settings.connectOpenRouter")}
+                </Button>
+                <p className="text-center text-[11px] text-faint">
+                  {t("settings.openrouterOrApiKey")}
+                </p>
+              </div>
+            ) : null}
 
             <Field label={t("settings.apiKey")}>
               <Input
@@ -369,25 +459,93 @@ export function ModelProviderPanel({
               />
             </Field>
 
-            <Field label={`${t("settings.modelIds")} (${t("common.optional")})`} hint={t("settings.modelIdsHint")}>
-              <Textarea
-                value={modelIdsRaw}
-                onChange={(event) => setModelIdsRaw(event.target.value)}
-                placeholder={providerModelPlaceholder(provider)}
-                className="min-h-[64px] font-mono text-xs"
-              />
-            </Field>
+            {isCustom ? (
+              <>
+                <Field
+                  label={`${t("settings.modelIds")} (${t("common.optional")})`}
+                  hint={t("settings.modelIdsHint")}
+                >
+                  <Textarea
+                    value={modelIdsRaw}
+                    onChange={(event) => setModelIdsRaw(event.target.value)}
+                    placeholder={preset.modelPlaceholder}
+                    className="min-h-[64px] font-mono text-xs"
+                  />
+                </Field>
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border/70 bg-bg/30 px-3 py-2.5">
+                  <input
+                    type="checkbox"
+                    checked={supportsVision}
+                    onChange={(event) => setSupportsVision(event.target.checked)}
+                    className="mt-0.5 h-4 w-4 accent-[#2DD4BF]"
+                  />
+                  <span className="min-w-0">
+                    <span className="block text-xs font-medium text-text">
+                      {t("settings.customSupportsVision")}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] leading-relaxed text-faint">
+                      {t("settings.customSupportsVisionHint")}
+                    </span>
+                  </span>
+                </label>
+              </>
+            ) : null}
 
-            <Field label={`${t("settings.monthlyBudget")} (${t("common.optional")})`}>
-              <Input
-                type="number"
-                min={0}
-                step="0.01"
-                value={budget}
-                onChange={(event) => setBudget(event.target.value)}
-                placeholder={t("settings.monthlyBudgetPlaceholder")}
-              />
-            </Field>
+            <div className="pt-0.5">
+              <button
+                type="button"
+                onClick={() => setShowAdvanced((prev) => !prev)}
+                className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-muted transition-colors hover:text-text"
+              >
+                <ChevronDown
+                  className={cn(
+                    "h-3.5 w-3.5 transition-transform",
+                    showAdvanced && "rotate-180",
+                  )}
+                />
+                {t("settings.advancedOptions")}
+              </button>
+              {showAdvanced ? (
+                <div className="mt-3 space-y-3 rounded-lg border border-border/70 bg-bg/30 p-3">
+                  {!isCustom ? (
+                    <>
+                      <Field label={`${t("settings.providerLabel")} (${t("common.optional")})`}>
+                        <Input
+                          value={label}
+                          onChange={(event) => setLabel(event.target.value)}
+                          placeholder={preset.label}
+                        />
+                      </Field>
+                      <Field
+                        label={`${t("settings.baseUrl")} (${t("common.optional")})`}
+                        hint={preset.displayBaseUrl}
+                      >
+                        <Input
+                          value={baseUrl}
+                          onChange={(event) => setBaseUrl(event.target.value)}
+                          placeholder={preset.displayBaseUrl}
+                        />
+                      </Field>
+                      <Field
+                        label={`${t("settings.modelIds")} (${t("common.optional")})`}
+                        hint={t("settings.modelIdsHint")}
+                      >
+                        <Textarea
+                          value={modelIdsRaw}
+                          onChange={(event) => setModelIdsRaw(event.target.value)}
+                          placeholder={
+                            isVoice
+                              ? t("settings.voiceModelIdsPlaceholder")
+                              : preset.modelPlaceholder
+                          }
+                          className="min-h-[64px] font-mono text-xs"
+                        />
+                      </Field>
+                    </>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
 
             {formError ? <InlineAlert tone="error">{formError}</InlineAlert> : null}
             {testResult ? (
@@ -446,14 +604,16 @@ export function ModelProviderPanel({
           </div>
         )}
       </div>
+      {shareCred ? (
+        <ResourceShareDialog
+          open={Boolean(shareCred)}
+          onClose={() => setShareCred(null)}
+          resourceType="provider_credential"
+          resourceId={shareCred.id}
+          resourceName={shareCred.label}
+          onSaved={() => void refresh()}
+        />
+      ) : null}
     </CollapsibleSection>
-  );
-}
-
-export function ProviderGroupChevron({ open }: { open?: boolean }) {
-  return (
-    <ChevronDown
-      className={cn("h-4 w-4 text-faint transition-transform", open && "rotate-180")}
-    />
   );
 }

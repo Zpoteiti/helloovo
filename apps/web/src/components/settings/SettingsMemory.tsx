@@ -8,7 +8,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { api, ApiError } from "../../lib/api";
+import { api, errorText } from "../../lib/api";
 import {
   appendMemoryLine,
   formatDateTime,
@@ -28,9 +28,6 @@ import {
   Textarea,
 } from "../ui";
 
-function errorText(error: unknown, fallback: string): string {
-  return error instanceof ApiError || error instanceof Error ? error.message : fallback;
-}
 
 export function SettingsMemory() {
   const { t, lang } = useI18n();

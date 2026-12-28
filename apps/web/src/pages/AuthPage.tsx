@@ -1,26 +1,34 @@
 import { useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, KeyRound, Mail, ShieldCheck } from "lucide-react";
-import { api, ApiError } from "../lib/api";
+import { ArrowLeft, ExternalLink, Eye, EyeOff, KeyRound, Mail, ShieldCheck } from "lucide-react";
+import { api, errorText } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useI18n } from "../lib/i18n";
 import { OvOLogo } from "../components/Logo";
 import { TurnstileWidget } from "../components/TurnstileWidget";
 import { OAuthButtons, oauthLabel } from "../components/auth/OAuthButtons";
 import { AuthFooter } from "../components/auth/AuthFooter";
-import { Button, Field, InlineAlert, Input, Spinner, cn } from "../components/ui";
+import { Button, Field, InlineAlert, Input, Spinner } from "../components/ui";
 
 type AuthTab = "login" | "signup" | "verify" | "forgot";
 
-function errorText(error: unknown, fallback: string): string {
-  if (error instanceof ApiError) return error.message || fallback;
-  if (error instanceof Error) return error.message || fallback;
-  return fallback;
+
+function safeNextPath(raw: string | null): string | null {
+  if (!raw) return null;
+  if (
+    !raw.startsWith("/desktop-auth") &&
+    !raw.startsWith("/c/") &&
+    !raw.startsWith("/api/mcp/oauth/callback")
+  ) {
+    return null;
+  }
+  if (raw.startsWith("//") || raw.includes("\\")) return null;
+  return raw;
 }
 
 export function AuthPage() {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { me, isLoading } = useAuth();
@@ -36,6 +44,7 @@ export function AuthPage() {
   const [password, setPassword] = useState("");
   const [inviteCode, setInviteCode] = useState("");
   const [otp, setOtp] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -52,27 +61,54 @@ export function AuthPage() {
   const turnstileSiteKey = config?.turnstileSiteKey || null;
   const oauthProviders = config?.oauthProviders ?? [];
 
+  const nextPath = safeNextPath(searchParams.get("next"));
+  const oauthError = searchParams.get("error");
+
+  useEffect(() => {
+    if (oauthError === "unable_to_create_user" && inviteRequired) {
+      setTab("signup");
+      setError(t("auth.oauthInviteRequired"));
+    } else if (oauthError) {
+      setError(oauthError);
+    }
+  }, [oauthError, inviteRequired, t]);
+
   useEffect(() => {
     if (!isLoading && me) {
-      navigate(me.needsSetup ? "/setup" : "/", { replace: true });
+      if (nextPath?.startsWith("/api/")) {
+        window.location.assign(nextPath);
+        return;
+      }
+      navigate(nextPath ?? (me.needsSetup ? "/setup" : "/"), { replace: true });
     }
-  }, [me, isLoading, navigate]);
+  }, [me, isLoading, navigate, nextPath]);
 
   const switchTab = (next: AuthTab) => {
     setTab(next);
     setError(null);
     setNotice(null);
-    setSearchParams(next === "login" ? {} : { tab: next }, { replace: true });
+    const params: Record<string, string> = {};
+    if (next !== "login") params.tab = next;
+    if (nextPath) params.next = nextPath;
+    setSearchParams(params, { replace: true });
   };
 
   const finishLogin = async () => {
     try {
       const nextMe = await api.getMe();
       queryClient.setQueryData(["me"], nextMe);
-      navigate(nextMe.needsSetup ? "/setup" : "/", { replace: true });
+      if (nextPath?.startsWith("/api/")) {
+        window.location.assign(nextPath);
+        return;
+      }
+      navigate(nextPath ?? (nextMe.needsSetup ? "/setup" : "/"), { replace: true });
     } catch {
       await queryClient.invalidateQueries({ queryKey: ["me"] });
-      navigate("/", { replace: true });
+      if (nextPath?.startsWith("/api/")) {
+        window.location.assign(nextPath);
+        return;
+      }
+      navigate(nextPath ?? "/", { replace: true });
     }
   };
 
@@ -186,28 +222,37 @@ export function AuthPage() {
   const handleOAuth = async (provider: string) => {
     setError(null);
     setBusy(`oauth-${provider}`);
+    const callbackURL = nextPath
+      ? `/auth?next=${encodeURIComponent(nextPath)}`
+      : "/auth";
+    const errorCallbackURL = nextPath
+      ? `/auth?tab=signup&next=${encodeURIComponent(nextPath)}`
+      : "/auth?tab=signup";
+    const suppliedInvite = inviteRequired ? inviteCode.trim() || undefined : undefined;
     try {
-      const res = await api.oauthSignIn(provider, "/");
+      const res = await api.oauthSignIn(
+        provider,
+        callbackURL,
+        errorCallbackURL,
+        suppliedInvite,
+      );
       if (res?.url) {
-        window.location.href = res.url;
+        const parsed = new URL(res.url, window.location.origin);
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+          throw new Error("Unsupported OAuth redirect URL");
+        }
+        window.location.href = parsed.toString();
         return;
       }
-      window.location.href = `/api/auth/sign-in/social?provider=${encodeURIComponent(provider)}`;
+      window.location.href = `/api/auth/sign-in/social?provider=${encodeURIComponent(provider)}&callbackURL=${encodeURIComponent(callbackURL)}`;
     } catch (err) {
       setError(errorText(err, t("auth.oauthError", { provider: oauthLabel(provider) })));
       setBusy(null);
     }
   };
 
-  const tabs: Array<{ id: AuthTab; label: string }> = [
-    { id: "login", label: t("auth.login") },
-    { id: "signup", label: t("auth.signup") },
-    { id: "verify", label: t("auth.verify") },
-    { id: "forgot", label: t("auth.forgot") },
-  ];
-
   return (
-    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-bg px-4 py-10 text-text">
+    <div className="relative flex min-h-dvh items-center justify-center overflow-hidden bg-bg px-4 py-10 text-text">
       <div className="pointer-events-none absolute -top-40 left-1/2 h-[420px] w-[680px] -translate-x-1/2 rounded-full bg-accent/10 blur-[110px]" />
       <div className="pointer-events-none absolute -bottom-48 right-[-80px] h-[360px] w-[360px] rounded-full bg-accent-strong/10 blur-[100px]" />
 
@@ -217,57 +262,58 @@ export function AuthPage() {
           <h1 className="mt-3 font-serif text-2xl font-medium tracking-tight text-text">
             {t("auth.title")}
           </h1>
-          <p className="mt-1.5 max-w-xs text-sm leading-relaxed text-muted">
+          <p className="mt-1.5 max-w-xs text-balance text-sm leading-relaxed text-muted">
             {t("auth.subtitle")}
           </p>
         </div>
 
         <div className="overflow-hidden rounded-2xl border border-border bg-surface/90 shadow-2xl shadow-black/30 backdrop-blur">
-          <div className="grid grid-cols-4 border-b border-border bg-surface2/40">
-            {tabs.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => switchTab(item.id)}
-                className={cn(
-                  "relative cursor-pointer px-1 py-3 text-center text-[11px] font-medium transition-colors sm:text-xs",
-                  tab === item.id ? "text-text" : "text-muted hover:text-text",
-                )}
-              >
-                {item.label}
-                {tab === item.id ? (
-                  <span className="absolute inset-x-2 -bottom-px h-0.5 rounded-full bg-accent" />
-                ) : null}
-              </button>
-            ))}
-          </div>
-
           <div className="space-y-4 p-5 sm:p-6">
             {error ? <InlineAlert tone="error">{error}</InlineAlert> : null}
             {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
 
             {tab === "login" ? (
-              <>
+              <form
+                className="space-y-4"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (busy === null) void handleLogin();
+                }}
+              >
                 <Field label={t("auth.emailLabel")}>
                   <Input
                     type="email"
                     autoComplete="email"
                     value={email}
-                    onChange={(event) => setEmail(event.target.value)}
+                    onChange={(event) => {
+                      setEmail(event.target.value);
+                      if (error) setError(null);
+                    }}
                     placeholder={t("auth.emailPlaceholder")}
                   />
                 </Field>
                 <Field label={t("auth.password")}>
-                  <Input
-                    type="password"
-                    autoComplete="current-password"
-                    value={password}
-                    onChange={(event) => setPassword(event.target.value)}
-                    placeholder={t("auth.passwordPlaceholder")}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") void handleLogin();
-                    }}
-                  />
+                  <div className="relative">
+                    <Input
+                      type={showPassword ? "text" : "password"}
+                      autoComplete="current-password"
+                      value={password}
+                      onChange={(event) => {
+                        setPassword(event.target.value);
+                        if (error) setError(null);
+                      }}
+                      placeholder={t("auth.passwordPlaceholder")}
+                      className="pr-9"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      aria-label={showPassword ? "Hide password" : "Show password"}
+                      className="absolute top-1/2 right-2.5 -translate-y-1/2 cursor-pointer text-faint hover:text-text"
+                    >
+                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
                 </Field>
                 <div className="flex justify-end">
                   <button
@@ -279,20 +325,26 @@ export function AuthPage() {
                   </button>
                 </div>
                 <Button
+                  type="submit"
                   variant="primary"
                   size="lg"
                   className="w-full"
-                  onClick={() => void handleLogin()}
                   disabled={busy !== null}
                 >
                   {busy === "login" ? <Spinner className="h-4 w-4" /> : null}
                   {busy === "login" ? t("auth.signingIn") : t("auth.signIn")}
                 </Button>
-              </>
+              </form>
             ) : null}
 
             {tab === "signup" ? (
-              <>
+              <form
+                className="space-y-4"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (busy === null) void handleSignup();
+                }}
+              >
                 <Field label={t("auth.name")}>
                   <Input
                     autoComplete="name"
@@ -306,18 +358,35 @@ export function AuthPage() {
                     type="email"
                     autoComplete="email"
                     value={email}
-                    onChange={(event) => setEmail(event.target.value)}
+                    onChange={(event) => {
+                      setEmail(event.target.value);
+                      if (error) setError(null);
+                    }}
                     placeholder={t("auth.emailPlaceholder")}
                   />
                 </Field>
                 <Field label={t("auth.password")} hint={t("auth.passwordPlaceholder")}>
-                  <Input
-                    type="password"
-                    autoComplete="new-password"
-                    value={password}
-                    onChange={(event) => setPassword(event.target.value)}
-                    placeholder={t("auth.passwordPlaceholder")}
-                  />
+                  <div className="relative">
+                    <Input
+                      type={showPassword ? "text" : "password"}
+                      autoComplete="new-password"
+                      value={password}
+                      onChange={(event) => {
+                        setPassword(event.target.value);
+                        if (error) setError(null);
+                      }}
+                      placeholder={t("auth.passwordPlaceholder")}
+                      className="pr-9"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      aria-label={showPassword ? "Hide password" : "Show password"}
+                      className="absolute top-1/2 right-2.5 -translate-y-1/2 cursor-pointer text-faint hover:text-text"
+                    >
+                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
                 </Field>
                 {inviteRequired ? (
                   <Field label={t("auth.inviteCode")} hint={t("auth.inviteRequiredHint")}>
@@ -332,20 +401,26 @@ export function AuthPage() {
                   <TurnstileWidget siteKey={turnstileSiteKey} onToken={setTurnstileToken} />
                 ) : null}
                 <Button
+                  type="submit"
                   variant="primary"
                   size="lg"
                   className="w-full"
-                  onClick={() => void handleSignup()}
                   disabled={busy !== null}
                 >
                   {busy === "signup" ? <Spinner className="h-4 w-4" /> : null}
                   {busy === "signup" ? t("auth.creating") : t("auth.createAccount")}
                 </Button>
-              </>
+              </form>
             ) : null}
 
             {tab === "verify" ? (
-              <>
+              <form
+                className="space-y-4"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (busy === null) void handleVerify();
+                }}
+              >
                 <div className="flex items-start gap-2.5 rounded-lg border border-border bg-surface2/50 px-3 py-2.5">
                   <Mail className="mt-0.5 h-4 w-4 shrink-0 text-accent" />
                   <p className="text-xs leading-relaxed text-muted">{t("auth.verifyDesc")}</p>
@@ -373,10 +448,10 @@ export function AuthPage() {
                   <TurnstileWidget siteKey={turnstileSiteKey} onToken={setTurnstileToken} />
                 ) : null}
                 <Button
+                  type="submit"
                   variant="primary"
                   size="lg"
                   className="w-full"
-                  onClick={() => void handleVerify()}
                   disabled={busy !== null}
                 >
                   {busy === "verify" ? <Spinner className="h-4 w-4" /> : null}
@@ -400,11 +475,17 @@ export function AuthPage() {
                     {t("auth.backToLogin")}
                   </button>
                 </div>
-              </>
+              </form>
             ) : null}
 
             {tab === "forgot" ? (
-              <>
+              <form
+                className="space-y-4"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (busy === null) void handleForgot();
+                }}
+              >
                 <div className="flex items-start gap-2.5 rounded-lg border border-border bg-surface2/50 px-3 py-2.5">
                   <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-accent" />
                   <p className="text-xs leading-relaxed text-muted">{t("auth.forgotDesc")}</p>
@@ -422,10 +503,10 @@ export function AuthPage() {
                   <TurnstileWidget siteKey={turnstileSiteKey} onToken={setTurnstileToken} />
                 ) : null}
                 <Button
+                  type="submit"
                   variant="primary"
                   size="lg"
                   className="w-full"
-                  onClick={() => void handleForgot()}
                   disabled={busy !== null}
                 >
                   {busy === "forgot" ? <Spinner className="h-4 w-4" /> : null}
@@ -439,7 +520,7 @@ export function AuthPage() {
                   <ArrowLeft className="h-3.5 w-3.5" />
                   {t("auth.backToLogin")}
                 </button>
-              </>
+              </form>
             ) : null}
 
             {oauthProviders.length > 0 && (tab === "login" || tab === "signup") ? (
@@ -448,6 +529,37 @@ export function AuthPage() {
                 busy={busy}
                 onOAuth={(provider) => void handleOAuth(provider)}
               />
+            ) : null}
+
+            {tab === "login" &&
+            typeof window !== "undefined" &&
+            typeof (
+              window as unknown as {
+                ovoDesktop?: { startBrowserSignIn?: () => Promise<unknown> };
+              }
+            ).ovoDesktop?.startBrowserSignIn === "function" ? (
+              <Button
+                variant="secondary"
+                size="md"
+                className="w-full"
+                disabled={busy !== null}
+                onClick={() => {
+                  setError(null);
+                  setNotice(
+                    lang === "zh"
+                      ? "已在默认浏览器中打开授权页面，请完成登录后返回桌面端。"
+                      : "Opened your default browser. Approve sign-in there to return to helloovo Desktop.",
+                  );
+                  void (
+                    window as unknown as {
+                      ovoDesktop: { startBrowserSignIn: () => Promise<unknown> };
+                    }
+                  ).ovoDesktop.startBrowserSignIn();
+                }}
+              >
+                <ExternalLink className="h-4 w-4" />
+                {lang === "zh" ? "在浏览器中一键登录" : "Sign in with browser"}
+              </Button>
             ) : null}
 
             {turnstileSiteKey && (tab === "login") ? (
@@ -461,6 +573,26 @@ export function AuthPage() {
 
         <AuthFooter tab={tab} onSwitch={(next) => switchTab(next)} />
       </div>
+      {typeof window !== "undefined" &&
+      typeof (
+        window as unknown as {
+          ovoDesktop?: { showServerAddressDialog?: () => Promise<unknown> };
+        }
+      ).ovoDesktop?.showServerAddressDialog === "function" ? (
+        <button
+          type="button"
+          onClick={() => {
+            void (
+              window as unknown as {
+                ovoDesktop: { showServerAddressDialog: () => Promise<unknown> };
+              }
+            ).ovoDesktop.showServerAddressDialog();
+          }}
+          className="fixed right-6 bottom-5 cursor-pointer text-sm font-medium text-muted underline decoration-border-strong underline-offset-4 transition-colors hover:text-accent hover:decoration-accent"
+        >
+          {lang === "zh" ? "切换服务器地址" : "Change server address"}
+        </button>
+      ) : null}
     </div>
   );
 }

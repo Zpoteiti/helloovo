@@ -1,59 +1,230 @@
 import { Hono } from "hono";
-import { requireUser, handleRouteError } from "./helpers.js";
+import { z } from "zod";
+import { ErrorCodes } from "@helloovo/shared";
+import {
+  BUILTIN_SKILLS,
+  SKILLS_DIR,
+  type BuiltinSkill,
+  listWorkspaceSkills,
+  markBuiltinSkillDeleted,
+  parseSkillFrontmatter,
+  invalidateSkillsIndex,
+  resetAllBuiltinSkills,
+  resetBuiltinSkill,
+  slugifySkillId,
+} from "../skills/registry.js";
+import { workspaceStorage } from "../storage/index.js";
+import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
+import { ApiHttpError, parseJsonBody, requireUser } from "./helpers.js";
+
+export { BUILTIN_SKILLS, type BuiltinSkill };
 
 export const skillRoutes = new Hono();
 
-export interface BuiltinSkill {
-  id: string;
+const createSkillSchema = z.object({
+  id: z.string().trim().min(1).max(64).optional(),
+  name: z.string().trim().min(1).max(80),
+  description: z.string().trim().max(500).default(""),
+  category: z.string().trim().max(40).default("Custom"),
+  content: z.string().max(100_000).default(""),
+});
+
+const patchSkillSchema = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  description: z.string().trim().max(500).optional(),
+  category: z.string().trim().max(40).optional(),
+  content: z.string().max(100_000).optional(),
+  enabled: z.boolean().optional(),
+});
+
+function formatSkillDoc(input: {
   name: string;
   description: string;
-  category: "setup" | "automation" | "coding" | "integrations";
-  promptHint: string;
+  category: string;
+  disabled?: boolean;
+  body: string;
+}): string {
+  return [
+    "---",
+    `name: ${JSON.stringify(input.name)}`,
+    `description: ${JSON.stringify(input.description)}`,
+    `category: ${JSON.stringify(input.category || "Custom")}`,
+    ...(input.disabled ? ["disabled: true"] : []),
+    "---",
+    "",
+    input.body.trim(),
+    "",
+  ].join("\n");
 }
 
-export const BUILTIN_SKILLS: readonly BuiltinSkill[] = [
-  {
-    id: "pair-client",
-    name: "pair-client",
-    description: "Walk the user through pairing a Linux headless CLI or Desktop client with a 10-minute code.",
-    category: "setup",
-    promptHint: "Use a dynamic pairing link from /devices; never hardcode a server hostname.",
-  },
-  {
-    id: "configure-models",
-    name: "configure-models",
-    description: "Help connect Chat, Fast Decision, or Realtime Voice models without leaking API keys into chat.",
-    category: "setup",
-    promptHint: "Always collect API keys via a HITL popup or Settings -> Models, never ask the user to paste keys in plain chat.",
-  },
-  {
-    id: "delegate-coding-cli",
-    name: "delegate-coding-cli",
-    description: "Delegate heavy multi-file refactors to opencode run, claude -p, or codex via exec on a paired device.",
-    category: "coding",
-    promptHint: "Use exec with target_device and background polling; omit --archived so sessions remain visible in the user's app.",
-  },
-  {
-    id: "connect-composio",
-    name: "connect-composio",
-    description: "Guide connecting Gmail, Google Calendar, or Notion via personal MCP servers.",
-    category: "integrations",
-    promptHint: "Direct the user to MCP & Skills to add their own OAuth-authenticated personal MCP URL.",
-  },
-  {
-    id: "daily-brief",
-    name: "daily-brief",
-    description: "Set up a personal Heartbeat or Cron brief in the user's configured timezone.",
-    category: "automation",
-    promptHint: "Confirm the user's timezone first and send NO_ACTION when there is nothing noteworthy to report.",
-  },
-];
+function validateSkillId(raw: string): string | null {
+  const cleaned = raw.trim();
+  if (!/^[a-zA-Z0-9._-]{1,64}$/.test(cleaned) || cleaned.startsWith(".")) {
+    return null;
+  }
+  return cleaned;
+}
 
 skillRoutes.get("/api/skills", async (c) => {
-  try {
-    await requireUser(c);
-    return c.json({ skills: BUILTIN_SKILLS });
-  } catch (error) {
-    return handleRouteError(c, error);
+  const user = await requireUser(c);
+  const defaultWs = await getOrCreateDefaultWorkspace(user.id);
+  const all = await listWorkspaceSkills(user.id, workspaceStorage, defaultWs.storagePrefix, {
+    ensureBuiltins: true,
+  });
+  const presentIds = new Set(all.map((s) => s.id));
+  const deletedBuiltins = BUILTIN_SKILLS.filter((b) => !presentIds.has(b.id)).map((b) => ({
+    id: b.id,
+    name: b.name,
+    description: b.description,
+    category: b.category,
+    path: `${SKILLS_DIR}/${b.id}/SKILL.md`,
+    source: "builtin" as const,
+    enabled: false,
+    builtinStatus: "deleted" as const,
+  }));
+  const combined = [...all, ...deletedBuiltins];
+  const builtin = combined.filter((s) => s.source === "builtin");
+  const custom = combined.filter((s) => s.source !== "builtin");
+  return c.json({
+    skills: combined,
+    builtin,
+    custom,
+  });
+});
+
+skillRoutes.get("/api/skills/:id", async (c) => {
+  const user = await requireUser(c);
+  const id = validateSkillId(c.req.param("id"));
+  if (!id) {
+    throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, "Invalid skill ID");
   }
+  const defaultWs = await getOrCreateDefaultWorkspace(user.id);
+  const key = `${defaultWs.storagePrefix}/${SKILLS_DIR}/${id}/SKILL.md`;
+  const buf = await workspaceStorage.read(key);
+  if (!buf) {
+    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Skill not found");
+  }
+  const raw = buf.toString("utf8");
+  const parsed = parseSkillFrontmatter(raw, id);
+  return c.json({
+    id,
+    name: parsed.name,
+    description: parsed.description,
+    category: parsed.category,
+    enabled: !parsed.disabled,
+    path: `${SKILLS_DIR}/${id}/SKILL.md`,
+    content: raw,
+    body: parsed.body,
+  });
+});
+
+skillRoutes.post("/api/skills", async (c) => {
+  const user = await requireUser(c);
+  const body = await parseJsonBody(c, createSkillSchema);
+  const id = slugifySkillId(body.id ?? body.name);
+  const defaultWs = await getOrCreateDefaultWorkspace(user.id);
+  const key = `${defaultWs.storagePrefix}/${SKILLS_DIR}/${id}/SKILL.md`;
+  if (await workspaceStorage.exists(key)) {
+    return c.json(
+      { error: { code: ErrorCodes.CONFLICT, message: "A skill with that ID already exists" } },
+      409,
+    );
+  }
+  const markdown = formatSkillDoc({
+    name: body.name,
+    description: body.description,
+    category: body.category || "Custom",
+    body: body.content,
+  });
+  await workspaceStorage.write(key, markdown, "text/markdown");
+  await invalidateSkillsIndex(user.id, workspaceStorage, defaultWs.storagePrefix);
+  return c.json(
+    {
+      id,
+      name: body.name,
+      description: body.description,
+      category: body.category || "Custom",
+      path: `${SKILLS_DIR}/${id}/SKILL.md`,
+      source: "user",
+      enabled: true,
+      content: markdown,
+    },
+    201,
+  );
+});
+
+skillRoutes.patch("/api/skills/:id", async (c) => {
+  const user = await requireUser(c);
+  const id = validateSkillId(c.req.param("id"));
+  if (!id) {
+    throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, "Invalid skill ID");
+  }
+  const defaultWs = await getOrCreateDefaultWorkspace(user.id);
+  const key = `${defaultWs.storagePrefix}/${SKILLS_DIR}/${id}/SKILL.md`;
+  const buf = await workspaceStorage.read(key);
+  if (!buf) {
+    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Skill not found");
+  }
+  const body = await parseJsonBody(c, patchSkillSchema);
+  const current = parseSkillFrontmatter(buf.toString("utf8"), id);
+  const nextMarkdown = formatSkillDoc({
+    name: body.name ?? current.name,
+    description: body.description ?? current.description,
+    category: body.category ?? current.category,
+    disabled: body.enabled !== undefined ? !body.enabled : current.disabled,
+    body: body.content !== undefined ? body.content : current.body,
+  });
+  await workspaceStorage.write(key, nextMarkdown, "text/markdown");
+  await invalidateSkillsIndex(user.id, workspaceStorage, defaultWs.storagePrefix);
+  return c.json({
+    id,
+    name: body.name ?? current.name,
+    description: body.description ?? current.description,
+    category: body.category ?? current.category,
+    path: `${SKILLS_DIR}/${id}/SKILL.md`,
+    enabled: body.enabled !== undefined ? body.enabled : !current.disabled,
+    content: nextMarkdown,
+  });
+});
+
+skillRoutes.delete("/api/skills/:id", async (c) => {
+  const user = await requireUser(c);
+  const id = validateSkillId(c.req.param("id"));
+  if (!id) {
+    throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, "Invalid skill ID");
+  }
+  const defaultWs = await getOrCreateDefaultWorkspace(user.id);
+  const objects = await workspaceStorage.list(`${defaultWs.storagePrefix}/${SKILLS_DIR}/${id}`, {
+    limit: 1000,
+  });
+  if (objects.length === 0) {
+    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Skill not found");
+  }
+  for (const obj of objects) {
+    await workspaceStorage.delete(obj.key);
+  }
+  await markBuiltinSkillDeleted(id, workspaceStorage, defaultWs.storagePrefix);
+  await invalidateSkillsIndex(user.id, workspaceStorage, defaultWs.storagePrefix);
+  return c.json({ ok: true });
+});
+
+skillRoutes.post("/api/skills/builtin/:id/reset", async (c) => {
+  const user = await requireUser(c);
+  const id = validateSkillId(c.req.param("id"));
+  if (!id) {
+    throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, "Invalid skill ID");
+  }
+  const defaultWs = await getOrCreateDefaultWorkspace(user.id);
+  const ok = await resetBuiltinSkill(user.id, id, workspaceStorage, defaultWs.storagePrefix);
+  if (!ok) {
+    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Built-in skill not found");
+  }
+  return c.json({ ok: true, id });
+});
+
+skillRoutes.post("/api/skills/builtin/reset-all", async (c) => {
+  const user = await requireUser(c);
+  const defaultWs = await getOrCreateDefaultWorkspace(user.id);
+  const count = await resetAllBuiltinSkills(user.id, workspaceStorage, defaultWs.storagePrefix);
+  return c.json({ ok: true, count });
 });

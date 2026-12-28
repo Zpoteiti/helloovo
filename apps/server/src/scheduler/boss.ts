@@ -9,23 +9,20 @@ import {
   runReaperTask,
   runWebhookTask,
 } from "./tasks.js";
+import {
+  processApprovalResume,
+  queueApprovalResume,
+} from "../agent/approval-resume.js";
 
 export const QUEUE_REAPER = "ovo.reaper";
 export const QUEUE_HEARTBEAT = "ovo.heartbeat";
 export const QUEUE_DREAM = "ovo.dream";
 export const QUEUE_CRON = "ovo.cron";
 export const QUEUE_WEBHOOK = "ovo.webhook";
+export const QUEUE_APPROVAL_RESUME = "ovo.approval_resume";
 
 let boss: PgBoss | null = null;
 let starting: Promise<{ started: boolean; reason?: string }> | null = null;
-
-export function getBoss(): PgBoss | null {
-  return boss;
-}
-
-export function isSchedulerStarted(): boolean {
-  return boss !== null;
-}
 
 const HEARTBEAT_CRON: Record<Exclude<HeartbeatInterval, "off">, string> = {
   "30m": "*/30 * * * *",
@@ -35,10 +32,18 @@ const HEARTBEAT_CRON: Record<Exclude<HeartbeatInterval, "off">, string> = {
 };
 
 async function ensureQueues(instance: PgBoss): Promise<void> {
-  for (const name of [QUEUE_REAPER, QUEUE_HEARTBEAT, QUEUE_DREAM, QUEUE_CRON, QUEUE_WEBHOOK]) {
+  for (const name of [
+    QUEUE_REAPER,
+    QUEUE_HEARTBEAT,
+    QUEUE_DREAM,
+    QUEUE_CRON,
+    QUEUE_WEBHOOK,
+    QUEUE_APPROVAL_RESUME,
+  ]) {
     try {
       await instance.createQueue(name, {
-        retryLimit: name === QUEUE_WEBHOOK ? 2 : 0,
+        retryLimit:
+          name === QUEUE_WEBHOOK || name === QUEUE_APPROVAL_RESUME ? 2 : 0,
         expireInSeconds: 300,
       });
     } catch {
@@ -99,6 +104,12 @@ export async function startScheduler(): Promise<{ started: boolean; reason?: str
           if (data.webhookId) await runWebhookTask(data.webhookId, data.payload);
         }
       });
+      await instance.work<Record<string, unknown>>(QUEUE_APPROVAL_RESUME, async (jobs) => {
+        for (const job of jobs) {
+          const data = (job.data ?? {}) as { approvalId?: string };
+          if (data.approvalId) await processApprovalResume(data.approvalId);
+        }
+      });
 
       await instance.schedule(QUEUE_REAPER, "* * * * *");
       boss = instance;
@@ -147,7 +158,7 @@ export async function syncHeartbeatSchedule(
 
 export async function syncDreamSchedule(
   userId: string,
-  input: { enabled: boolean; timeOfDay: string },
+  input: { enabled: boolean; timeOfDay: string; timezone?: string },
 ): Promise<void> {
   const instance = boss;
   if (!instance) return;
@@ -163,7 +174,7 @@ export async function syncDreamSchedule(
     QUEUE_DREAM,
     `${minute} ${hour} * * *`,
     { userId },
-    { key },
+    { key, tz: input.timezone || "UTC" },
   );
 }
 
@@ -204,4 +215,21 @@ export async function enqueueWebhookRun(
     return null;
   }
   return instance.send(QUEUE_WEBHOOK, { webhookId, payload });
+}
+
+export async function enqueueApprovalResume(
+  approvalId: string,
+): Promise<string | null> {
+  const instance = boss;
+  let jobId: string | null = null;
+  await queueApprovalResume(
+    approvalId,
+    async (id) => {
+      if (!instance) return null;
+      jobId = await instance.send(QUEUE_APPROVAL_RESUME, { approvalId: id });
+      return jobId;
+    },
+    processApprovalResume,
+  );
+  return jobId;
 }

@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { HeartPulse } from "lucide-react";
-import { api, ApiError } from "../../lib/api";
+import { api, errorText } from "../../lib/api";
 import { useI18n } from "../../lib/i18n";
+import { PERMISSION_MODES, permissionLabelKey } from "../../lib/models";
 import type {
   HeartbeatConfig,
   HeartbeatInterval,
@@ -44,7 +45,7 @@ export function HeartbeatCard({ config }: { config?: HeartbeatConfig | null }) {
   const [prompt, setPrompt] = useState("");
   const [interval, setInterval] = useState<HeartbeatInterval>("off");
   const [model, setModel] = useState<ModelRef | null>(null);
-  const [permissionMode, setPermissionMode] = useState<PermissionMode>("ask");
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>("build");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
@@ -54,7 +55,7 @@ export function HeartbeatCard({ config }: { config?: HeartbeatConfig | null }) {
     setPrompt(config.prompt ?? "");
     setInterval(config.interval ?? "off");
     setModel(config.model ?? null);
-    setPermissionMode(config.permissionMode ?? "ask");
+    setPermissionMode(config.permissionMode ?? "build");
   }, [config]);
 
   const handleSave = async () => {
@@ -72,7 +73,7 @@ export function HeartbeatCard({ config }: { config?: HeartbeatConfig | null }) {
       await queryClient.invalidateQueries({ queryKey: ["automations"] });
       window.setTimeout(() => setSaved(false), 2500);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("common.error"));
+      setError(errorText(err, t("common.error")));
     } finally {
       setSaving(false);
     }
@@ -150,12 +151,19 @@ export function HeartbeatCard({ config }: { config?: HeartbeatConfig | null }) {
                 onChange={(event) => setPermissionMode(event.target.value as PermissionMode)}
                 className="h-8 w-auto min-w-[130px] text-xs"
               >
-                <option value="read_only">{t("chat.permissionReadOnly")}</option>
-                <option value="ask">{t("chat.permissionAsk")}</option>
-                <option value="turbo">{t("chat.permissionTurbo")}</option>
+                {PERMISSION_MODES.map((mode) => (
+                  <option key={mode} value={mode}>
+                    {t(permissionLabelKey(mode))}
+                  </option>
+                ))}
               </Select>
             </div>
           </div>
+          {permissionMode === "build" ? (
+            <p className="w-full text-[11px] text-faint">
+              {t("automations.heartbeatAskUnattendedHint")}
+            </p>
+          ) : null}
         </div>
 
         {error ? <InlineAlert tone="error">{error}</InlineAlert> : null}

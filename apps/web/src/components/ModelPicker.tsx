@@ -8,6 +8,7 @@ import {
   Star,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { useAuth } from "../lib/auth";
 import { useClickOutside } from "../lib/hooks";
 import { useI18n } from "../lib/i18n";
 import { CAPABILITIES, providerLabel } from "../lib/models";
@@ -66,13 +67,16 @@ export function ModelPicker({
   buttonClassName?: string;
 }) {
   const { t } = useI18n();
+  const { me, setMe } = useAuth();
   const [open, setOpen] = useState(false);
   const [filterCapability, setFilterCapability] = useState<ModelCapability>(capability);
   const [sourceId, setSourceId] = useState<string | null>(null);
   const [credentialId, setCredentialId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [favOnly, setFavOnly] = useState(false);
-  const [favorites, setFavorites] = useState<Set<string>>(readFavorites);
+  const [favorites, setFavorites] = useState<Set<string>>(() =>
+    me?.favoriteModels?.length ? new Set(me.favoriteModels) : readFavorites(),
+  );
   const [customModel, setCustomModel] = useState("");
   const wrapperRef = useClickOutside<HTMLDivElement>(() => setOpen(false), open);
 
@@ -83,6 +87,12 @@ export function ModelPicker({
     setFavOnly(false);
     setCustomModel("");
   }, [open, capability]);
+
+  useEffect(() => {
+    if (me?.favoriteModels && me.favoriteModels.length > 0) {
+      setFavorites(new Set(me.favoriteModels));
+    }
+  }, [me?.favoriteModels]);
 
   useEffect(() => {
     writeFavorites(favorites);
@@ -178,12 +188,13 @@ export function ModelPicker({
     : undefined;
 
   const toggleFavorite = (key: string) => {
-    setFavorites((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
+    const next = new Set(favorites);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    setFavorites(next);
+    const list = Array.from(next);
+    if (me) setMe({ ...me, favoriteModels: list });
+    void api.patchMe({ favoriteModels: list }).catch(() => undefined);
   };
 
   const selectModel = (credential: ProviderCredential, modelId: string) => {
@@ -206,7 +217,7 @@ export function ModelPicker({
         for (const model of models) {
           const favKey = `${credential.id}:${model.modelId}`;
           if (favOnly && !favorites.has(favKey)) continue;
-          const haystack = `${model.modelId} ${model.name} ${credential.label} ${providerLabel(credential.provider)} ${source.name}`.toLowerCase();
+          const haystack = `${model.modelId} ${model.name} ${credential.label} ${providerLabel(credential.provider, credential.baseUrl)} ${source.name}`.toLowerCase();
           if (needle && !haystack.includes(needle)) continue;
           results.push({ source, credential, model });
         }
@@ -337,7 +348,7 @@ export function ModelPicker({
             </button>
           </div>
 
-          {showCapabilityFilter ? (
+          {showCapabilityFilter && CAPABILITIES.length > 1 ? (
             <div className="flex flex-wrap items-center gap-1.5 border-b border-border/70 px-3 py-2">
               {CAPABILITIES.map((cap) => (
                 <button
@@ -355,11 +366,7 @@ export function ModelPicker({
                       : "border-border bg-surface2 text-muted hover:text-text",
                   )}
                 >
-                  {cap === "fast_decision"
-                    ? t("chat.capFast")
-                    : cap === "voice_realtime"
-                      ? t("chat.capVoice")
-                      : t("chat.capChat")}
+                  {cap === "voice_realtime" ? t("settings.voiceModels") : t("chat.capChat")}
                 </button>
               ))}
               <span className="ml-auto hidden text-[10px] text-faint sm:inline">
@@ -438,7 +445,7 @@ export function ModelPicker({
                       {credential.label}
                     </span>
                     <span className="truncate text-[10px] text-faint">
-                      {providerLabel(credential.provider)}
+                      {providerLabel(credential.provider, credential.baseUrl)}
                     </span>
                   </button>
                 ))}

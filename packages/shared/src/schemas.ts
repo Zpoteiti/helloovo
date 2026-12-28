@@ -42,7 +42,8 @@ export const CreateProviderCredentialSchema = z.object({
   apiKey: z.string().min(1),
   capability: ModelCapabilitySchema,
   modelIds: z.array(z.string().min(1)).default([]),
-  monthlyBudgetUsd: z.number().nonnegative().nullable().default(null),
+  /** Explicit vision support override (primarily for Custom OpenAI-compatible providers). */
+  supportsVision: z.boolean().optional(),
 });
 export type CreateProviderCredentialInput = z.infer<typeof CreateProviderCredentialSchema>;
 
@@ -83,7 +84,7 @@ export const HeartbeatConfigSchema = z.object({
   interval: HeartbeatIntervalSchema,
   prompt: z.string().max(20_000),
   model: ModelRefSchema.nullable().default(null),
-  permissionMode: PermissionModeSchema.default("ask"),
+  permissionMode: PermissionModeSchema.default("build"),
 });
 export type HeartbeatConfig = z.infer<typeof HeartbeatConfigSchema>;
 

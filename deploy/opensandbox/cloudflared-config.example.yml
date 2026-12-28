@@ -1,0 +1,14 @@
+# Example cloudflared config exposing sandbox.helloovo.com WITHOUT router port-forwards.
+# Protect this hostname in Cloudflare Zero Trust Access with a Service Token policy
+# so only your helloovo server (aliyun-ph or future VPS) can reach the endpoint.
+
+tunnel: <YOUR-SANDBOX-TUNNEL-UUID>
+credentials-file: /etc/cloudflared/<YOUR-SANDBOX-TUNNEL-UUID>.json
+
+ingress:
+  - hostname: sandbox.helloovo.com
+    service: http://127.0.0.1:8090
+    originRequest:
+      connectTimeout: 5s
+      noTLSVerify: false
+  - service: http_status:404

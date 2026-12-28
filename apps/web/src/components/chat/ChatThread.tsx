@@ -5,11 +5,13 @@ import type {
   ChatMessage,
   MessageError,
   PendingApproval,
+  ToolCallRecord,
 } from "../../lib/types";
 import { Button, InlineAlert, Spinner } from "../ui";
 import { ChatMessageView } from "./ChatMessage";
-import { ChatOnboarding } from "./Onboarding";
+import { OnboardingStarterChips, SoulOnboardingCard } from "./Onboarding";
 import { ApprovalCard } from "./ApprovalCard";
+import { OvOLogo } from "../Logo";
 import type { LiveRun } from "./useRunStream";
 
 function authorLabel(raw: string | null | undefined, fallback: string): string {
@@ -19,8 +21,118 @@ function authorLabel(raw: string | null | undefined, fallback: string): string {
   return trimmed;
 }
 
+function mergeToolCalls(
+  base: ToolCallRecord[],
+  incoming: ToolCallRecord[],
+): ToolCallRecord[] {
+  if (incoming.length === 0) return base;
+  const out = [...base];
+  const indexById = new Map<string, number>();
+  for (let i = 0; i < out.length; i += 1) {
+    indexById.set(out[i]!.toolCallId, i);
+  }
+  for (const call of incoming) {
+    const existingIdx = indexById.get(call.toolCallId);
+    if (existingIdx === undefined) {
+      indexById.set(call.toolCallId, out.length);
+      out.push(call);
+    } else {
+      const prev = out[existingIdx]!;
+      out[existingIdx] = {
+        ...prev,
+        ...call,
+        summary: call.summary ?? prev.summary,
+        images: call.images?.length ? call.images : prev.images,
+        todos: call.todos ?? prev.todos,
+      };
+    }
+  }
+  return out;
+}
+
+function joinNonEmpty(a: string, b: string): string {
+  const left = a.trim();
+  const right = b.trim();
+  if (!left) return right;
+  if (!right) return left;
+  return `${left}\n\n${right}`;
+}
+
+interface DisplayMessage {
+  key: string;
+  role: string;
+  authorName?: string | null;
+  content: string;
+  thinking: string;
+  toolCalls: ToolCallRecord[];
+  error: MessageError | string | null;
+  failed: boolean;
+  streaming: boolean;
+  thinkingActive: boolean;
+  timestamp?: string | null;
+  source?: "voice";
+}
+
+export function groupDisplayMessages(
+  persisted: ChatMessage[],
+  live: LiveRun | null,
+  opts: { canMergeLive: boolean; streaming: boolean },
+): { items: DisplayMessage[]; liveMerged: boolean } {
+  const items: DisplayMessage[] = [];
+  for (const message of persisted) {
+    const content = message.content ?? message.text ?? "";
+    const thinking = message.thinking ?? "";
+    const toolCalls = message.toolCalls ?? [];
+    if (message.role === "tool" && !content.trim()) {
+      // Invisible tool-result rows must not split adjacent assistant steps.
+      continue;
+    }
+    if (message.role === "assistant") {
+      const prev = items[items.length - 1];
+      if (prev && prev.role === "assistant") {
+        prev.content = joinNonEmpty(prev.content, content);
+        prev.thinking = joinNonEmpty(prev.thinking, thinking);
+        prev.toolCalls = mergeToolCalls(prev.toolCalls, toolCalls);
+        if (message.error) prev.error = message.error;
+        if (message.status === "failed") prev.failed = true;
+        if (message.source === "voice") prev.source = "voice";
+        continue;
+      }
+    }
+    items.push({
+      key: message.id,
+      role: message.role,
+      authorName: message.authorName,
+      content,
+      thinking,
+      toolCalls: [...toolCalls],
+      error: message.error ?? null,
+      failed: message.status === "failed",
+      streaming: false,
+      thinkingActive: false,
+      timestamp: message.createdAt,
+      source: message.source,
+    });
+  }
+
+  let liveMerged = false;
+  if (opts.canMergeLive && live) {
+    const last = items[items.length - 1];
+    if (last && last.role === "assistant") {
+      last.content = joinNonEmpty(last.content, live.content);
+      last.thinking = joinNonEmpty(last.thinking, live.thinking);
+      last.toolCalls = mergeToolCalls(last.toolCalls, live.toolCalls);
+      if (live.error) last.error = live.error as MessageError;
+      if (live.failed) last.failed = true;
+      last.streaming = opts.streaming;
+      last.thinkingActive = Boolean(live.thinkingActive);
+      liveMerged = true;
+    }
+  }
+  return { items, liveMerged };
+}
+
 export function ChatThread({
-  showOnboarding,
   currentUserName,
   onStarter,
   onPairDevice,
@@ -31,13 +143,18 @@ export function ChatThread({
   optimistic,
   live,
   streaming,
+  typingDots,
+  showSoulCard,
+  soulSaving,
+  onSoulSave,
+  onSoulSkip,
+  showStarterChips,
   approvals,
   notice,
   sendError,
   timezone,
   onDecision,
 }: {
-  showOnboarding: boolean;
   currentUserName: string;
   onStarter: (prompt: string) => void;
   onPairDevice: () => void;
@@ -48,6 +165,12 @@ export function ChatThread({
   optimistic: ChatMessage[];
   live: LiveRun | null;
   streaming: boolean;
+  typingDots?: boolean;
+  showSoulCard?: boolean;
+  soulSaving?: boolean;
+  onSoulSave?: (input: { nickname: string; note: string }) => Promise<void>;
+  onSoulSkip?: () => Promise<void>;
+  showStarterChips?: boolean;
   approvals: PendingApproval[];
   notice: string | null;
   sendError: string | null;
@@ -58,6 +181,7 @@ export function ChatThread({
       decision: "approved" | "rejected";
       reason?: string;
       secretValues?: Record<string, string>;
+      alwaysAllow?: boolean;
     },
   ) => Promise<void>;
 }) {
@@ -74,21 +198,17 @@ export function ChatThread({
     live?.content,
     live?.thinking,
     live?.toolCalls.length,
+    typingDots,
+    showSoulCard,
+    showStarterChips,
     approvals.length,
     notice,
-    showOnboarding,
   ]);
 
   return (
     <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto w-full max-w-3xl px-4 py-6 sm:px-6">
-        {showOnboarding ? (
-          <ChatOnboarding
-            userName={currentUserName}
-            onStarter={onStarter}
-            onPairDevice={onPairDevice}
-          />
-        ) : loading ? (
+        {loading && persisted.length === 0 ? (
           <div className="flex items-center justify-center py-16 text-sm text-muted">
             <Spinner className="mr-2 h-4 w-4" />
             {t("common.loading")}
@@ -103,22 +223,60 @@ export function ChatThread({
               </Button>
             </div>
           </div>
-        ) : (
+        ) : (() => {
+          const canMergeLive =
+            optimistic.length === 0 && !typingDots && !showSoulCard && !showStarterChips;
+          const { items: displayItems, liveMerged } = groupDisplayMessages(persisted, live, {
+            canMergeLive,
+            streaming,
+          });
+          return (
           <div className="space-y-7">
-            {persisted.map((message) => (
+            {displayItems.map((message) => (
               <ChatMessageView
-                key={message.id}
+                key={message.key}
                 role={message.role}
                 userName={authorLabel(message.authorName, currentUserName)}
-                content={message.content ?? message.text ?? ""}
-                thinking={message.thinking ?? undefined}
+                content={message.content}
+                thinking={message.thinking || undefined}
                 toolCalls={message.toolCalls}
                 error={message.error}
-                failed={message.status === "failed"}
-                timestamp={message.createdAt}
+                failed={message.failed}
+                streaming={message.streaming}
+                thinkingActive={message.thinkingActive}
+                timestamp={message.timestamp}
                 timezone={timezone}
+                source={message.source}
               />
             ))}
+            {typingDots ? (
+              <div className="flex gap-3">
+                <div className="mt-0.5 shrink-0">
+                  <OvOLogo size={26} />
+                </div>
+                <div className="flex items-center gap-1 pt-2">
+                  <span className="h-1.5 w-1.5 animate-pulse-dot rounded-full bg-accent" />
+                  <span
+                    className="h-1.5 w-1.5 animate-pulse-dot rounded-full bg-accent"
+                    style={{ animationDelay: "0.15s" }}
+                  />
+                  <span
+                    className="h-1.5 w-1.5 animate-pulse-dot rounded-full bg-accent"
+                    style={{ animationDelay: "0.3s" }}
+                  />
+                </div>
+              </div>
+            ) : null}
+            {showSoulCard && onSoulSave && onSoulSkip ? (
+              <SoulOnboardingCard
+                saving={Boolean(soulSaving)}
+                onSave={onSoulSave}
+                onSkip={onSoulSkip}
+              />
+            ) : null}
+            {showStarterChips ? (
+              <OnboardingStarterChips onStarter={onStarter} onPairDevice={onPairDevice} />
+            ) : null}
             {optimistic.map((message) => (
               <ChatMessageView
                 key={message.id}
@@ -129,7 +287,7 @@ export function ChatThread({
                 timezone={timezone}
               />
             ))}
-            {live ? (
+            {live && !liveMerged ? (
               <ChatMessageView
                 role="assistant"
                 userName={currentUserName}
@@ -156,7 +314,8 @@ export function ChatThread({
             ) : null}
             {sendError ? <InlineAlert tone="error">{sendError}</InlineAlert> : null}
           </div>
-        )}
+          );
+        })()}
       </div>
     </div>
   );

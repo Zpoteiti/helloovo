@@ -2,6 +2,7 @@ import type {
   Attachment,
   AuthConfig,
   AutomationsResponse,
+  BackgroundTask,
   CatalogEntry,
   ChatMessage,
   ConversationsResponse,
@@ -20,26 +21,43 @@ import type {
   MessagesResponse,
   ModelCapability,
   ModelRef,
-  OrgChannel,
+  ChannelBindInfo,
+  ChannelBindingInfo,
+  ChannelConnectionInfo,
+  ChannelIdentityInfo,
+  OrgChannelsResponse,
   OrgGroup,
+  OrgGroupMember,
   OrgMember,
   Organization,
+  ResourceShareEntry,
+  ShareTargetsResponse,
   PairingCodeResponse,
+  PersonalChannelsResponse,
+  WeChatQrPollResponse,
+  WeChatQrStartResponse,
   PendingApproval,
   PermissionMode,
-  PersonalAccessToken,
+  PricingOverride,
   ProviderCredential,
+  SavedApproval,
   SendMessageInput,
   Skill,
+  StartVoiceCallInput,
+  StartVoiceCallResponse,
   TestConnectionInput,
   TestConnectionResult,
   UsageResponse,
+  VoiceActiveTask,
+  VoiceCallRecord,
+  VoiceModelOption,
+  VoiceTaskNotice,
   WebhookTask,
   Workspace,
 } from "./types";
 
-import { ApiError, asArray, normalizeConversation, normalizeMessage, parseError, request } from "./api-core";
-export { ApiError } from "./api-core";
+import { ApiError, asArray, fetchResponse, getList, normalizeConversation, normalizeMessage, normalizeMessagesWithToolResults, request } from "./api-core";
+export { ApiError, errorText } from "./api-core";
 
 export const api = {
   // Auth
@@ -65,21 +83,52 @@ export const api = {
       method: "POST",
       body: { email, redirectTo: "/auth?tab=login", turnstileToken },
     }),
-  oauthSignIn: (provider: string, callbackURL = "/") =>
+  oauthSignIn: (
+    provider: string,
+    callbackURL = "/",
+    errorCallbackURL?: string,
+    inviteCode?: string,
+  ) =>
     request<{ url?: string }>("/api/auth/sign-in/social", {
       method: "POST",
-      body: { provider, callbackURL },
+      body: {
+        provider,
+        callbackURL,
+        ...(errorCallbackURL ? { errorCallbackURL } : {}),
+        ...(inviteCode ? { inviteCode } : {}),
+      },
     }),
   signOut: () => request<unknown>("/api/auth/sign-out", { method: "POST", body: {} }),
+  authorizeDesktop: (payload: {
+    codeChallenge: string;
+    state: string;
+    deviceName?: string;
+  }) =>
+    request<{ code: string; expiresAt: string; redirectUrl: string }>(
+      "/api/desktop-auth/authorize",
+      { method: "POST", body: payload },
+    ),
 
   // Profile & setup
   getMe: () => request<MeResponse>("/api/me"),
   patchMe: (input: {
     timezone?: string;
     lastUsedModel?: ModelRef | null;
+    subagentModel?: ModelRef | null;
+    favoriteModels?: string[];
     name?: string;
     language?: "en" | "zh";
   }) => request<MeResponse>("/api/me", { method: "PATCH", body: input }),
+  deleteMe: (confirmEmail: string) =>
+    request<{ ok: true }>("/api/me", { method: "DELETE", body: { confirmEmail } }),
+  uploadAvatar: (file: File) =>
+    request<{ image: string }>("/api/me/avatar", {
+      method: "PUT",
+      rawBody: file,
+      headers: { "Content-Type": file.type || "application/octet-stream" },
+    }),
+  deleteAvatar: () =>
+    request<{ image: null }>("/api/me/avatar", { method: "DELETE" }),
 
   // Memory
   getMemory: async (): Promise<MemoryResponse> => {
@@ -118,7 +167,7 @@ export const api = {
       `/api/conversations/${encodeURIComponent(conversationId)}/messages`,
     );
     return {
-      messages: asArray(raw.messages).map(normalizeMessage),
+      messages: normalizeMessagesWithToolResults(asArray(raw.messages)),
       pendingApprovals: asArray<PendingApproval>(raw.pendingApprovals),
       activeRunId: raw.activeRunId ?? null,
       lastUsedModel: raw.lastUsedModel ?? null,
@@ -150,11 +199,50 @@ export const api = {
       `/api/conversations/${encodeURIComponent(conversationId)}/commands`,
       { method: "POST", body: { command, args } },
     ),
+  postOnboarding: async (
+    conversationId: string,
+    input:
+      | { action: "seed"; language: "en" | "zh" }
+      | {
+          action: "soul_reply";
+          nickname?: string;
+          note?: string;
+          skipped?: boolean;
+          language: "en" | "zh";
+        },
+  ): Promise<{ seeded?: boolean; ok?: boolean; soulSaved?: boolean; messages: ChatMessage[] }> => {
+    const raw = await request<{
+      seeded?: boolean;
+      ok?: boolean;
+      soulSaved?: boolean;
+      messages?: unknown[];
+    }>(`/api/conversations/${encodeURIComponent(conversationId)}/onboarding`, {
+      method: "POST",
+      body: input,
+    });
+    return {
+      seeded: raw.seeded,
+      ok: raw.ok,
+      soulSaved: raw.soulSaved,
+      messages: asArray(raw.messages).map(normalizeMessage),
+    };
+  },
   cancelRun: (runId: string) =>
     request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
       method: "POST",
       body: {},
     }),
+  getConversationTasks: async (conversationId: string): Promise<BackgroundTask[]> => {
+    const raw = await request<{ tasks?: BackgroundTask[] }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/tasks`,
+    );
+    return asArray<BackgroundTask>(raw.tasks);
+  },
+  killTask: (taskId: string) =>
+    request<{ ok: boolean; status?: string }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/kill`,
+      { method: "POST", body: {} },
+    ),
 
   // Approvals
   decideApproval: (
@@ -163,6 +251,7 @@ export const api = {
       decision: "approved" | "rejected";
       reason?: string;
       secretValues?: Record<string, string>;
+      alwaysAllow?: boolean;
     },
   ) =>
     request<unknown>(`/api/approvals/${encodeURIComponent(approvalId)}/decision`, {
@@ -170,16 +259,25 @@ export const api = {
       body: input,
     }),
 
-  // Models & credentials
-  getCatalog: async (capability: ModelCapability): Promise<CatalogEntry[]> => {
-    const raw = await request<unknown>(
-      `/api/models/catalog?capability=${encodeURIComponent(capability)}`,
+  // Saved always-allow rules
+  getSavedApprovals: async (): Promise<SavedApproval[]> => {
+    const raw = await request<{ savedApprovals?: SavedApproval[] }>(
+      "/api/approvals/saved",
     );
-    if (Array.isArray(raw)) return raw as CatalogEntry[];
-    const obj = (raw ?? {}) as Record<string, unknown>;
-    const list = obj.models ?? obj.catalog ?? obj.entries ?? [];
-    return asArray<CatalogEntry>(list);
+    return asArray<SavedApproval>(raw.savedApprovals);
   },
+  deleteSavedApproval: (id: string) =>
+    request<{ ok: boolean }>(
+      `/api/approvals/saved/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
+
+  // Models & credentials
+  getCatalog: (capability: ModelCapability) =>
+    getList<CatalogEntry>(
+      `/api/models/catalog?capability=${encodeURIComponent(capability)}`,
+      ["models", "catalog", "entries"],
+    ),
   getCredentials: async (): Promise<CredentialsResponse> => {
     const raw = await request<Partial<CredentialsResponse>>("/api/models/credentials");
     return {
@@ -193,6 +291,14 @@ export const api = {
   },
   createCredential: (input: CreateProviderCredentialInput) =>
     request<ProviderCredential>("/api/models/credentials", { method: "POST", body: input }),
+  startOpenRouterOAuth: (input: {
+    orgId?: string | null;
+    returnTo?: "/setup" | "/settings?tab=models";
+  }) =>
+    request<{ authorizeUrl: string }>("/api/models/openrouter/start", {
+      method: "POST",
+      body: input,
+    }),
   updateCredential: (
     id: string,
     patch: Partial<CreateProviderCredentialInput> & { apiKey?: string },
@@ -208,15 +314,48 @@ export const api = {
   testConnection: (input: TestConnectionInput) =>
     request<TestConnectionResult>("/api/models/test-connection", { method: "POST", body: input }),
 
+  // Model pricing overrides (global catalog pricing; writes scoped to last editor)
+  getPricingOverrides: async (): Promise<PricingOverride[]> => {
+    const raw = await request<{ overrides?: PricingOverride[] }>(
+      "/api/models/pricing-overrides",
+    );
+    return asArray<PricingOverride>(raw.overrides);
+  },
+  putPricingOverride: (input: {
+    modelId: string;
+    provider?: string | null;
+    inputCostPerMillion?: number | null;
+    outputCostPerMillion?: number | null;
+    cacheReadCostPerMillion?: number | null;
+    cacheWriteCostPerMillion?: number | null;
+    contextWindow?: number | null;
+  }) =>
+    request<PricingOverride>("/api/models/pricing-overrides", {
+      method: "PUT",
+      body: input,
+    }),
+  deletePricingOverride: (id: string) =>
+    request<{ ok: boolean }>(
+      `/api/models/pricing-overrides/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
+
   // Usage
-  getUsage: async (days = 30, orgId?: string): Promise<UsageResponse> => {
-    const params = new URLSearchParams({ days: String(days) });
+  getUsage: async (
+    days = 30,
+    orgId?: string,
+    bucket: "day" | "week" | "month" = "day",
+  ): Promise<UsageResponse> => {
+    const params = new URLSearchParams({ days: String(days), bucket });
     if (orgId) params.set("orgId", orgId);
     const raw = await request<Partial<UsageResponse>>(`/api/usage?${params.toString()}`);
     return {
+      bucket: raw.bucket ?? bucket,
       totals: raw.totals ?? {},
       dailyHeatmap: asArray(raw.dailyHeatmap),
+      series: asArray(raw.series),
       byModel: asArray(raw.byModel),
+      bySource: asArray(raw.bySource),
       byUser: asArray(raw.byUser),
     };
   },
@@ -228,7 +367,6 @@ export const api = {
       devices: asArray<Device>(raw.devices),
       serverUrl: raw.serverUrl ?? null,
       serverFingerprint: raw.serverFingerprint ?? null,
-      capabilitiesAvailable: raw.capabilitiesAvailable ?? {},
     };
   },
   createPairingCode: () =>
@@ -237,41 +375,89 @@ export const api = {
     request<Device>(`/api/devices/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
   deleteDevice: (id: string) =>
     request<{ ok: boolean }>(`/api/devices/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  getDeviceLocalMcp: (deviceId: string) =>
+    request<{
+      servers: Array<{
+        name: string;
+        transport: "stdio" | "http" | "sse";
+        oauth?: boolean;
+        status: "connected" | "error" | "auth_required" | "disabled";
+        error?: string;
+        authUrl?: string;
+        tools: Array<{ name: string; description?: string }>;
+      }>;
+      errors?: string[];
+    }>(`/api/devices/${encodeURIComponent(deviceId)}/local-mcp`),
+  upsertDeviceLocalMcp: (
+    deviceId: string,
+    input: {
+      name: string;
+      transport: "stdio" | "http" | "sse";
+      command?: string;
+      args?: string[];
+      cwd?: string;
+      env?: Record<string, string>;
+      url?: string;
+      headers?: Record<string, string>;
+      oauth?: boolean;
+      disabled?: boolean;
+    },
+  ) =>
+    request<{
+      ok: boolean;
+      server: { name: string; status: string; error?: string; tools: Array<{ name: string }> };
+    }>(`/api/devices/${encodeURIComponent(deviceId)}/local-mcp`, {
+      method: "PUT",
+      body: input,
+    }),
+  startDeviceLocalMcpOAuth: (deviceId: string, name: string) =>
+    request<{
+      ok: boolean;
+      status: string;
+      authUrl?: string;
+      tools?: string[];
+      error?: string;
+    }>(
+      `/api/devices/${encodeURIComponent(deviceId)}/local-mcp/${encodeURIComponent(name)}/oauth/start`,
+      { method: "POST", body: {} },
+    ),
+  deleteDeviceLocalMcp: (deviceId: string, name: string) =>
+    request<{ ok: boolean; removed: boolean }>(
+      `/api/devices/${encodeURIComponent(deviceId)}/local-mcp/${encodeURIComponent(name)}`,
+      { method: "DELETE" },
+    ),
 
   // Workspaces
-  getWorkspaces: async (): Promise<Workspace[]> => {
-    const raw = await request<unknown>("/api/workspaces");
-    if (Array.isArray(raw)) return raw as Workspace[];
-    const obj = (raw ?? {}) as Record<string, unknown>;
-    return asArray<Workspace>(obj.workspaces ?? []);
-  },
+  getWorkspaces: () => getList<Workspace>("/api/workspaces", ["workspaces"]),
   createWorkspace: (input: { name: string; orgId?: string | null }) =>
     request<Workspace>("/api/workspaces", { method: "POST", body: input }),
-  listFiles: async (workspaceId: string, path = "", q = ""): Promise<FileEntry[]> => {
+  deleteWorkspace: (id: string) =>
+    request<{ ok: boolean }>(`/api/workspaces/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  listFiles: (workspaceId: string, path = "", q = "") => {
     const params = new URLSearchParams();
     if (path) params.set("path", path);
     if (q) params.set("q", q);
     const suffix = params.toString() ? `?${params.toString()}` : "";
-    const raw = await request<unknown>(
+    return getList<FileEntry>(
       `/api/workspaces/${encodeURIComponent(workspaceId)}/files${suffix}`,
+      ["entries", "files", "items"],
     );
-    if (Array.isArray(raw)) return raw as FileEntry[];
-    const obj = (raw ?? {}) as Record<string, unknown>;
-    return asArray<FileEntry>(obj.entries ?? obj.files ?? obj.items ?? []);
   },
+  getFileRawUrl: (workspaceId: string, path: string, download = false): string =>
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/files/raw?path=${encodeURIComponent(path)}${download ? "&download=1" : ""}`,
   getFileContent: async (workspaceId: string, path: string): Promise<FileContentResponse> => {
-    const res = await fetch(
+    const res = await fetchResponse(
       `/api/workspaces/${encodeURIComponent(workspaceId)}/files/content?path=${encodeURIComponent(path)}`,
-      { credentials: "include" },
     );
-    if (!res.ok) throw await parseError(res);
     const contentType = res.headers.get("content-type") ?? "";
     if (contentType.includes("application/json")) {
       const data = (await res.json()) as Record<string, unknown>;
       return {
         content: String(data.content ?? data.text ?? ""),
         mimeType: (data.mimeType ?? data.mime_type ?? null) as string | null,
-        parsed: Boolean(data.parsed),
+        binary: Boolean(data.binary),
         truncated: Boolean(data.truncated),
         size: (data.size ?? null) as number | null,
       };
@@ -323,36 +509,70 @@ export const api = {
   },
 
   // MCP & skills
-  getMcpServers: async (scope: "personal" | string): Promise<McpServer[]> => {
-    const raw = await request<unknown>(
-      `/api/mcp/servers?scope=${encodeURIComponent(scope)}`,
-    );
-    if (Array.isArray(raw)) return raw as McpServer[];
-    const obj = (raw ?? {}) as Record<string, unknown>;
-    return asArray<McpServer>(obj.servers ?? []);
-  },
+  getMcpServers: (scope: "personal" | string) =>
+    getList<McpServer>(`/api/mcp/servers?scope=${encodeURIComponent(scope)}`, ["servers"]),
   createMcpServer: (input: {
     name: string;
     url: string;
     transport: "http" | "sse";
     authType: "none" | "bearer" | "oauth";
     secret?: string;
+    clientId?: string;
+    clientSecret?: string;
     orgId?: string | null;
   }) => request<McpServer>("/api/mcp/servers", { method: "POST", body: input }),
+  startMcpOAuth: (serverId: string) =>
+    request<{ authorizeUrl: string }>(
+      `/api/mcp/${encodeURIComponent(serverId)}/oauth/start`,
+      { method: "POST", body: {} },
+    ),
   deleteMcpServer: (id: string) =>
     request<{ ok: boolean }>(`/api/mcp/servers/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
   getSkills: async (): Promise<Skill[]> => {
     try {
-      const raw = await request<unknown>("/api/skills");
-      if (Array.isArray(raw)) return raw as Skill[];
-      const obj = (raw ?? {}) as Record<string, unknown>;
-      return asArray<Skill>(obj.skills ?? []);
+      return await getList<Skill>("/api/skills", ["skills"]);
     } catch {
       return [];
     }
   },
+  createSkill: (input: {
+    name: string;
+    description: string;
+    category: string;
+    content: string;
+  }) => request<Skill>("/api/skills", { method: "POST", body: input }),
+  updateSkill: (
+    id: string,
+    patch: {
+      name?: string;
+      description?: string;
+      category?: string;
+      content?: string;
+      enabled?: boolean;
+    },
+  ) =>
+    request<Skill>(`/api/skills/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: patch,
+    }),
+  getSkillDetail: (id: string) =>
+    request<Skill & { body?: string; path?: string }>(`/api/skills/${encodeURIComponent(id)}`),
+  resetBuiltinSkill: (id: string) =>
+    request<{ ok: boolean; id: string }>(
+      `/api/skills/builtin/${encodeURIComponent(id)}/reset`,
+      { method: "POST", body: {} },
+    ),
+  resetAllBuiltinSkills: () =>
+    request<{ ok: boolean; count: number }>("/api/skills/builtin/reset-all", {
+      method: "POST",
+      body: {},
+    }),
+  deleteSkill: (id: string) =>
+    request<{ ok: boolean }>(`/api/skills/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
 
   // Automations
   getAutomations: async (): Promise<AutomationsResponse> => {
@@ -393,12 +613,7 @@ export const api = {
     }),
 
   // Organizations
-  getOrganizations: async (): Promise<Organization[]> => {
-    const raw = await request<unknown>("/api/organizations");
-    if (Array.isArray(raw)) return raw as Organization[];
-    const obj = (raw ?? {}) as Record<string, unknown>;
-    return asArray<Organization>(obj.organizations ?? obj.orgs ?? []);
-  },
+  getOrganizations: () => getList<Organization>("/api/organizations", ["organizations", "orgs"]),
   createOrganization: (name: string) =>
     request<Organization>("/api/organizations", { method: "POST", body: { name } }),
   updateOrganization: (id: string, patch: { name?: string }) =>
@@ -420,18 +635,10 @@ export const api = {
       `/api/organizations/${encodeURIComponent(id)}/invites`,
       { method: "POST", body: { role } },
     ),
-  getOrgMembers: async (id: string): Promise<OrgMember[]> => {
-    const raw = await request<unknown>(`/api/organizations/${encodeURIComponent(id)}/members`);
-    if (Array.isArray(raw)) return raw as OrgMember[];
-    const obj = (raw ?? {}) as Record<string, unknown>;
-    return asArray<OrgMember>(obj.members ?? []);
-  },
-  getOrgGroups: async (id: string): Promise<OrgGroup[]> => {
-    const raw = await request<unknown>(`/api/organizations/${encodeURIComponent(id)}/groups`);
-    if (Array.isArray(raw)) return raw as OrgGroup[];
-    const obj = (raw ?? {}) as Record<string, unknown>;
-    return asArray<OrgGroup>(obj.groups ?? []);
-  },
+  getOrgMembers: (id: string) =>
+    getList<OrgMember>(`/api/organizations/${encodeURIComponent(id)}/members`, ["members"]),
+  getOrgGroups: (id: string) =>
+    getList<OrgGroup>(`/api/organizations/${encodeURIComponent(id)}/groups`, ["groups"]),
   createOrgGroup: (id: string, name: string) =>
     request<OrgGroup>(`/api/organizations/${encodeURIComponent(id)}/groups`, {
       method: "POST",
@@ -442,25 +649,220 @@ export const api = {
       `/api/organizations/${encodeURIComponent(id)}/groups/${encodeURIComponent(groupId)}`,
       { method: "DELETE" },
     ),
-  getOrgChannels: async (id: string): Promise<OrgChannel[]> => {
-    const raw = await request<unknown>(`/api/organizations/${encodeURIComponent(id)}/channels`);
-    if (Array.isArray(raw)) return raw as OrgChannel[];
-    const obj = (raw ?? {}) as Record<string, unknown>;
-    return asArray<OrgChannel>(obj.channels ?? []);
-  },
-
-  // Personal access tokens (Better Auth apiKey plugin)
-  getTokens: async (): Promise<PersonalAccessToken[]> => {
-    const raw = await request<unknown>("/api/auth/api-key/list");
-    if (Array.isArray(raw)) return raw as PersonalAccessToken[];
-    const obj = (raw ?? {}) as Record<string, unknown>;
-    return asArray<PersonalAccessToken>(obj.apiKeys ?? obj.keys ?? []);
-  },
-  createToken: (name: string, expiresIn?: number) =>
-    request<{ key?: string; id?: string; name?: string; expiresAt?: string | null }>(
-      "/api/auth/api-key/create",
-      { method: "POST", body: { name, expiresIn } },
+  leaveOrganization: (orgId: string) =>
+    request<{ ok: boolean }>(
+      `/api/organizations/${encodeURIComponent(orgId)}/leave`,
+      { method: "POST", body: {} },
     ),
-  deleteToken: (keyId: string) =>
-    request<unknown>("/api/auth/api-key/delete", { method: "POST", body: { keyId } }),
+  updateOrgMemberRole: (orgId: string, userId: string, role: "member" | "admin") =>
+    request<{ id: string; userId: string; role: string }>(
+      `/api/organizations/${encodeURIComponent(orgId)}/members/${encodeURIComponent(userId)}`,
+      { method: "PATCH", body: { role } },
+    ),
+  removeOrgMember: (orgId: string, userId: string) =>
+    request<{ ok: boolean }>(
+      `/api/organizations/${encodeURIComponent(orgId)}/members/${encodeURIComponent(userId)}`,
+      { method: "DELETE" },
+    ),
+  getOrgGroupMembers: async (orgId: string, groupId: string): Promise<OrgGroupMember[]> => {
+    const raw = await request<{ members?: OrgGroupMember[] }>(
+      `/api/organizations/${encodeURIComponent(orgId)}/groups/${encodeURIComponent(groupId)}/members`,
+    );
+    return asArray<OrgGroupMember>(raw?.members);
+  },
+  addOrgGroupMember: (orgId: string, groupId: string, userId: string) =>
+    request<{ ok: boolean }>(
+      `/api/organizations/${encodeURIComponent(orgId)}/groups/${encodeURIComponent(groupId)}/members`,
+      { method: "POST", body: { userId } },
+    ),
+  removeOrgGroupMember: (orgId: string, groupId: string, userId: string) =>
+    request<{ ok: boolean }>(
+      `/api/organizations/${encodeURIComponent(orgId)}/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}`,
+      { method: "DELETE" },
+    ),
+
+  // Fine-grained resource sharing
+  getShareTargets: () => request<ShareTargetsResponse>("/api/shares/targets"),
+  getResourceShares: async (
+    resourceType: "device" | "workspace" | "mcp_server" | "provider_credential",
+    resourceId: string,
+  ): Promise<ResourceShareEntry[]> => {
+    const raw = await request<{ shares?: ResourceShareEntry[] }>(
+      `/api/shares/${encodeURIComponent(resourceType)}/${encodeURIComponent(resourceId)}`,
+    );
+    return asArray<ResourceShareEntry>(raw?.shares);
+  },
+  putResourceShares: (
+    resourceType: "device" | "workspace" | "mcp_server" | "provider_credential",
+    resourceId: string,
+    shares: Array<{
+      targetType: "user" | "org" | "org_group";
+      targetId: string;
+      role: "viewer" | "editor" | "operator" | "admin";
+    }>,
+  ) =>
+    request<{ ok: boolean; shares: ResourceShareEntry[] }>(
+      `/api/shares/${encodeURIComponent(resourceType)}/${encodeURIComponent(resourceId)}`,
+      { method: "PUT", body: { shares } },
+    ),
+  getOrgChannelsDetailed: async (orgId: string): Promise<OrgChannelsResponse> => {
+    const raw = await request<Partial<OrgChannelsResponse>>(
+      `/api/orgs/${encodeURIComponent(orgId)}/channels`,
+    );
+    return {
+      channels: asArray<ChannelConnectionInfo>(raw.channels),
+      bindings: asArray<ChannelBindingInfo>(raw.bindings),
+    };
+  },
+  createOrgChannel: (
+    orgId: string,
+    input: {
+      channelType: "discord" | "telegram" | "slack" | "wecom";
+      name: string;
+      credentials: Record<string, unknown>;
+      config?: {
+        groupPolicy?: "mention_only";
+        bindHintCooldownSeconds?: number;
+        botUsername?: string;
+        botUserId?: string;
+      };
+    },
+  ) =>
+    request<ChannelConnectionInfo>(`/api/orgs/${encodeURIComponent(orgId)}/channels`, {
+      method: "POST",
+      body: input,
+    }),
+  updateOrgChannel: (
+    orgId: string,
+    connectionId: string,
+    input: {
+      name?: string;
+      credentials?: Record<string, unknown>;
+      config?: {
+        groupPolicy?: "mention_only";
+        bindHintCooldownSeconds?: number;
+        botUsername?: string;
+        botUserId?: string;
+      };
+    },
+  ) =>
+    request<ChannelConnectionInfo>(
+      `/api/orgs/${encodeURIComponent(orgId)}/channels/${encodeURIComponent(connectionId)}`,
+      { method: "PATCH", body: input },
+    ),
+  deleteOrgChannel: (orgId: string, connectionId: string) =>
+    request<{ ok: boolean }>(
+      `/api/orgs/${encodeURIComponent(orgId)}/channels/${encodeURIComponent(connectionId)}`,
+      { method: "DELETE" },
+    ),
+  updateOrgChannelBinding: (
+    orgId: string,
+    connectionId: string,
+    bindingId: string,
+    patch: {
+      groupPolicy?: "mention_only";
+    },
+  ) =>
+    request<{ ok: boolean; binding: ChannelBindingInfo; config?: Record<string, unknown> }>(
+      `/api/orgs/${encodeURIComponent(orgId)}/channels/${encodeURIComponent(connectionId)}/bindings/${encodeURIComponent(bindingId)}`,
+      { method: "PATCH", body: patch },
+    ),
+
+  // Personal channels (WeChat iLink)
+  getPersonalChannels: async (): Promise<PersonalChannelsResponse> => {
+    const raw = await request<Partial<PersonalChannelsResponse>>("/api/channels/personal");
+    return {
+      connections: asArray<ChannelConnectionInfo>(raw.connections),
+      identities: asArray<ChannelIdentityInfo>(raw.identities),
+    };
+  },
+  deletePersonalChannel: (id: string) =>
+    request<{ ok: boolean }>(`/api/channels/personal/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  startWechatQr: () =>
+    request<WeChatQrStartResponse>("/api/channels/wechat/qr", {
+      method: "POST",
+      body: {},
+    }),
+  pollWechatQr: (sessionId: string) =>
+    request<WeChatQrPollResponse>(
+      `/api/channels/wechat/qr/${encodeURIComponent(sessionId)}`,
+    ),
+
+  // Signed channel bind confirmation
+  getBindInfo: (token: string) =>
+    request<ChannelBindInfo>(
+      `/api/channels/bind?token=${encodeURIComponent(token)}`,
+    ),
+  confirmBind: (token: string) =>
+    request<{
+      ok: boolean;
+      channelConnectionId: string;
+      channelType: string;
+      platformUserId: string;
+      linkedUserId: string;
+    }>("/api/channels/bind", { method: "POST", body: { token } }),
+
+  // Realtime Voice
+  getVoiceModels: async (): Promise<{ models: VoiceModelOption[] }> => {
+    const raw = await request<{ models?: VoiceModelOption[] }>("/api/voice/models");
+    return { models: asArray<VoiceModelOption>(raw.models) };
+  },
+  startVoiceCall: (input: StartVoiceCallInput) =>
+    request<StartVoiceCallResponse>("/api/voice/calls", {
+      method: "POST",
+      body: input,
+    }),
+  appendVoiceTurns: (
+    callId: string,
+    turns: Array<{ role: "user" | "assistant"; text: string }>,
+  ) =>
+    request<{ saved: number; messageIds: string[] }>(
+      `/api/voice/calls/${encodeURIComponent(callId)}/turns`,
+      { method: "POST", body: { turns } },
+    ),
+  executeVoiceToolCall: (
+    callId: string,
+    input: {
+      toolCallId: string;
+      toolName: string;
+      args: Record<string, unknown>;
+      spokenText?: string;
+    },
+  ) =>
+    request<{ ok: boolean; result: unknown; endCall?: boolean }>(
+      `/api/voice/calls/${encodeURIComponent(callId)}/tool-call`,
+      { method: "POST", body: input },
+    ),
+  getVoiceCallNotices: async (
+    callId: string,
+  ): Promise<{ notices: VoiceTaskNotice[]; activeTasks: VoiceActiveTask[] }> => {
+    const raw = await request<{
+      notices?: VoiceTaskNotice[];
+      activeTasks?: VoiceActiveTask[];
+    }>(`/api/voice/calls/${encodeURIComponent(callId)}/notices`);
+    return {
+      notices: asArray<VoiceTaskNotice>(raw.notices),
+      activeTasks: asArray<VoiceActiveTask>(raw.activeTasks),
+    };
+  },
+  endVoiceCall: (callId: string, status?: "ended" | "failed") =>
+    request<{ call: VoiceCallRecord }>(
+      `/api/voice/calls/${encodeURIComponent(callId)}/end`,
+      { method: "POST", body: status ? { status } : {} },
+    ),
+
+  // PWA Web Push notifications
+  getPushConfig: () =>
+    request<{ enabled: boolean; publicKey: string }>("/api/push/config"),
+  subscribePush: (sub: { endpoint: string; keys: { p256dh: string; auth: string } }) =>
+    request<{ ok: boolean }>("/api/push/subscribe", { method: "POST", body: sub }),
+  unsubscribePush: (endpoint: string) =>
+    request<{ ok: boolean }>("/api/push/subscribe", { method: "DELETE", body: { endpoint } }),
+  sendTestPush: () =>
+    request<{ ok: boolean; sent: number; pruned: number }>("/api/push/test", {
+      method: "POST",
+      body: {},
+    }),
 };

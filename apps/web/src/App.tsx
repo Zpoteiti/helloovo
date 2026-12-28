@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { BrowserRouter, Link, Navigate, Outlet, Route, Routes } from "react-router";
+import { BrowserRouter, Link, Navigate, Outlet, Route, Routes, useLocation } from "react-router";
 import { RefreshCw } from "lucide-react";
 import { AuthProvider, useAuth } from "./lib/auth";
 import { useI18n } from "./lib/i18n";
@@ -16,12 +16,14 @@ import { McpPage } from "./pages/McpPage";
 import { OrganizationsPage } from "./pages/OrganizationsPage";
 import { UsagePage } from "./pages/UsagePage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { BindChannelPage } from "./pages/BindChannelPage";
+import { DesktopAuthorizePage } from "./pages/DesktopAuthorizePage";
 import { PrivacyPage, TermsPage } from "./pages/LegalPages";
 
 function FullScreenLoading() {
   const { t } = useI18n();
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-bg text-muted">
+    <div className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-bg text-muted">
       <OvOLogo size={48} />
       <span className="flex items-center gap-2 text-xs">
         <Spinner className="h-3.5 w-3.5" />
@@ -33,12 +35,20 @@ function FullScreenLoading() {
 
 function AuthGate({ children }: { children: ReactNode }) {
   const { t } = useI18n();
+  const location = useLocation();
   const { me, isLoading, isUnauthorized, error, refetch } = useAuth();
   if (isLoading) return <FullScreenLoading />;
-  if (isUnauthorized) return <Navigate to="/auth" replace />;
+  if (isUnauthorized) {
+    const returnTo = `${location.pathname}${location.search}`;
+    const shouldPreserve = returnTo.startsWith("/c/");
+    const target = shouldPreserve
+      ? `/auth?next=${encodeURIComponent(returnTo)}`
+      : "/auth";
+    return <Navigate to={target} replace />;
+  }
   if (!me) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-bg px-4">
+      <div className="flex min-h-dvh items-center justify-center bg-bg px-4">
         <div className="w-full max-w-sm rounded-2xl border border-border bg-surface p-6 text-center shadow-xl">
           <OvOLogo size={44} className="mx-auto" />
           <p className="mt-4 text-sm font-medium text-text">{t("common.error")}</p>
@@ -92,6 +102,7 @@ export default function App() {
       <AuthProvider>
         <Routes>
           <Route path="/auth" element={<AuthPage />} />
+          <Route path="/desktop-auth" element={<DesktopAuthorizePage />} />
           <Route path="/privacy" element={<PrivacyPage />} />
           <Route path="/terms" element={<TermsPage />} />
           <Route
@@ -112,6 +123,7 @@ export default function App() {
             <Route path="/organizations" element={<OrganizationsPage />} />
             <Route path="/usage" element={<UsagePage />} />
             <Route path="/settings" element={<SettingsPage />} />
+            <Route path="/bind" element={<BindChannelPage />} />
             <Route path="*" element={<NotFoundPage />} />
           </Route>
         </Routes>

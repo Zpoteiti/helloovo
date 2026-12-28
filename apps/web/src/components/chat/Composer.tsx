@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { KeyboardEvent } from "react";
+import type { ClipboardEvent, KeyboardEvent } from "react";
 import {
+  Brain,
   ChevronDown,
   Eye,
   FileText,
@@ -11,10 +12,20 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { api } from "../../lib/api";
 import { formatBytes } from "../../lib/format";
 import { useClickOutside } from "../../lib/hooks";
 import { useI18n } from "../../lib/i18n";
-import type { Attachment, ModelRef, PermissionMode, Skill } from "../../lib/types";
+import { stripLitellmProviderPrefix } from "@helloovo/shared";
+import type {
+  Attachment,
+  ModelRef,
+  PermissionMode,
+  ReasoningTier,
+  Skill,
+} from "../../lib/types";
+import { permissionLabelKey } from "../../lib/models";
 import { ModelPicker } from "../ModelPicker";
 import { SlashMenu } from "../SlashMenu";
 import type { SlashItem } from "../SlashMenu";
@@ -31,23 +42,45 @@ const PERMISSIONS: Array<{
     | "chat.permissionTurboDesc";
 }> = [
   {
-    value: "read_only",
+    value: "plan",
     icon: Eye,
-    titleKey: "chat.permissionReadOnly",
+    titleKey: permissionLabelKey("plan"),
     descKey: "chat.permissionReadOnlyDesc",
   },
   {
-    value: "ask",
+    value: "build",
     icon: ShieldCheck,
-    titleKey: "chat.permissionAsk",
+    titleKey: permissionLabelKey("build"),
     descKey: "chat.permissionAskDesc",
   },
   {
-    value: "turbo",
+    value: "unrestricted",
     icon: Zap,
-    titleKey: "chat.permissionTurbo",
+    titleKey: permissionLabelKey("unrestricted"),
     descKey: "chat.permissionTurboDesc",
   },
+];
+
+const REASONING_TIERS: Array<{
+  value: ReasoningTier;
+  labelKey:
+    | "chat.reasoningDefault"
+    | "chat.reasoningNone"
+    | "chat.reasoningMinimal"
+    | "chat.reasoningLow"
+    | "chat.reasoningMedium"
+    | "chat.reasoningHigh"
+    | "chat.reasoningXhigh"
+    | "chat.reasoningMax";
+}> = [
+  { value: "provider-default", labelKey: "chat.reasoningDefault" },
+  { value: "none", labelKey: "chat.reasoningNone" },
+  { value: "minimal", labelKey: "chat.reasoningMinimal" },
+  { value: "low", labelKey: "chat.reasoningLow" },
+  { value: "medium", labelKey: "chat.reasoningMedium" },
+  { value: "high", labelKey: "chat.reasoningHigh" },
+  { value: "xhigh", labelKey: "chat.reasoningXhigh" },
+  { value: "max", labelKey: "chat.reasoningMax" },
 ];
 
 function slugifySkill(name: string): string {
@@ -105,10 +138,15 @@ export function Composer({
   const [submitting, setSubmitting] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashClosed, setSlashClosed] = useState(false);
+  const [reasoningOpen, setReasoningOpen] = useState(false);
   const [permissionOpen, setPermissionOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composingRef = useRef(false);
+  const reasoningRef = useClickOutside<HTMLDivElement>(
+    () => setReasoningOpen(false),
+    reasoningOpen,
+  );
   const permissionRef = useClickOutside<HTMLDivElement>(
     () => setPermissionOpen(false),
     permissionOpen,
@@ -225,7 +263,8 @@ export function Composer({
     if (!content && attachments.length === 0) return;
     setSubmitting(true);
     try {
-      const accepted = await onSend(content, attachments, model, permissionMode);
+      const safeModel = model ? { ...model, reasoning: safeReasoning } : null;
+      const accepted = await onSend(content, attachments, safeModel, permissionMode);
       if (accepted) {
         setText("");
         setAttachments([]);
@@ -270,6 +309,22 @@ export function Composer({
     }
   };
 
+  const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(event.clipboardData?.items ?? []);
+    const files: File[] = [];
+    for (const item of items) {
+      if (item.kind === "file") {
+        const file = item.getAsFile();
+        if (file) files.push(file);
+      }
+    }
+    if (files.length === 0) return;
+    event.preventDefault();
+    const dt = new DataTransfer();
+    for (const file of files) dt.items.add(file);
+    void handleFiles(dt.files);
+  };
+
   const handleFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     setAttaching(true);
@@ -289,6 +344,47 @@ export function Composer({
     }
   };
 
+  const catalogQuery = useQuery({
+    queryKey: ["catalog", "chat"],
+    queryFn: () => api.getCatalog("chat"),
+    staleTime: 10 * 60_000,
+    enabled: Boolean(model),
+    retry: false,
+  });
+
+  const availableReasoningTiers = useMemo(() => {
+    if (!model) return [];
+    const targetLower = model.modelId.toLowerCase();
+    const matched = (catalogQuery.data ?? []).find((entry) => {
+      const bare = stripLitellmProviderPrefix(entry.modelId, entry.litellmProvider);
+      return (
+        entry.modelId.toLowerCase() === targetLower ||
+        bare.toLowerCase() === targetLower
+      );
+    });
+    if (!matched) {
+      // Unknown custom model: expose safe baseline choices without none/xhigh/max guesses.
+      return REASONING_TIERS.filter((item) =>
+        ["provider-default", "low", "medium", "high"].includes(item.value),
+      );
+    }
+    if (matched.supportsReasoning === false) return [];
+    if (matched.reasoningLevels && matched.reasoningLevels.length > 0) {
+      return REASONING_TIERS.filter((item) =>
+        matched.reasoningLevels!.includes(item.value),
+      );
+    }
+    return REASONING_TIERS.filter((item) =>
+      ["provider-default", "low", "medium", "high"].includes(item.value),
+    );
+  }, [model, catalogQuery.data]);
+
+  const currentReasoning = model?.reasoning ?? "provider-default";
+  const safeReasoning = availableReasoningTiers.some((item) => item.value === currentReasoning)
+    ? currentReasoning
+    : "provider-default";
+  const reasoningItem =
+    availableReasoningTiers.find((item) => item.value === safeReasoning) ?? REASONING_TIERS[0]!;
   const permission = PERMISSIONS.find((item) => item.value === permissionMode) ?? PERMISSIONS[1]!;
   const PermissionIcon = permission.icon;
   const canSend = (text.trim().length > 0 || attachments.length > 0) && !disabled;
@@ -348,6 +444,7 @@ export function Composer({
           value={text}
           onChange={(event) => setText(event.target.value)}
           onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
           onCompositionStart={() => {
             composingRef.current = true;
           }}
@@ -385,9 +482,67 @@ export function Composer({
             onChange={onModelChange}
             placement="top"
             align="left"
-            showCapabilityFilter
+            showCapabilityFilter={false}
             className="min-w-0"
           />
+
+          {model && availableReasoningTiers.length > 1 ? (
+            <div ref={reasoningRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setReasoningOpen((prev) => !prev)}
+                disabled={disabled}
+                title={t("chat.reasoningLabel")}
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-surface2 px-2 text-xs text-muted transition-colors hover:border-border-strong hover:text-text disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Brain
+                  className={cn(
+                    "h-3.5 w-3.5 shrink-0",
+                    safeReasoning !== "provider-default" && safeReasoning !== "none"
+                      ? "text-accent"
+                      : "text-muted",
+                  )}
+                />
+                <span className="hidden whitespace-nowrap sm:inline">
+                  {t(reasoningItem.labelKey)}
+                </span>
+                <ChevronDown
+                  className={cn(
+                    "h-3 w-3 text-faint transition-transform",
+                    reasoningOpen && "rotate-180",
+                  )}
+                />
+              </button>
+              {reasoningOpen ? (
+                <div className="animate-fade-up absolute bottom-full left-0 z-50 mb-2 w-44 rounded-xl border border-border bg-surface p-1.5 shadow-2xl shadow-black/40">
+                  <p className="px-2 py-1 text-[10px] font-semibold tracking-wider text-faint uppercase">
+                    {t("chat.reasoningLabel")}
+                  </p>
+                  {availableReasoningTiers.map((item) => {
+                    const active = item.value === safeReasoning;
+                    return (
+                      <button
+                        key={item.value}
+                        type="button"
+                        onClick={() => {
+                          onModelChange({ ...model, reasoning: item.value });
+                          setReasoningOpen(false);
+                        }}
+                        className={cn(
+                          "flex w-full cursor-pointer items-center rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
+                          active
+                            ? "bg-accent/10 font-medium text-accent"
+                            : "text-text hover:bg-surface2",
+                        )}
+                      >
+                        {t(item.labelKey)}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
 
           <div ref={permissionRef} className="relative">
             <button

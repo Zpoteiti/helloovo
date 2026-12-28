@@ -75,16 +75,6 @@ export function buildActionEmail(params: {
   return { html, text };
 }
 
-export async function sendVerificationEmail(to: string, name: string, url: string) {
-  const { html, text } = buildActionEmail({
-    title: "Verify your email",
-    intro: `Hi ${name || "there"}, please verify your email address to activate your account.`,
-    actionLabel: "Verify email",
-    actionUrl: url,
-  });
-  return sendEmail({ to, subject: "Verify your OvO email", html, text });
-}
-
 export async function sendPasswordResetEmail(to: string, name: string, url: string) {
   const { html, text } = buildActionEmail({
     title: "Reset your password",

@@ -51,8 +51,6 @@ const envSchema = z.object({
 
   GOOGLE_CLIENT_ID: optionalString,
   GOOGLE_CLIENT_SECRET: optionalString,
-  DISCORD_CLIENT_ID: optionalString,
-  DISCORD_CLIENT_SECRET: optionalString,
 
   S3_ENDPOINT: optionalString,
   S3_REGION: z.string().min(1).default("auto"),
@@ -60,7 +58,6 @@ const envSchema = z.object({
   S3_ACCESS_KEY_ID: optionalString,
   S3_SECRET_ACCESS_KEY: optionalString,
   S3_FORCE_PATH_STYLE: booleanFromEnv.default(false),
-  OVO_LOCAL_STORAGE_DIR: z.string().min(1).default("/data/storage"),
 
   LANGFUSE_PUBLIC_KEY: optionalString,
   LANGFUSE_SECRET_KEY: optionalString,
@@ -71,16 +68,54 @@ const envSchema = z.object({
   OVO_SEARXNG_URL: optionalString,
 
   OVO_OPENSANDBOX_DOMAIN: optionalString,
+  OVO_OPENSANDBOX_NODES: optionalString,
   OVO_OPENSANDBOX_API_KEY: optionalString,
   OVO_OPENSANDBOX_IMAGE: optionalString,
   OVO_OPENSANDBOX_MAX_ACTIVE: numberFromEnv(1).pipe(z.number().int().min(0)),
   OVO_OPENSANDBOX_TIMEOUT_SECONDS: numberFromEnv(600).pipe(z.number().int().min(30)),
+  OVO_OPENSANDBOX_WARM_TTL_SECONDS: numberFromEnv(900).pipe(z.number().int().min(0)),
+  OVO_OPENSANDBOX_USE_SERVER_PROXY: optionalString,
+  OVO_OPENSANDBOX_CPU: optionalString,
+  OVO_OPENSANDBOX_MEMORY: optionalString,
+  OVO_OPENSANDBOX_CF_ACCESS_CLIENT_ID: optionalString,
+  OVO_OPENSANDBOX_CF_ACCESS_CLIENT_SECRET: optionalString,
 
+  OVO_WORKSPACE_QUOTA_MB: numberFromEnv(500).pipe(z.number().int().min(1)),
   REDIS_URL: optionalString,
   OVO_DESKTOP_SERVER_URL: optionalString,
 });
 
 export type RawEnv = z.infer<typeof envSchema>;
+
+export interface OpenSandboxNodeConfig {
+  id: string;
+  domain: string;
+  apiKey?: string;
+  image: string;
+  maxActive: number;
+  timeoutSeconds: number;
+  warmTtlSeconds: number;
+  useServerProxy?: boolean;
+  cpu: string;
+  memory: string;
+  cfAccessClientId?: string;
+  cfAccessClientSecret?: string;
+}
+
+const openSandboxNodeEnvSchema = z.object({
+  id: z.string().min(1).max(64),
+  domain: z.string().min(1),
+  apiKey: z.string().min(1).optional(),
+  image: z.string().min(1).optional(),
+  maxActive: z.number().int().min(0).optional(),
+  timeoutSeconds: z.number().int().min(30).optional(),
+  warmTtlSeconds: z.number().int().min(0).optional(),
+  useServerProxy: z.boolean().optional(),
+  cpu: z.string().min(1).optional(),
+  memory: z.string().min(1).optional(),
+  cfAccessClientId: z.string().min(1).optional(),
+  cfAccessClientSecret: z.string().min(1).optional(),
+});
 
 export interface AppConfig {
   nodeEnv: "development" | "test" | "production";
@@ -101,7 +136,6 @@ export interface AppConfig {
   emailFrom: string;
   oauth: {
     google?: { clientId: string; clientSecret: string };
-    discord?: { clientId: string; clientSecret: string };
   };
   s3: {
     endpoint?: string;
@@ -111,7 +145,6 @@ export interface AppConfig {
     secretAccessKey?: string;
     forcePathStyle: boolean;
   };
-  localStorageDir: string;
   langfuse?: {
     publicKey: string;
     secretKey: string;
@@ -122,13 +155,10 @@ export interface AppConfig {
     enabled: boolean;
     url?: string;
   };
-  openSandbox?: {
-    domain: string;
-    apiKey?: string;
-    image: string;
-    maxActive: number;
-    timeoutSeconds: number;
+  openSandbox?: OpenSandboxNodeConfig & {
+    nodes?: OpenSandboxNodeConfig[];
   };
+  workspaceQuotaBytes: number;
   redisUrl?: string;
   desktopServerUrl: string;
 }
@@ -168,13 +198,83 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         }
       : undefined;
 
-  const openSandbox = raw.OVO_OPENSANDBOX_DOMAIN
-    ? {
+  const defaultUseServerProxy =
+    raw.OVO_OPENSANDBOX_USE_SERVER_PROXY !== undefined
+      ? ["1", "true", "yes", "on"].includes(
+          raw.OVO_OPENSANDBOX_USE_SERVER_PROXY.trim().toLowerCase(),
+        )
+      : undefined;
+
+  const parseSandboxNodes = (): OpenSandboxNodeConfig[] => {
+    if (raw.OVO_OPENSANDBOX_NODES) {
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(raw.OVO_OPENSANDBOX_NODES);
+      } catch {
+        throw new Error("Invalid OVO_OPENSANDBOX_NODES: must be valid JSON array");
+      }
+      const checked = z.array(openSandboxNodeEnvSchema).min(1).safeParse(decoded);
+      if (!checked.success) {
+        const msg = checked.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ");
+        throw new Error(`Invalid OVO_OPENSANDBOX_NODES: ${msg}`);
+      }
+      const seenIds = new Set<string>();
+      return checked.data.map((item) => {
+        if (seenIds.has(item.id)) {
+          throw new Error(`Invalid OVO_OPENSANDBOX_NODES: duplicate node id "${item.id}"`);
+        }
+        seenIds.add(item.id);
+        return {
+          id: item.id,
+          domain: item.domain,
+          apiKey: item.apiKey ?? raw.OVO_OPENSANDBOX_API_KEY,
+          image: item.image ?? raw.OVO_OPENSANDBOX_IMAGE ?? "ubuntu:24.04",
+          maxActive: item.maxActive ?? raw.OVO_OPENSANDBOX_MAX_ACTIVE,
+          timeoutSeconds: item.timeoutSeconds ?? raw.OVO_OPENSANDBOX_TIMEOUT_SECONDS,
+          warmTtlSeconds: item.warmTtlSeconds ?? raw.OVO_OPENSANDBOX_WARM_TTL_SECONDS,
+          useServerProxy:
+            item.useServerProxy ??
+            defaultUseServerProxy ??
+            item.domain.trim().toLowerCase().startsWith("https://"),
+          cpu: item.cpu ?? raw.OVO_OPENSANDBOX_CPU ?? "1",
+          memory: item.memory ?? raw.OVO_OPENSANDBOX_MEMORY ?? "1Gi",
+          cfAccessClientId: item.cfAccessClientId ?? raw.OVO_OPENSANDBOX_CF_ACCESS_CLIENT_ID,
+          cfAccessClientSecret:
+            item.cfAccessClientSecret ?? raw.OVO_OPENSANDBOX_CF_ACCESS_CLIENT_SECRET,
+        };
+      });
+    }
+    if (!raw.OVO_OPENSANDBOX_DOMAIN) return [];
+    return [
+      {
+        id: "default",
         domain: raw.OVO_OPENSANDBOX_DOMAIN,
         apiKey: raw.OVO_OPENSANDBOX_API_KEY,
         image: raw.OVO_OPENSANDBOX_IMAGE ?? "ubuntu:24.04",
         maxActive: raw.OVO_OPENSANDBOX_MAX_ACTIVE,
         timeoutSeconds: raw.OVO_OPENSANDBOX_TIMEOUT_SECONDS,
+        warmTtlSeconds: raw.OVO_OPENSANDBOX_WARM_TTL_SECONDS,
+        useServerProxy:
+          defaultUseServerProxy ??
+          raw.OVO_OPENSANDBOX_DOMAIN.trim().toLowerCase().startsWith("https://"),
+        cpu: raw.OVO_OPENSANDBOX_CPU ?? "1",
+        memory: raw.OVO_OPENSANDBOX_MEMORY ?? "1Gi",
+        cfAccessClientId: raw.OVO_OPENSANDBOX_CF_ACCESS_CLIENT_ID,
+        cfAccessClientSecret: raw.OVO_OPENSANDBOX_CF_ACCESS_CLIENT_SECRET,
+      },
+    ];
+  };
+
+  const sandboxNodes = parseSandboxNodes();
+  const primarySandbox = sandboxNodes[0];
+  const totalMaxActive = sandboxNodes.some((n) => n.maxActive <= 0)
+    ? 0
+    : sandboxNodes.reduce((sum, n) => sum + n.maxActive, 0);
+  const openSandbox = primarySandbox
+    ? {
+        ...primarySandbox,
+        maxActive: totalMaxActive,
+        nodes: sandboxNodes,
       }
     : undefined;
 
@@ -185,13 +285,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
           clientSecret: raw.GOOGLE_CLIENT_SECRET,
         }
       : undefined;
-  const discord =
-    raw.DISCORD_CLIENT_ID && raw.DISCORD_CLIENT_SECRET
-      ? {
-          clientId: raw.DISCORD_CLIENT_ID,
-          clientSecret: raw.DISCORD_CLIENT_SECRET,
-        }
-      : undefined;
+  if (
+    raw.NODE_ENV !== "test" &&
+    (!raw.S3_BUCKET || !raw.S3_ACCESS_KEY_ID || !raw.S3_SECRET_ACCESS_KEY)
+  ) {
+    throw new Error(
+      "Missing required S3 configuration: S3_BUCKET, S3_ACCESS_KEY_ID, and S3_SECRET_ACCESS_KEY are required.",
+    );
+  }
+  if (raw.NODE_ENV !== "test" && !raw.REDIS_URL) {
+    throw new Error(
+      "Missing required Redis configuration: REDIS_URL is required.",
+    );
+  }
 
   return {
     nodeEnv: raw.NODE_ENV,
@@ -210,7 +316,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     turnstileSecretKey: raw.OVO_TURNSTILE_SECRET_KEY,
     resendApiKey: raw.OVO_RESEND_API_KEY,
     emailFrom: raw.OVO_EMAIL_FROM,
-    oauth: { google, discord },
+    oauth: { google },
     s3: {
       endpoint: raw.S3_ENDPOINT,
       region: raw.S3_REGION,
@@ -219,13 +325,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       secretAccessKey: raw.S3_SECRET_ACCESS_KEY,
       forcePathStyle: raw.S3_FORCE_PATH_STYLE,
     },
-    localStorageDir: raw.OVO_LOCAL_STORAGE_DIR,
     langfuse,
     searxng: {
       enabled: raw.OVO_SEARXNG_ENABLED,
       url: raw.OVO_SEARXNG_URL,
     },
     openSandbox,
+    workspaceQuotaBytes: raw.OVO_WORKSPACE_QUOTA_MB * 1024 * 1024,
     redisUrl: raw.REDIS_URL,
     desktopServerUrl: parseBaseUrl(
       raw.OVO_DESKTOP_SERVER_URL ?? raw.OVO_PUBLIC_BASE_URL,

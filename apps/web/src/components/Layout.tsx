@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router";
 import { useQuery } from "@tanstack/react-query";
@@ -10,16 +10,20 @@ import {
   ChevronRight,
   Clock,
   FolderOpen,
+  Globe,
+  Menu,
   MessageCircle,
   MessagesSquare,
   Monitor,
   Plug,
   Settings,
+  X,
 } from "lucide-react";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useIsMobile } from "../lib/hooks";
 import { useI18n } from "../lib/i18n";
+import { useDesktopAutoPair } from "../lib/useDesktopAutoPair";
 import type { Conversation } from "../lib/types";
 import { OvOLogo } from "./Logo";
 import { Avatar, cn } from "./ui";
@@ -48,7 +52,8 @@ function NavItem({
       title={collapsed ? label : undefined}
       className={({ isActive }) =>
         cn(
-          "relative mx-2 flex h-10 items-center gap-3 rounded-lg px-2 text-sm font-medium transition-colors",
+          "relative mx-2 flex h-10 items-center rounded-lg text-sm font-medium transition-colors",
+          collapsed ? "justify-center px-0" : "gap-3 px-2",
           isActive
             ? "bg-accent/10 text-accent"
             : "text-muted hover:bg-surface2 hover:text-text",
@@ -141,7 +146,10 @@ function CollapsibleList({
           if (collapsed) onRequestExpand();
           else onToggle();
         }}
-        className="mx-2 flex h-9 w-[calc(100%_-_1rem)] cursor-pointer items-center gap-3 rounded-lg px-2 text-sm font-medium text-muted transition-colors hover:bg-surface2 hover:text-text"
+        className={cn(
+          "mx-2 flex h-9 w-[calc(100%_-_1rem)] cursor-pointer items-center rounded-lg text-sm font-medium text-muted transition-colors hover:bg-surface2 hover:text-text",
+          collapsed ? "justify-center px-0" : "gap-3 px-2",
+        )}
       >
         <span className="flex h-5 w-5 shrink-0 items-center justify-center [&>svg]:h-5 [&>svg]:w-5">
           {icon}
@@ -181,6 +189,7 @@ function CollapsibleList({
 export function Layout({ children }: { children: ReactNode }) {
   const { t } = useI18n();
   const { me } = useAuth();
+  useDesktopAutoPair(Boolean(me));
   const navigate = useNavigate();
   const location = useLocation();
   const isMobile = useIsMobile(768);
@@ -221,145 +230,347 @@ export function Layout({ children }: { children: ReactNode }) {
   };
 
   const userName = me?.user?.name || me?.user?.email || "OvO";
+  const drawerRef = useRef<HTMLDialogElement | null>(null);
+  const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const sheetRef = useRef<HTMLElement | null>(null);
+  const drawerEnteredRef = useRef(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
 
-  return (
-    <div className="flex h-screen w-full overflow-hidden bg-bg text-text">
-      <aside
-        className={cn(
-          "relative z-40 flex h-screen shrink-0 flex-col border-r border-border bg-surface/80 backdrop-blur-xl transition-[width] duration-200 ease-out",
-          collapsed ? "w-16" : "w-[248px]",
-        )}
-      >
+  const openMobileDrawer = useCallback(async () => {
+    const drawer = drawerRef.current;
+    const scroller = scrollerRef.current;
+    if (!drawer || !scroller) return;
+    drawerEnteredRef.current = false;
+    if (!drawer.open) {
+      drawer.showModal();
+    }
+    if (!CSS.supports("scroll-initial-target", "nearest")) {
+      scroller.scrollTo({ left: scroller.offsetWidth, behavior: "instant" as ScrollBehavior });
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+      });
+    }
+    scroller.scrollTo({ left: 0, behavior: "auto" });
+  }, []);
+
+  const closeMobileDrawer = useCallback(() => {
+    const drawer = drawerRef.current;
+    const scroller = scrollerRef.current;
+    if (!drawer?.open || !scroller) return;
+    scroller.scrollTo({ left: scroller.offsetWidth, behavior: "auto" });
+  }, []);
+
+  // Keep IntersectionObserver as single source of truth for drawer open/closed state.
+  useEffect(() => {
+    if (!isMobile) {
+      if (drawerRef.current?.open) {
+        drawerRef.current.close();
+      }
+      drawerEnteredRef.current = false;
+      setDrawerOpen(false);
+      return;
+    }
+    const drawer = drawerRef.current;
+    const scroller = scrollerRef.current;
+    const sheet = sheetRef.current;
+    if (!drawer || !scroller || !sheet) return;
+
+    const visibleThreshold = 1 / Math.max(window.innerWidth, 1);
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries.at(-1);
+        if (!entry) return;
+        if (entry.intersectionRatio >= visibleThreshold) {
+          drawerEnteredRef.current = true;
+        }
+        if (drawerEnteredRef.current && entry.intersectionRatio < visibleThreshold && drawer.open) {
+          drawerEnteredRef.current = false;
+          drawer.close();
+          setDrawerOpen(false);
+        } else if (entry.intersectionRatio === 1) {
+          setDrawerOpen(true);
+        }
+      },
+      { root: drawer, threshold: [visibleThreshold, 1] },
+    );
+    observer.observe(sheet);
+
+    let onScroll: (() => void) | undefined;
+    if (!CSS.supports("animation-timeline: scroll()")) {
+      onScroll = () => {
+        const w = Math.max(sheet.offsetWidth, 1);
+        const ratio = Math.max(0, Math.min(1, 1 - scroller.scrollLeft / w));
+        drawer.style.setProperty("--drawer-backdrop", String(ratio));
+      };
+      scroller.addEventListener("scroll", onScroll, { passive: true });
+    }
+    return () => {
+      observer.disconnect();
+      if (onScroll) scroller.removeEventListener("scroll", onScroll);
+    };
+  }, [isMobile]);
+
+  // Close drawer automatically after navigating to another route.
+  useEffect(() => {
+    if (isMobile && drawerRef.current?.open) {
+      closeMobileDrawer();
+    }
+  }, [location.pathname, isMobile, closeMobileDrawer]);
+
+  const hasCobrowser =
+    typeof window !== "undefined" &&
+    typeof (
+      window as unknown as {
+        ovoDesktop?: { cobrowserToggle?: () => Promise<unknown> };
+      }
+    ).ovoDesktop?.cobrowserToggle === "function";
+
+  const renderSidebarBody = (isCollapsed: boolean, onClose?: () => void) => (
+    <>
+      <div className="flex h-16 w-full shrink-0 items-center justify-between">
         <button
           type="button"
-          onClick={() => navigate("/")}
+          onClick={() => {
+            navigate("/");
+            onClose?.();
+          }}
           title="helloovo"
-          className="flex h-16 w-full shrink-0 cursor-pointer items-center gap-3 px-4 transition-colors hover:bg-surface2/40"
+          className={cn(
+            "flex h-16 flex-1 cursor-pointer items-center transition-colors hover:bg-surface2/40",
+            isCollapsed ? "justify-center px-0" : "gap-3 px-4",
+          )}
         >
           <OvOLogo size={32} />
-          {!collapsed ? (
+          {!isCollapsed ? (
             <span className="text-[17px] font-semibold tracking-tight text-text whitespace-nowrap">
               helloovo
             </span>
           ) : null}
         </button>
-
-        {!isMobile ? (
+        {onClose ? (
           <button
             type="button"
-            onClick={toggleCollapsed}
-            aria-label={collapsed ? t("nav.expand") : t("nav.collapse")}
-            title={collapsed ? t("nav.expand") : t("nav.collapse")}
-            className="absolute top-[76px] right-[-12px] z-50 flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-border bg-surface text-muted shadow-sm transition-colors hover:border-border-strong hover:text-text"
+            autoFocus
+            onClick={onClose}
+            aria-label={t("nav.collapse")}
+            className="mr-3 flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-lg text-muted transition-colors hover:bg-surface2 hover:text-text"
           >
-            {collapsed ? (
-              <ChevronRight className="h-3.5 w-3.5" />
-            ) : (
-              <ChevronLeft className="h-3.5 w-3.5" />
-            )}
+            <X className="h-5 w-5" />
           </button>
         ) : null}
+      </div>
 
-        <nav className="no-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto py-2">
-          <SectionLabel label={t("nav.daily")} collapsed={collapsed} />
-          <div className="space-y-0.5">
-            <NavItem
-              to="/devices"
-              icon={<Monitor />}
-              label={t("nav.devices")}
-              collapsed={collapsed}
-            />
-            <NavItem
-              to="/workspace"
-              icon={<FolderOpen />}
-              label={t("nav.workspace")}
-              collapsed={collapsed}
-            />
-            <NavItem
-              to="/automations"
-              icon={<Clock />}
-              label={t("nav.automations")}
-              collapsed={collapsed}
-              dot={unreadAutomations > 0}
-            />
-          </div>
-
-          <div className="mt-4">
-            <SectionLabel label={t("nav.platform")} collapsed={collapsed} />
-            <div className="space-y-0.5">
-              <NavItem
-                to="/mcp"
-                icon={<Plug />}
-                label={t("nav.mcp")}
-                collapsed={collapsed}
-              />
-              <NavItem
-                to="/organizations"
-                icon={<Building2 />}
-                label={t("nav.organizations")}
-                collapsed={collapsed}
-              />
-              <NavItem
-                to="/usage"
-                icon={<BarChart3 />}
-                label={t("nav.usage")}
-                collapsed={collapsed}
-              />
-            </div>
-          </div>
-
-          <div className="mt-4 space-y-0.5 border-t border-border/70 pt-3">
-            <CollapsibleList
-              icon={<MessagesSquare />}
-              label={t("nav.channelMessages")}
-              open={channelsOpen}
-              onToggle={() => setChannelsOpen((prev) => !prev)}
-              collapsed={collapsed}
-              onRequestExpand={() => setStoredCollapsed(false)}
-              emptyLabel={t("nav.noChannels")}
-              items={channelMirrors}
-              fallback={t("nav.channelMessages")}
-            />
-            <CollapsibleList
-              icon={<MessageCircle />}
-              label={t("nav.sideQuests")}
-              open={sideOpen}
-              onToggle={() => setSideOpen((prev) => !prev)}
-              collapsed={collapsed}
-              onRequestExpand={() => setStoredCollapsed(false)}
-              emptyLabel={t("nav.noSideQuests")}
-              items={sideQuests}
-              fallback={t("nav.btwHint")}
-              hint={t("nav.btwHint")}
-            />
-          </div>
-          {activeConversationId && collapsed ? (
-            <span className="sr-only">{activeConversationId}</span>
-          ) : null}
-        </nav>
-
+      {!onClose && !isMobile ? (
         <button
           type="button"
-          onClick={() => navigate("/settings")}
-          title={collapsed ? userName : undefined}
-          className="flex h-14 w-full shrink-0 cursor-pointer items-center gap-3 border-t border-border px-4 text-left transition-colors hover:bg-surface2/60"
+          onClick={toggleCollapsed}
+          aria-label={isCollapsed ? t("nav.expand") : t("nav.collapse")}
+          title={isCollapsed ? t("nav.expand") : t("nav.collapse")}
+          className="absolute top-[76px] right-[-12px] z-50 flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-border bg-surface text-muted shadow-sm transition-colors hover:border-border-strong hover:text-text"
         >
-          <Avatar name={me?.user?.name} email={me?.user?.email} size="md" />
-          {!collapsed ? (
-            <>
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-sm font-medium text-text">{userName}</span>
-                <span className="block truncate text-[11px] text-faint">
-                  {t("nav.accountTagline")}
-                </span>
-              </span>
-              <Settings className="h-4 w-4 shrink-0 text-faint" />
-            </>
-          ) : null}
+          {isCollapsed ? (
+            <ChevronRight className="h-3.5 w-3.5" />
+          ) : (
+            <ChevronLeft className="h-3.5 w-3.5" />
+          )}
         </button>
-      </aside>
+      ) : null}
 
-      <main className="flex h-screen min-w-0 flex-1 flex-col overflow-hidden">{children}</main>
+      <nav className="no-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto py-2">
+        <SectionLabel label={t("nav.daily")} collapsed={isCollapsed} />
+        <div className="space-y-0.5">
+          <NavItem
+            to="/devices"
+            icon={<Monitor />}
+            label={t("nav.devices")}
+            collapsed={isCollapsed}
+          />
+          <NavItem
+            to="/workspace"
+            icon={<FolderOpen />}
+            label={t("nav.workspace")}
+            collapsed={isCollapsed}
+          />
+          <NavItem
+            to="/automations"
+            icon={<Clock />}
+            label={t("nav.automations")}
+            collapsed={isCollapsed}
+            dot={unreadAutomations > 0}
+          />
+        </div>
+
+        <div className="mt-4">
+          <SectionLabel label={t("nav.platform")} collapsed={isCollapsed} />
+          <div className="space-y-0.5">
+            <NavItem
+              to="/mcp"
+              icon={<Plug />}
+              label={t("nav.mcp")}
+              collapsed={isCollapsed}
+            />
+            <NavItem
+              to="/organizations"
+              icon={<Building2 />}
+              label={t("nav.organizations")}
+              collapsed={isCollapsed}
+            />
+            <NavItem
+              to="/usage"
+              icon={<BarChart3 />}
+              label={t("nav.usage")}
+              collapsed={isCollapsed}
+            />
+          </div>
+        </div>
+
+        <div className="mt-4 space-y-0.5 border-t border-border/70 pt-3">
+          <CollapsibleList
+            icon={<MessagesSquare />}
+            label={t("nav.channelMessages")}
+            open={channelsOpen}
+            onToggle={() => setChannelsOpen((prev) => !prev)}
+            collapsed={isCollapsed}
+            onRequestExpand={() => setStoredCollapsed(false)}
+            emptyLabel={t("nav.noChannels")}
+            items={channelMirrors}
+            fallback={t("nav.channelMessages")}
+          />
+          <CollapsibleList
+            icon={<MessageCircle />}
+            label={t("nav.sideQuests")}
+            open={sideOpen}
+            onToggle={() => setSideOpen((prev) => !prev)}
+            collapsed={isCollapsed}
+            onRequestExpand={() => setStoredCollapsed(false)}
+            emptyLabel={t("nav.noSideQuests")}
+            items={sideQuests}
+            fallback={t("nav.btwHint")}
+            hint={t("nav.btwHint")}
+          />
+        </div>
+        {activeConversationId && isCollapsed ? (
+          <span className="sr-only">{activeConversationId}</span>
+        ) : null}
+      </nav>
+
+      {hasCobrowser ? (
+        <div className="shrink-0 border-t border-border/70 px-2 py-2">
+          <button
+            type="button"
+            data-ovo-cobrowser-trigger="1"
+            title={isCollapsed ? t("nav.browser") : undefined}
+            onClick={() => {
+              onClose?.();
+              void (
+                window as unknown as {
+                  ovoDesktop: { cobrowserToggle: () => Promise<unknown> };
+                }
+              ).ovoDesktop.cobrowserToggle();
+            }}
+            className={cn(
+              "flex h-9 w-full cursor-pointer items-center rounded-lg border border-accent/30 bg-accent/10 text-xs font-medium text-accent transition-colors hover:bg-accent/15",
+              isCollapsed ? "justify-center px-0" : "gap-2.5 px-2.5",
+            )}
+          >
+            <Globe className="h-4 w-4 shrink-0" />
+            {!isCollapsed ? <span className="truncate">{t("nav.browser")}</span> : null}
+          </button>
+        </div>
+      ) : null}
+
+      <button
+        type="button"
+        onClick={() => {
+          navigate("/settings");
+          onClose?.();
+        }}
+        title={isCollapsed ? userName : undefined}
+        className={cn(
+          "flex h-14 w-full shrink-0 cursor-pointer items-center border-t border-border text-left transition-colors hover:bg-surface2/60",
+          isCollapsed ? "justify-center px-0" : "gap-3 px-4",
+        )}
+      >
+        <Avatar src={me?.user?.image} name={me?.user?.name} email={me?.user?.email} size="md" />
+        {!isCollapsed ? (
+          <>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-sm font-medium text-text">{userName}</span>
+              <span className="block truncate text-[11px] text-faint">
+                {t("nav.accountTagline")}
+              </span>
+            </span>
+            <Settings className="h-4 w-4 shrink-0 text-faint" />
+          </>
+        ) : null}
+      </button>
+    </>
+  );
+
+  return (
+    <div className="flex h-dvh w-full overflow-hidden bg-bg text-text">
+      {!isMobile ? (
+        <aside
+          className={cn(
+            "relative z-40 flex h-dvh shrink-0 flex-col border-r border-border bg-surface/80 backdrop-blur-xl transition-[width] duration-200 ease-out",
+            collapsed ? "w-16" : "w-[248px]",
+          )}
+        >
+          {renderSidebarBody(collapsed)}
+        </aside>
+      ) : (
+        <dialog
+          ref={drawerRef}
+          id="ovo-mobile-drawer"
+          aria-label="Navigation menu"
+          className="ovo-drawer"
+          onClick={(event) => {
+            if (sheetRef.current && !sheetRef.current.contains(event.target as Node)) {
+              closeMobileDrawer();
+            }
+          }}
+          onCancel={(event) => {
+            if (event.cancelable) {
+              event.preventDefault();
+              closeMobileDrawer();
+            }
+          }}
+        >
+          <div ref={scrollerRef} className="ovo-drawer-scroller">
+            <aside ref={sheetRef} className="ovo-drawer-sheet">
+              {renderSidebarBody(false, closeMobileDrawer)}
+            </aside>
+          </div>
+        </dialog>
+      )}
+
+      <div className="flex h-dvh min-w-0 flex-1 flex-col overflow-hidden">
+        {isMobile ? (
+          <div className="flex min-h-12 shrink-0 items-center gap-2 border-b border-border bg-surface/85 px-2.5 pt-[max(0.375rem,env(safe-area-inset-top))] pb-1.5 backdrop-blur-xl">
+            <button
+              type="button"
+              onClick={() => void openMobileDrawer()}
+              aria-label={t("nav.expand")}
+              aria-expanded={drawerOpen}
+              aria-controls="ovo-mobile-drawer"
+              className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-lg text-text transition-colors hover:bg-surface2"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate("/")}
+              className="flex min-w-0 cursor-pointer items-center gap-2"
+            >
+              <OvOLogo size={24} />
+              <span className="truncate text-[15px] font-semibold tracking-tight text-text">
+                helloovo
+              </span>
+            </button>
+          </div>
+        ) : null}
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">{children}</main>
+      </div>
     </div>
   );
 }

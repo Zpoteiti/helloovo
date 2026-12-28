@@ -8,6 +8,7 @@ import { defaultConfig, defaultConfigPath, loadConfig, saveConfig, type DeviceCo
 import { JobManager, runCommand } from "./exec.js";
 import * as fsTools from "./fs-tools.js";
 import { LocalMcpManager } from "./local-mcp.js";
+import { fileManifest, filePullBatch, filePushBatch } from "./transfer.js";
 import { resolveSafePath, validateDeviceName, verifyServerHandshake } from "./security.js";
 
 export const HANDSHAKE_TIMEOUT_MS = 5_000;
@@ -83,19 +84,42 @@ export async function openAndHandshake(
         return;
       }
       if (!frame || typeof frame !== "object" || (frame as { type?: unknown }).type !== "welcome") return;
+      let parsedAck: ServerHandshakeAck | null = null;
       try {
-        const ack = ServerHandshakeAckSchema.parse(frame);
-        const { fingerprint } = verifyServerHandshake(ack, pinnedFingerprint, handshake.nonce);
+        parsedAck = ServerHandshakeAckSchema.parse(frame);
+        const { fingerprint } = verifyServerHandshake(parsedAck, pinnedFingerprint, handshake.nonce);
         settled = true;
         cleanup();
-        resolve({ socket, ack, fingerprint });
+        resolve({ socket, ack: parsedAck, fingerprint });
       } catch (err) {
+        if (err && typeof err === "object" && parsedAck) {
+          const record = err as { presentedFingerprint?: unknown; code?: unknown };
+          if (record.presentedFingerprint === undefined) {
+            record.presentedFingerprint = parsedAck.serverFingerprint;
+          }
+          if (record.code === "server_fingerprint_mismatch" && record.presentedFingerprint === undefined) {
+            record.presentedFingerprint = parsedAck.serverFingerprint;
+          }
+        }
         fail(err);
       }
     };
     const onError = (err: Error) => fail(err);
-    const onClose = (code: number, reason: Buffer) =>
-      fail(new Error(`Connection closed during handshake (${code}${reason.length ? `: ${reason.toString()}` : ""})`));
+    const onClose = (code: number, reason: Buffer) => {
+      const reasonText = reason.toString();
+      const err = Object.assign(
+        new Error(`Connection closed during handshake (${code}${reasonText ? `: ${reasonText}` : ""})`),
+        {
+          closeCode: code,
+          closeReason: reasonText,
+          ...(code === 4001 &&
+          (reasonText.includes("device_revoked") || reasonText.includes("invalid_device_token"))
+            ? { code: "device_revoked" }
+            : {}),
+        },
+      );
+      fail(err);
+    };
     socket.on("open", onOpen);
     socket.on("message", onMessage);
     socket.on("error", onError);
@@ -114,15 +138,31 @@ async function wrap(fn: () => Promise<unknown> | unknown): Promise<ToolResult> {
   }
 }
 
-export function buildMcpServer(config: DeviceConfig, jobs: JobManager, localMcp: LocalMcpManager): McpServer {
+export interface DaemonToolDefinition {
+  name: string;
+  description: string;
+  /** Zod raw shape used by McpServer.registerTool to emit a full JSON Schema. */
+  inputSchema: Record<string, z.ZodTypeAny>;
+  handler: (args: Record<string, unknown>) => Promise<unknown> | unknown;
+}
+
+export function buildMcpServer(
+  config: DeviceConfig,
+  jobs: JobManager,
+  localMcp: LocalMcpManager,
+  extraTools: DaemonToolDefinition[] = [],
+): McpServer {
   const server = new McpServer({ name: "helloovo-daemon", version: "0.1.0" });
   const roots = config.workspaceRoots;
   const resolveCwd = (cwd?: string) => resolveSafePath(roots, cwd ?? ".");
+  if (config.serverUrl) {
+    localMcp.setOAuthRedirectUrl(`${config.serverUrl.replace(/\/+$/, "")}/api/mcp/oauth/callback`);
+  }
 
   server.registerTool(
     "read_file",
     {
-      description: "Read a text file (line-paged) or parse .xlsx/.xlsm/.pdf/.docx documents.",
+      description: "Read a text file (line-paged), image, or native PDF (<= 20 MiB).",
       inputSchema: {
         path: z.string(),
         offset: z.number().int().optional(),
@@ -237,6 +277,173 @@ export function buildMcpServer(config: DeviceConfig, jobs: JobManager, localMcp:
     },
     (args) => wrap(() => localMcp.call(args.server, args.tool, args.arguments ?? {})),
   );
+  server.registerTool(
+    "local_mcp_upsert",
+    {
+      description: "Add or update a local MCP server in ~/.helloovo/mcp.json and probe its tools.",
+      inputSchema: {
+        name: z.string(),
+        transport: z.enum(["stdio", "http", "sse"]),
+        command: z.string().optional(),
+        args: z.array(z.string()).optional(),
+        cwd: z.string().optional(),
+        env: z.record(z.string(), z.string()).optional(),
+        url: z.string().url().optional(),
+        headers: z.record(z.string(), z.string()).optional(),
+        oauth: z.boolean().optional(),
+        disabled: z.boolean().optional(),
+      },
+    },
+    (args) =>
+      wrap(async () => {
+        const res = await localMcp.upsertServer(args);
+        try {
+          server.sendToolListChanged();
+        } catch {
+          // best effort when notifying connected server
+        }
+        return res;
+      }),
+  );
+  server.registerTool(
+    "local_mcp_remove",
+    {
+      description: "Remove a local MCP server from ~/.helloovo/mcp.json and close its connection.",
+      inputSchema: {
+        name: z.string(),
+      },
+    },
+    (args) =>
+      wrap(async () => {
+        const res = await localMcp.removeServer(args.name);
+        try {
+          server.sendToolListChanged();
+        } catch {
+          // best effort
+        }
+        return res;
+      }),
+  );
+  server.registerTool(
+    "local_mcp_oauth_start",
+    {
+      description: "Internal Server-Relayed OAuth RPC: start local PKCE authorization without leaving code_verifier off-device.",
+      inputSchema: {
+        name: z.string(),
+        redirectUrl: z.string().url(),
+        state: z.string().min(16),
+        ttlMs: z.number().int().positive().max(3_600_000).optional(),
+      },
+    },
+    (args) =>
+      wrap(async () => {
+        const res = await localMcp.startAuthorization(args.name, {
+          redirectUrl: args.redirectUrl,
+          state: args.state,
+          ttlMs: args.ttlMs,
+        });
+        if (res.status === "connected") {
+          try {
+            server.sendToolListChanged();
+          } catch {
+            // best effort
+          }
+        }
+        return res;
+      }),
+  );
+  server.registerTool(
+    "local_mcp_oauth_callback",
+    {
+      description: "Internal Server-Relayed OAuth RPC: exchange relayed code using local PKCE code_verifier.",
+      inputSchema: {
+        state: z.string().min(16),
+        code: z.string().min(1),
+      },
+    },
+    (args) =>
+      wrap(async () => {
+        const res = await localMcp.completeAuthorization(args.state, args.code);
+        if (res.ok && res.status === "connected") {
+          try {
+            server.sendToolListChanged();
+          } catch {
+            // best effort
+          }
+        }
+        return res;
+      }),
+  );
+  server.registerTool(
+    "file_manifest",
+    {
+      description: "Internal transfer RPC: inspect a regular file or recursive directory manifest.",
+      inputSchema: {
+        path: z.string(),
+      },
+    },
+    (args) => wrap(() => fileManifest(roots, args.path)),
+  );
+  server.registerTool(
+    "file_pull_batch",
+    {
+      description: "Internal transfer RPC: concurrently download files from server transfer tickets.",
+      inputSchema: {
+        dstPath: z.string(),
+        kind: z.enum(["file", "dir"]),
+        overwrite: z.boolean().optional(),
+        items: z.array(z.object({ ticket: z.string(), relPath: z.string() })),
+      },
+    },
+    (args) =>
+      wrap(() => {
+        if (!config.serverUrl || !config.deviceToken) {
+          throw new Error("Server URL or device token missing for file transfer");
+        }
+        return filePullBatch(roots, {
+          serverUrl: config.serverUrl,
+          deviceToken: config.deviceToken,
+          dstPath: args.dstPath,
+          kind: args.kind,
+          overwrite: args.overwrite,
+          items: args.items,
+        });
+      }),
+  );
+  server.registerTool(
+    "file_push_batch",
+    {
+      description: "Internal transfer RPC: concurrently upload files to server transfer tickets.",
+      inputSchema: {
+        srcPath: z.string(),
+        kind: z.enum(["file", "dir"]),
+        items: z.array(z.object({ ticket: z.string(), relPath: z.string() })),
+      },
+    },
+    (args) =>
+      wrap(() => {
+        if (!config.serverUrl || !config.deviceToken) {
+          throw new Error("Server URL or device token missing for file transfer");
+        }
+        return filePushBatch(roots, {
+          serverUrl: config.serverUrl,
+          deviceToken: config.deviceToken,
+          srcPath: args.srcPath,
+          kind: args.kind,
+          items: args.items,
+        });
+      }),
+  );
+  for (const extra of extraTools) {
+    server.registerTool(
+      extra.name,
+      {
+        description: extra.description,
+        inputSchema: extra.inputSchema,
+      },
+      (args) => wrap(() => extra.handler(args)),
+    );
+  }
   return server;
 }
 
@@ -246,6 +453,8 @@ export interface PairOptions {
   deviceName?: string;
   workspaceRoots?: string[];
   configPath?: string;
+  /** Optional persistence hook so hosts can store the paired profile in their own encrypted store. */
+  persist?: (config: DeviceConfig) => Promise<void>;
 }
 
 export async function pairDevice(options: PairOptions): Promise<DeviceConfig> {
@@ -262,32 +471,98 @@ export async function pairDevice(options: PairOptions): Promise<DeviceConfig> {
   config.deviceId = ack.deviceId;
   config.deviceToken = ack.deviceToken;
   config.serverFingerprint = fingerprint;
-  await saveConfig(config, configPath);
+  if (options.persist) await options.persist(config);
+  else await saveConfig(config, configPath);
   return config;
+}
+
+export interface DaemonConfigAdapter {
+  load(): Promise<DeviceConfig>;
+  save(config: DeviceConfig): Promise<void>;
+}
+
+export interface DaemonSecurityErrorInfo {
+  code: string;
+  message: string;
+  serverUrl: string;
+  presentedFingerprint?: string | null;
 }
 
 export interface DaemonClientOptions {
   configPath?: string;
+  /** Optional host-provided per-server credential store (e.g. Electron safeStorage). */
+  configAdapter?: DaemonConfigAdapter;
+  /** Sanitized environment (preserving HOME) handed to local CLI / stdio MCP tools. */
+  env?: Record<string, string>;
+  /** Extra MCP tools registered on the daemon's MCP server (e.g. Co-Browser). */
+  extraTools?: DaemonToolDefinition[];
+  /** Optional shared LocalMcpManager (so the host can list/auth even while unpaired). */
+  localMcp?: LocalMcpManager;
   log?: (message: string) => void;
-  onStatus?: (status: "connecting" | "connected" | "disconnected") => void;
+  onStatus?: (status: "connecting" | "connected" | "disconnected", detail?: string) => void;
+  /** Fired when the server explicitly revokes this device token (WS 4001). */
+  onRevoked?: (info: { serverUrl: string; reason: string }) => void;
+  /** Fired on a TOFU pin mismatch / bad server signature; connection is aborted, never retried. */
+  onSecurityError?: (info: DaemonSecurityErrorInfo) => void;
+}
+
+const SECURITY_ERROR_CODES = new Set([
+  "server_fingerprint_mismatch",
+  "invalid_server_signature",
+  "invalid_server_nonce",
+  "invalid_server_fingerprint",
+]);
+
+function errorCode(err: unknown): string | null {
+  if (err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string") {
+    return (err as { code: string }).code;
+  }
+  return null;
 }
 
 export class DaemonClient {
   private readonly configPath: string;
+  private readonly configAdapter?: DaemonConfigAdapter;
   private readonly log: (message: string) => void;
-  private readonly onStatus?: (status: "connecting" | "connected" | "disconnected") => void;
+  private readonly onStatus?: (status: "connecting" | "connected" | "disconnected", detail?: string) => void;
+  private readonly onRevoked?: (info: { serverUrl: string; reason: string }) => void;
+  private readonly onSecurityError?: (info: DaemonSecurityErrorInfo) => void;
+  private readonly extraTools: DaemonToolDefinition[];
   private jobs = new JobManager();
-  private localMcp = new LocalMcpManager();
+  readonly localMcp: LocalMcpManager;
   private stopped = false;
   private server?: McpServer;
   private socket?: WebSocket;
   private sleepTimer?: NodeJS.Timeout;
   private wakeSleep?: () => void;
+  private lastServerUrl = "";
 
   constructor(options: DaemonClientOptions = {}) {
     this.configPath = options.configPath ?? defaultConfigPath();
+    this.configAdapter = options.configAdapter;
     this.log = options.log ?? ((msg) => console.error(`[ovo] ${msg}`));
     this.onStatus = options.onStatus;
+    this.onRevoked = options.onRevoked;
+    this.onSecurityError = options.onSecurityError;
+    this.extraTools = options.extraTools ?? [];
+    this.localMcp =
+      options.localMcp ??
+      new LocalMcpManager(
+        options.env ? { env: options.env } : { configPath: () => this.configPath },
+      );
+  }
+
+  private async loadDaemonConfig(): Promise<DeviceConfig> {
+    if (this.configAdapter) return await this.configAdapter.load();
+    return await loadConfig(this.configPath);
+  }
+
+  private async saveDaemonConfig(config: DeviceConfig): Promise<void> {
+    if (this.configAdapter) {
+      await this.configAdapter.save(config);
+      return;
+    }
+    await saveConfig(config, this.configPath);
   }
 
   async start(): Promise<void> {
@@ -301,7 +576,32 @@ export class DaemonClient {
           attempt = 0;
         });
       } catch (err) {
-        this.log(`connection failed: ${err instanceof Error ? err.message : String(err)}`);
+        const code = errorCode(err);
+        const message = err instanceof Error ? err.message : String(err);
+        if (code === "device_revoked") {
+          this.stopped = true;
+          this.onRevoked?.({ serverUrl: this.lastServerUrl, reason: message });
+          this.onStatus?.("disconnected", `revoked: ${message}`);
+          this.log(`device revoked by server: ${message}`);
+          break;
+        }
+        if (code && SECURITY_ERROR_CODES.has(code)) {
+          this.stopped = true;
+          const presentedFingerprint =
+            err && typeof err === "object" && "presentedFingerprint" in err
+              ? (err as { presentedFingerprint?: unknown }).presentedFingerprint
+              : undefined;
+          this.onSecurityError?.({
+            code,
+            message,
+            serverUrl: this.lastServerUrl,
+            ...(typeof presentedFingerprint === "string" ? { presentedFingerprint } : {}),
+          });
+          this.onStatus?.("disconnected", `security_error: ${message}`);
+          this.log(`security verification failed (${code}): ${message}`);
+          break;
+        }
+        this.log(`connection failed: ${message}`);
       }
       if (this.stopped) break;
       const delay = connected ? 1_000 : Math.min(30_000, 1_000 * 2 ** attempt);
@@ -314,6 +614,7 @@ export class DaemonClient {
 
   stop(): void {
     this.stopped = true;
+    this.generation += 1;
     this.wakeSleep?.();
     this.jobs.killAll();
     void this.server?.close().catch(() => {});
@@ -327,6 +628,8 @@ export class DaemonClient {
     void this.localMcp.close().catch(() => {});
     this.onStatus?.("disconnected");
   }
+
+  private generation = 0;
 
   private sleep(ms: number): Promise<void> {
     return new Promise((resolve) => {
@@ -344,8 +647,12 @@ export class DaemonClient {
 
   private async connectOnce(onConnected: () => void): Promise<void> {
     if (this.stopped) return;
-    const config = await loadConfig(this.configPath);
+    const gen = ++this.generation;
+    const isStale = () => this.stopped || this.generation !== gen;
+    const config = await this.loadDaemonConfig();
+    if (isStale()) return;
     if (!config.serverUrl) throw new Error("Daemon is not paired; run `ovo pair` first");
+    this.lastServerUrl = config.serverUrl;
     this.localMcp.setConfigPath(config.localMcpConfigPath);
     this.onStatus?.("connecting");
 
@@ -354,6 +661,14 @@ export class DaemonClient {
       handshakeFrame(config),
       config.serverFingerprint,
     );
+    if (isStale()) {
+      try {
+        socket.close(1000, "daemon stopping");
+      } catch {
+        // ignore
+      }
+      return;
+    }
     this.socket = socket;
 
     let changed = false;
@@ -369,7 +684,27 @@ export class DaemonClient {
       config.deviceToken = ack.deviceToken;
       changed = true;
     }
-    if (changed) await saveConfig(config, this.configPath);
+    if (changed) {
+      if (isStale()) {
+        if (this.socket === socket) this.socket = undefined;
+        try {
+          socket.close(1000, "daemon stopping");
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      await this.saveDaemonConfig(config);
+      if (isStale()) {
+        if (this.socket === socket) this.socket = undefined;
+        try {
+          socket.close(1000, "daemon stopping");
+        } catch {
+          // ignore
+        }
+        return;
+      }
+    }
 
     const transport = new McpWebSocketTransport(socket as unknown as WebSocketLike, {
       onControlFrame: (frame) => {
@@ -382,31 +717,57 @@ export class DaemonClient {
         return false;
       },
     });
-    const mcp = buildMcpServer(config, this.jobs, this.localMcp);
+    const mcp = buildMcpServer(config, this.jobs, this.localMcp, this.extraTools);
     this.server = mcp;
     let closed = false;
+    let closeCode = 0;
+    let closeReason = "";
     const closedPromise = new Promise<void>((resolve) => {
-      const done = () => {
+      const done = (code?: number, reason?: Buffer) => {
         if (closed) return;
         closed = true;
+        if (typeof code === "number") closeCode = code;
+        if (reason) closeReason = reason.toString();
         resolve();
       };
-      socket.once("close", done);
-      socket.once("error", done);
+      socket.once("close", (code, reason) => done(code, reason));
+      socket.once("error", () => done());
     });
     try {
       await mcp.connect(transport);
     } catch (err) {
       await mcp.close().catch(() => {});
       socket.terminate();
+      if (this.server === mcp) this.server = undefined;
+      if (this.socket === socket) this.socket = undefined;
       throw err;
+    }
+    if (isStale()) {
+      await mcp.close().catch(() => {});
+      try {
+        socket.close(1000, "daemon stopping");
+      } catch {
+        // ignore
+      }
+      if (this.server === mcp) this.server = undefined;
+      if (this.socket === socket) this.socket = undefined;
+      return;
     }
     this.log(`connected to ${config.serverUrl} as ${config.deviceName} (${ack.deviceId})`);
     this.onStatus?.("connected");
     onConnected();
     await closedPromise;
-    this.server = undefined;
-    this.socket = undefined;
+    if (this.server === mcp) this.server = undefined;
+    if (this.socket === socket) this.socket = undefined;
     await mcp.close().catch(() => {});
+    if (
+      closeCode === 4001 &&
+      (closeReason.includes("device_revoked") || closeReason.includes("invalid_device_token"))
+    ) {
+      throw Object.assign(
+        new Error(`Device was revoked (${closeReason || "4001"})`),
+        { code: "device_revoked" },
+      );
+    }
   }
 }

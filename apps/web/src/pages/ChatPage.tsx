@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router";
+import { useNavigate, useParams, useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
-import { api, ApiError } from "../lib/api";
+import { api, errorText } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useI18n } from "../lib/i18n";
 import { buildBuiltinSkills } from "../lib/skills";
@@ -17,26 +17,26 @@ import type {
 } from "../lib/types";
 import { OvOLogo } from "../components/Logo";
 import { Button, Spinner } from "../components/ui";
-import { SoulNamingModal } from "../components/chat/Onboarding";
 import { ChatComposerBar } from "../components/chat/ChatComposerBar";
 import { ChatHeader } from "../components/chat/ChatHeader";
 import { ChatThread } from "../components/chat/ChatThread";
+import { TodoPanel, extractLatestTodos } from "../components/chat/TodoPanel";
+import {
+  VoiceCallDrawer,
+  type VoiceCallDrawerState,
+} from "../components/chat/VoiceCallDrawer";
 import { useRunStream } from "../components/chat/useRunStream";
 
-const SOUL_PROMPTED_KEY = "ovo:soul-prompted";
 const COMMANDS = ["/new", "/compact", "/undo", "/help"] as const;
 
-function errorText(error: unknown, fallback: string): string {
-  if (error instanceof ApiError) return error.message || fallback;
-  if (error instanceof Error) return error.message || fallback;
-  return fallback;
-}
 
 export function ChatPage() {
   const { conversationId: paramId } = useParams<{ conversationId?: string }>();
+  const [searchParams] = useSearchParams();
+  const deepLinkApprovalId = searchParams.get("approval");
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const { me } = useAuth();
 
   const conversationsQuery = useQuery({
@@ -56,13 +56,28 @@ export function ChatPage() {
     retry: false,
   });
 
+  const voiceModelsQuery = useQuery({
+    queryKey: ["voice-models"],
+    queryFn: api.getVoiceModels,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const voiceModels = voiceModelsQuery.isError
+    ? []
+    : (voiceModelsQuery.data?.models ?? []);
+
   const messagesQuery = useQuery({
     queryKey: ["messages", conversationId],
     queryFn: () => api.getMessages(conversationId as string),
     enabled: Boolean(conversationId),
     staleTime: 5_000,
-    retry: false,
+    retry: 1,
   });
+
+  useEffect(() => {
+    if (!deepLinkApprovalId || !conversationId) return;
+    void messagesQuery.refetch();
+  }, [deepLinkApprovalId, conversationId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const skillsQuery = useQuery({
     queryKey: ["skills"],
@@ -71,10 +86,43 @@ export function ChatPage() {
     retry: false,
   });
 
+  const tasksQuery = useQuery({
+    queryKey: ["tasks", conversationId],
+    queryFn: () => api.getConversationTasks(conversationId as string),
+    enabled: Boolean(conversationId),
+    staleTime: 2_000,
+    retry: false,
+    refetchInterval: (query) => {
+      const list = query.state.data ?? [];
+      return list.some((task) => task.status === "running") ? 3_000 : false;
+    },
+  });
+  const backgroundTasks = tasksQuery.data ?? [];
+  const prevRunningTasksRef = useRef(0);
+  useEffect(() => {
+    const runningNow = backgroundTasks.filter((task) => task.status === "running").length;
+    if (prevRunningTasksRef.current > 0 && runningNow < prevRunningTasksRef.current) {
+      void refreshMessages();
+    }
+    prevRunningTasksRef.current = runningNow;
+  }, [backgroundTasks]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleKillTask = useCallback(
+    async (taskId: string) => {
+      try {
+        await api.killTask(taskId);
+        await queryClient.invalidateQueries({ queryKey: ["tasks", conversationId] });
+      } catch {
+        // ignore transient errors
+      }
+    },
+    [conversationId, queryClient],
+  );
+
   const [optimistic, setOptimistic] = useState<ChatMessage[]>([]);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [model, setModel] = useState<ModelRef | null>(null);
-  const [permissionMode, setPermissionMode] = useState<PermissionMode>("ask");
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>("build");
   const [allowOthers, setAllowOthers] = useState(false);
   const [usage, setUsage] = useState<{ used: number | null; limit: number | null }>({
     used: null,
@@ -84,18 +132,39 @@ export function ChatPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [composerInitial, setComposerInitial] = useState("");
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
-  const [soulOpen, setSoulOpen] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState<number | null>(null);
+  const [typingDots, setTypingDots] = useState(false);
   const [soulSaving, setSoulSaving] = useState(false);
+  const [soulDone, setSoulDone] = useState(false);
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [voiceState, setVoiceState] = useState<VoiceCallDrawerState>({
+    status: "idle",
+    durationSeconds: 0,
+    hasError: false,
+  });
   const resumedRef = useRef<string | null>(null);
-  const soulCheckedRef = useRef(false);
+  const seedStartedRef = useRef<string | null>(null);
+  const revealTimersRef = useRef<number[]>([]);
+  const refreshSeqRef = useRef(0);
 
   const currentUserName = me?.user?.name || me?.user?.email || t("common.you");
 
+  const conversationIdRef = useRef<string | undefined>(conversationId);
+  conversationIdRef.current = conversationId;
+
   const refreshMessages = useCallback(async (): Promise<ChatMessage[]> => {
-    if (!conversationId) return [];
+    const requestedId = conversationId;
+    if (!requestedId) return [];
+    const seq = ++refreshSeqRef.current;
     try {
-      const res = await api.getMessages(conversationId);
-      queryClient.setQueryData(["messages", conversationId], res);
+      const res = await api.getMessages(requestedId);
+      if (
+        conversationIdRef.current !== requestedId ||
+        refreshSeqRef.current !== seq
+      ) {
+        return [];
+      }
+      queryClient.setQueryData(["messages", requestedId], res);
       if (res.pendingApprovals) setApprovals(res.pendingApprovals);
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
       return res.messages;
@@ -117,10 +186,12 @@ export function ChatPage() {
       setUsage({ used: next.used, limit: next.limit });
     },
     onDone: (runId, _status, finalLive) => {
+      const doneConversationId = conversationIdRef.current;
       setActiveRunId(null);
       void (async () => {
         const persisted = await refreshMessages();
-        setOptimistic([]);
+        if (conversationIdRef.current !== doneConversationId) return;
+        if (persisted.length > 0) setOptimistic([]);
         const hasRun = persisted.some((message) => message.runId === runId);
         const startedMs = new Date(finalLive.startedAt).getTime() - 1200;
         const hasAssistant = persisted.some(
@@ -129,28 +200,49 @@ export function ChatPage() {
             message.createdAt != null &&
             new Date(message.createdAt).getTime() >= startedMs,
         );
+        void queryClient.invalidateQueries({ queryKey: ["tasks", doneConversationId] });
         if (hasRun || hasAssistant) clear();
+      })();
+    },
+    onDisconnect: () => {
+      const disconnectConversationId = conversationIdRef.current;
+      void (async () => {
+        const res = disconnectConversationId
+          ? await api.getMessages(disconnectConversationId).catch(() => null)
+          : null;
+        if (!res || conversationIdRef.current !== disconnectConversationId) return;
+        queryClient.setQueryData(["messages", disconnectConversationId], res);
+        if (res.pendingApprovals) setApprovals(res.pendingApprovals);
+        if (!res.activeRunId) {
+          setActiveRunId(null);
+          setOptimistic([]);
+          clear();
+        }
       })();
     },
   });
 
   const persisted = messagesQuery.data?.messages ?? [];
-  const showOnboarding =
+  const visiblePersisted =
+    visibleLimit != null ? persisted.slice(0, visibleLimit) : persisted;
+  const allAreAssistant =
+    persisted.length > 0 && persisted.every((m) => m.role === "assistant");
+  const isAtSoulStep =
     isMain &&
-    Boolean(conversationId) &&
-    !messagesQuery.isLoading &&
-    !messagesQuery.isError &&
-    persisted.length === 0 &&
-    optimistic.length === 0 &&
+    persisted.length === 2 &&
+    allAreAssistant &&
+    !soulDone &&
     !live &&
-    approvals.length === 0;
-
-  const memoryQuery = useQuery({
-    queryKey: ["memory"],
-    queryFn: api.getMemory,
-    enabled: showOnboarding,
-    retry: false,
-  });
+    optimistic.length === 0 &&
+    !typingDots;
+  const showStarterChips =
+    isMain &&
+    !live &&
+    optimistic.length === 0 &&
+    !typingDots &&
+    persisted.length >= 3 &&
+    persisted.length <= 5 &&
+    persisted[persisted.length - 1]?.role === "assistant";
 
   const mirrorConversation = conversationsQuery.data?.channelMirrors?.find(
     (item) => item.id === conversationId,
@@ -167,37 +259,49 @@ export function ChatPage() {
   const isGroupMirror =
     isChannelMirror &&
     Boolean(
-      mirrorConversation?.isGroup ||
-        mirrorConversation?.groupPolicy ||
-        /group/i.test(mirrorConversation?.channelType ?? ""),
+      typeof mirrorConversation?.isGroup === "boolean"
+        ? mirrorConversation.isGroup
+        : /^Group:\s/i.test(
+            mirrorConversation?.title ??
+              messagesQuery.data?.conversation?.title ??
+              "",
+          ),
     );
   const timezone = me?.timezone || null;
 
   const builtinSkills = useMemo(() => buildBuiltinSkills(t), [t]);
   const skills = useMemo<Skill[]>(() => {
-    const seen = new Set<string>();
-    const list: Skill[] = [];
-    for (const skill of [...builtinSkills, ...(skillsQuery.data ?? [])]) {
-      const key = skill.name.trim().toLowerCase();
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      list.push(skill);
-    }
-    return list;
+    const serverSkills = skillsQuery.data ?? [];
+    if (serverSkills.length > 0) return serverSkills;
+    return builtinSkills;
   }, [builtinSkills, skillsQuery.data]);
 
   // Reset transient state when switching conversations.
   useEffect(() => {
+    for (const timer of revealTimersRef.current) window.clearTimeout(timer);
+    revealTimersRef.current = [];
     clear();
     setOptimistic([]);
     setApprovals([]);
     setNotice(null);
     setSendError(null);
     setUsage({ used: null, limit: null });
+    setVisibleLimit(null);
+    setTypingDots(false);
+    setSoulDone(false);
+    setVoiceOpen(false);
+    setVoiceState({ status: "idle", durationSeconds: 0, hasError: false });
+    refreshSeqRef.current += 1;
     resumedRef.current = null;
-    soulCheckedRef.current = false;
-    setSoulOpen(false);
+    seedStartedRef.current = null;
   }, [conversationId, clear]);
+
+  useEffect(() => {
+    return () => {
+      for (const timer of revealTimersRef.current) window.clearTimeout(timer);
+      revealTimersRef.current = [];
+    };
+  }, []);
 
   // Sync server state into local UI state when a conversation snapshot arrives.
   useEffect(() => {
@@ -221,48 +325,102 @@ export function ChatPage() {
     start(active, 0);
   }, [messagesQuery.data?.activeRunId, streaming, start]);
 
-  // Optional soul naming prompt on first open.
+  // Seed conversational onboarding messages directly into Postgres on first open of empty main chat.
   useEffect(() => {
-    if (!showOnboarding || soulCheckedRef.current) return;
-    if (memoryQuery.isLoading) return;
-    soulCheckedRef.current = true;
-    let prompted = false;
-    try {
-      prompted = localStorage.getItem(SOUL_PROMPTED_KEY) === "1";
-    } catch {
-      prompted = false;
-    }
-    if (prompted) return;
-    if (memoryQuery.data?.soul?.content?.trim()) return;
-    setSoulOpen(true);
-  }, [showOnboarding, memoryQuery.isLoading, memoryQuery.data]);
+    if (!isMain || !conversationId) return;
+    if (messagesQuery.isLoading || messagesQuery.isError) return;
+    if (persisted.length > 0 || optimistic.length > 0 || live) return;
+    if (seedStartedRef.current === conversationId) return;
+    seedStartedRef.current = conversationId;
+    void (async () => {
+      try {
+        const res = await api.postOnboarding(conversationId, {
+          action: "seed",
+          language: lang,
+        });
+        if (!res.seeded || res.messages.length === 0) return;
+        queryClient.setQueryData(["messages", conversationId], (prev: unknown) => {
+          const base = (prev && typeof prev === "object" ? prev : {}) as Record<string, unknown>;
+          return { ...base, messages: res.messages };
+        });
+        setVisibleLimit(1);
+        setTypingDots(true);
+        const timer = window.setTimeout(() => {
+          setTypingDots(false);
+          setVisibleLimit(null);
+        }, 600);
+        revealTimersRef.current.push(timer);
+      } catch {
+        // Ignore onboarding seed failure; user can still type normally.
+      }
+    })();
+  }, [
+    isMain,
+    conversationId,
+    messagesQuery.isLoading,
+    messagesQuery.isError,
+    persisted.length,
+    optimistic.length,
+    live,
+    lang,
+    queryClient,
+  ]);
 
-  const markSoulPrompted = () => {
-    try {
-      localStorage.setItem(SOUL_PROMPTED_KEY, "1");
-    } catch {
-      // Ignore storage failures.
-    }
-  };
-
-  const handleSoulSave = async (content: string) => {
+  const submitSoulReply = async (input: {
+    nickname?: string;
+    note?: string;
+    skipped?: boolean;
+  }) => {
+    if (!conversationId) return;
     setSoulSaving(true);
     try {
-      if (content) {
-        await api.putSoul(content);
+      const prevLen = persisted.length;
+      const res = await api.postOnboarding(conversationId, {
+        action: "soul_reply",
+        nickname: input.nickname,
+        note: input.note,
+        skipped: input.skipped,
+        language: lang,
+      });
+      setSoulDone(true);
+      if (res.soulSaved) {
         await queryClient.invalidateQueries({ queryKey: ["memory"] });
-        setNotice(t("chat.soulSaved"));
       }
-      markSoulPrompted();
-      setSoulOpen(false);
+      if (res.messages.length > 0) {
+        queryClient.setQueryData(["messages", conversationId], (prev: unknown) => {
+          const base = (prev && typeof prev === "object" ? prev : {}) as Record<string, unknown>;
+          const current = Array.isArray(base.messages) ? base.messages : [];
+          return { ...base, messages: [...current, ...res.messages] };
+        });
+        const newTotal = prevLen + res.messages.length;
+        // Reveal user reply + ack immediately, then stagger the capability intro.
+        if (res.messages.length >= 2) {
+          setVisibleLimit(newTotal - 1);
+          setTypingDots(true);
+          const timer = window.setTimeout(() => {
+            setTypingDots(false);
+            setVisibleLimit(null);
+          }, 550);
+          revealTimersRef.current.push(timer);
+        }
+      } else {
+        await refreshMessages();
+      }
     } finally {
       setSoulSaving(false);
     }
   };
 
-  const handleSoulSkip = () => {
-    markSoulPrompted();
-    setSoulOpen(false);
+  const handleSoulSave = async (input: { nickname: string; note: string }) => {
+    await submitSoulReply({
+      nickname: input.nickname,
+      note: input.note,
+      skipped: !input.nickname && !input.note,
+    });
+  };
+
+  const handleSoulSkip = async () => {
+    await submitSoulReply({ skipped: true });
   };
 
   const handleModelChange = (next: ModelRef | null) => {
@@ -305,7 +463,8 @@ export function ChatPage() {
     setPermissionMode(mode);
     const now = new Date().toISOString();
     const optimisticId = `optimistic-${Date.now()}`;
-    setOptimistic([
+    setOptimistic((prev) => [
+      ...prev,
       {
         id: optimisticId,
         role: "user",
@@ -327,12 +486,20 @@ export function ChatPage() {
         setActiveRunId(res.runId);
         resumedRef.current = res.runId;
         start(res.runId, 0);
+        // Move the persisted user prompt into query cache promptly so a failed
+        // or dropped SSE stream never hides it when the next message is sent.
+        void refreshMessages().then((rows) => {
+          if (rows.length > 0) {
+            setOptimistic((prev) => prev.filter((item) => item.id !== optimisticId));
+          }
+        });
       } else {
         await refreshMessages();
+        setOptimistic((prev) => prev.filter((item) => item.id !== optimisticId));
       }
       return true;
     } catch (error) {
-      setOptimistic([]);
+      setOptimistic((prev) => prev.filter((item) => item.id !== optimisticId));
       setSendError(errorText(error, t("common.error")));
       return false;
     }
@@ -408,6 +575,7 @@ export function ChatPage() {
       decision: "approved" | "rejected";
       reason?: string;
       secretValues?: Record<string, string>;
+      alwaysAllow?: boolean;
     },
   ) => {
     await api.decideApproval(approvalId, input);
@@ -417,6 +585,28 @@ export function ChatPage() {
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
     }
   };
+
+  const latestTodos = useMemo(
+    () => extractLatestTodos(visiblePersisted, live?.toolCalls),
+    [visiblePersisted, live?.toolCalls],
+  );
+
+  const handleVoiceMessagesUpdated = useCallback(() => {
+    void refreshMessages();
+    if (conversationId) {
+      void queryClient.invalidateQueries({ queryKey: ["tasks", conversationId] });
+    }
+  }, [refreshMessages, queryClient, conversationId]);
+
+  const handleVoiceStateChange = useCallback((next: VoiceCallDrawerState) => {
+    setVoiceState((prev) =>
+      prev.status === next.status &&
+      prev.durationSeconds === next.durationSeconds &&
+      prev.hasError === next.hasError
+        ? prev
+        : next,
+    );
+  }, []);
 
   const starterPrompt = (prompt: string) => setComposerInitial(prompt);
 
@@ -443,7 +633,7 @@ export function ChatPage() {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="relative flex h-full min-h-0 flex-col">
       <ChatHeader
         streaming={streaming}
         isChannelMirror={isChannelMirror}
@@ -453,25 +643,50 @@ export function ChatPage() {
         onAllowOthers={(next) => void handleAllowOthers(next)}
         devices={devicesQuery.data?.devices ?? []}
         devicesLoading={devicesQuery.isLoading}
+        backgroundTasks={backgroundTasks}
+        onKillTask={handleKillTask}
+        voiceModels={voiceModels}
+        voiceOpen={voiceOpen}
+        voiceStatus={voiceState.hasError ? "error" : voiceState.status}
+        voiceDurationSeconds={voiceState.durationSeconds}
+        onToggleVoice={() => setVoiceOpen((prev) => !prev)}
       />
+      {!isChannelMirror && (voiceModels.length > 0 || voiceOpen || voiceState.status === "active" || voiceState.status === "connecting" || voiceState.status === "ending") ? (
+        <VoiceCallDrawer
+          key={conversationId}
+          open={voiceOpen}
+          onClose={() => setVoiceOpen(false)}
+          conversationId={conversationId}
+          models={voiceModels}
+          conversationPermissionMode={permissionMode}
+          onMessagesUpdated={handleVoiceMessagesUpdated}
+          onStateChange={handleVoiceStateChange}
+        />
+      ) : null}
       <ChatThread
-        showOnboarding={showOnboarding}
         currentUserName={currentUserName}
         onStarter={starterPrompt}
         onPairDevice={() => navigate("/devices")}
         loading={messagesQuery.isLoading}
         isError={messagesQuery.isError}
         onRetry={() => void messagesQuery.refetch()}
-        persisted={persisted}
+        persisted={visiblePersisted}
         optimistic={optimistic}
         live={live}
         streaming={streaming}
+        typingDots={typingDots}
+        showSoulCard={isAtSoulStep}
+        soulSaving={soulSaving}
+        onSoulSave={handleSoulSave}
+        onSoulSkip={handleSoulSkip}
+        showStarterChips={showStarterChips}
         approvals={approvals}
         notice={notice}
         sendError={sendError}
         timezone={timezone}
         onDecision={handleDecision}
       />
+      <TodoPanel todos={latestTodos} streaming={streaming} />
       <ChatComposerBar
         readOnly={isChannelMirror}
         hasNoModel={me?.hasAnyModel === false}
@@ -490,8 +705,6 @@ export function ChatPage() {
         initialText={composerInitial}
         onInitialTextConsumed={() => setComposerInitial("")}
       />
-
-      <SoulNamingModal open={soulOpen} onClose={handleSoulSkip} onSave={handleSoulSave} saving={soulSaving} />
     </div>
   );
 }

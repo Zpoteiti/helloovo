@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { KeyRound, Plug, Plus, Trash2, X } from "lucide-react";
-import { api, ApiError } from "../lib/api";
+import { KeyRound, Plug, Plus, Share2, Trash2, X } from "lucide-react";
+import { api, errorText } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import type { McpServer } from "../lib/types";
+import { ResourceShareDialog } from "./ResourceShareDialog";
 import {
   Badge,
   Button,
@@ -21,18 +22,23 @@ export function McpServerSection({
   scope: string;
   orgId?: string | null;
 }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const zh = lang === "zh";
   const queryClient = useQueryClient();
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
   const [transport, setTransport] = useState<"http" | "sse">("http");
   const [authType, setAuthType] = useState<"none" | "bearer" | "oauth">("none");
   const [secret, setSecret] = useState("");
+  const [clientId, setClientId] = useState("");
+  const [clientSecret, setClientSecret] = useState("");
   const [saving, setSaving] = useState(false);
+  const [connectingId, setConnectingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [shareServer, setShareServer] = useState<McpServer | null>(null);
 
   const serversQuery = useQuery({
     queryKey: ["mcp", scope],
@@ -60,19 +66,40 @@ export function McpServerSection({
         transport,
         authType,
         secret: authType === "bearer" && secret.trim() ? secret.trim() : undefined,
+        clientId: authType === "oauth" && clientId.trim() ? clientId.trim() : undefined,
+        clientSecret: authType === "oauth" && clientSecret.trim() ? clientSecret.trim() : undefined,
         orgId: orgId ?? undefined,
       });
       setName("");
       setUrl("");
       setSecret("");
+      setClientId("");
+      setClientSecret("");
       setTransport("http");
       setAuthType("none");
       setNotice(t("mcp.serverAdded"));
       refresh();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("common.error"));
+      setError(errorText(err, t("common.error")));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleConnectOAuth = async (server: McpServer) => {
+    setConnectingId(server.id);
+    setError(null);
+    try {
+      const { authorizeUrl } = await api.startMcpOAuth(server.id);
+      const parsed = new URL(authorizeUrl);
+      if (parsed.protocol !== "https:") {
+        throw new Error(zh ? "拒绝跳转到非 HTTPS 授权地址" : "Refused non-HTTPS authorization URL");
+      }
+      window.location.assign(parsed.toString());
+    } catch (err) {
+      setError(errorText(err, t("common.error")));
+    } finally {
+      setConnectingId(null);
     }
   };
 
@@ -85,7 +112,7 @@ export function McpServerSection({
       setNotice(t("mcp.serverDeleted"));
       refresh();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("common.error"));
+      setError(errorText(err, t("common.error")));
     } finally {
       setBusyId(null);
     }
@@ -153,10 +180,31 @@ export function McpServerSection({
               />
             </Field>
           ) : authType === "oauth" ? (
-            <p className="flex items-center gap-2 text-[11px] text-faint sm:col-span-2">
-              <KeyRound className="h-3.5 w-3.5" />
-              {t("mcp.oauthHint")}
-            </p>
+            <div className="space-y-2 sm:col-span-2">
+              <p className="flex items-center gap-2 text-[11px] text-faint">
+                <KeyRound className="h-3.5 w-3.5" />
+                {t("mcp.oauthHint")}
+              </p>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label={zh ? "Client ID（可选）" : "Client ID (optional)"}>
+                  <Input
+                    value={clientId}
+                    onChange={(event) => setClientId(event.target.value)}
+                    placeholder={zh ? "支持动态注册可留空" : "Leave blank for dynamic registration"}
+                    className="font-mono text-xs"
+                  />
+                </Field>
+                <Field label={zh ? "Client Secret（可选）" : "Client Secret (optional)"}>
+                  <Input
+                    type="password"
+                    autoComplete="off"
+                    value={clientSecret}
+                    onChange={(event) => setClientSecret(event.target.value)}
+                    placeholder="Optional"
+                  />
+                </Field>
+              </div>
+            </div>
           ) : null}
         </div>
         <div className="mt-3 flex justify-end">
@@ -206,6 +254,16 @@ export function McpServerSection({
                             ? t("mcp.authOauth")
                             : t("mcp.authNone")}
                       </Badge>
+                      {server.authType === "oauth" ? (
+                        <Badge tone={server.oauthConnected ? "success" : "warning"}>
+                          {server.oauthConnected
+                            ? zh ? "已连接" : "Connected"
+                            : zh ? "未授权" : "Not connected"}
+                        </Badge>
+                      ) : null}
+                      {server.isShared ? (
+                        <Badge tone="accent">{server.shareRole ?? "shared"}</Badge>
+                      ) : null}
                     </div>
                     <p className="mt-1 truncate font-mono text-[11px] text-faint">{server.url}</p>
                   </div>
@@ -230,14 +288,42 @@ export function McpServerSection({
                     </Button>
                   </div>
                 ) : (
-                  <Button
-                    size="iconSm"
-                    variant="ghost"
-                    onClick={() => setConfirmId(server.id)}
-                    title={t("mcp.deleteServer")}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {server.authType === "oauth" ? (
+                      <Button
+                        size="sm"
+                        variant={server.oauthConnected ? "ghost" : "primary"}
+                        disabled={connectingId === server.id}
+                        onClick={() => void handleConnectOAuth(server)}
+                      >
+                        {connectingId === server.id ? <Spinner className="h-3 w-3" /> : <KeyRound className="h-3.5 w-3.5" />}
+                        {server.oauthConnected
+                          ? zh ? "重新授权" : "Reconnect"
+                          : zh ? "授权连接" : "Connect"}
+                      </Button>
+                    ) : null}
+                    {!orgId && !server.isShared ? (
+                      <Button
+                        size="iconSm"
+                        variant="ghost"
+                        onClick={() => setShareServer(server)}
+                        title="Share"
+                        aria-label="Share"
+                      >
+                        <Share2 className="h-3.5 w-3.5" />
+                      </Button>
+                    ) : null}
+                    {!server.isShared ? (
+                      <Button
+                        size="iconSm"
+                        variant="ghost"
+                        onClick={() => setConfirmId(server.id)}
+                        title={t("mcp.deleteServer")}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    ) : null}
+                  </div>
                 )}
               </div>
               {confirmId === server.id ? (
@@ -247,6 +333,16 @@ export function McpServerSection({
           ))}
         </div>
       )}
+      {shareServer ? (
+        <ResourceShareDialog
+          open={Boolean(shareServer)}
+          onClose={() => setShareServer(null)}
+          resourceType="mcp_server"
+          resourceId={shareServer.id}
+          resourceName={shareServer.name}
+          onSaved={refresh}
+        />
+      ) : null}
     </div>
   );
 }

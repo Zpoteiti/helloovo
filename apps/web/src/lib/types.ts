@@ -8,9 +8,15 @@ import type {
   PermissionMode,
   ProviderKind,
   ReasoningTier,
+  ResourceRole,
   RunStreamEvent,
   SendMessageInput,
+  ShareTargetType,
   TestConnectionInput,
+  TodoItem,
+  ToolResultImage,
+  VoiceCallStatus,
+  VoiceProtocol,
 } from "@helloovo/shared";
 
 export type {
@@ -23,9 +29,15 @@ export type {
   PermissionMode,
   ProviderKind,
   ReasoningTier,
+  ResourceRole,
   RunStreamEvent,
   SendMessageInput,
+  ShareTargetType,
   TestConnectionInput,
+  TodoItem,
+  ToolResultImage,
+  VoiceCallStatus,
+  VoiceProtocol,
 };
 
 export interface User {
@@ -40,6 +52,8 @@ export interface MeResponse {
   user: User;
   timezone?: string | null;
   lastUsedModel?: ModelRef | null;
+  subagentModel?: ModelRef | null;
+  favoriteModels?: string[];
   hasAnyModel?: boolean;
   hasAnyOrg?: boolean;
   needsSetup?: boolean;
@@ -86,6 +100,8 @@ export interface ToolCallRecord {
   durationMs?: number | null;
   summary?: string | null;
   status?: "running" | "ok" | "error" | "pending_approval" | "interrupted";
+  images?: ToolResultImage[];
+  todos?: TodoItem[];
 }
 
 export interface MessageError {
@@ -108,6 +124,8 @@ export interface ChatMessage {
   runId?: string | null;
   status?: string | null;
   model?: string | null;
+  source?: "voice";
+  voiceCallId?: string | null;
 }
 
 export interface PendingApproval {
@@ -116,6 +134,7 @@ export interface PendingApproval {
   toolName?: string;
   targetDevice?: string | null;
   argsSummary?: Record<string, unknown>;
+  argumentsJson?: Record<string, unknown>;
   status?: string;
   requiredApproverUserId?: string;
   expiresAt?: string | null;
@@ -137,12 +156,7 @@ export interface MessagesResponse {
   conversation?: Conversation;
 }
 
-export interface Attachment {
-  storageKey: string;
-  filename: string;
-  mimeType: string;
-  sizeBytes: number;
-}
+export type Attachment = SendMessageInput["attachments"][number];
 
 export interface ProviderCredential {
   id: string;
@@ -153,8 +167,9 @@ export interface ProviderCredential {
   baseUrl?: string | null;
   capability: ModelCapability;
   modelIds?: string[];
-  monthlyBudgetUsd?: number | null;
   apiKeyMasked?: string | null;
+  isShared?: boolean;
+  shareRole?: string;
   createdAt?: string | null;
 }
 
@@ -171,17 +186,44 @@ export interface CredentialsResponse {
 
 export interface CatalogEntry {
   provider?: string;
+  litellmProvider?: string;
   modelId: string;
   name?: string;
   displayName?: string;
   contextWindow?: number;
   capabilities?: string[];
+  supportsReasoning?: boolean;
+  reasoningLevels?: ReasoningTier[];
+  defaultReasoningEffort?: string | null;
 }
 
 export interface TestConnectionResult {
   ok: boolean;
   latencyMs: number;
   message: string;
+}
+
+export interface PricingOverride {
+  id: string;
+  modelId: string;
+  provider?: string | null;
+  inputCostPerMillion?: number | null;
+  outputCostPerMillion?: number | null;
+  cacheReadCostPerMillion?: number | null;
+  cacheWriteCostPerMillion?: number | null;
+  contextWindow?: number | null;
+  updatedByUserId?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface SavedApproval {
+  id: string;
+  userId?: string;
+  toolPattern: string;
+  commandPattern?: string | null;
+  targetDevice?: string | null;
+  createdAt?: string | null;
 }
 
 export interface Device {
@@ -192,6 +234,9 @@ export interface Device {
   status?: string | null;
   capabilities?: string[];
   sharedShares?: unknown;
+  ownerUserId?: string | null;
+  ownerName?: string | null;
+  isShared?: boolean;
   lastSeenAt?: string | null;
   createdAt?: string | null;
   appVersion?: string | null;
@@ -201,10 +246,6 @@ export interface DevicesResponse {
   devices: Device[];
   serverUrl?: string | null;
   serverFingerprint?: string | null;
-  capabilitiesAvailable?: {
-    voiceRealtime?: boolean;
-    fastDecision?: boolean;
-  };
 }
 
 export interface PairingCodeResponse {
@@ -220,6 +261,8 @@ export interface Workspace {
   orgName?: string | null;
   role?: string | null;
   readOnly?: boolean;
+  isDefault?: boolean;
+  shareable?: boolean;
   updatedAt?: string | null;
   createdAt?: string | null;
 }
@@ -233,15 +276,10 @@ export interface FileEntry {
   mimeType?: string | null;
 }
 
-export interface FilesResponse {
-  entries: FileEntry[];
-  path?: string;
-}
-
 export interface FileContentResponse {
   content: string;
   mimeType?: string | null;
-  parsed?: boolean;
+  binary?: boolean;
   truncated?: boolean;
   size?: number | null;
 }
@@ -295,6 +333,10 @@ export interface McpServer {
   url: string;
   transport: string;
   authType?: string | null;
+  oauthConnected?: boolean;
+  hasClientId?: boolean;
+  isShared?: boolean;
+  shareRole?: string;
   orgId?: string | null;
   createdAt?: string | null;
 }
@@ -304,7 +346,12 @@ export interface Skill {
   name: string;
   description?: string | null;
   category?: string | null;
-  source?: string | null;
+  path?: string | null;
+  source?: "builtin" | "user" | "agent" | string | null;
+  content?: string | null;
+  enabled?: boolean;
+  builtinStatus?: "official" | "customized" | "customized_outdated" | "deleted";
+  supportingFiles?: string[];
 }
 
 export interface OrgMember {
@@ -332,6 +379,101 @@ export interface OrgChannel {
   groupPolicy?: string | null;
   conversationId?: string | null;
   enabled?: boolean;
+}
+
+export interface ChannelConnectionInfo {
+  id: string;
+  userId?: string | null;
+  orgId?: string | null;
+  channelType: "discord" | "telegram" | "slack" | "wecom" | "wechat_ilink" | string;
+  name: string;
+  status: string;
+  config?: Record<string, unknown>;
+  hasCredentials?: boolean;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface ChannelBindingInfo {
+  id: string;
+  conversationId: string;
+  conversationTitle?: string | null;
+  channelConnectionId: string;
+  channelType: string;
+  platformConversationId: string;
+  orgId?: string | null;
+  groupPolicy: "mention_only" | string;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface OrgChannelsResponse {
+  channels: ChannelConnectionInfo[];
+  bindings: ChannelBindingInfo[];
+}
+
+export interface ChannelIdentityInfo {
+  id: string;
+  channelConnectionId: string;
+  channelType?: string | null;
+  connectionName?: string | null;
+  platformUserId: string;
+  displayName?: string | null;
+  userId?: string | null;
+  linked?: boolean;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface PersonalChannelsResponse {
+  connections: ChannelConnectionInfo[];
+  identities: ChannelIdentityInfo[];
+}
+
+export interface WeChatQrStartResponse {
+  sessionId: string;
+  qrcodeDataUri: string;
+  qrcodeUrl: string;
+  expiresAt: string;
+}
+
+export interface WeChatQrPollResponse {
+  status: "wait" | "scaned" | "confirmed" | "expired" | string;
+  connectionId?: string | null;
+  connection?: (ChannelConnectionInfo & { config?: Record<string, unknown> }) | null;
+}
+
+export interface ChannelBindInfo {
+  valid: boolean;
+  channelConnectionId: string;
+  channelType: string;
+  connectionName: string;
+  orgId?: string | null;
+  orgName?: string | null;
+  platformUserId: string;
+  displayName?: string | null;
+  expiresAt: string;
+}
+
+export interface ResourceShareEntry {
+  id?: string;
+  targetType: ShareTargetType;
+  targetId: string;
+  role: ResourceRole;
+  targetLabel?: string;
+  createdAt?: string;
+}
+
+export interface ShareTargetsResponse {
+  orgs: Array<{ id: string; name: string }>;
+  groups: Array<{ id: string; orgId: string; orgName: string; name: string }>;
+  users: Array<{ id: string; label: string; email: string }>;
+}
+
+export interface OrgGroupMember {
+  userId: string;
+  name?: string | null;
+  email: string;
 }
 
 export interface Organization {
@@ -391,10 +533,32 @@ export interface UsageByUser {
   requests?: number;
 }
 
+export interface UsageBySource {
+  sourceKey: string;
+  sourceType: "byok" | "org";
+  orgId?: string | null;
+  orgName?: string | null;
+  inputTokens?: number;
+  outputTokens?: number;
+  costUsd?: number;
+  requests?: number;
+}
+
+export interface UsageSeriesPoint {
+  period: string;
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  requests: number;
+}
+
 export interface UsageResponse {
+  bucket?: "day" | "week" | "month";
   totals?: UsageTotals;
   dailyHeatmap?: HeatmapDay[];
+  series?: UsageSeriesPoint[];
   byModel?: UsageByModel[];
+  bySource?: UsageBySource[];
   byUser?: UsageByUser[];
 }
 
@@ -414,12 +578,94 @@ export interface MemoryResponse {
   versions?: MemoryVersion[];
 }
 
-export interface PersonalAccessToken {
+export interface BackgroundTask {
   id: string;
-  name?: string | null;
-  prefix?: string | null;
-  start?: string | null;
-  createdAt?: string | null;
-  expiresAt?: string | null;
-  lastUsedAt?: string | null;
+  conversationId: string;
+  kind: string;
+  role?: string | null;
+  label: string;
+  modelId?: string | null;
+  provider?: string | null;
+  status: "running" | "completed" | "failed" | "cancelled" | "interrupted" | string;
+  resultSummary?: string | null;
+  errorMessage?: string | null;
+  steps?: number;
+  toolCallCount?: number;
+  startedAt: string;
+  finishedAt?: string | null;
+}
+
+export interface VoiceModelOption {
+  credentialId: string;
+  label: string;
+  provider: "openai" | "google";
+  protocol: VoiceProtocol;
+  modelId: string;
+  scope: "personal" | "org" | "shared";
+  orgId: string | null;
+  orgName: string | null;
+  defaultVoice: string | null;
+  voices: string[];
+}
+
+export interface VoiceCallRecord {
+  id: string;
+  conversationId: string;
+  provider: "openai" | "google" | string;
+  modelId: string;
+  protocol: VoiceProtocol;
+  voice: string | null;
+  permissionMode: PermissionMode;
+  status: VoiceCallStatus;
+  startedAt: string;
+  endedAt?: string | null;
+  durationSeconds?: number | null;
+}
+
+export interface VoiceSessionBootstrap {
+  protocol: VoiceProtocol;
+  provider: "openai" | "google";
+  modelId: string;
+  voice: string | null;
+  ephemeralToken: string;
+  expiresAt: string | null;
+  endpointUrl: string;
+}
+
+export interface VoiceToolSpec {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface StartVoiceCallInput {
+  conversationId: string;
+  credentialId: string;
+  modelId: string;
+  voice?: string;
+  permissionMode: PermissionMode;
+}
+
+export interface StartVoiceCallResponse {
+  call: VoiceCallRecord;
+  session: VoiceSessionBootstrap;
+  instructions: string;
+  tools: VoiceToolSpec[];
+}
+
+export interface VoiceTaskNotice {
+  taskId: string;
+  role: string;
+  status: string;
+  summary: string;
+  needsApproval: boolean;
+}
+
+export interface VoiceActiveTask {
+  id: string;
+  role: string;
+  label: string;
+  modelId: string | null;
+  status: string;
+  startedAt: string;
 }

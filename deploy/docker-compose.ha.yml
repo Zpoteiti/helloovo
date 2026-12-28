@@ -1,0 +1,108 @@
+name: helloovo
+
+# Single-VPS 2-replica HA topology:
+#   cloudflared (host) -> caddy (127.0.0.1:${OVO_BIND_PORT:-8080}:8080)
+#                      -> app-1:8080 / app-2:8080
+#                      -> postgres + redis + searxng (internal Docker network)
+#
+# Usage:
+#   docker compose --env-file .env -f deploy/docker-compose.ha.yml up -d --wait
+# Rolling deploy (zero downtime):
+#   docker compose --env-file .env -f deploy/docker-compose.ha.yml pull app-1 app-2
+#   docker compose --env-file .env -f deploy/docker-compose.ha.yml up -d --no-deps --wait app-1
+#   docker compose --env-file .env -f deploy/docker-compose.ha.yml up -d --no-deps --wait app-2
+
+x-app-common: &app-common
+  image: ${OVO_IMAGE:-ghcr.io/zpoteiti/helloovo:dev}
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  env_file:
+    - path: ../.env
+      required: false
+  environment:
+    PORT: "8080"
+    HOST: "0.0.0.0"
+    REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+  stop_grace_period: 25s
+  healthcheck:
+    test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8080/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+    interval: 10s
+    timeout: 5s
+    retries: 6
+    start_period: 20s
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ovo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-helloovo}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ovo} -d ${POSTGRES_DB:-helloovo}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  app-1:
+    <<: *app-common
+    environment:
+      PORT: "8080"
+      HOST: "0.0.0.0"
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      OVO_REPLICA_ID: app-1
+
+  app-2:
+    <<: *app-common
+    environment:
+      PORT: "8080"
+      HOST: "0.0.0.0"
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      OVO_REPLICA_ID: app-2
+
+  caddy:
+    image: caddy:2.9-alpine
+    restart: unless-stopped
+    depends_on:
+      - app-1
+      - app-2
+    ports:
+      - "127.0.0.1:${OVO_BIND_PORT:-8080}:8080"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8080/health >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  searxng:
+    image: searxng/searxng:latest
+    restart: unless-stopped
+    volumes:
+      - ../searxng/settings.yml:/etc/searxng/settings.yml:ro
+    ports:
+      - "127.0.0.1:8088:8080"
+
+volumes:
+  postgres_data:
+  redis_data:

@@ -22,3 +22,7 @@ data/
 .vscode/*
 !.vscode/extensions.json
 .idea/
+
+# E2E recordings & screenshots
+e2e-artifacts/
+test-results/

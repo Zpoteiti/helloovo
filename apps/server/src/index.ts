@@ -8,6 +8,19 @@ import { initLangfuse, shutdownLangfuse } from "./observability/langfuse.js";
 import { startCatalogRefreshTimer, stopCatalogRefreshTimer } from "./models/catalog.js";
 import { startScheduler, stopScheduler } from "./scheduler/boss.js";
 import { cloudMcpHub } from "./mcp/cloud-hub.js";
+import { channelManager } from "./channels/manager.js";
+import { reapStaleBackgroundTasks } from "./agent/background-tasks.js";
+import { releaseOwnedRunLeases, reapStaleRuns } from "./agent/runtime.js";
+import { createSandboxProvider } from "./agent/sandbox.js";
+import { setWarmSandboxKiller } from "./agent/sandbox-registry.js";
+import { reapStaleVoiceCalls } from "./voice/registry.js";
+import { S3WorkspaceStorage, workspaceStorage } from "./storage/index.js";
+import {
+  closeRedis,
+  hasAnyOtherAliveReplica,
+  initRedis,
+} from "./infra/redis.js";
+import { initClusterListeners } from "./infra/cluster.js";
 
 const nodeMajor = Number.parseInt(process.versions.node.split(".")[0] ?? "0", 10);
 if (nodeMajor < 24) {
@@ -15,14 +28,50 @@ if (nodeMajor < 24) {
   process.exit(1);
 }
 
+try {
+  await initRedis(config.redisUrl);
+  initClusterListeners();
+} catch (error) {
+  console.error("[redis] initialization failed — refusing to start", error);
+  process.exit(1);
+}
+
+const warmSandboxProvider = createSandboxProvider();
+if (warmSandboxProvider.connect) {
+  const connect = warmSandboxProvider.connect.bind(warmSandboxProvider);
+  setWarmSandboxKiller(async (sandboxId, nodeId) => {
+    const handle = await connect(sandboxId, nodeId);
+    try {
+      await handle.kill();
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+  });
+}
+
 if (config.databaseUrl) {
   try {
     await runMigrations();
     console.log("[db] migrations applied");
+    const peerAlive = await hasAnyOtherAliveReplica();
+    const reapedTasks = await reapStaleBackgroundTasks({ startup: !peerAlive }).catch(() => 0);
+    if (reapedTasks > 0) {
+      console.log(`[tasks] marked ${reapedTasks} orphaned background task(s) interrupted`);
+    }
+    const reapedVoice = await reapStaleVoiceCalls({ startup: !peerAlive }).catch(() => 0);
+    if (reapedVoice > 0) {
+      console.log(`[voice] marked ${reapedVoice} orphaned voice call(s) failed`);
+    }
   } catch (error) {
     console.error("[db] migration failed — refusing to start", error);
     process.exit(1);
   }
+}
+
+if (workspaceStorage instanceof S3WorkspaceStorage) {
+  await workspaceStorage.ensureBucketExists().catch((error) => {
+    console.warn("[s3] bucket check failed on startup", error instanceof Error ? error.message : String(error));
+  });
 }
 
 initLangfuse();
@@ -48,6 +97,21 @@ void startScheduler().then((result) => {
   else console.warn(`[scheduler] disabled: ${result.reason ?? "unknown"}`);
 });
 
+void channelManager
+  .start()
+  .catch((error) => {
+    console.warn("[channels] startup skipped", error instanceof Error ? error.name : "error");
+  })
+  .finally(() => {
+    if (config.databaseUrl) {
+      void reapStaleRuns()
+        .then((count) => {
+          if (count > 0) console.log(`[runs] reaped/resumed ${count} interrupted run(s)`);
+        })
+        .catch(() => 0);
+    }
+  });
+
 let shuttingDown = false;
 async function shutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
@@ -59,9 +123,12 @@ async function shutdown(signal: string): Promise<void> {
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
     });
+    await releaseOwnedRunLeases().catch(() => 0);
     await stopScheduler();
     stopCatalogRefreshTimer();
+    await channelManager.stop();
     await cloudMcpHub.closeAll();
+    await closeRedis().catch(() => undefined);
     await closeDb();
     await shutdownLangfuse();
   } catch (error) {

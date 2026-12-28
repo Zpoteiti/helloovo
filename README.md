@@ -39,7 +39,6 @@ apps/
 packages/
   shared/             Shared Zod schemas, enums, SSE contracts, error codes
   mcp-ws-transport/   Reverse MCP-over-WSS transport (shared by server & daemon)
-  doc-parser/         Pure TS streaming Excel / PDF / DOCX parser
 deploy/
   docker-compose.yml  2-container default + optional profiles
 docs/

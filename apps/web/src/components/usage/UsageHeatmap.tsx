@@ -62,10 +62,17 @@ export function UsageHeatmap({
     "bg-accent",
   ];
 
+  const columnCount = Math.max(1, Math.ceil(cells.length / 7));
+
   return (
     <div>
       <div className="no-scrollbar overflow-x-auto pb-1">
-        <div className="grid w-max grid-flow-col grid-rows-7 gap-1">
+        <div
+          className="grid w-full grid-flow-col grid-rows-7 gap-1.5"
+          style={{
+            gridTemplateColumns: `repeat(${columnCount}, minmax(14px, 1fr))`,
+          }}
+        >
           {cells.map((cell) => {
             const level = levelOf(cell.tokens);
             const cost = cell.day?.costUsd ?? 0;
@@ -79,7 +86,7 @@ export function UsageHeatmap({
                 key={cell.key}
                 title={title}
                 className={cn(
-                  "h-3.5 w-3.5 rounded-[3px] transition-colors sm:h-4 sm:w-4",
+                  "h-5 w-full rounded-[4px] transition-colors sm:h-6",
                   levelClass[level],
                 )}
               />

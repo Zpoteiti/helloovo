@@ -238,6 +238,7 @@ export function InlineAlert({
   }[tone];
   return (
     <div
+      role={tone === "error" || tone === "warning" ? "alert" : "status"}
       className={cn(
         "flex items-start gap-2.5 rounded-lg border px-3 py-2.5 text-xs leading-relaxed",
         styles[tone],

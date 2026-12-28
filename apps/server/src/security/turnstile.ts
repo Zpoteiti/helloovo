@@ -57,7 +57,3 @@ export async function verifyTurnstile(
     return { ok: false, skipped: false, errorCodes: ["verification-unavailable"] };
   }
 }
-
-export function turnstileEnabled(): boolean {
-  return Boolean(config.turnstileSecretKey);
-}

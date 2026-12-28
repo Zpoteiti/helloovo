@@ -4,17 +4,21 @@ import {
   Laptop,
   Monitor,
   Pencil,
+  Plug,
   Server,
+  Share2,
   Trash2,
   Wifi,
   WifiOff,
   X,
 } from "lucide-react";
-import { api, ApiError } from "../../lib/api";
+import { api, errorText } from "../../lib/api";
 import { formatDateTime } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import type { Device } from "../../lib/types";
-import { Badge, Button, EmptyState, InlineAlert, Input, Select, Spinner, cn } from "../ui";
+import { ResourceShareDialog } from "../ResourceShareDialog";
+import { DeviceLocalMcpDialog } from "./DeviceLocalMcpDialog";
+import { Badge, Button, EmptyState, InlineAlert, Input, Spinner, cn } from "../ui";
 
 const RESERVED_NAMES = new Set(["server", "cloud", "sandbox"]);
 
@@ -40,16 +44,16 @@ function shareModeOf(device: Device): "personal" | "orgs" {
 
 export function DeviceList({
   devices,
-  capabilitiesAvailable,
 }: {
   devices: Device[];
-  capabilitiesAvailable?: { voiceRealtime?: boolean; fastDecision?: boolean };
 }) {
   const { t, lang } = useI18n();
   const queryClient = useQueryClient();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
   const [confirmId, setConfirmId] = useState<string | null>(null);
+  const [shareDevice, setShareDevice] = useState<Device | null>(null);
+  const [localMcpDevice, setLocalMcpDevice] = useState<Device | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -82,24 +86,7 @@ export function DeviceList({
       setNotice(t("devices.deviceUpdated"));
       refresh();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("common.error"));
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const updateShare = async (device: Device, mode: "personal" | "orgs") => {
-    setError(null);
-    setNotice(null);
-    setBusyId(device.id);
-    try {
-      await api.updateDevice(device.id, {
-        sharedShares: mode === "orgs" ? ["orgs"] : [],
-      });
-      setNotice(t("devices.deviceUpdated"));
-      refresh();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("common.error"));
+      setError(errorText(err, t("common.error")));
     } finally {
       setBusyId(null);
     }
@@ -114,7 +101,7 @@ export function DeviceList({
       setNotice(t("devices.deviceRemoved"));
       refresh();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("common.error"));
+      setError(errorText(err, t("common.error")));
     } finally {
       setBusyId(null);
     }
@@ -193,7 +180,14 @@ export function DeviceList({
                     </div>
                   ) : (
                     <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="truncate text-sm font-semibold text-text">{device.name}</h3>
+                      <h3 className="truncate text-sm font-semibold text-text">
+                        {device.isShared && device.ownerName
+                          ? `${device.ownerName}/${device.name}`
+                          : device.name}
+                      </h3>
+                      {device.isShared ? (
+                        <Badge tone="info">{device.ownerName ?? "Shared"}</Badge>
+                      ) : null}
                       <Badge tone={isOnline ? "success" : "default"}>
                         {isOnline ? (
                           <Wifi className="h-3 w-3" />
@@ -219,97 +213,105 @@ export function DeviceList({
                   </div>
                   {!isEditing && (device.capabilities?.length ?? 0) > 0 ? (
                     <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                      {(device.capabilities ?? []).map((cap) => {
-                        const voiceMissing =
-                          cap === "desktop" && capabilitiesAvailable?.voiceRealtime === false;
-                        return (
-                          <span
-                            key={cap}
-                            className={cn(
-                              "rounded-md border px-1.5 py-0.5 font-mono text-[10px]",
-                              voiceMissing
-                                ? "border-border bg-surface2 text-faint opacity-60"
-                                : "border-border bg-surface2 text-muted",
-                            )}
-                            title={voiceMissing ? t("devices.voiceUnavailableTitle") : undefined}
-                          >
-                            {cap}
-                          </span>
-                        );
-                      })}
-                      {capabilitiesAvailable?.voiceRealtime === false &&
-                      device.capabilities?.includes("desktop") ? (
-                        <Badge tone="default" className="opacity-60">
-                          {t("devices.voiceBadge")}
-                        </Badge>
-                      ) : null}
+                      {(device.capabilities ?? []).map((cap) => (
+                        <span
+                          key={cap}
+                          className="rounded-md border border-border bg-surface2 px-1.5 py-0.5 font-mono text-[10px] text-muted"
+                        >
+                          {cap}
+                        </span>
+                      ))}
                     </div>
                   ) : null}
                 </div>
               </div>
 
-              <div className="flex shrink-0 items-center gap-1.5">
-                {!isEditing ? (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => startRename(device)}
-                    title={t("devices.rename")}
-                  >
-                    <Pencil className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">{t("devices.rename")}</span>
-                  </Button>
-                ) : null}
-                {confirmId === device.id ? (
-                  <>
+              {!device.isShared ? (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {!isEditing ? (
                     <Button
                       size="sm"
-                      variant="danger"
-                      onClick={() => void removeDevice(device)}
-                      disabled={isBusy}
+                      variant="ghost"
+                      onClick={() => startRename(device)}
+                      title={t("devices.rename")}
                     >
-                      {isBusy ? <Spinner className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
-                      {t("common.confirm")}
+                      <Pencil className="h-3.5 w-3.5" />
+                      <span className="hidden sm:inline">{t("devices.rename")}</span>
                     </Button>
-                    <Button size="sm" variant="ghost" onClick={() => setConfirmId(null)}>
-                      {t("common.cancel")}
+                  ) : null}
+                  {confirmId === device.id ? (
+                    <>
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        onClick={() => void removeDevice(device)}
+                        disabled={isBusy}
+                      >
+                        {isBusy ? <Spinner className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
+                        {t("common.confirm")}
+                      </Button>
+                      <Button size="sm" variant="ghost" onClick={() => setConfirmId(null)}>
+                        {t("common.cancel")}
+                      </Button>
+                    </>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setConfirmId(device.id)}
+                      title={t("devices.removeDevice")}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
                     </Button>
-                  </>
-                ) : (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setConfirmId(device.id)}
-                    title={t("devices.removeDevice")}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
-                )}
-              </div>
+                  )}
+                </div>
+              ) : null}
             </div>
 
-            {confirmId === device.id ? (
+            {!device.isShared && confirmId === device.id ? (
               <p className="mt-2 text-xs text-danger">{t("devices.removeConfirm")}</p>
             ) : null}
 
-            <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/70 pt-3">
-              <span className="text-[11px] font-medium text-muted">{t("devices.shareTitle")}</span>
-              <Select
-                value={mode}
-                onChange={(event) =>
-                  void updateShare(device, event.target.value as "personal" | "orgs")
-                }
-                disabled={isBusy}
-                className="h-8 w-auto min-w-[160px] text-xs"
-              >
-                <option value="personal">{t("devices.sharePersonal")}</option>
-                <option value="orgs">{t("devices.shareOrgs")}</option>
-              </Select>
-              <span className="text-[11px] text-faint">{t("devices.shareHint")}</span>
-            </div>
+            {!device.isShared ? (
+              <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/70 pt-3">
+                <span className="text-[11px] font-medium text-muted">{t("devices.shareTitle")}</span>
+                <Badge tone={mode === "orgs" ? "accent" : "default"}>
+                  {mode === "orgs" ? t("devices.shareOrgs") : t("devices.sharePersonal")}
+                </Badge>
+                <Button size="sm" variant="secondary" onClick={() => setShareDevice(device)}>
+                  <Share2 className="h-3.5 w-3.5" />
+                  {lang === "zh" ? "管理共享" : "Manage sharing"}
+                </Button>
+                {isOnline ? (
+                  <Button size="sm" variant="secondary" onClick={() => setLocalMcpDevice(device)}>
+                    <Plug className="h-3.5 w-3.5" />
+                    {lang === "zh" ? "本地 MCP" : "Local MCP"}
+                  </Button>
+                ) : null}
+                <span className="text-[11px] text-faint">{t("devices.shareHint")}</span>
+              </div>
+            ) : null}
           </div>
         );
       })}
+      {shareDevice ? (
+        <ResourceShareDialog
+          open={Boolean(shareDevice)}
+          onClose={() => setShareDevice(null)}
+          resourceType="device"
+          resourceId={shareDevice.id}
+          resourceName={shareDevice.name}
+          onSaved={refresh}
+        />
+      ) : null}
+      {localMcpDevice ? (
+        <DeviceLocalMcpDialog
+          open={Boolean(localMcpDevice)}
+          onClose={() => setLocalMcpDevice(null)}
+          deviceId={localMcpDevice.id}
+          deviceName={localMcpDevice.name}
+        />
+      ) : null}
     </div>
   );
 }

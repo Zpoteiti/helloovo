@@ -1,6 +1,16 @@
 import { z } from "zod";
 import { ApprovalStatusSchema, RunStatusSchema } from "./enums.js";
 
+export const ToolResultImageSchema = z.object({
+  url: z.string(),
+  mime: z.string(),
+  name: z.string().optional(),
+  width: z.number().optional(),
+  height: z.number().optional(),
+});
+
+export type ToolResultImage = z.infer<typeof ToolResultImageSchema>;
+
 export const RunStreamEventSchema = z.discriminatedUnion("type", [
   z.object({
     seq: z.number().int().nonnegative(),
@@ -38,6 +48,7 @@ export const RunStreamEventSchema = z.discriminatedUnion("type", [
     ok: z.boolean(),
     durationMs: z.number().nonnegative().optional(),
     summary: z.string(),
+    images: z.array(ToolResultImageSchema).optional(),
   }),
   z.object({
     seq: z.number().int().nonnegative(),

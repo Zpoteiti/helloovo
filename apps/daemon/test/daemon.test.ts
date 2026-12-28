@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { defaultConfig, loadConfig, saveConfig } from "../src/config";
 import { JobManager, runCommand } from "../src/exec";
+import { editFileTool, grepTool, readFileTool } from "../src/fs-tools";
 import { buildSanitizedEnv, resolveSafePath, validateDeviceName, verifyServerHandshake } from "../src/security";
 
 describe("buildSanitizedEnv", () => {
@@ -71,6 +72,28 @@ describe("resolveSafePath", () => {
     await expect(resolveSafePath(root, "escape-dir/secret.txt")).rejects.toMatchObject({ code: "path_escape" });
     await expect(resolveSafePath(root, "dangling.txt")).rejects.toMatchObject({ code: "path_escape" });
     expect(await resolveSafePath(root, "inside-link.txt")).toBe(path.join(root, "ok.txt"));
+  });
+
+  it("blocks ReDoS patterns, oversized edits, and binary/oversized single-file grep", async () => {
+    await expect(
+      grepTool(root, { pattern: "(a+)+$" }),
+    ).rejects.toMatchObject({ code: "invalid_pattern" });
+    await expect(
+      grepTool(root, { pattern: "a".repeat(300) }),
+    ).rejects.toMatchObject({ code: "invalid_pattern" });
+
+    const binPath = path.join(root, "bin.dat");
+    await writeFile(binPath, Buffer.from([0x61, 0x00, 0x62]));
+    expect(await grepTool(root, { pattern: "a", path: "bin.dat" })).toEqual([]);
+
+    const bigPath = path.join(root, "big.txt");
+    await writeFile(bigPath, Buffer.alloc(6 * 1024 * 1024, "x"));
+    await expect(
+      editFileTool(root, { path: "big.txt", oldString: "x", newString: "y" }),
+    ).rejects.toMatchObject({ code: "file_too_large" });
+    await expect(
+      grepTool(root, { pattern: "x", path: "big.txt" }),
+    ).rejects.toMatchObject({ code: "file_too_large" });
   });
 });
 
@@ -193,6 +216,38 @@ describe("config", () => {
       expect(info.mode & 0o777).toBe(0o600);
       expect(await loadConfig(configPath)).toEqual(config);
       expect(JSON.parse(await readFile(configPath, "utf8")).serverFingerprint).toBeNull();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("readFileTool PDF and binary document handling", () => {
+  it("returns native PDF bytes, rejects encrypted PDFs, and rejects Office binaries", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "ovo-read-"));
+    try {
+      await writeFile(path.join(dir, "sample.pdf"), "%PDF-1.4\nhello\n%%EOF\n");
+      await writeFile(
+        path.join(dir, "locked.pdf"),
+        "%PDF-1.7\ntrailer << /Size 5 /Root 1 0 R /Encrypt 4 0 R >>\n%%EOF\n",
+      );
+      await writeFile(path.join(dir, "sheet.xlsx"), Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+
+      const pdfRes = await readFileTool(dir, { path: "sample.pdf" });
+      expect(pdfRes).toMatchObject({
+        ok: true,
+        type: "pdf",
+        format: "pdf",
+        mime: "application/pdf",
+      });
+
+      await expect(readFileTool(dir, { path: "locked.pdf" })).rejects.toMatchObject({
+        code: "pdf_encrypted",
+      });
+
+      await expect(readFileTool(dir, { path: "sheet.xlsx" })).rejects.toMatchObject({
+        code: "binary_file",
+      });
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

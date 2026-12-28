@@ -1,4 +1,5 @@
-import type { ChatMessage, ConversationsResponse } from "./types";
+import { extractTodosFromPayload } from "@helloovo/shared";
+import type { ChatMessage, ConversationsResponse, TodoItem, ToolResultImage } from "./types";
 
 export class ApiError extends Error {
   status: number;
@@ -12,6 +13,12 @@ export class ApiError extends Error {
     this.code = code;
     this.details = details;
   }
+}
+
+export function errorText(error: unknown, fallback: string): string {
+  if (error instanceof ApiError) return error.message || fallback;
+  if (error instanceof Error) return error.message || fallback;
+  return fallback;
 }
 
 export interface RequestOptions {
@@ -50,7 +57,7 @@ export async function parseError(res: Response): Promise<ApiError> {
   return new ApiError(res.status, code, message, details);
 }
 
-export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+export async function fetchResponse(path: string, options: RequestOptions = {}): Promise<Response> {
   const headers: Record<string, string> = { ...(options.headers ?? {}) };
   let body: BodyInit | undefined;
   if (options.rawBody !== undefined) {
@@ -73,6 +80,11 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     throw new ApiError(0, "network_error", (error as Error).message || "Network error");
   }
   if (!res.ok) throw await parseError(res);
+  return res;
+}
+
+export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const res = await fetchResponse(path, options);
   if (res.status === 204) return undefined as T;
   const contentType = res.headers.get("content-type") ?? "";
   if (contentType.includes("application/json")) {
@@ -88,6 +100,16 @@ export function asArray<T>(value: unknown): T[] {
   return Array.isArray(value) ? (value as T[]) : [];
 }
 
+export async function getList<T>(path: string, keys: readonly string[]): Promise<T[]> {
+  const raw = await request<unknown>(path);
+  if (Array.isArray(raw)) return raw as T[];
+  const obj = (raw ?? {}) as Record<string, unknown>;
+  for (const key of keys) {
+    if (key in obj) return asArray<T>(obj[key]);
+  }
+  return [];
+}
+
 export function normalizeConversation(raw: unknown): ConversationsResponse["main"] {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
@@ -95,21 +117,219 @@ export function normalizeConversation(raw: unknown): ConversationsResponse["main
   return obj as unknown as NonNullable<ConversationsResponse["main"]>;
 }
 
+function extractParts(partsRaw: unknown): {
+  text: string;
+  thinking: string | null;
+  toolCalls: ChatMessage["toolCalls"];
+} {
+  if (!Array.isArray(partsRaw)) {
+    return { text: "", thinking: null, toolCalls: undefined };
+  }
+  const texts: string[] = [];
+  const thoughts: string[] = [];
+  const calls: NonNullable<ChatMessage["toolCalls"]> = [];
+  for (const part of partsRaw) {
+    if (!part || typeof part !== "object") continue;
+    const item = part as Record<string, unknown>;
+    if (item.type === "text" && typeof item.text === "string") {
+      texts.push(item.text);
+    } else if (item.type === "background-task-notice") {
+      const role = typeof item.role === "string" ? item.role : "Subagent";
+      const status = typeof item.status === "string" ? item.status : "completed";
+      const model = typeof item.modelId === "string" && item.modelId ? ` · ${item.modelId}` : "";
+      const summary =
+        typeof item.errorMessage === "string" && item.errorMessage
+          ? item.errorMessage
+          : typeof item.summary === "string"
+            ? item.summary.replace(/\s+/g, " ").trim().slice(0, 100)
+            : "";
+      texts.push(`${role}${model} · ${status}${summary ? ` — ${summary}` : ""}`);
+    } else if (item.type === "reasoning" && typeof item.text === "string") {
+      thoughts.push(item.text);
+    } else if (item.type === "tool-call" && typeof item.toolCallId === "string") {
+      const argsObj =
+        item.input && typeof item.input === "object"
+          ? (item.input as Record<string, unknown>)
+          : undefined;
+      calls.push({
+        toolCallId: item.toolCallId,
+        toolName: String(item.toolName ?? "tool"),
+        targetDevice:
+          argsObj && typeof argsObj.ovo_target_device === "string"
+            ? argsObj.ovo_target_device
+            : null,
+        args: item.input,
+        status: "ok",
+      });
+    }
+  }
+  return {
+    text: texts.join("\n"),
+    thinking: thoughts.length > 0 ? thoughts.join("\n") : null,
+    toolCalls: calls.length > 0 ? calls : undefined,
+  };
+}
+
+const SAFE_TOOL_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+
+function extractSafeToolImages(rawValue: unknown): ToolResultImage[] | undefined {
+  if (!rawValue || typeof rawValue !== "object") return undefined;
+  const candidate = (rawValue as Record<string, unknown>).images;
+  if (!Array.isArray(candidate)) return undefined;
+  const images: ToolResultImage[] = [];
+  for (const item of candidate) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.url !== "string" || typeof rec.mime !== "string") continue;
+    if (!rec.url.startsWith("/api/workspaces/") || rec.url.startsWith("//")) continue;
+    const mime = rec.mime.toLowerCase();
+    if (!SAFE_TOOL_IMAGE_MIMES.has(mime)) continue;
+    images.push({
+      url: rec.url,
+      mime,
+      ...(typeof rec.name === "string" ? { name: rec.name } : {}),
+      ...(typeof rec.width === "number" ? { width: rec.width } : {}),
+      ...(typeof rec.height === "number" ? { height: rec.height } : {}),
+    });
+  }
+  return images.length > 0 ? images : undefined;
+}
+
+function formatToolOutput(output: unknown): {
+  ok: boolean;
+  summary: string;
+  images?: ToolResultImage[];
+  todos?: TodoItem[];
+} {
+  if (!output || typeof output !== "object") {
+    const text = output == null ? "" : String(output);
+    return { ok: true, summary: text.slice(0, 2000) };
+  }
+  const obj = output as Record<string, unknown>;
+  if (obj.type === "error-text") {
+    return { ok: false, summary: String(obj.value ?? "Error").slice(0, 2000) };
+  }
+  const rawValue = "value" in obj ? obj.value : obj;
+  const images = extractSafeToolImages(rawValue);
+  const todos = extractTodosFromPayload(rawValue) ?? undefined;
+  let ok = true;
+  if (rawValue && typeof rawValue === "object") {
+    const rec = rawValue as Record<string, unknown>;
+    if (rec.ok === false || rec.error) ok = false;
+  }
+  let text: string;
+  try {
+    text =
+      typeof rawValue === "string"
+        ? rawValue
+        : JSON.stringify(rawValue ?? null, null, 2);
+  } catch {
+    text = String(rawValue);
+  }
+  if (text.length > 2000) text = `${text.slice(0, 2000)}\n…`;
+  return { ok, summary: text, ...(images ? { images } : {}), ...(todos ? { todos } : {}) };
+}
+
+/**
+ * Merge persisted `role: "tool"` message `tool-result` parts back onto the
+ * matching assistant `toolCalls` so reloaded messages display full responses
+ * and pass/fail checkmarks in WorkTraceCard.
+ */
+export function normalizeMessagesWithToolResults(rawMessages: unknown[]): ChatMessage[] {
+  const resultMap = new Map<
+    string,
+    { ok: boolean; summary: string; images?: ToolResultImage[]; todos?: TodoItem[] }
+  >();
+  for (const raw of rawMessages) {
+    if (!raw || typeof raw !== "object") continue;
+    const msg = raw as Record<string, unknown>;
+    if (msg.role !== "tool") continue;
+    const parts = msg.partsJson ?? msg.parts_json;
+    if (!Array.isArray(parts)) continue;
+    for (const part of parts) {
+      if (!part || typeof part !== "object") continue;
+      const item = part as Record<string, unknown>;
+      if (item.type === "tool-result" && typeof item.toolCallId === "string") {
+        resultMap.set(item.toolCallId, formatToolOutput(item.output));
+      }
+    }
+  }
+  return rawMessages.map((raw) => {
+    const normalized = normalizeMessage(raw);
+    if (!normalized.toolCalls || normalized.toolCalls.length === 0) return normalized;
+    return {
+      ...normalized,
+      toolCalls: normalized.toolCalls.map((call) => {
+        const res = resultMap.get(call.toolCallId);
+        if (!res) return call;
+        return {
+          ...call,
+          ok: res.ok,
+          status: res.ok ? "ok" : "error",
+          summary: call.summary ?? res.summary,
+          ...(call.images?.length ? {} : res.images ? { images: res.images } : {}),
+          ...(call.todos ? {} : res.todos ? { todos: res.todos } : {}),
+        };
+      }),
+    };
+  });
+}
+
 export function normalizeMessage(raw: unknown): ChatMessage {
   const obj = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const rawParts = obj.partsJson ?? obj.parts_json;
+  const extracted = extractParts(rawParts);
+  const directContent = obj.content ?? obj.text;
+  const content =
+    typeof directContent === "string" && directContent.length > 0
+      ? directContent
+      : extracted.text;
+  const directThinking = obj.thinking ?? obj.reasoning;
+  const thinking =
+    typeof directThinking === "string" && directThinking.length > 0
+      ? directThinking
+      : extracted.thinking;
   const toolCallsRaw = obj.toolCalls ?? obj.tool_calls;
+  const toolCalls = Array.isArray(toolCallsRaw)
+    ? (toolCallsRaw as ChatMessage["toolCalls"])
+    : extracted.toolCalls;
+  let source: ChatMessage["source"] = obj.source === "voice" ? "voice" : undefined;
+  let voiceCallId: string | null | undefined =
+    typeof obj.voiceCallId === "string"
+      ? obj.voiceCallId
+      : typeof obj.voice_call_id === "string"
+        ? obj.voice_call_id
+        : undefined;
+  if (Array.isArray(rawParts)) {
+    for (const part of rawParts) {
+      if (!part || typeof part !== "object") continue;
+      const item = part as Record<string, unknown>;
+      if (item.type === "voice-meta") {
+        source = "voice";
+        voiceCallId = typeof item.voiceCallId === "string" ? item.voiceCallId : null;
+        break;
+      }
+    }
+  }
   return {
     id: String(obj.id ?? crypto.randomUUID()),
     role: String(obj.role ?? "assistant"),
-    content: (obj.content ?? obj.text ?? "") as string | null,
+    content: content ?? "",
     createdAt: (obj.createdAt ?? obj.created_at ?? null) as string | null,
     authorName: (obj.authorName ?? obj.author_name ?? null) as string | null,
     userId: (obj.userId ?? obj.user_id ?? null) as string | null,
-    thinking: (obj.thinking ?? obj.reasoning ?? null) as string | null,
-    toolCalls: Array.isArray(toolCallsRaw) ? (toolCallsRaw as ChatMessage["toolCalls"]) : undefined,
+    thinking,
+    toolCalls,
     error: (obj.error ?? null) as ChatMessage["error"],
     runId: (obj.runId ?? obj.run_id ?? null) as string | null,
     status: (obj.status ?? null) as string | null,
     model: (obj.model ?? null) as string | null,
+    ...(source ? { source } : {}),
+    ...(voiceCallId !== undefined ? { voiceCallId } : source ? { voiceCallId: null } : {}),
   };
 }

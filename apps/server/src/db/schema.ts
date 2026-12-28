@@ -22,6 +22,7 @@ export const conversationKindEnum = pgEnum("conversation_kind", [
   "side_quest",
   "automation",
   "channel_mirror",
+  "subagent",
 ]);
 export const messageRoleEnum = pgEnum("message_role", [
   "user",
@@ -39,8 +40,12 @@ export const channelTypeEnum = pgEnum("channel_type", [
 ]);
 export const modelCapabilityEnum = pgEnum("model_capability", [
   "chat",
-  "fast_decision",
   "voice_realtime",
+]);
+export const voiceCallStatusEnum = pgEnum("voice_call_status", [
+  "active",
+  "ended",
+  "failed",
 ]);
 export const providerKindEnum = pgEnum("provider_kind", [
   "openai",
@@ -49,9 +54,9 @@ export const providerKindEnum = pgEnum("provider_kind", [
   "openai_compatible",
 ]);
 export const permissionModeEnum = pgEnum("permission_mode", [
-  "read_only",
-  "ask",
-  "turbo",
+  "plan",
+  "build",
+  "unrestricted",
 ]);
 export const resourceTypeEnum = pgEnum("resource_type", [
   "device",
@@ -94,16 +99,17 @@ export const approvalStatusEnum = pgEnum("approval_status", [
   "rejected",
   "expired",
 ]);
-export const groupPolicyEnum = pgEnum("group_policy", [
-  "mention_only",
-  "smart_auto",
-]);
+export const groupPolicyEnum = pgEnum("group_policy", ["mention_only"]);
 export const heartbeatIntervalEnum = pgEnum("heartbeat_interval", [
   "off",
   "30m",
   "1h",
   "2h",
   "6h",
+]);
+export const deviceStatusEventTypeEnum = pgEnum("device_status_event_type", [
+  "online",
+  "offline",
 ]);
 
 const timestamps = () => ({
@@ -268,6 +274,8 @@ export const userPreferences = pgTable("user_preferences", {
   timezone: text("timezone").notNull().default("UTC"),
   language: text("language").notNull().default("en"),
   lastUsedModelJson: jsonb("last_used_model_json").$type<ModelRef | null>(),
+  subagentModelJson: jsonb("subagent_model_json").$type<ModelRef | null>(),
+  favoriteModelsJson: jsonb("favorite_models_json").$type<string[]>().notNull().default([]),
   heartbeatJson: jsonb("heartbeat_json").$type<Record<string, unknown> | null>(),
   dreamJson: jsonb("dream_json").$type<Record<string, unknown> | null>(),
   ...timestamps(),
@@ -316,9 +324,9 @@ export const resourceShares = pgTable(
     id: id(),
     resourceType: resourceTypeEnum("resource_type").notNull(),
     resourceId: text("resource_id").notNull(),
-    ownerUserId: text("owner_user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
+    ownerUserId: text("owner_user_id").references(() => users.id, {
+      onDelete: "cascade",
+    }),
     targetType: shareTargetTypeEnum("target_type").notNull(),
     targetId: text("target_id").notNull(),
     role: resourceRoleEnum("role").notNull().default("viewer"),
@@ -351,11 +359,12 @@ export const conversations = pgTable(
     topicStartSeq: integer("topic_start_seq").notNull().default(0),
     permissionMode: permissionModeEnum("permission_mode")
       .notNull()
-      .default("ask"),
+      .default("build"),
     allowOthersPersonalResources: boolean("allow_others_personal_resources")
       .notNull()
       .default(false),
     lastUsedModelJson: jsonb("last_used_model_json").$type<ModelRef | null>(),
+    lastDeviceEventAt: timestamp("last_device_event_at", { withTimezone: true }),
     orgId: text("org_id").references(() => organizations.id, {
       onDelete: "set null",
     }),
@@ -412,7 +421,7 @@ export const agentRuns = pgTable(
     modelJson: jsonb("model_json").$type<ModelRef | null>(),
     permissionMode: permissionModeEnum("permission_mode")
       .notNull()
-      .default("ask"),
+      .default("build"),
     leaseOwner: text("lease_owner"),
     leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
     cancelRequested: boolean("cancel_requested").notNull().default(false),
@@ -511,6 +520,61 @@ export const pendingApprovals = pgTable(
   ],
 );
 
+export const backgroundTasks = pgTable(
+  "background_tasks",
+  {
+    id: id(),
+    conversationId: text("conversation_id")
+      .notNull()
+      .references(() => conversations.id, { onDelete: "cascade" }),
+    parentRunId: text("parent_run_id"),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull().default("subagent"),
+    role: text("role"),
+    label: text("label").notNull(),
+    modelId: text("model_id"),
+    provider: text("provider"),
+    targetDevice: text("target_device"),
+    commandSummary: text("command_summary"),
+    remoteJobId: text("remote_job_id"),
+    subagentConversationId: text("subagent_conversation_id").references(
+      () => conversations.id,
+      { onDelete: "set null" },
+    ),
+    credentialId: text("credential_id").references(
+      () => providerCredentials.id,
+      { onDelete: "set null" },
+    ),
+    reasoning: text("reasoning"),
+    systemInstructions: text("system_instructions"),
+    permissionMode: permissionModeEnum("permission_mode")
+      .notNull()
+      .default("build"),
+    triggerSource: triggerSourceEnum("trigger_source").notNull().default("web"),
+    status: text("status").notNull().default("running"),
+    resultSummary: text("result_summary"),
+    errorCode: text("error_code"),
+    errorMessage: text("error_message"),
+    steps: integer("steps").notNull().default(0),
+    toolCallCount: integer("tool_call_count").notNull().default(0),
+    wakePending: boolean("wake_pending").notNull().default(false),
+    startedAt: timestamp("started_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    finishedAt: timestamp("finished_at", { withTimezone: true }),
+    ...timestamps(),
+  },
+  (table) => [
+    index("background_tasks_conversation_status_idx").on(
+      table.conversationId,
+      table.status,
+    ),
+    index("background_tasks_user_status_idx").on(table.userId, table.status),
+  ],
+);
+
 /* ── Provider credentials, endpoints, pricing, usage ──────────────── */
 
 export const providerCredentials = pgTable(
@@ -529,7 +593,6 @@ export const providerCredentials = pgTable(
     encryptedApiKey: text("encrypted_api_key").notNull(),
     capability: modelCapabilityEnum("capability").notNull(),
     modelIdsJson: jsonb("model_ids_json").$type<string[]>().notNull().default([]),
-    monthlyBudgetUsd: numeric("monthly_budget_usd", { mode: "number" }),
     createdByUserId: text("created_by_user_id").references(() => users.id, {
       onDelete: "set null",
     }),
@@ -580,6 +643,9 @@ export const modelPricingOverrides = pgTable(
   "model_pricing_overrides",
   {
     id: id(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
     modelId: text("model_id").notNull(),
     provider: text("provider"),
     inputCostPerMillion: numeric("input_cost_per_million", { mode: "number" }),
@@ -597,7 +663,8 @@ export const modelPricingOverrides = pgTable(
     ...timestamps(),
   },
   (table) => [
-    uniqueIndex("model_pricing_overrides_model_provider_uidx").on(
+    uniqueIndex("model_pricing_overrides_user_model_provider_uidx").on(
+      table.userId,
       table.modelId,
       table.provider,
     ),
@@ -742,7 +809,28 @@ export const devices = pgTable(
     revokedAt: timestamp("revoked_at", { withTimezone: true }),
     ...timestamps(),
   },
-  (table) => [index("devices_owner_idx").on(table.ownerUserId)],
+  (table) => [
+    index("devices_owner_idx").on(table.ownerUserId),
+    uniqueIndex("devices_owner_lower_name_active_idx")
+      .on(table.ownerUserId, sql`lower(${table.name})`)
+      .where(sql`${table.revokedAt} IS NULL`),
+  ],
+);
+
+export const deviceStatusEvents = pgTable(
+  "device_status_events",
+  {
+    id: id(),
+    deviceId: text("device_id")
+      .notNull()
+      .references(() => devices.id, { onDelete: "cascade" }),
+    deviceName: text("device_name").notNull(),
+    eventType: deviceStatusEventTypeEnum("event_type").notNull(),
+    occurredAt: timestamp("occurred_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [index("device_status_events_occurred_idx").on(table.occurredAt)],
 );
 
 export const devicePairingCodes = pgTable(
@@ -761,6 +849,25 @@ export const devicePairingCodes = pgTable(
       .defaultNow(),
   },
   (table) => [index("device_pairing_codes_user_idx").on(table.userId)],
+);
+
+export const desktopAuthCodes = pgTable(
+  "desktop_auth_codes",
+  {
+    id: id(),
+    codeHash: text("code_hash").notNull().unique(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    codeChallenge: text("code_challenge").notNull(),
+    deviceName: text("device_name"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    usedAt: timestamp("used_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [index("desktop_auth_codes_user_idx").on(table.userId)],
 );
 
 export const workspaces = pgTable(
@@ -835,6 +942,37 @@ export const mcpOauthTokens = pgTable(
   ],
 );
 
+export const mcpOauthStates = pgTable(
+  "mcp_oauth_states",
+  {
+    id: id(),
+    stateHash: text("state_hash").notNull(),
+    mcpServerId: text("mcp_server_id").references(() => mcpServers.id, {
+      onDelete: "cascade",
+    }),
+    targetDeviceId: text("target_device_id").references(() => devices.id, {
+      onDelete: "cascade",
+    }),
+    targetServerName: text("target_server_name"),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    encryptedCodeVerifier: text("encrypted_code_verifier"),
+    tokenEndpoint: text("token_endpoint"),
+    clientId: text("client_id"),
+    encryptedClientSecret: text("encrypted_client_secret"),
+    redirectUri: text("redirect_uri").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("mcp_oauth_states_hash_uidx").on(table.stateHash),
+    index("mcp_oauth_states_user_idx").on(table.userId),
+  ],
+);
+
 /* ── Automations, webhooks, channels, audit, metadata ─────────────── */
 
 export const automationJobs = pgTable(
@@ -852,7 +990,7 @@ export const automationJobs = pgTable(
     modelJson: jsonb("model_json").$type<ModelRef | null>(),
     permissionMode: permissionModeEnum("permission_mode")
       .notNull()
-      .default("read_only"),
+      .default("plan"),
     enabled: boolean("enabled").notNull().default(true),
     nextRunAt: timestamp("next_run_at", { withTimezone: true }),
     lastRunAt: timestamp("last_run_at", { withTimezone: true }),
@@ -880,7 +1018,7 @@ export const inboundWebhooks = pgTable(
     modelJson: jsonb("model_json").$type<ModelRef | null>(),
     permissionMode: permissionModeEnum("permission_mode")
       .notNull()
-      .default("read_only"),
+      .default("plan"),
     enabled: boolean("enabled").notNull().default(true),
     lastTriggeredAt: timestamp("last_triggered_at", { withTimezone: true }),
     ...timestamps(),
@@ -1001,6 +1139,42 @@ export const serverMetadata = pgTable("server_metadata", {
     .$onUpdate(() => sql`now()`),
 });
 
+export const savedApprovals = pgTable(
+  "saved_approvals",
+  {
+    id: id(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    toolPattern: text("tool_pattern").notNull(),
+    commandPattern: text("command_pattern"),
+    targetDevice: text("target_device"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [index("saved_approvals_user_idx").on(table.userId)],
+);
+
+export const pushSubscriptions = pgTable(
+  "push_subscriptions",
+  {
+    id: id(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    endpoint: text("endpoint").notNull(),
+    p256dh: text("p256dh").notNull(),
+    auth: text("auth").notNull(),
+    userAgent: text("user_agent"),
+    ...timestamps(),
+  },
+  (table) => [
+    uniqueIndex("push_subscriptions_endpoint_uidx").on(table.endpoint),
+    index("push_subscriptions_user_idx").on(table.userId),
+  ],
+);
+
 /* ── Inferred row types ───────────────────────────────────────────── */
 
 export type User = typeof users.$inferSelect;
@@ -1013,11 +1187,57 @@ export type AgentRun = typeof agentRuns.$inferSelect;
 export type PendingApproval = typeof pendingApprovals.$inferSelect;
 export type ProviderCredential = typeof providerCredentials.$inferSelect;
 export type Device = typeof devices.$inferSelect;
+export type DeviceStatusEvent = typeof deviceStatusEvents.$inferSelect;
 export type Workspace = typeof workspaces.$inferSelect;
 export type McpServer = typeof mcpServers.$inferSelect;
 export type AutomationJob = typeof automationJobs.$inferSelect;
 export type InboundWebhook = typeof inboundWebhooks.$inferSelect;
 export type MemoryDocument = typeof memoryDocuments.$inferSelect;
+export type SavedApprovalRow = typeof savedApprovals.$inferSelect;
+export type ChannelConnection = typeof channelConnections.$inferSelect;
+export type ChannelIdentity = typeof channelIdentities.$inferSelect;
+export type ChannelConversationBinding =
+  typeof channelConversationBindings.$inferSelect;
+
+export const voiceCalls = pgTable(
+  "voice_calls",
+  {
+    id: id(),
+    conversationId: text("conversation_id")
+      .notNull()
+      .references(() => conversations.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    orgId: text("org_id").references(() => organizations.id, {
+      onDelete: "set null",
+    }),
+    credentialId: text("credential_id").references(() => providerCredentials.id, {
+      onDelete: "set null",
+    }),
+    provider: text("provider").notNull(),
+    modelId: text("model_id").notNull(),
+    protocol: text("protocol").notNull(),
+    voice: text("voice"),
+    permissionMode: permissionModeEnum("permission_mode")
+      .notNull()
+      .default("plan"),
+    status: voiceCallStatusEnum("status").notNull().default("active"),
+    startedAt: timestamp("started_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    endedAt: timestamp("ended_at", { withTimezone: true }),
+    durationSeconds: integer("duration_seconds"),
+    ...timestamps(),
+  },
+  (table) => [
+    index("voice_calls_conversation_started_idx").on(
+      table.conversationId,
+      table.startedAt,
+    ),
+    index("voice_calls_user_status_idx").on(table.userId, table.status),
+  ],
+);
 
 export const schema = {
   users,
@@ -1040,11 +1260,13 @@ export const schema = {
   providerCredentials,
   modelEndpoints,
   modelPricingOverrides,
+  voiceCalls,
   usageLedger,
   memoryDocuments,
   memoryDocumentVersions,
   memoryChunks,
   devices,
+  deviceStatusEvents,
   devicePairingCodes,
   workspaces,
   mcpServers,
@@ -1056,6 +1278,8 @@ export const schema = {
   channelConversationBindings,
   auditLogs,
   serverMetadata,
+  savedApprovals,
+  pushSubscriptions,
 };
 
 export const authSchema = {

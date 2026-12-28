@@ -45,6 +45,111 @@ describe("message normalizer", () => {
     expect(content[0]?.text).toBe("kept");
   });
 
+  it("preserves Google thoughtSignature on reasoning and tool-call parts for same-provider turns", () => {
+    const messages: ModelMessage[] = [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "reasoning",
+            text: "plan",
+            providerOptions: { google: { thoughtSignature: "reasoning-sig" } },
+          },
+          { type: "reasoning", text: "unsigned thought" },
+          {
+            type: "tool-call",
+            toolCallId: "call:gemini/1",
+            toolName: "exec",
+            input: { command: "ls" },
+            providerOptions: { google: { thoughtSignature: "tool-sig" } },
+          },
+        ],
+      },
+    ];
+    const normalized = normalizeMessagesForProvider(messages, {
+      targetProvider: "google",
+      sourceProvider: "google",
+    });
+    const content = normalized[0]!.content as Array<{
+      type: string;
+      text?: string;
+      providerOptions?: { google?: { thoughtSignature?: string } };
+      toolCallId?: string;
+    }>;
+    expect(content).toHaveLength(2);
+    expect(content[0]).toMatchObject({
+      type: "reasoning",
+      text: "plan",
+      providerOptions: { google: { thoughtSignature: "reasoning-sig" } },
+    });
+    expect(content[1]).toMatchObject({
+      type: "tool-call",
+      toolCallId: "call_gemini_1",
+      providerOptions: { google: { thoughtSignature: "tool-sig" } },
+    });
+  });
+
+  it("strips foreign reasoning and foreign tool-call provider options on provider switch", () => {
+    const messages: ModelMessage[] = [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "reasoning",
+            text: "gemini thought",
+            providerOptions: { google: { thoughtSignature: "reasoning-sig" } },
+          },
+          {
+            type: "tool-call",
+            toolCallId: "call_1",
+            toolName: "exec",
+            input: {},
+            providerOptions: { google: { thoughtSignature: "tool-sig" } },
+          },
+        ],
+      },
+    ];
+    const normalized = normalizeMessagesForProvider(messages, {
+      targetProvider: "openai",
+      sourceProvider: "google",
+    });
+    const content = normalized[0]!.content as Array<{
+      type: string;
+      providerOptions?: Record<string, unknown>;
+    }>;
+    expect(content.some((part) => part.type === "reasoning")).toBe(false);
+    const toolCall = content.find((part) => part.type === "tool-call");
+    expect(toolCall).toBeTruthy();
+    expect(toolCall?.providerOptions).toBeUndefined();
+  });
+
+  it("strips empty/unsigned provider options on reasoning for the same provider", () => {
+    const messages: ModelMessage[] = [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "reasoning",
+            text: "empty signature",
+            providerOptions: { google: {} },
+          },
+          {
+            type: "reasoning",
+            text: "signed",
+            providerOptions: { google: { thoughtSignature: "sig" } },
+          },
+        ],
+      },
+    ];
+    const normalized = normalizeMessagesForProvider(messages, {
+      targetProvider: "google",
+      sourceProvider: "google",
+    });
+    const content = normalized[0]!.content as Array<{ type: string; text?: string }>;
+    expect(content).toHaveLength(1);
+    expect(content[0]?.text).toBe("signed");
+  });
+
   it("normalizes toolCallId across assistant tool-call and tool-result", () => {
     expect(sanitizeToolCallId("call:bad/id.1")).toBe("call_bad_id_1");
     const messages: ModelMessage[] = [
@@ -142,6 +247,81 @@ describe("message normalizer", () => {
     const content = normalized[0]!.content as Array<{ type: string; text?: string }>;
     expect(content.some((part) => part.type === "file")).toBe(false);
     expect(content.some((part) => part.text?.includes("/workspace/attachments/pic.jpg"))).toBe(true);
+  });
+
+  it("strips PDF parts non-destructively when supportsPdf is false and lifts tool-result PDFs when true", () => {
+    const history: ModelMessage[] = [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "summarize this" },
+          {
+            type: "file",
+            mediaType: "application/pdf",
+            filename: "deck.pdf",
+            data: { type: "data", data: "JVBERi0xLjQ=" },
+          },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: "call_pdf", toolName: "read_file", input: { path: "a.pdf" } }],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "call_pdf",
+            toolName: "read_file",
+            output: {
+              type: "content",
+              value: [
+                { type: "text", text: "PDF read" },
+                {
+                  type: "file",
+                  mediaType: "application/pdf",
+                  filename: "a.pdf",
+                  data: { type: "data", data: "JVBERi0xLjQ=" },
+                },
+              ],
+            },
+          },
+        ],
+      },
+      { role: "assistant", content: [{ type: "text", text: "done" }] },
+    ];
+
+    // Step 1: non-PDF model (e.g. openai_compatible) strips both user and tool-result PDFs.
+    const stripped = normalizeMessagesForProvider(history, {
+      targetProvider: "openai_compatible",
+      supportsVision: true,
+      supportsPdf: false,
+    });
+    const strippedUser = stripped[0]!.content as Array<{ type: string; text?: string }>;
+    expect(strippedUser.some((p) => p.type === "file")).toBe(false);
+    expect(strippedUser.some((p) => p.text?.includes('PDF attachment "deck.pdf" omitted'))).toBe(true);
+    const strippedTool = (stripped[2]!.content as Array<{ output: { type: string; value: string } }>)[0]!;
+    expect(strippedTool.output.type).toBe("text");
+    expect(strippedTool.output.value).toContain('PDF attachment "a.pdf" omitted');
+    expect(stripped).toHaveLength(4);
+
+    // Step 2: switching back to a PDF-capable native model restores user PDF and lifts tool-result PDF right after tool msg.
+    const restored = normalizeMessagesForProvider(history, {
+      targetProvider: "anthropic",
+      supportsVision: true,
+      supportsPdf: true,
+    });
+    expect(restored).toHaveLength(5);
+    const restoredUser = restored[0]!.content as Array<{ type: string; mediaType?: string }>;
+    expect(restoredUser.some((p) => p.type === "file" && p.mediaType === "application/pdf")).toBe(true);
+    const toolPart = (restored[2]!.content as Array<{ output: { type: string; value: string } }>)[0]!;
+    expect(toolPart.output.type).toBe("text");
+    expect(toolPart.output.value).toContain("PDF omitted from tool result (a.pdf)");
+    expect(restored[3]!.role).toBe("user");
+    const lifted = restored[3]!.content as Array<{ type: string; mediaType?: string; filename?: string }>;
+    expect(lifted.some((p) => p.type === "file" && p.mediaType === "application/pdf" && p.filename === "a.pdf")).toBe(true);
+    expect(restored[4]!.role).toBe("assistant");
   });
 
   it("omits reasoning option when unspecified or provider-default", () => {

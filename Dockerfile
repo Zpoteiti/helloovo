@@ -8,7 +8,6 @@ FROM base AS deps
 COPY package.json package-lock.json* tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/
 COPY packages/mcp-ws-transport/package.json packages/mcp-ws-transport/
-COPY packages/doc-parser/package.json packages/doc-parser/
 COPY apps/server/package.json apps/server/
 COPY apps/web/package.json apps/web/
 COPY apps/daemon/package.json apps/daemon/
@@ -17,7 +16,7 @@ RUN npm ci
 
 FROM deps AS build
 COPY . .
-RUN npm run build
+RUN npm run build:packages && npm run build --workspace @helloovo/daemon --workspace @helloovo/server --workspace @helloovo/web
 
 FROM node:24-slim AS runtime
 WORKDIR /app
@@ -30,6 +29,7 @@ COPY --from=build /app/apps/server/package.json ./apps/server/
 COPY --from=build /app/apps/server/dist ./apps/server/dist
 COPY --from=build /app/apps/server/drizzle ./apps/server/drizzle
 COPY --from=build /app/apps/web/dist ./apps/web/dist
+COPY --from=build /app/scripts/backup-pg-to-r2.mjs ./scripts/backup-pg-to-r2.mjs
 RUN mkdir -p /data/storage && chown -R node:node /data/storage /app
 USER node
 EXPOSE 8080

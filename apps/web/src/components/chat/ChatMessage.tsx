@@ -1,4 +1,4 @@
-import { AlertCircle, CreditCard } from "lucide-react";
+import { AlertCircle, CreditCard, Phone } from "lucide-react";
 import { formatTime } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import type { MessageError, ToolCallRecord } from "../../lib/types";
@@ -86,6 +86,7 @@ export interface ChatMessageViewProps {
   thinkingActive?: boolean;
   timestamp?: string | null;
   timezone?: string | null;
+  source?: "voice";
 }
 
 export function ChatMessageView({
@@ -100,6 +101,7 @@ export function ChatMessageView({
   thinkingActive,
   timestamp,
   timezone,
+  source,
 }: ChatMessageViewProps) {
   const { t, lang } = useI18n();
 
@@ -120,6 +122,15 @@ export function ChatMessageView({
         <div className="flex items-center gap-2 pr-1 text-[11px] text-faint">
           <span className="font-medium text-muted">{userName}</span>
           {timestamp ? <span>{formatTime(timestamp, timezone, lang)}</span> : null}
+          {source === "voice" ? (
+            <span
+              className="inline-flex items-center text-accent/80"
+              title={t("chat.voiceSourceBadge")}
+              aria-label={t("chat.voiceSourceBadge")}
+            >
+              <Phone className="h-3 w-3" />
+            </span>
+          ) : null}
         </div>
         <div className="max-w-[88%] rounded-2xl rounded-br-md border border-border bg-surface2 px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap text-text">
           {content}
@@ -130,7 +141,11 @@ export function ChatMessageView({
 
   const errorObj = errorInfo(error);
   const hasError = Boolean(errorObj.code || errorObj.message) || Boolean(failed);
-  const showTrace = (toolCalls?.length ?? 0) > 0;
+  const visibleToolCalls = (toolCalls ?? []).filter(
+    (call) => call.toolName !== "todowrite" || call.ok === false || call.status === "error",
+  );
+  const showTrace = visibleToolCalls.length > 0;
+  const toolImages = (toolCalls ?? []).flatMap((call) => call.images ?? []);
   const showEmptyStreaming = streaming && !content && !thinking && !showTrace;
 
   return (
@@ -142,6 +157,15 @@ export function ChatMessageView({
         <div className="mb-1.5 flex items-center gap-2 text-[11px] text-faint">
           <span className="font-medium text-muted">{t("chat.assistantName")}</span>
           {timestamp ? <span>{formatTime(timestamp, timezone, lang)}</span> : null}
+          {source === "voice" ? (
+            <span
+              className="inline-flex items-center text-accent/80"
+              title={t("chat.voiceSourceBadge")}
+              aria-label={t("chat.voiceSourceBadge")}
+            >
+              <Phone className="h-3 w-3" />
+            </span>
+          ) : null}
           {streaming ? (
             <span className="inline-flex items-center gap-1 text-accent">
               <span className="h-1.5 w-1.5 animate-pulse-dot rounded-full bg-accent" />
@@ -151,6 +175,31 @@ export function ChatMessageView({
         </div>
 
         {thinking ? <ThinkingBlock content={thinking} active={thinkingActive} /> : null}
+
+        {showTrace ? (
+          <WorkTraceCard items={visibleToolCalls} failed={failed || hasError} running={streaming} />
+        ) : null}
+
+        {toolImages.length > 0 ? (
+          <div className="mb-3 flex flex-wrap gap-2.5">
+            {toolImages.map((img, idx) => (
+              <a
+                key={`${img.url}-${idx}`}
+                href={img.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="group block max-w-full overflow-hidden rounded-xl border border-border bg-surface transition-colors hover:border-accent/60"
+              >
+                <img
+                  src={img.url}
+                  alt={img.name || "Screenshot"}
+                  loading="lazy"
+                  className="max-h-96 w-auto max-w-full object-contain"
+                />
+              </a>
+            ))}
+          </div>
+        ) : null}
 
         {showEmptyStreaming ? (
           <div className="flex items-center gap-2 py-1 text-sm text-muted">
@@ -172,12 +221,6 @@ export function ChatMessageView({
         {content ? (
           <div className={streaming ? "stream-caret" : undefined}>
             <Markdown content={content} />
-          </div>
-        ) : null}
-
-        {showTrace ? (
-          <div className="mt-3">
-            <WorkTraceCard items={toolCalls ?? []} failed={failed || hasError} running={streaming} />
           </div>
         ) : null}
 

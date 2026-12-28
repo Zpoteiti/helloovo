@@ -83,7 +83,11 @@ export function DevicesPopover({
                       </span>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
-                          <span className="truncate text-xs font-medium text-text">{device.name}</span>
+                          <span className="truncate text-xs font-medium text-text">
+                            {device.isShared && device.ownerName
+                              ? `${device.ownerName}/${device.name}`
+                              : device.name}
+                          </span>
                           {isOnline ? (
                             <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                           ) : null}

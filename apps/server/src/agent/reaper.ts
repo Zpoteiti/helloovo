@@ -4,15 +4,65 @@ import {
   agentRuns,
   pendingApprovals,
 } from "../db/schema.js";
-import { appendMessage, listPendingApprovalsForConversation } from "../db/conversation-repo.js";
+import {
+  appendMessage,
+  findActiveRun,
+  listMessages,
+  listPendingApprovalsForConversation,
+  repairDanglingToolCalls,
+} from "../db/conversation-repo.js";
 import { approvalManager } from "./approvals.js";
 import { eventBus } from "./event-bus.js";
 import {
   getActiveRunHandle,
   unregisterActiveRun,
 } from "./active-runs.js";
+import {
+  countDividerSinceLastUser,
+  reapStaleBackgroundTasks,
+} from "./background-tasks.js";
+import { reapStaleVoiceCalls } from "../voice/registry.js";
 
 const LEASE_DURATION_MS = 60_000;
+export const MAX_RESTART_RESUME_ATTEMPTS = 1;
+const RESTART_RESUME_ELIGIBLE_TRIGGERS = new Set(["web", "im", "approval_resume"]);
+
+/** waiting_approval runs are durable and MUST NOT be reaped as crashed. */
+export const REAPABLE_RUN_STATUSES = ["queued", "running"] as const;
+
+export function isRestartResumeEligible(run: {
+  triggerSource: string;
+  cancelRequested?: boolean | null;
+}): boolean {
+  if (run.cancelRequested) return false;
+  return RESTART_RESUME_ELIGIBLE_TRIGGERS.has(run.triggerSource);
+}
+
+/**
+ * Count automatic restart-resume notices since the most recent user message
+ * so repeated crashes on the same turn never trigger a restart loop.
+ */
+export function countRestartResumesSinceLastUser(
+  rows: ReadonlyArray<{ role: string; partsJson?: unknown; supersededBySeq?: number | null }>,
+): number {
+  return countDividerSinceLastUser(rows, "restart-resume-notice");
+}
+
+export interface DanglingToolCall {
+  toolCallId: string;
+  toolName: string;
+}
+
+/**
+ * Find assistant tool-call parts that have no matching tool-result part in
+ * immediately contiguous following `tool` messages. The reaper closes these
+ * with a synthetic result instead of retrying.
+ */
+export function collectDanglingToolCalls(
+  rows: Array<{ role: string; partsJson: unknown[]; supersededBySeq?: number | null }>,
+): DanglingToolCall[] {
+  return repairDanglingToolCalls(rows).syntheticToolResults;
+}
 
 /**
  * Reaper for crashed/expired runs. NEVER auto-retries non-idempotent exec or
@@ -21,23 +71,30 @@ const LEASE_DURATION_MS = 60_000;
  */
 export async function reapStaleRuns(): Promise<number> {
   const now = new Date();
+  const cutoff = new Date(now.getTime() - LEASE_DURATION_MS);
   const stale = await db
     .select()
     .from(agentRuns)
     .where(
       and(
-        inArray(agentRuns.status, ["queued", "running", "waiting_approval"]),
+        inArray(agentRuns.status, [...REAPABLE_RUN_STATUSES]),
         or(
           lt(agentRuns.leaseExpiresAt, now),
           and(
             isNull(agentRuns.leaseExpiresAt),
-            lt(agentRuns.startedAt, new Date(now.getTime() - LEASE_DURATION_MS)),
+            lt(agentRuns.startedAt, cutoff),
+          ),
+          and(
+            eq(agentRuns.status, "queued"),
+            isNull(agentRuns.startedAt),
+            lt(agentRuns.createdAt, cutoff),
           ),
         ),
       ),
     );
+  let reapedCount = 0;
   for (const run of stale) {
-    await db
+    const [reaped] = await db
       .update(agentRuns)
       .set({
         status: "interrupted",
@@ -48,7 +105,15 @@ export async function reapStaleRuns(): Promise<number> {
         errorMessage: "Run lease expired; marked interrupted without automatic retry",
         updatedAt: now,
       })
-      .where(eq(agentRuns.id, run.id));
+      .where(
+        and(
+          eq(agentRuns.id, run.id),
+          inArray(agentRuns.status, [...REAPABLE_RUN_STATUSES]),
+        ),
+      )
+      .returning({ id: agentRuns.id });
+    if (!reaped) continue;
+    reapedCount += 1;
     const handle = getActiveRunHandle(run.id);
     if (handle) {
       handle.abort.abort(new Error("reaped"));
@@ -64,39 +129,98 @@ export async function reapStaleRuns(): Promise<number> {
     if (relevant.length > 0) {
       await db
         .update(pendingApprovals)
-        .set({ status: "cancelled", decisionReason: "run_interrupted", resolvedAt: now })
+        .set({
+          status: "cancelled",
+          decisionReason: "run_interrupted",
+          secretValuesEncrypted: null,
+          resolvedAt: now,
+        })
         .where(inArray(pendingApprovals.id, relevant.map((item) => item.id)));
       for (const approval of relevant) {
         approvalManager.resolve(approval.id, { approved: false, reason: "run_interrupted" });
       }
     }
-    await appendMessage({
-      conversationId: run.conversationId,
-      role: "tool",
-      partsJson: [
-        ...relevant.map((approval) => ({
+    const messages = await listMessages(run.conversationId).catch(() => []);
+    const dangling = collectDanglingToolCalls(messages);
+    const approvalCallIds = new Set(relevant.map((approval) => approval.toolCallId));
+    const canAutoResume =
+      isRestartResumeEligible(run) &&
+      countRestartResumesSinceLastUser(messages) < MAX_RESTART_RESUME_ATTEMPTS &&
+      !(await findActiveRun(run.conversationId).catch(() => null));
+    const parts: unknown[] = [
+      ...relevant.map((approval) => ({
+        type: "tool-result",
+        toolCallId: approval.toolCallId,
+        toolName: approval.toolName,
+        output: {
+          type: "text",
+          value:
+            "Tool execution was interrupted by a server restart before completion. No blind replay was performed; verify workspace and external state or ask the user before retrying side-effecting actions.",
+        },
+      })),
+      ...dangling
+        .filter((call) => !approvalCallIds.has(call.toolCallId))
+        .map((call) => ({
           type: "tool-result",
-          toolCallId: approval.toolCallId,
-          toolName: approval.toolName,
+          toolCallId: call.toolCallId,
+          toolName: call.toolName,
           output: {
             type: "text",
             value:
-              "Run was interrupted after a crash/restart. No retry was attempted; check workspace and external state before retrying.",
+              "Tool execution was interrupted by a server restart; it may or may not have completed. Read-only steps may continue directly; verify state or ask the user before repeating writes, commands, or external side effects.",
           },
         })),
-        {
-          type: "tool-result",
-          toolCallId: `reaper_${run.id}`,
-          toolName: "run_reaper",
-          output: {
+    ];
+    if (parts.length > 0) {
+      await appendMessage({
+        conversationId: run.conversationId,
+        role: "tool",
+        partsJson: parts,
+      });
+    } else if (!canAutoResume) {
+      await appendMessage({
+        conversationId: run.conversationId,
+        role: "assistant",
+        partsJson: [
+          {
             type: "text",
-            value:
-              "Previous run was interrupted. Verify state before issuing new exec/write commands.",
+            text: "Previous run was interrupted after a crash/restart. Verify workspace and external state before issuing new commands.",
           },
-        },
-      ],
-    });
+        ],
+      });
+    }
     eventBus.appendDone(run.id, "interrupted");
+    if (canAutoResume) {
+      await appendMessage({
+        conversationId: run.conversationId,
+        role: "system_divider",
+        partsJson: [
+          {
+            type: "restart-resume-notice",
+            text:
+              "The server restarted while your previous run was in progress. Review the completed steps and any interrupted tool results above. Do NOT blindly repeat writes, commands, or external side effects that may already have succeeded (check state or ask the user if unsure). Read-only work can continue directly to finish the user's request.",
+          },
+        ],
+        userId: run.userId,
+      });
+      const { startRestartResumeRun } = await import("./runtime.js");
+      await startRestartResumeRun({
+        conversationId: run.conversationId,
+        userId: run.userId,
+        triggerSource: run.triggerSource,
+        model: run.modelJson,
+        permissionMode: run.permissionMode,
+      }).catch((err) => {
+        console.warn("[reaper] failed to auto-resume interrupted run", err);
+      });
+    }
   }
-  return stale.length;
+  await reapStaleBackgroundTasks().catch(() => 0);
+  await reapStaleVoiceCalls({
+    onConversationReleased: async (convId) => {
+      const { triggerBackgroundWakeupRun } = await import("./runtime.js");
+      await triggerBackgroundWakeupRun(convId).catch(() => undefined);
+    },
+  }).catch(() => 0);
+  return reapedCount;
 }

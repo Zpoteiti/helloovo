@@ -1,12 +1,27 @@
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  randomBytes,
+} from "node:crypto";
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
+import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type {
+  OAuthClientInformationMixed,
+  OAuthClientMetadata,
+  OAuthTokens,
+} from "@modelcontextprotocol/sdk/shared/auth.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { stripOvoTargetDevice } from "@helloovo/shared";
 import { z } from "zod";
-import { defaultLocalMcpConfigPath } from "./config.js";
-import { buildSanitizedEnv } from "./security.js";
+import { defaultLocalMcpConfigPath, defaultOAuthTokensPath } from "./config.js";
+import { buildSanitizedEnv, writeFileAtomic } from "./security.js";
 
 export type LocalMcpTransport = "http" | "sse" | "stdio";
 
@@ -19,6 +34,9 @@ export interface LocalMcpServerConfig {
   args: string[];
   env?: Record<string, string>;
   cwd?: string;
+  /** Remote StreamableHTTP / SSE servers may opt into loopback OAuth 2.1. */
+  oauth?: boolean;
+  disabled?: boolean;
 }
 
 const EntrySchema = z.object({
@@ -31,6 +49,8 @@ const EntrySchema = z.object({
   args: z.array(z.string()).default([]),
   env: z.record(z.string(), z.string()).optional(),
   cwd: z.string().optional(),
+  oauth: z.boolean().optional(),
+  disabled: z.boolean().optional(),
 });
 
 function normalizeEntry(name: string, raw: unknown, errors: string[]): LocalMcpServerConfig | null {
@@ -47,6 +67,12 @@ function normalizeEntry(name: string, raw: unknown, errors: string[]): LocalMcpS
       errors.push(`Server "${name}": stdio server requires "command"`);
       return null;
     }
+    if (e.oauth === true) {
+      errors.push(
+        `Server "${name}": "oauth" is only supported for remote http/sse servers`,
+      );
+      return null;
+    }
     return {
       name,
       transport,
@@ -54,6 +80,7 @@ function normalizeEntry(name: string, raw: unknown, errors: string[]): LocalMcpS
       args: e.args,
       ...(e.env ? { env: e.env } : {}),
       ...(e.cwd ? { cwd: e.cwd } : {}),
+      ...(e.disabled ? { disabled: true } : {}),
     };
   }
   if (!e.url) {
@@ -66,6 +93,8 @@ function normalizeEntry(name: string, raw: unknown, errors: string[]): LocalMcpS
     url: e.url,
     args: e.args,
     ...(e.headers ? { headers: e.headers } : {}),
+    ...(e.oauth ? { oauth: true } : {}),
+    ...(e.disabled ? { disabled: true } : {}),
   };
 }
 
@@ -115,72 +144,730 @@ export async function loadLocalMcpConfig(configPath = defaultLocalMcpConfigPath(
   return { servers, errors };
 }
 
+// ---------------------------------------------------------------------------
+// Loopback OAuth 2.1 (RFC 8252) for local StreamableHTTP / SSE MCP servers.
+// Built on the official SDK OAuthClientProvider — no hand-rolled OAuth protocol.
+// ---------------------------------------------------------------------------
+
+/** Stored per-server OAuth state (never projected into public server info). */
+export interface PersistedOAuthEntry {
+  clientInformation?: OAuthClientInformationMixed;
+  tokens?: OAuthTokens;
+  codeVerifier?: string;
+  updatedAt?: string;
+}
+
+export interface OAuthSecretStore {
+  load(): Promise<Record<string, PersistedOAuthEntry>>;
+  save(data: Record<string, PersistedOAuthEntry>): Promise<void>;
+}
+
+/** Sentinel thrown when an interactive browser redirect is required. */
+export class AuthRequiredError extends Error {
+  readonly authUrl?: string;
+  constructor(message = "MCP server requires OAuth authorization", authUrl?: string) {
+    super(message);
+    this.name = "AuthRequiredError";
+    this.authUrl = authUrl;
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const TOKEN_CIPHER_ALGO = "aes-256-gcm";
+const TOKEN_IV_BYTES = 12;
+const TOKEN_TAG_BYTES = 16;
+
+/**
+ * Encrypted token store: AES-256-GCM with a locally generated 32-byte key.
+ * Both the key file and the encrypted envelope are written atomically with
+ * mode 0600. Tokens are never stored in plaintext on disk or logged.
+ */
+export class EncryptedFileOAuthSecretStore implements OAuthSecretStore {
+  readonly filePath: string;
+  readonly keyPath: string;
+
+  constructor(filePath = defaultOAuthTokensPath(), keyPath?: string) {
+    this.filePath = filePath;
+    this.keyPath = keyPath ?? `${filePath}.key`;
+  }
+
+  private async loadOrCreateKey(): Promise<Buffer> {
+    try {
+      const existing = await readFile(this.keyPath);
+      if (existing.length === 32) return existing;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        // Corrupt/unreadable key store: regenerate below; old tokens become unreadable.
+      }
+    }
+    const key = randomBytes(32);
+    await writeFileAtomic(this.keyPath, key, { mode: 0o600, dirMode: 0o700 });
+    return key;
+  }
+
+  async load(): Promise<Record<string, PersistedOAuthEntry>> {
+    let raw: string;
+    try {
+      raw = await readFile(this.filePath, "utf8");
+    } catch {
+      return {};
+    }
+    if (raw.trim().length === 0) return {};
+    try {
+      const envelope = JSON.parse(raw) as unknown;
+      if (!isPlainObject(envelope) || typeof envelope.ciphertext !== "string") return {};
+      const key = await this.loadOrCreateKey();
+      const iv = Buffer.from(String(envelope.iv ?? ""), "base64");
+      const tag = Buffer.from(String(envelope.tag ?? ""), "base64");
+      if (iv.length !== TOKEN_IV_BYTES || tag.length !== TOKEN_TAG_BYTES) return {};
+      const decipher = createDecipheriv(TOKEN_CIPHER_ALGO, key, iv, {
+        authTagLength: TOKEN_TAG_BYTES,
+      });
+      decipher.setAuthTag(tag);
+      const plain = Buffer.concat([
+        decipher.update(Buffer.from(envelope.ciphertext, "base64")),
+        decipher.final(),
+      ]).toString("utf8");
+      const parsed: unknown = JSON.parse(plain);
+      if (!isPlainObject(parsed)) return {};
+      return parsed as Record<string, PersistedOAuthEntry>;
+    } catch {
+      return {};
+    }
+  }
+
+  async save(data: Record<string, PersistedOAuthEntry>): Promise<void> {
+    const key = await this.loadOrCreateKey();
+    const iv = randomBytes(TOKEN_IV_BYTES);
+    const cipher = createCipheriv(TOKEN_CIPHER_ALGO, key, iv, {
+      authTagLength: TOKEN_TAG_BYTES,
+    });
+    const ciphertext = Buffer.concat([
+      cipher.update(JSON.stringify(data), "utf8"),
+      cipher.final(),
+    ]);
+    const envelope = {
+      version: 1,
+      alg: TOKEN_CIPHER_ALGO,
+      iv: iv.toString("base64"),
+      tag: cipher.getAuthTag().toString("base64"),
+      ciphertext: ciphertext.toString("base64"),
+    };
+    await writeFileAtomic(this.filePath, `${JSON.stringify(envelope, null, 2)}\n`, {
+      mode: 0o600,
+      dirMode: 0o700,
+    });
+  }
+}
+
+export interface LocalOAuthClientProviderOptions {
+  serverKey: string;
+  serverName: string;
+  redirectUrl: string;
+  store: OAuthSecretStore;
+  fixedState?: string;
+  openUrl?: (url: string) => void | Promise<void>;
+  onAuthUrl?: (url: string) => void;
+}
+
+export class LocalOAuthClientProvider implements OAuthClientProvider {
+  private readonly serverKey: string;
+  private readonly serverName: string;
+  private readonly _redirectUrl: string;
+  private readonly store: OAuthSecretStore;
+  private readonly fixedState?: string;
+  private readonly openUrl?: (url: string) => void | Promise<void>;
+  private readonly onAuthUrl?: (url: string) => void;
+  private cachedState: string | null = null;
+
+  constructor(options: LocalOAuthClientProviderOptions) {
+    this.serverKey = options.serverKey;
+    this.serverName = options.serverName;
+    this._redirectUrl = options.redirectUrl;
+    this.store = options.store;
+    this.fixedState = options.fixedState;
+    this.openUrl = options.openUrl;
+    this.onAuthUrl = options.onAuthUrl;
+  }
+
+  get redirectUrl(): string {
+    return this._redirectUrl;
+  }
+
+  get clientMetadata(): OAuthClientMetadata {
+    return {
+      redirect_uris: [this._redirectUrl],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+      client_name: "helloovo Daemon",
+    };
+  }
+
+  async clientInformation(): Promise<OAuthClientInformationMixed | undefined> {
+    const all = await this.store.load();
+    const info = all[this.serverKey]?.clientInformation;
+    if (!info) return undefined;
+    // Discard stale DCR entries whose registered redirect_uris do not include
+    // the current fixed Server-Relayed callback URL.
+    const uris = (info as { redirect_uris?: unknown }).redirect_uris;
+    if (Array.isArray(uris) && !uris.includes(this._redirectUrl)) {
+      return undefined;
+    }
+    return info;
+  }
+
+  async saveClientInformation(clientInformation: OAuthClientInformationMixed): Promise<void> {
+    await this.updateEntry((entry) => ({ ...entry, clientInformation }));
+  }
+
+  async tokens(): Promise<OAuthTokens | undefined> {
+    const all = await this.store.load();
+    return all[this.serverKey]?.tokens;
+  }
+
+  async saveTokens(tokens: OAuthTokens): Promise<void> {
+    await this.updateEntry((entry) => ({ ...entry, tokens }));
+  }
+
+  async redirectToAuthorization(authorizationUrl: URL): Promise<void> {
+    const url = authorizationUrl.toString();
+    this.onAuthUrl?.(url);
+    if (this.openUrl) await this.openUrl(url);
+  }
+
+  async saveCodeVerifier(codeVerifier: string): Promise<void> {
+    await this.updateEntry((entry) => ({ ...entry, codeVerifier }));
+  }
+
+  async codeVerifier(): Promise<string> {
+    const all = await this.store.load();
+    const verifier = all[this.serverKey]?.codeVerifier;
+    if (!verifier) {
+      throw new Error(`missing PKCE code verifier for MCP server "${this.serverName}"`);
+    }
+    return verifier;
+  }
+
+  state(): string {
+    if (this.fixedState) return this.fixedState;
+    if (!this.cachedState) this.cachedState = randomBytes(24).toString("base64url");
+    return this.cachedState;
+  }
+
+  private async updateEntry(
+    mutate: (entry: PersistedOAuthEntry) => PersistedOAuthEntry,
+  ): Promise<void> {
+    const all = await this.store.load();
+    const current = all[this.serverKey] ?? {};
+    const next: PersistedOAuthEntry = {
+      ...mutate(current),
+      updatedAt: new Date().toISOString(),
+    };
+    all[this.serverKey] = next;
+    await this.store.save(all);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Local MCP manager
+// ---------------------------------------------------------------------------
+
+export interface LocalMcpToolInfo {
+  name: string;
+  description: string;
+  /** Full JSON Schema preserved exactly as advertised by the MCP server. */
+  inputSchema: Record<string, unknown>;
+}
+
+export interface LocalMcpServerListResult {
+  name: string;
+  transport: LocalMcpTransport;
+  oauth?: boolean;
+  status: "connected" | "error" | "auth_required" | "disabled";
+  error?: string;
+  authUrl?: string;
+  tools: LocalMcpToolInfo[];
+}
+
+export interface LocalMcpAuthorizeResult {
+  ok: boolean;
+  status: string;
+  state?: string;
+  tools?: string[];
+  authUrl?: string;
+  error?: string;
+}
+
+interface PendingAuthSession {
+  serverName: string;
+  server: LocalMcpServerConfig;
+  provider: LocalOAuthClientProvider;
+  transport: Transport;
+  client: Client;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 interface ConnectedServer {
   client: Client;
   transport: Transport;
+  configFingerprint: string;
+  authProvider?: LocalOAuthClientProvider;
+}
+
+export interface LocalMcpManagerOptions {
+  configPath?: string | (() => string);
+  env?: Record<string, string>;
+  oauthSecretStore?: OAuthSecretStore;
+  oauthTokensPath?: string;
+  openExternalUrl?: (url: string) => void | Promise<void>;
+  authTimeoutMs?: number;
+}
+
+/** Ensure every discovered tool carries a valid JSON Schema object. */
+export function normalizeLocalMcpTools(
+  tools: ReadonlyArray<{ name: string; description?: string; inputSchema?: unknown }> | undefined,
+): LocalMcpToolInfo[] {
+  return (tools ?? []).map((tool) => {
+    const schema =
+      tool.inputSchema && typeof tool.inputSchema === "object" && !Array.isArray(tool.inputSchema)
+        ? (tool.inputSchema as Record<string, unknown>)
+        : { type: "object", properties: {} };
+    return {
+      name: tool.name,
+      description: tool.description ?? "",
+      inputSchema: schema,
+    };
+  });
+}
+
+const LOCAL_MCP_NAME_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const RESERVED_LOCAL_MCP_NAMES = new Set([
+  "read_file",
+  "write_file",
+  "edit_file",
+  "list_dir",
+  "glob",
+  "grep",
+  "exec",
+  "exec_poll",
+  "exec_kill",
+  "file_manifest",
+  "file_pull_batch",
+  "file_push_batch",
+]);
+
+export function validateLocalMcpServerName(name: string): string {
+  const trimmed = name.trim();
+  if (!LOCAL_MCP_NAME_RE.test(trimmed)) {
+    throw new Error(
+      `Invalid local MCP server name "${name}": use 1-64 characters of letters, digits, ".", "_", or "-"`,
+    );
+  }
+  const lower = trimmed.toLowerCase();
+  if (
+    RESERVED_LOCAL_MCP_NAMES.has(lower) ||
+    lower.startsWith("local_mcp_") ||
+    lower.startsWith("cobrowser_") ||
+    lower.startsWith("ovo_")
+  ) {
+    throw new Error(`Reserved local MCP server name "${name}" is not allowed`);
+  }
+  return trimmed;
+}
+
+export function fingerprintLocalMcpConfig(server: LocalMcpServerConfig): string {
+  const canonical = JSON.stringify({
+    transport: server.transport,
+    url: server.url ?? null,
+    headers: server.headers
+      ? Object.entries(server.headers).sort(([a], [b]) => a.localeCompare(b))
+      : null,
+    command: server.command ?? null,
+    args: server.args ?? [],
+    env: server.env
+      ? Object.entries(server.env).sort(([a], [b]) => a.localeCompare(b))
+      : null,
+    cwd: server.cwd ?? null,
+    oauth: Boolean(server.oauth),
+    disabled: Boolean(server.disabled),
+  });
+  return createHash("sha256").update(canonical).digest("hex").slice(0, 16);
+}
+
+async function readRawMcpJsonMap(
+  configPath: string,
+): Promise<{ root: Record<string, unknown>; servers: Record<string, unknown> }> {
+  let raw: string;
+  try {
+    raw = await readFile(configPath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { root: {}, servers: {} };
+    }
+    throw err;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Invalid JSON in ${configPath}: ${(err as Error).message}`);
+  }
+  if (!isPlainObject(parsed)) {
+    throw new Error(`Expected JSON object in ${configPath}`);
+  }
+  if (isPlainObject(parsed.mcpServers)) {
+    return { root: parsed, servers: { ...parsed.mcpServers } };
+  }
+  if (isPlainObject(parsed.servers)) {
+    const rest = { ...parsed };
+    delete rest.servers;
+    return { root: rest, servers: { ...parsed.servers } };
+  }
+  return { root: {}, servers: { ...parsed } };
+}
+
+export async function upsertLocalMcpEntry(
+  configPath: string,
+  entry: Record<string, unknown> & { name: string },
+): Promise<LocalMcpServerConfig> {
+  const safeName = validateLocalMcpServerName(entry.name);
+  const errors: string[] = [];
+  const normalized = normalizeEntry(safeName, entry, errors);
+  if (!normalized) {
+    throw new Error(errors.join("; ") || `Invalid local MCP server entry "${safeName}"`);
+  }
+  const { root, servers } = await readRawMcpJsonMap(configPath);
+  const stored: Record<string, unknown> = {
+    transport: normalized.transport,
+    ...(normalized.transport === "stdio"
+      ? {
+          command: normalized.command,
+          args: normalized.args,
+          ...(normalized.env ? { env: normalized.env } : {}),
+          ...(normalized.cwd ? { cwd: normalized.cwd } : {}),
+        }
+      : {
+          url: normalized.url,
+          ...(normalized.headers ? { headers: normalized.headers } : {}),
+          ...(normalized.oauth ? { oauth: true } : {}),
+        }),
+    ...(normalized.disabled ? { disabled: true } : {}),
+  };
+  servers[safeName] = stored;
+  const nextDoc = { ...root, mcpServers: servers };
+  await writeFileAtomic(configPath, `${JSON.stringify(nextDoc, null, 2)}\n`, {
+    mode: 0o600,
+    dirMode: 0o700,
+  });
+  return normalized;
+}
+
+export async function removeLocalMcpEntry(
+  configPath: string,
+  name: string,
+): Promise<boolean> {
+  const safeName = validateLocalMcpServerName(name);
+  const { root, servers } = await readRawMcpJsonMap(configPath);
+  if (!(safeName in servers)) return false;
+  delete servers[safeName];
+  const nextDoc = { ...root, mcpServers: servers };
+  await writeFileAtomic(configPath, `${JSON.stringify(nextDoc, null, 2)}\n`, {
+    mode: 0o600,
+    dirMode: 0o700,
+  });
+  return true;
+}
+
+function safeMcpError(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return String(error);
 }
 
 export class LocalMcpManager {
   private clients = new Map<string, ConnectedServer>();
+  private authUrls = new Map<string, string>();
+  private pendingAuth = new Map<string, PendingAuthSession>();
+  private pendingStateByServer = new Map<string, string>();
   private configPath: string;
+  private oauthRedirectUrl?: string;
+  private readonly env?: Record<string, string>;
+  private readonly oauthStore: OAuthSecretStore;
+  private readonly openExternalUrl?: (url: string) => void | Promise<void>;
+  private readonly authTimeoutMs: number;
 
-  constructor(configPath: string | (() => string) = defaultLocalMcpConfigPath()) {
-    this.configPath = typeof configPath === "string" ? configPath : configPath();
+  constructor(configPathOrOptions: string | (() => string) | LocalMcpManagerOptions = defaultLocalMcpConfigPath()) {
+    if (typeof configPathOrOptions === "string" || typeof configPathOrOptions === "function") {
+      this.configPath =
+        typeof configPathOrOptions === "string" ? configPathOrOptions : configPathOrOptions();
+      this.oauthStore = new EncryptedFileOAuthSecretStore(defaultOAuthTokensPath());
+      this.authTimeoutMs = 10 * 60_000;
+      return;
+    }
+    const options = configPathOrOptions;
+    const pathOption = options.configPath ?? defaultLocalMcpConfigPath();
+    this.configPath = typeof pathOption === "function" ? pathOption() : pathOption;
+    this.env = options.env;
+    this.openExternalUrl = options.openExternalUrl;
+    this.oauthStore =
+      options.oauthSecretStore ??
+      new EncryptedFileOAuthSecretStore(options.oauthTokensPath ?? defaultOAuthTokensPath());
+    this.authTimeoutMs = options.authTimeoutMs ?? 10 * 60_000;
   }
 
   setConfigPath(p: string): void {
     this.configPath = p;
   }
 
-  private async connect(server: LocalMcpServerConfig): Promise<Client> {
-    const existing = this.clients.get(server.name);
-    if (existing) return existing.client;
-    let transport: Transport;
+  setOAuthRedirectUrl(url: string | undefined): void {
+    this.oauthRedirectUrl = url;
+  }
+
+  private createTransport(
+    server: LocalMcpServerConfig,
+    authProvider?: LocalOAuthClientProvider,
+  ): Transport {
     if (server.transport === "stdio") {
-      transport = new StdioClientTransport({
+      const baseEnv = this.env ?? buildSanitizedEnv();
+      return new StdioClientTransport({
         command: server.command!,
         args: server.args,
-        env: { ...buildSanitizedEnv(), ...server.env },
+        env: { ...baseEnv, ...server.env },
         ...(server.cwd ? { cwd: server.cwd } : {}),
       });
-    } else if (server.transport === "sse") {
-      transport = new SSEClientTransport(new URL(server.url!), {
-        ...(server.headers ? { requestInit: { headers: server.headers } } : {}),
-      });
-    } else {
-      transport = new StreamableHTTPClientTransport(new URL(server.url!), {
-        ...(server.headers ? { requestInit: { headers: server.headers } } : {}),
+    }
+    const requestInit = server.headers ? { requestInit: { headers: server.headers } } : {};
+    if (server.transport === "sse") {
+      return new SSEClientTransport(new URL(server.url!), {
+        ...requestInit,
+        ...(authProvider ? { authProvider } : {}),
       });
     }
+    return new StreamableHTTPClientTransport(new URL(server.url!), {
+      ...requestInit,
+      ...(authProvider ? { authProvider } : {}),
+    });
+  }
+
+  private createOAuthProvider(
+    server: LocalMcpServerConfig,
+    options: {
+      redirectUrl: string;
+      fixedState?: string;
+      onAuthUrl?: (url: string) => void;
+    },
+  ): LocalOAuthClientProvider {
+    return new LocalOAuthClientProvider({
+      serverKey: server.name,
+      serverName: server.name,
+      redirectUrl: options.redirectUrl,
+      fixedState: options.fixedState,
+      store: this.oauthStore,
+      onAuthUrl: (url) => {
+        this.authUrls.set(server.name, url);
+        options.onAuthUrl?.(url);
+      },
+      openUrl: () => {
+        const authUrl = this.authUrls.get(server.name);
+        throw new AuthRequiredError(
+          `MCP server "${server.name}" requires OAuth authorization`,
+          authUrl,
+        );
+      },
+    });
+  }
+
+  private async clearPendingAuthByState(state: string): Promise<PendingAuthSession | undefined> {
+    const pending = this.pendingAuth.get(state);
+    if (!pending) return undefined;
+    this.pendingAuth.delete(state);
+    clearTimeout(pending.timer);
+    if (this.pendingStateByServer.get(pending.serverName) === state) {
+      this.pendingStateByServer.delete(pending.serverName);
+    }
+    return pending;
+  }
+
+  private async cancelPendingAuthForServer(serverName: string): Promise<void> {
+    const prevState = this.pendingStateByServer.get(serverName);
+    if (!prevState) return;
+    const pending = await this.clearPendingAuthByState(prevState);
+    if (pending) {
+      await pending.transport.close().catch(() => undefined);
+      await pending.client.close().catch(() => undefined);
+    }
+  }
+
+  private async evictClient(name: string): Promise<void> {
+    const existing = this.clients.get(name);
+    if (!existing) return;
+    this.clients.delete(name);
+    await existing.transport.close().catch(() => {});
+    await existing.client.close().catch(() => {});
+  }
+
+  private async connect(server: LocalMcpServerConfig): Promise<Client> {
+    const fp = fingerprintLocalMcpConfig(server);
+    const existing = this.clients.get(server.name);
+    if (existing && existing.configFingerprint === fp) return existing.client;
+    if (existing) {
+      await this.evictClient(server.name);
+    }
+    if (server.disabled) throw new Error(`Local MCP server "${server.name}" is disabled`);
+    let authProvider: LocalOAuthClientProvider | undefined;
+    if (server.oauth) {
+      const stored = await this.oauthStore.load();
+      if (!stored[server.name]?.tokens?.access_token) {
+        // Never perform DCR with a placeholder callback URL during passive connect.
+        throw new AuthRequiredError(`MCP server "${server.name}" requires OAuth authorization`);
+      }
+      authProvider = this.createOAuthProvider(server, {
+        redirectUrl: this.oauthRedirectUrl ?? "https://app.helloovo.com/api/mcp/oauth/callback",
+      });
+    }
+    const transport = this.createTransport(server, authProvider);
     const client = new Client({ name: "helloovo-daemon", version: "0.1.0" });
     try {
       await client.connect(transport);
     } catch (err) {
       await transport.close().catch(() => {});
+      await client.close().catch(() => {});
+      if (server.oauth && (err instanceof AuthRequiredError || err instanceof UnauthorizedError)) {
+        const authUrl = err instanceof AuthRequiredError ? err.authUrl : this.authUrls.get(server.name);
+        throw new AuthRequiredError(
+          `MCP server "${server.name}" requires OAuth authorization`,
+          authUrl ?? this.authUrls.get(server.name),
+        );
+      }
       throw err;
     }
-    this.clients.set(server.name, { client, transport });
+    this.clients.set(server.name, { client, transport, configFingerprint: fp, authProvider });
     return client;
   }
 
-  async list() {
+  async list(): Promise<{ servers: LocalMcpServerListResult[]; errors: string[] }> {
     const { servers, errors } = await loadLocalMcpConfig(this.configPath);
-    const results = [];
+    const activeNames = new Set(servers.filter((s) => !s.disabled).map((s) => s.name));
+    for (const cachedName of [...this.clients.keys()]) {
+      if (!activeNames.has(cachedName)) {
+        await this.evictClient(cachedName);
+      }
+    }
+    const results: LocalMcpServerListResult[] = [];
     for (const server of servers) {
-      try {
-        const client = await this.connect(server);
-        const listed = await client.listTools();
-        results.push({ name: server.name, transport: server.transport, tools: listed.tools });
-      } catch (err) {
+      if (server.disabled) {
         results.push({
           name: server.name,
           transport: server.transport,
+          ...(server.oauth ? { oauth: true } : {}),
+          status: "disabled",
           tools: [],
-          error: err instanceof Error ? err.message : String(err),
         });
+        continue;
+      }
+      try {
+        const client = await this.connect(server);
+        const listed = await client.listTools();
+        results.push({
+          name: server.name,
+          transport: server.transport,
+          ...(server.oauth ? { oauth: true } : {}),
+          status: "connected",
+          tools: normalizeLocalMcpTools(listed.tools),
+        });
+      } catch (err) {
+        if (err instanceof AuthRequiredError) {
+          results.push({
+            name: server.name,
+            transport: server.transport,
+            oauth: true,
+            status: "auth_required",
+            error: err.message,
+            tools: [],
+          });
+        } else {
+          results.push({
+            name: server.name,
+            transport: server.transport,
+            ...(server.oauth ? { oauth: true } : {}),
+            status: "error",
+            error: safeMcpError(err),
+            tools: [],
+          });
+        }
       }
     }
     return { servers: results, errors };
+  }
+
+  async upsertServer(
+    entry: Record<string, unknown> & { name: string },
+  ): Promise<{ ok: true; server: LocalMcpServerListResult }> {
+    const normalized = await upsertLocalMcpEntry(this.configPath, entry);
+    await this.evictClient(normalized.name);
+    if (normalized.disabled) {
+      return {
+        ok: true,
+        server: {
+          name: normalized.name,
+          transport: normalized.transport,
+          ...(normalized.oauth ? { oauth: true } : {}),
+          status: "disabled",
+          tools: [],
+        },
+      };
+    }
+    try {
+      const client = await this.connect(normalized);
+      const listed = await client.listTools();
+      return {
+        ok: true,
+        server: {
+          name: normalized.name,
+          transport: normalized.transport,
+          ...(normalized.oauth ? { oauth: true } : {}),
+          status: "connected",
+          tools: normalizeLocalMcpTools(listed.tools),
+        },
+      };
+    } catch (err) {
+      if (err instanceof AuthRequiredError) {
+        return {
+          ok: true,
+          server: {
+            name: normalized.name,
+            transport: normalized.transport,
+            oauth: true,
+            status: "auth_required",
+            error: err.message,
+            tools: [],
+          },
+        };
+      }
+      return {
+        ok: true,
+        server: {
+          name: normalized.name,
+          transport: normalized.transport,
+          ...(normalized.oauth ? { oauth: true } : {}),
+          status: "error",
+          error: safeMcpError(err),
+          tools: [],
+        },
+      };
+    }
+  }
+
+  async removeServer(name: string): Promise<{ ok: true; removed: boolean; name: string }> {
+    const safeName = validateLocalMcpServerName(name);
+    const removed = await removeLocalMcpEntry(this.configPath, safeName);
+    await this.cancelPendingAuthForServer(safeName);
+    await this.evictClient(safeName);
+    this.authUrls.delete(safeName);
+    return { ok: true, removed, name: safeName };
   }
 
   async call(serverName: string, toolName: string, args: Record<string, unknown> = {}) {
@@ -190,10 +877,180 @@ export class LocalMcpManager {
       throw new Error(`Unknown local MCP server "${serverName}"${errors.length ? ` (${errors.join("; ")})` : ""}`);
     }
     const client = await this.connect(server);
-    return await client.callTool({ name: toolName, arguments: args });
+    return await client.callTool({
+      name: toolName,
+      arguments: stripOvoTargetDevice(args),
+    });
+  }
+
+  /**
+   * Start Server-Relayed OAuth 2.1 + PKCE authorization for a remote local MCP
+   * server. PKCE `code_verifier` stays strictly on this device; the server
+   * relays `(code, state)` back over WSS to `completeAuthorization`.
+   */
+  async startAuthorization(
+    name: string,
+    options: {
+      redirectUrl: string;
+      state?: string;
+      ttlMs?: number;
+      openExternalUrl?: (url: string) => void | Promise<void>;
+    },
+  ): Promise<LocalMcpAuthorizeResult> {
+    const { servers, errors } = await loadLocalMcpConfig(this.configPath);
+    const server = servers.find((s) => s.name === name);
+    if (!server) {
+      return {
+        ok: false,
+        status: "error",
+        error: `MCP server "${name}" not found${errors.length ? ` (${errors.join("; ")})` : ""}`,
+      };
+    }
+    if (server.disabled) {
+      return { ok: false, status: "disabled", error: `MCP server "${name}" is disabled` };
+    }
+    if (server.transport === "stdio") {
+      return {
+        ok: false,
+        status: "error",
+        error: `MCP server "${name}" is not a remote (http/sse) server`,
+      };
+    }
+    if (server.oauth !== true) {
+      return {
+        ok: false,
+        status: "error",
+        error: `MCP server "${name}" does not enable OAuth (set "oauth": true)`,
+      };
+    }
+
+    await this.cancelPendingAuthForServer(name);
+    await this.evictClient(name);
+
+    const state = options.state ?? randomBytes(24).toString("base64url");
+    let authUrl: string | undefined;
+    const provider = this.createOAuthProvider(server, {
+      redirectUrl: options.redirectUrl,
+      fixedState: state,
+      onAuthUrl: (url) => {
+        authUrl = url;
+      },
+    });
+    const transport = this.createTransport(server, provider);
+    const client = new Client({ name: "helloovo-daemon", version: "0.1.0" });
+    try {
+      await client.connect(transport);
+      const listed = await client.listTools();
+      const tools = normalizeLocalMcpTools(listed.tools);
+      this.clients.set(name, {
+        client,
+        transport,
+        configFingerprint: fingerprintLocalMcpConfig(server),
+        authProvider: provider,
+      });
+      return {
+        ok: true,
+        status: "connected",
+        tools: tools.map((tool) => tool.name),
+      };
+    } catch (err) {
+      if (err instanceof AuthRequiredError || err instanceof UnauthorizedError) {
+        const resolvedUrl =
+          authUrl ?? (err instanceof AuthRequiredError ? err.authUrl : undefined) ?? this.authUrls.get(name);
+        if (!resolvedUrl) {
+          await transport.close().catch(() => undefined);
+          await client.close().catch(() => undefined);
+          return { ok: false, status: "error", error: "OAuth provider did not return an authorization URL" };
+        }
+        const ttlMs = options.ttlMs ?? this.authTimeoutMs;
+        const timer = setTimeout(() => {
+          void this.clearPendingAuthByState(state).then(async (expired) => {
+            if (!expired) return;
+            await expired.transport.close().catch(() => undefined);
+            await expired.client.close().catch(() => undefined);
+          });
+        }, ttlMs);
+        timer.unref?.();
+        this.pendingAuth.set(state, { serverName: name, server, provider, transport, client, timer });
+        this.pendingStateByServer.set(name, state);
+        if (options.openExternalUrl ?? this.openExternalUrl) {
+          await Promise.resolve((options.openExternalUrl ?? this.openExternalUrl)?.(resolvedUrl)).catch(
+            () => undefined,
+          );
+        }
+        return {
+          ok: true,
+          status: "auth_required",
+          state,
+          authUrl: resolvedUrl,
+        };
+      }
+      await transport.close().catch(() => undefined);
+      await client.close().catch(() => undefined);
+      return { ok: false, status: "error", error: safeMcpError(err) };
+    }
+  }
+
+  /**
+   * Complete a Server-Relayed OAuth authorization using the local in-memory
+   * `PendingAuthSession` and device-only PKCE `code_verifier`.
+   */
+  async completeAuthorization(state: string, code: string): Promise<LocalMcpAuthorizeResult> {
+    const pending = await this.clearPendingAuthByState(state);
+    if (!pending) {
+      return {
+        ok: false,
+        status: "error",
+        error: "OAuth session expired or not found on this device; please restart authorization.",
+      };
+    }
+    const { serverName, server, provider, transport, client } = pending;
+    try {
+      const finishAuth = (transport as { finishAuth?: (authCode: string) => Promise<void> }).finishAuth;
+      if (typeof finishAuth !== "function") {
+        throw new Error("Transport does not support OAuth finishAuth");
+      }
+      await finishAuth.call(transport, code);
+    } catch (err) {
+      await transport.close().catch(() => undefined);
+      await client.close().catch(() => undefined);
+      return { ok: false, status: "error", error: safeMcpError(err) };
+    }
+    await transport.close().catch(() => undefined);
+    await client.close().catch(() => undefined);
+
+    const freshTransport = this.createTransport(server, provider);
+    const freshClient = new Client({ name: "helloovo-daemon", version: "0.1.0" });
+    try {
+      await freshClient.connect(freshTransport);
+      const listed = await freshClient.listTools();
+      const tools = normalizeLocalMcpTools(listed.tools);
+      this.clients.set(serverName, {
+        client: freshClient,
+        transport: freshTransport,
+        configFingerprint: fingerprintLocalMcpConfig(server),
+        authProvider: provider,
+      });
+      return {
+        ok: true,
+        status: "connected",
+        tools: tools.map((tool) => tool.name),
+      };
+    } catch (err) {
+      await freshTransport.close().catch(() => undefined);
+      await freshClient.close().catch(() => undefined);
+      return { ok: false, status: "error", error: safeMcpError(err) };
+    }
   }
 
   async close(): Promise<void> {
+    for (const pending of [...this.pendingAuth.values()]) {
+      clearTimeout(pending.timer);
+      await pending.transport.close().catch(() => {});
+      await pending.client.close().catch(() => {});
+    }
+    this.pendingAuth.clear();
+    this.pendingStateByServer.clear();
     for (const { client, transport } of this.clients.values()) {
       await transport.close().catch(() => {});
       await client.close().catch(() => {});

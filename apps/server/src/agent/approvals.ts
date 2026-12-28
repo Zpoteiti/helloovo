@@ -3,10 +3,16 @@ import type { ApprovalStatus } from "@helloovo/shared";
 import { db, type Database } from "../db/index.js";
 import { pendingApprovals } from "../db/schema.js";
 import { appendMessage } from "../db/conversation-repo.js";
+import {
+  REPLICA_ID,
+  approvalRpcChannel,
+  registerRpcHandler,
+} from "../infra/redis.js";
 
 export interface ApprovalDecision {
   approved: boolean;
   reason?: string;
+  secretValues?: Record<string, string>;
 }
 
 interface Waiter {
@@ -76,6 +82,59 @@ class ApprovalManager {
 
 export const approvalManager = new ApprovalManager();
 
+let unregisterApprovalRpc: (() => void) | null = null;
+
+export function initApprovalsCluster(): void {
+  unregisterApprovalRpc?.();
+  unregisterApprovalRpc = registerRpcHandler<
+    { approvalId?: string; decision?: ApprovalDecision },
+    { resolved: boolean }
+  >(approvalRpcChannel(REPLICA_ID), async (payload) => {
+    if (
+      !payload ||
+      typeof payload.approvalId !== "string" ||
+      !payload.decision ||
+      typeof payload.decision.approved !== "boolean"
+    ) {
+      return { resolved: false };
+    }
+    return {
+      resolved: approvalManager.resolve(payload.approvalId, payload.decision),
+    };
+  });
+}
+
+function stableJsonStringify(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableJsonStringify(item)).join(",")}]`;
+  }
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJsonStringify(rec[k])}`).join(",")}}`;
+}
+
+export function approvalSignaturePayload(approval: {
+  runId: string;
+  toolCallId: string;
+  toolName: string;
+  targetDevice?: string | null;
+  argumentsJson?: unknown;
+  requiredApproverUserId: string;
+  expiresAt: Date;
+}): string {
+  return [
+    approval.runId,
+    approval.toolCallId,
+    approval.toolName,
+    approval.targetDevice ?? "",
+    stableJsonStringify(approval.argumentsJson ?? null),
+    approval.requiredApproverUserId,
+    approval.expiresAt.toISOString(),
+  ].join(":");
+}
+
 /**
  * Auto-cancel dangling pending approvals when a new message arrives, append
  * synthetic tool_result parts to close the tool_call cleanly, and notify the
@@ -102,6 +161,7 @@ export async function cancelPendingApprovalsForConversation(
     .set({
       status: "cancelled" satisfies ApprovalStatus,
       decisionReason: reason,
+      secretValuesEncrypted: null,
       resolvedAt: now,
     })
     .where(
