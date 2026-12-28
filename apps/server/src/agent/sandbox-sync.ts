@@ -28,6 +28,9 @@ const CURL_SPEED_LIMIT_BPS = 10_240;
 const CURL_SPEED_TIME_SECONDS = 15;
 const CURL_FILE_MAX_TIME_SECONDS = 60;
 const CURL_ARCHIVE_MAX_TIME_SECONDS = 120;
+const ARCHIVE_COMPACT_MIN_DELTA_COUNT = 20;
+const ARCHIVE_COMPACT_MAX_DELTA_RATIO = 0.15;
+const DELTA_EXEC_BATCH_SIZE = 200;
 const SIZE_SECTION_MARKER = "__OVO_SIZES__";
 
 const SKIP_TOP_DIRS = [".offload", ".screenshots", ".sync-cache"];
@@ -140,6 +143,31 @@ function isSkippedForPull(relPath: string): boolean {
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+function normalizeEtag(etag?: string | null): string | undefined {
+  if (typeof etag !== "string") return undefined;
+  const cleaned = etag.trim().replace(/^"+|"+$/g, "");
+  return cleaned || undefined;
+}
+
+function isSafeDeltaRelPath(relPath: string): boolean {
+  if (!relPath || relPath.includes("\0") || relPath.startsWith("/") || relPath.includes("\\")) {
+    return false;
+  }
+  return relPath.split("/").every((seg) => seg !== "" && seg !== "." && seg !== "..");
+}
+
+function parseSha256ZOutput(stdout: string): Array<{ hash: string; relPath: string }> {
+  if (!stdout) return [];
+  const out: Array<{ hash: string; relPath: string }> = [];
+  for (const entry of stdout.split("\0")) {
+    if (!entry) continue;
+    const match = /^([0-9a-fA-F]{64}) [ *](.+)$/s.exec(entry);
+    if (!match) continue;
+    out.push({ hash: match[1]!.toLowerCase(), relPath: match[2]! });
+  }
+  return out;
 }
 
 function escapeCurlConfigValue(value: string): string {
@@ -758,6 +786,263 @@ export class SandboxSyncSession {
     return truncated;
   }
 
+  private parseValidArchiveManifest(
+    manifestBuf: Buffer | null,
+    expectedGen: number,
+  ): ArchiveManifest | null {
+    if (!manifestBuf) return null;
+    try {
+      const parsed = JSON.parse(manifestBuf.toString("utf8")) as Partial<ArchiveManifest>;
+      if (
+        parsed &&
+        parsed.gen === expectedGen &&
+        parsed.files &&
+        typeof parsed.files === "object"
+      ) {
+        return parsed as ArchiveManifest;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async pullPlanDeltaFromBaseline(
+    plan: SandboxMountPlan,
+    pointer: { gen: number; archiveKey: string; manifestKey: string },
+    currentGen: number,
+    baseline: Map<string, BaselineEntry>,
+    totalBytesRef: { value: number },
+    maxTotalBytes: number,
+    summary: SyncSummary,
+  ): Promise<boolean> {
+    const manifestBuf = await this.storage.read(pointer.manifestKey).catch(() => null);
+    const manifest = this.parseValidArchiveManifest(manifestBuf, pointer.gen);
+    if (!manifest) return false;
+
+    let objects: Awaited<ReturnType<SyncStorage["list"]>>;
+    try {
+      objects = await this.storage.list(plan.storagePrefix, {
+        limit: SANDBOX_MAX_FILES_PER_WORKSPACE * 2,
+      });
+    } catch {
+      summary.warnings.push(
+        `${plan.mountPath}: failed to list objects during delta pull; falling back to full pull`,
+      );
+      return false;
+    }
+
+    const archiveRes = await this.downloadArchiveDirect(
+      pointer.archiveKey,
+      plan.mountPath,
+      summary,
+    );
+    if (archiveRes !== "ok") {
+      summary.warnings.push(
+        `${plan.mountPath}: baseline archive gen ${pointer.gen} unavailable (${archiveRes}); falling back to full pull`,
+      );
+      return false;
+    }
+
+    const prefixWithSlash = `${plan.storagePrefix}/`;
+    const candidates = objects
+      .map((obj) => ({
+        key: obj.key,
+        size: obj.size,
+        etag: normalizeEtag(obj.etag),
+        relPath: obj.key.startsWith(prefixWithSlash) ? obj.key.slice(prefixWithSlash.length) : "",
+      }))
+      .filter((item) => item.relPath && !isSkippedForPull(item.relPath));
+
+    let truncated = false;
+    if (candidates.length > SANDBOX_MAX_FILES_PER_WORKSPACE) {
+      truncated = true;
+      summary.skippedFiles += candidates.length - SANDBOX_MAX_FILES_PER_WORKSPACE;
+      summary.warnings.push(
+        `${plan.mountPath}: truncated at ${SANDBOX_MAX_FILES_PER_WORKSPACE} files`,
+      );
+    }
+    const selected = candidates.slice(0, SANDBOX_MAX_FILES_PER_WORKSPACE);
+
+    const eligible: Array<{ key: string; size: number; etag?: string; relPath: string }> = [];
+    const eligibleRelPaths = new Set<string>();
+    const skippedDueToLimit = new Set<string>();
+    for (const item of selected) {
+      if (item.size > SANDBOX_MAX_FILE_BYTES) {
+        summary.skippedFiles += 1;
+        truncated = true;
+        skippedDueToLimit.add(item.relPath);
+        summary.warnings.push(
+          `${plan.mountPath}/${item.relPath}: exceeds 100 MB sync limit`,
+        );
+        continue;
+      }
+      if (totalBytesRef.value + item.size > maxTotalBytes) {
+        summary.skippedFiles += 1;
+        truncated = true;
+        skippedDueToLimit.add(item.relPath);
+        continue;
+      }
+      totalBytesRef.value += item.size;
+      eligible.push(item);
+      eligibleRelPaths.add(item.relPath);
+    }
+
+    const unchanged: Array<{ size: number }> = [];
+    const deltaPull: Array<{ key: string; size: number; etag?: string; relPath: string }> = [];
+    let addedCount = 0;
+    let modifiedCount = 0;
+
+    for (const item of eligible) {
+      const baseEntry = manifest.files[item.relPath];
+      const baseEtag = normalizeEtag(baseEntry?.etag);
+      if (
+        baseEntry &&
+        typeof baseEntry.hash === "string" &&
+        typeof baseEntry.size === "number" &&
+        item.size === baseEntry.size &&
+        item.etag !== undefined &&
+        baseEtag !== undefined &&
+        item.etag === baseEtag
+      ) {
+        baseline.set(item.relPath, {
+          hash: baseEntry.hash,
+          size: baseEntry.size,
+          etag: baseEtag,
+        });
+        unchanged.push(item);
+        continue;
+      }
+      if (baseEntry) {
+        modifiedCount += 1;
+      } else {
+        addedCount += 1;
+      }
+      deltaPull.push(item);
+    }
+
+    const toDelete: string[] = [];
+    if (!truncated) {
+      for (const relPath of Object.keys(manifest.files)) {
+        if (eligibleRelPaths.has(relPath) || skippedDueToLimit.has(relPath)) continue;
+        if (!isSafeDeltaRelPath(relPath)) {
+          summary.warnings.push(
+            `${plan.mountPath}: skipped unsafe path in baseline manifest during delta delete`,
+          );
+          continue;
+        }
+        toDelete.push(relPath);
+      }
+    }
+
+    for (let i = 0; i < toDelete.length; i += DELTA_EXEC_BATCH_SIZE) {
+      const batch = toDelete.slice(i, i + DELTA_EXEC_BATCH_SIZE);
+      const rmCmd = `rm -f -- ${batch
+        .map((relPath) => shellQuote(`${plan.mountPath}/${relPath}`))
+        .join(" ")}`;
+      const rmRes = await this.sandbox.exec(rmCmd, {
+        workingDirectory: "/",
+        timeoutSeconds: 30,
+      });
+      if (rmRes.exitCode !== 0) {
+        summary.warnings.push(
+          `${plan.mountPath}: failed to remove ${batch.length} deleted file(s) during delta pull`,
+        );
+      }
+    }
+
+    for (const item of unchanged) {
+      summary.pulledFiles += 1;
+      summary.pulledBytes += item.size;
+    }
+
+    let missingHashForCompact = false;
+    if (deltaPull.length > 0) {
+      let deltaDirectOk = false;
+      if (this.isDirectTransferEnabled) {
+        const dlRes = await this.downloadFilesDirect(deltaPull, plan.mountPath, summary);
+        if (dlRes === "ok") {
+          deltaDirectOk = true;
+          const hashByRel = new Map<string, string>();
+          if (deltaPull.length <= DELTA_EXEC_BATCH_SIZE) {
+            const hashCmd = `cd ${shellQuote(plan.mountPath)} && sha256sum -z -- ${deltaPull
+              .map((item) => shellQuote(item.relPath))
+              .join(" ")}`;
+            const hashRes = await this.sandbox.exec(hashCmd, {
+              workingDirectory: "/",
+              timeoutSeconds: 30,
+            });
+            if (hashRes.exitCode === 0) {
+              for (const rec of parseSha256ZOutput(hashRes.stdout)) {
+                hashByRel.set(rec.relPath, rec.hash);
+              }
+            }
+          } else {
+            const scanRes = await this.sandbox.exec(
+              buildBatchedScanCommand(plan.mountPath, SANDBOX_MAX_FILE_BYTES),
+              { workingDirectory: "/", timeoutSeconds: 60 },
+            );
+            if (scanRes.exitCode === 0) {
+              for (const rec of parseBatchedScanOutput(scanRes.stdout)) {
+                hashByRel.set(rec.relPath, rec.hash);
+              }
+            }
+          }
+          for (const item of deltaPull) {
+            let etag = item.etag;
+            if (!etag && item.size > SANDBOX_FALLBACK_MAX_FILE_BYTES && typeof this.storage.head === "function") {
+              const head = await this.storage.head(item.key).catch(() => null);
+              etag = normalizeEtag(head?.etag);
+            }
+            const hash = hashByRel.get(item.relPath);
+            if (hash) {
+              baseline.set(item.relPath, {
+                hash,
+                size: item.size,
+                ...(etag ? { etag } : {}),
+              });
+            } else {
+              missingHashForCompact = true;
+            }
+            summary.pulledFiles += 1;
+            summary.pulledBytes += item.size;
+          }
+        }
+      }
+      if (!deltaDirectOk) {
+        for (const item of deltaPull) {
+          totalBytesRef.value = Math.max(0, totalBytesRef.value - item.size);
+        }
+        const relayTruncated = await this.pullPlanServerRelayed(
+          plan,
+          deltaPull,
+          baseline,
+          totalBytesRef,
+          summary,
+        );
+        if (relayTruncated) truncated = true;
+      }
+    }
+
+    const changedOrDeleted = deltaPull.length + toDelete.length;
+    const total = Math.max(1, eligible.length);
+    const shouldCompact =
+      !truncated &&
+      !missingHashForCompact &&
+      this.isDirectTransferEnabled &&
+      baseline.size > 0 &&
+      (changedOrDeleted > ARCHIVE_COMPACT_MIN_DELTA_COUNT ||
+        changedOrDeleted / total > ARCHIVE_COMPACT_MAX_DELTA_RATIO);
+    const compacted = shouldCompact
+      ? await this.packAndPublishArchive(plan, currentGen, baseline, summary).catch(() => false)
+      : false;
+
+    console.info(
+      `[sandbox-sync] delta pull ${plan.mountPath}: baseGen=${pointer.gen} currentGen=${currentGen} added=${addedCount} modified=${modifiedCount} deleted=${toDelete.length} unchanged=${unchanged.length} compacted=${compacted ? "yes" : "no"}`,
+    );
+    return true;
+  }
+
   async pullAll(): Promise<SyncSummary> {
     const summary: SyncSummary = {
       pulledFiles: 0,
@@ -785,27 +1070,12 @@ export class SandboxSyncSession {
       const currentGen = await getWorkspaceArchiveGen(plan.storagePrefix);
       this.pulledGens.set(plan.storagePrefix, currentGen);
 
-      // Fast path: pull derived per-workspace tarball directly from R2 into sandbox.
+      // Fast path (clean tarball) or dirty baseline path (base tarball + ETag delta patch).
       if (canDirectInitial && this.isDirectTransferEnabled) {
         const pointer = await getWorkspaceArchivePointer(plan.storagePrefix);
         if (pointer && pointer.gen === currentGen) {
           const manifestBuf = await this.storage.read(pointer.manifestKey).catch(() => null);
-          let manifest: ArchiveManifest | null = null;
-          if (manifestBuf) {
-            try {
-              const parsed = JSON.parse(manifestBuf.toString("utf8")) as Partial<ArchiveManifest>;
-              if (
-                parsed &&
-                parsed.gen === currentGen &&
-                parsed.files &&
-                typeof parsed.files === "object"
-              ) {
-                manifest = parsed as ArchiveManifest;
-              }
-            } catch {
-              manifest = null;
-            }
-          }
+          const manifest = this.parseValidArchiveManifest(manifestBuf, currentGen);
           if (manifest) {
             const archiveRes = await this.downloadArchiveDirect(
               pointer.archiveKey,
@@ -821,10 +1091,11 @@ export class SandboxSyncSession {
                 ) {
                   continue;
                 }
+                const etag = normalizeEtag(entry.etag);
                 baseline.set(relPath, {
                   hash: entry.hash,
                   size: entry.size,
-                  ...(typeof entry.etag === "string" && entry.etag ? { etag: entry.etag } : {}),
+                  ...(etag ? { etag } : {}),
                 });
                 summary.pulledFiles += 1;
                 summary.pulledBytes += entry.size;
@@ -841,10 +1112,33 @@ export class SandboxSyncSession {
               continue;
             }
           }
+        } else if (pointer && pointer.gen < currentGen) {
+          const patched = await this.pullPlanDeltaFromBaseline(
+            plan,
+            pointer,
+            currentGen,
+            baseline,
+            totalBytesRef,
+            maxTotalBytes,
+            summary,
+          );
+          if (patched) {
+            if (!plan.writable) {
+              await this.sandbox
+                .exec(`chmod -R a-w ${shellQuote(plan.mountPath)}`, {
+                  workingDirectory: "/",
+                  timeoutSeconds: 15,
+                })
+                .catch(() => undefined);
+            }
+            continue;
+          }
+          // Reset partial state before full fallback pull.
+          baseline.clear();
         }
       }
 
-      // Dirty or cold path: list individual objects and sync them.
+      // Cold path (no usable baseline tarball): list individual objects and sync them.
       const objects = await this.storage
         .list(plan.storagePrefix, { limit: SANDBOX_MAX_FILES_PER_WORKSPACE * 2 })
         .catch(() => []);
@@ -853,6 +1147,7 @@ export class SandboxSyncSession {
         .map((obj) => ({
           key: obj.key,
           size: obj.size,
+          etag: normalizeEtag(obj.etag),
           relPath: obj.key.startsWith(prefixWithSlash) ? obj.key.slice(prefixWithSlash.length) : "",
         }))
         .filter((item) => item.relPath && !isSkippedForPull(item.relPath));
@@ -869,7 +1164,7 @@ export class SandboxSyncSession {
 
       let directPullSucceeded = false;
       if (this.isDirectTransferEnabled && selected.length > 0) {
-        const eligible: Array<{ key: string; size: number; relPath: string }> = [];
+        const eligible: Array<{ key: string; size: number; etag?: string; relPath: string }> = [];
         for (const item of selected) {
           if (item.size > SANDBOX_MAX_FILE_BYTES) {
             summary.skippedFiles += 1;
@@ -891,6 +1186,10 @@ export class SandboxSyncSession {
           const dlRes = await this.downloadFilesDirect(eligible, plan.mountPath, summary);
           if (dlRes === "ok") {
             directPullSucceeded = true;
+            const etagByRel = new Map<string, string>();
+            for (const item of eligible) {
+              if (item.etag) etagByRel.set(item.relPath, item.etag);
+            }
             // Populate exact sha256 baseline with a single batched scan inside sandbox.
             const scanRes = await this.sandbox.exec(
               buildBatchedScanCommand(plan.mountPath, SANDBOX_MAX_FILE_BYTES),
@@ -898,16 +1197,23 @@ export class SandboxSyncSession {
             );
             if (scanRes.exitCode === 0) {
               for (const rec of parseBatchedScanOutput(scanRes.stdout)) {
-                baseline.set(rec.relPath, { hash: rec.hash, size: rec.size });
+                const etag = etagByRel.get(rec.relPath);
+                baseline.set(rec.relPath, {
+                  hash: rec.hash,
+                  size: rec.size,
+                  ...(etag ? { etag } : {}),
+                });
               }
             }
             if (typeof this.storage.head === "function") {
               for (const item of eligible) {
                 if (item.size <= SANDBOX_FALLBACK_MAX_FILE_BYTES) continue;
-                const head = await this.storage.head(item.key).catch(() => null);
                 const existing = baseline.get(item.relPath);
-                if (existing && head?.etag) {
-                  existing.etag = head.etag;
+                if (!existing || existing.etag) continue;
+                const head = await this.storage.head(item.key).catch(() => null);
+                const headEtag = normalizeEtag(head?.etag);
+                if (headEtag) {
+                  existing.etag = headEtag;
                 }
               }
             }

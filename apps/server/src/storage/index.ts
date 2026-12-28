@@ -15,6 +15,7 @@ import { config as defaultConfig } from "../config.js";
 export interface StoredObject {
   key: string;
   size: number;
+  etag?: string;
   lastModified?: Date;
   contentType?: string;
 }
@@ -149,6 +150,7 @@ export class S3WorkspaceStorage implements WorkspaceStorage {
         results.push({
           key: item.Key,
           size: item.Size ?? 0,
+          etag: item.ETag?.replace(/^"+|"+$/g, "") || undefined,
           lastModified: item.LastModified,
         });
         if (results.length >= max) break;
