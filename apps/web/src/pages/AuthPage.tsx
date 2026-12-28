@@ -212,8 +212,11 @@ export function AuthPage() {
   const handleOAuth = async (provider: string) => {
     setError(null);
     setBusy(`oauth-${provider}`);
+    const callbackURL = nextPath
+      ? `/auth?next=${encodeURIComponent(nextPath)}`
+      : "/auth";
     try {
-      const res = await api.oauthSignIn(provider, "/");
+      const res = await api.oauthSignIn(provider, callbackURL);
       if (res?.url) {
         const parsed = new URL(res.url, window.location.origin);
         if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
@@ -222,7 +225,7 @@ export function AuthPage() {
         window.location.href = parsed.toString();
         return;
       }
-      window.location.href = `/api/auth/sign-in/social?provider=${encodeURIComponent(provider)}`;
+      window.location.href = `/api/auth/sign-in/social?provider=${encodeURIComponent(provider)}&callbackURL=${encodeURIComponent(callbackURL)}`;
     } catch (err) {
       setError(errorText(err, t("auth.oauthError", { provider: oauthLabel(provider) })));
       setBusy(null);
