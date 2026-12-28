@@ -29,7 +29,10 @@ import {
   type TriggerSource,
 } from "@helloovo/shared";
 import { permissionEngine, type PolicyRule, type SavedApproval } from "../security/permission-engine.js";
+import type { SandboxExecResult } from "./sandbox.js";
 import type { WorkspaceStorage } from "../storage/index.js";
+
+export const EXEC_AUTO_BACKGROUND_MS = 30_000;
 import {
   WorkspaceQuotaExceededError,
   assertWorkspaceQuota,
@@ -194,6 +197,10 @@ export interface ToolContext {
     timeoutSeconds: number;
     targetDevice: string | null;
     toolCallId: string;
+    adopted?: {
+      promise: Promise<SandboxExecResult>;
+      abort: AbortController;
+    };
   }) => Promise<{
     ok: boolean;
     taskId?: string;
@@ -201,6 +208,7 @@ export interface ToolContext {
     note?: string;
     error?: { code: string; message: string };
   }>;
+  autoBackgroundMs?: number;
   callDeviceBuiltin?: (
     targetDevice: string,
     toolName: string,
@@ -1162,13 +1170,17 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const execTool = frozenTool(
     ctx,
     "exec",
-    "Run a shell command in the cloud sandbox (cwd defaults to /workspace) or on a paired device (pass ovo_target_device). For long-running commands/builds/crawls, set background=true instead of '&'/'nohup' or 'sleep' polling loops — you will be woken automatically when it finishes. Use 'python3 -u' for unbuffered logs.",
+    "Run a shell command in the cloud sandbox (cwd defaults to /workspace) or on a paired device (pass ovo_target_device). Cloud commands still running after 30s are automatically moved to the background and wake you when finished. For known long-running commands/builds/crawls (or on paired devices), set background=true immediately instead of '&'/'nohup' or 'sleep' polling loops. Use 'python3 -u' for unbuffered logs.",
     {
       type: "object",
       properties: {
         command: { type: "string" },
         cwd: { type: "string" },
-        timeout_seconds: { type: "number" },
+        timeout_seconds: {
+          type: "number",
+          description:
+            "Command timeout in seconds (default 120s foreground / 1800s background; max 1800s on cloud sandbox, max 600s foreground on paired device). Cloud commands automatically move to background after 30s.",
+        },
         background: {
           type: "boolean",
           description: "Run asynchronously in background (up to 30m) and auto-wake when finished.",
@@ -1183,7 +1195,9 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       const command = String(args.command ?? "");
       const cwd = args.cwd ? String(args.cwd) : undefined;
       const isBackground = args.background === true;
-      const maxTimeout = isBackground ? 1800 : 600;
+      const isCloudTarget = !targetDevice;
+      const maxTimeout =
+        isBackground || (isCloudTarget && ctx.runBackgroundExec) ? 1800 : 600;
       const timeoutSeconds = Math.min(
         maxTimeout,
         Math.max(1, Number(args.timeout_seconds ?? (isBackground ? 1800 : 120))),
@@ -1197,7 +1211,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           toolCallId: opts.toolCallId,
         });
       }
-      if (!targetDevice) {
+      if (isCloudTarget) {
         if (!ctx.sandboxProvider.enabled) {
           return errorResult(
             "sandbox_disabled",
@@ -1205,13 +1219,66 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           );
         }
         const sandbox = await ctx.getSandbox();
-        await sandbox.renew(600);
-        const result = await sandbox.exec(command, {
+        await sandbox.renew(Math.max(600, Math.ceil(timeoutSeconds) + 120));
+        if (!ctx.runBackgroundExec) {
+          const result = await sandbox.exec(command, {
+            workingDirectory: cwd ?? "/workspace",
+            timeoutSeconds,
+          });
+          await ctx.afterSandboxExec?.().catch(() => undefined);
+          return result;
+        }
+        const taskAbort = new AbortController();
+        const execPromise = sandbox.exec(command, {
           workingDirectory: cwd ?? "/workspace",
           timeoutSeconds,
+          signal: taskAbort.signal,
         });
-        await ctx.afterSandboxExec?.().catch(() => undefined);
-        return result;
+        const waitMs = Math.max(0, ctx.autoBackgroundMs ?? EXEC_AUTO_BACKGROUND_MS);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        type RaceOutcome =
+          | { state: "ok"; result: SandboxExecResult }
+          | { state: "err"; error: unknown }
+          | { state: "background" };
+        const outcome: RaceOutcome = await Promise.race([
+          execPromise.then(
+            (result): RaceOutcome => ({ state: "ok", result }),
+            (error): RaceOutcome => ({ state: "err", error }),
+          ),
+          new Promise<RaceOutcome>((resolve) => {
+            timer = setTimeout(() => resolve({ state: "background" }), waitMs);
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+        if (outcome.state === "ok") {
+          await ctx.afterSandboxExec?.().catch(() => undefined);
+          return outcome.result;
+        }
+        if (outcome.state === "err") {
+          throw outcome.error;
+        }
+        const adoptedRes = await ctx.runBackgroundExec({
+          command,
+          cwd,
+          timeoutSeconds,
+          targetDevice: null,
+          toolCallId: opts.toolCallId,
+          adopted: {
+            promise: execPromise,
+            abort: taskAbort,
+          },
+        });
+        if (!adoptedRes.ok) {
+          // Concurrency cap reached: keep awaiting the already-running command.
+          const result = await execPromise;
+          await ctx.afterSandboxExec?.().catch(() => undefined);
+          return result;
+        }
+        return {
+          ...adoptedRes,
+          autoBackgrounded: true,
+          note: `Command still running after ${Math.round(waitMs / 1000)}s; automatically moved to background. Continue with other work or end this turn — you will be automatically woken when it finishes. Use manage_task only to inspect output or kill it.`,
+        };
       }
       if (!ctx.callDeviceBuiltin) {
         return errorResult(
