@@ -366,14 +366,6 @@ export function DevicesPage() {
               <p className="mt-0.5 text-xs text-muted">{t("devices.connectedDesc")}</p>
               <p className="mt-0.5 text-[11px] text-faint">{t("devices.reservedNames")}</p>
             </div>
-            {devicesQuery.data?.serverFingerprint ? (
-              <span
-                className="max-w-full truncate font-mono text-[10px] text-faint"
-                title={devicesQuery.data.serverFingerprint}
-              >
-                {t("settings.fingerprint")}: {devicesQuery.data.serverFingerprint}
-              </span>
-            ) : null}
           </div>
           {devicesQuery.isLoading ? (
             <div className="flex items-center gap-2 py-6 text-sm text-muted">
