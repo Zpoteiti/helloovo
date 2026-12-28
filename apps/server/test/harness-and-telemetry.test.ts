@@ -82,9 +82,9 @@ function makeFakeSandbox() {
 }
 
 describe("workspace path normalization for cloud write/edit and sandbox mirror", () => {
-  it("normalizes /workspace/ prefix before calling onCloudFileWrite and in tool output", async () => {
+  it("routes /workspaces/default and /workspaces/<slug> properly, blocks unmounted /workspaces/*, and enforces read-only", async () => {
     const { storage, map } = makeFakeStorage();
-    const mirrored: Array<{ relPath: string; content: string }> = [];
+    const mirrored: Array<{ relPath: string; content: string; storagePrefix?: string }> = [];
     const tools = createFrozenTools({
       runId: "r1",
       conversationId: "c1",
@@ -92,13 +92,43 @@ describe("workspace path normalization for cloud write/edit and sandbox mirror",
       permissionMode: "build",
       triggerSource: "chat",
       workspacePrefix: "users/u1/ws",
+      mountedWorkspaces: [
+        {
+          workspaceId: "ws-def",
+          name: "Default",
+          ownerUserId: "u1",
+          storagePrefix: "users/u1/ws",
+          mountPath: "/workspaces/default",
+          writable: true,
+          isDefault: true,
+        },
+        {
+          workspaceId: "ws-blender",
+          name: "blender-skills",
+          ownerUserId: "u1",
+          storagePrefix: "users/u1/blender",
+          mountPath: "/workspaces/blender-skills",
+          writable: true,
+          isDefault: false,
+        },
+        {
+          workspaceId: "ws-ro",
+          name: "team-ro",
+          ownerUserId: "u2",
+          storagePrefix: "users/u2/ro",
+          mountPath: "/workspaces/team-ro",
+          writable: false,
+          isDefault: false,
+        },
+      ],
       storage,
       sandboxProvider: { enabled: false, kind: "disabled", create: async () => { throw new Error("no"); } },
       getSandbox: async () => { throw new Error("no"); },
-      onCloudFileWrite: async (relPath, data) => {
+      onCloudFileWrite: async (relPath, data, storagePrefix) => {
         mirrored.push({
           relPath,
           content: typeof data === "string" ? data : data.toString("utf8"),
+          storagePrefix,
         });
       },
       emit: () => ({} as never),
@@ -106,7 +136,7 @@ describe("workspace path normalization for cloud write/edit and sandbox mirror",
     });
 
     const writeRes = await (tools.write_file as any).execute(
-      { path: "/workspace/ibkr-docs/fetch_docs.py", content: "print(1)\n" },
+      { path: "/workspaces/default/ibkr-docs/fetch_docs.py", content: "print(1)\n" },
       { toolCallId: "tc1", abortSignal: new AbortController().signal },
     );
     expect(writeRes).toEqual({
@@ -115,12 +145,14 @@ describe("workspace path normalization for cloud write/edit and sandbox mirror",
       bytes: 9,
     });
     expect(map.has("users/u1/ws/ibkr-docs/fetch_docs.py")).toBe(true);
-    expect(mirrored).toEqual([
-      { relPath: "ibkr-docs/fetch_docs.py", content: "print(1)\n" },
-    ]);
+    expect(mirrored[0]).toEqual({
+      relPath: "ibkr-docs/fetch_docs.py",
+      content: "print(1)\n",
+      storagePrefix: "users/u1/ws",
+    });
 
     const editRes = await (tools.edit_file as any).execute(
-      { path: "/workspace/ibkr-docs/fetch_docs.py", old_text: "1", new_text: "2" },
+      { path: "/workspaces/default/ibkr-docs/fetch_docs.py", old_text: "1", new_text: "2" },
       { toolCallId: "tc2", abortSignal: new AbortController().signal },
     );
     expect(editRes).toEqual({
@@ -131,21 +163,69 @@ describe("workspace path normalization for cloud write/edit and sandbox mirror",
     expect(mirrored[1]).toEqual({
       relPath: "ibkr-docs/fetch_docs.py",
       content: "print(2)\n",
+      storagePrefix: "users/u1/ws",
     });
+
+    // Secondary workspace routes directly to its own storagePrefix (never default!).
+    const sharedWrite = await (tools.write_file as any).execute(
+      { path: "/workspaces/blender-skills/SKILL.md", content: "# Blender\n" },
+      { toolCallId: "tc3", abortSignal: new AbortController().signal },
+    );
+    expect(sharedWrite).toEqual({
+      ok: true,
+      path: "/workspaces/blender-skills/SKILL.md",
+      bytes: 10,
+    });
+    expect(map.has("users/u1/blender/SKILL.md")).toBe(true);
+    expect(map.has("users/u1/ws/workspaces/blender-skills/SKILL.md")).toBe(false);
+    expect(mirrored[2]).toEqual({
+      relPath: "SKILL.md",
+      content: "# Blender\n",
+      storagePrefix: "users/u1/blender",
+    });
+
+    // Unmounted /workspaces/* path fails loudly instead of falling into default.
+    const unmounted = await (tools.write_file as any).execute(
+      { path: "/workspaces/fake/a.txt", content: "nope" },
+      { toolCallId: "tc4", abortSignal: new AbortController().signal },
+    );
+    expect(unmounted).toMatchObject({ ok: false, error: { code: "workspace_not_found" } });
+
+    // Read-only shared workspace refuses writes.
+    const roWrite = await (tools.write_file as any).execute(
+      { path: "/workspaces/team-ro/a.txt", content: "nope" },
+      { toolCallId: "tc5", abortSignal: new AbortController().signal },
+    );
+    expect(roWrite).toMatchObject({ ok: false, error: { code: "read_only_workspace" } });
   });
 
-  it("strips leading workspace/ in SandboxSyncSession.mirrorWrite so it never creates /workspace/workspace/", async () => {
+  it("strips plan.mountPath prefix in SandboxSyncSession.mirrorWrite so it never duplicates mount dirs", async () => {
     const { storage } = makeFakeStorage();
     const { sandbox, writes } = makeFakeSandbox();
     const session = new SandboxSyncSession(sandbox, storage, [
-      { storagePrefix: "users/u1/ws", mountPath: "/workspace", writable: true },
+      {
+        workspaceId: "ws-def",
+        name: "Default",
+        storagePrefix: "users/u1/ws",
+        mountPath: "/workspaces/default",
+        writable: true,
+        isDefault: true,
+      },
+      {
+        workspaceId: "ws-b",
+        name: "blender-skills",
+        storagePrefix: "users/u1/blender",
+        mountPath: "/workspaces/blender-skills",
+        writable: true,
+        isDefault: false,
+      },
     ]);
     await session.pullAll();
-    await session.mirrorWrite("users/u1/ws", "/workspace/ibkr-docs/fetch_docs.py", "print(1)\n");
-    await session.mirrorWrite("users/u1/ws", "workspace/ibkr-docs/other.py", "print(2)\n");
+    await session.mirrorWrite("users/u1/ws", "/workspaces/default/ibkr-docs/fetch_docs.py", "print(1)\n");
+    await session.mirrorWrite("users/u1/blender", "/workspaces/blender-skills/SKILL.md", "# Blender\n");
     expect(writes).toEqual([
-      { path: "/workspace/ibkr-docs/fetch_docs.py", content: "print(1)\n" },
-      { path: "/workspace/ibkr-docs/other.py", content: "print(2)\n" },
+      { path: "/workspaces/default/ibkr-docs/fetch_docs.py", content: "print(1)\n" },
+      { path: "/workspaces/blender-skills/SKILL.md", content: "# Blender\n" },
     ]);
   });
 });

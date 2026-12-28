@@ -513,6 +513,7 @@ export async function tryGrepViaWarmSandbox(
   sandbox: SandboxInstance | null | undefined,
   options: {
     pattern: string;
+    workingDirectory?: string;
     subPath?: string;
     include?: string;
     literal?: boolean;
@@ -526,7 +527,7 @@ export async function tryGrepViaWarmSandbox(
   try {
     const command = buildRgCommand(options);
     const res = await sandbox.exec(command, {
-      workingDirectory: "/workspace",
+      workingDirectory: options.workingDirectory ?? "/workspaces/default",
       timeoutSeconds: options.timeoutSeconds ?? 15,
     });
     if (res.timedOut) return null;

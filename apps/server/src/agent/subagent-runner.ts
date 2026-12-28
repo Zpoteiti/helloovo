@@ -106,6 +106,7 @@ export interface SubagentSessionContext {
   triggerSource: TriggerSource;
   workspaceId: string;
   workspacePrefix: string;
+  mountedWorkspaces?: ToolContext["mountedWorkspaces"];
   storage: WorkspaceStorage;
   sandboxProvider: SandboxProvider;
   savedApprovals?: Array<SavedApproval | string>;
@@ -405,6 +406,7 @@ async function executeSubagentTurn(input: {
       triggerSource: ctx.triggerSource,
       workspaceId: ctx.workspaceId,
       workspacePrefix: ctx.workspacePrefix,
+      mountedWorkspaces: ctx.mountedWorkspaces,
       storage: ctx.storage,
       sandboxProvider: ctx.sandboxProvider,
       getSandbox,
