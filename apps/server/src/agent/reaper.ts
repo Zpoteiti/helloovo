@@ -22,6 +22,7 @@ import {
   reapStaleBackgroundTasks,
 } from "./background-tasks.js";
 import { releaseWarmSandboxLockByRunId } from "./sandbox-registry.js";
+import { releaseSystemFreeRunSlotByRunId } from "../models/system-free.js";
 import { reapStaleVoiceCalls } from "../voice/registry.js";
 
 const LEASE_DURATION_MS = 60_000;
@@ -126,6 +127,7 @@ export async function reapStaleRuns(): Promise<number> {
       unregisterActiveRun(run.id);
     }
     await releaseWarmSandboxLockByRunId(run.id).catch(() => 0);
+    await releaseSystemFreeRunSlotByRunId(run.userId, run.id).catch(() => undefined);
     const approvals = await listPendingApprovalsForConversation(run.conversationId);
     const relevant = approvals.filter((approval) => approval.runId === run.id);
     if (relevant.length > 0) {
