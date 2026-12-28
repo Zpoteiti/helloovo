@@ -1,4 +1,6 @@
 import type {
+  AccountPasswordStatus,
+  AskQuestionAnswers,
   Attachment,
   AuthConfig,
   AutomationsResponse,
@@ -48,6 +50,8 @@ import type {
   StartVoiceCallResponse,
   TestConnectionInput,
   TestConnectionResult,
+  UpdateAccountPasswordInput,
+  UpdateAccountPasswordResult,
   UpdateProviderCredentialInput,
   UsageResponse,
   VoiceActiveTask,
@@ -132,6 +136,13 @@ export const api = {
     }),
   deleteAvatar: () =>
     request<{ image: null }>("/api/me/avatar", { method: "DELETE" }),
+  getPasswordStatus: () =>
+    request<AccountPasswordStatus>("/api/account/password-status"),
+  updatePassword: (input: UpdateAccountPasswordInput) =>
+    request<UpdateAccountPasswordResult>("/api/account/password", {
+      method: "POST",
+      body: input,
+    }),
 
   // Memory
   getMemory: async (): Promise<MemoryResponse> => {
@@ -281,6 +292,37 @@ export const api = {
       method: "POST",
       body: input,
     }),
+
+  // Interactive questions
+  answerQuestion: (
+    conversationId: string,
+    questionId: string,
+    answers: AskQuestionAnswers,
+  ) =>
+    request<{
+      ok: true;
+      status: "answered";
+      questionId: string;
+      answers: AskQuestionAnswers;
+      formatted: string;
+    }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/questions/${encodeURIComponent(questionId)}/answer`,
+      { method: "POST", body: { answers } },
+    ),
+  dismissQuestion: (
+    conversationId: string,
+    questionId: string,
+    reason?: string,
+  ) =>
+    request<{
+      ok: true;
+      status: "dismissed";
+      questionId: string;
+      reason: string | null;
+    }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/questions/${encodeURIComponent(questionId)}/dismiss`,
+      { method: "POST", body: reason ? { reason } : {} },
+    ),
 
   // Saved always-allow rules
   getSavedApprovals: async (): Promise<SavedApproval[]> => {

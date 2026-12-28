@@ -1,6 +1,8 @@
+import { isUtf8 } from "node:buffer";
 import path from "node:path";
 import { jsonSchema, tool, type ToolSet } from "ai";
-import { globToRegExp } from "../lib/glob.js";
+import { applySmartEdit, withFileMutationLock } from "./edit-format.js";
+import { formatKeepEndsPreview } from "./tool-output-persistence.js";
 import {
   DOC_EXTENSIONS,
   MAX_READ_IMAGE_BYTES,
@@ -8,21 +10,35 @@ import {
   detectImageMime,
   extractReadImage,
   extractReadPdf,
-  findSimilarNames,
   formatDirectoryPage,
   formatTextPage,
   isBinaryBuffer,
   isPdfEncrypted,
 } from "./read-format.js";
 import {
+  ASK_QUESTION_MAX_HEADER_CHARS,
+  ASK_QUESTION_MAX_OPTIONS,
+  ASK_QUESTION_MAX_OPTION_DESC_CHARS,
+  ASK_QUESTION_MAX_OPTION_LABEL_CHARS,
+  ASK_QUESTION_MAX_QUESTIONS,
+  ASK_QUESTION_MAX_QUESTION_CHARS,
+  ASK_QUESTION_MIN_OPTIONS,
+  ASK_QUESTION_MIN_QUESTIONS,
+  ASK_QUESTION_TOOL_DESCRIPTION,
+  ASK_QUESTION_TOOL_NAME,
   MAX_TODO_ITEMS,
   OVO_TARGET_DEVICE_PARAM,
   extractOvoTargetDevice,
+  formatAskQuestionAnswers,
   formatTodoSummary,
   isNoActionChannel,
   isReservedCloudTarget,
+  normalizeAskQuestions,
   normalizeTodoItems,
   stripOvoTargetDevice,
+  type AskQuestionAnswers,
+  type AskQuestionPrompt,
+  type AskQuestionStatus,
   type PermissionMode,
   type RunStreamEvent,
   type ToolResultImage,
@@ -37,6 +53,31 @@ import {
   WorkspaceQuotaExceededError,
   assertWorkspaceQuota,
 } from "../storage/quota.js";
+import {
+  buildReadNotFoundMessage,
+  findUniqueLookalikePath,
+} from "./read-helpers.js";
+import {
+  BINARY_FILE_EXT_RE,
+  GLOB_S3_SCAN_LIMIT,
+  GREP_MAX_LINE_CHARS,
+  GREP_S3_SCAN_LIMIT,
+  WEB_FETCH_MAX_TEXT_BYTES,
+  clampGlobLimit,
+  clampGrepLimit,
+  classifyExecWorkdirError,
+  compileGlobMatcher,
+  compileGrepMatcher,
+  escapeRegExp,
+  formatGlobResult,
+  formatWebFetchResult,
+  getRequestedHiddenSegments,
+  getRequestedNoiseDirs,
+  isHiddenWorkspacePath,
+  isNoiseWorkspacePath,
+  truncateGrepMatches,
+  tryGrepViaWarmSandbox,
+} from "./search-helpers.js";
 import { fetchWebPage, searxngSearch, type SearchResult } from "./search.js";
 import type { SandboxInstance, SandboxProvider } from "./sandbox.js";
 import type { RunEventInput } from "./event-bus.js";
@@ -80,6 +121,7 @@ export const FROZEN_TOOL_NAMES = [
   "delegate_subagent",
   "manage_task",
   "todowrite",
+  ASK_QUESTION_TOOL_NAME,
   "tool_search",
   "call_tool",
 ] as const;
@@ -115,6 +157,8 @@ export interface ToolContext {
   storage: WorkspaceStorage;
   sandboxProvider: SandboxProvider;
   getSandbox: () => Promise<SandboxInstance>;
+  /** Optional warm-only sandbox lookup (must NOT cold-boot a container). */
+  getWarmSandbox?: () => SandboxInstance | null | Promise<SandboxInstance | null>;
   onCloudFileWrite?: (relPath: string, data: string | Buffer) => Promise<void>;
   afterSandboxExec?: () => Promise<void>;
   emit: (payload: RunEventInput) => RunStreamEvent;
@@ -130,6 +174,16 @@ export interface ToolContext {
     approved: boolean;
     reason?: string;
     secretValues?: Record<string, string>;
+  }>;
+  requestQuestion?: (input: {
+    toolCallId: string;
+    questions: AskQuestionPrompt[];
+    abortSignal?: AbortSignal;
+  }) => Promise<{
+    questionId: string;
+    status: AskQuestionStatus;
+    answers?: AskQuestionAnswers;
+    reason?: string | null;
   }>;
   managedRules?: PolicyRule[];
   savedApprovals?: Array<SavedApproval | string>;
@@ -190,11 +244,13 @@ export interface ToolContext {
     model?: string;
     reasoning?: string;
     background?: boolean;
+    quiet?: boolean;
   }) => Promise<unknown>;
   runBackgroundExec?: (input: {
     command: string;
     cwd?: string;
     timeoutSeconds: number;
+    notifyAfterSeconds?: number;
     targetDevice: string | null;
     toolCallId: string;
     adopted?: {
@@ -205,6 +261,8 @@ export interface ToolContext {
     ok: boolean;
     taskId?: string;
     status?: "running";
+    logPath?: string;
+    notifyAt?: string | null;
     note?: string;
     error?: { code: string; message: string };
   }>;
@@ -327,11 +385,12 @@ export async function offloadToolResult(
   const safeId = toolCallId.replace(/[^A-Za-z0-9_-]/g, "_");
   const key = `${ctx.workspacePrefix}/.offload/${safeId}.txt`;
   await ctx.storage.write(key, serialized, "text/plain");
+  const savedPath = `/workspace/.offload/${safeId}.txt`;
   return {
     offloaded: true,
-    path: `/workspace/.offload/${safeId}.txt`,
+    path: savedPath,
     bytes,
-    preview: serialized.slice(0, 2048),
+    preview: formatKeepEndsPreview(serialized, savedPath),
   };
 }
 
@@ -716,62 +775,90 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         .map(([name]) => name);
     };
 
+    const checkExists = async (rel: string) => {
+      const key = workspaceKey(ctx, rel);
+      if (typeof ctx.storage.exists === "function") {
+        return ctx.storage.exists(key);
+      }
+      return Boolean(await ctx.storage.read(key));
+    };
+
     if (!cleanedPath || rawPath === "." || rawPath.endsWith("/")) {
       const entries = await listDirEntries(cleanedPath);
       if (cleanedPath && entries.length === 0) {
-        return errorResult("not_found", `File or directory not found: ${rawPath}`);
+        const recoveredDir = await findUniqueLookalikePath(cleanedPath, listDirEntries);
+        if (recoveredDir) {
+          const recoveredEntries = await listDirEntries(recoveredDir);
+          if (recoveredEntries.length > 0) {
+            return formatDirectoryPage(recoveredDir, recoveredEntries, { offset, limit });
+          }
+        }
+        const message = await buildReadNotFoundMessage(rawPath, cleanedPath, {
+          exists: checkExists,
+          listDirEntries,
+        });
+        return errorResult("not_found", message);
       }
       return formatDirectoryPage(cleanedPath || ".", entries, { offset, limit });
     }
 
-    const data = await ctx.storage.read(workspaceKey(ctx, cleanedPath));
+    let effectivePath = cleanedPath;
+    let data = await ctx.storage.read(workspaceKey(ctx, cleanedPath));
     if (!data) {
       const dirEntries = await listDirEntries(cleanedPath);
       if (dirEntries.length > 0) {
         return formatDirectoryPage(cleanedPath, dirEntries, { offset, limit });
       }
-      const parentDir = path.posix.dirname(cleanedPath);
-      const siblings = await listDirEntries(parentDir === "." ? "" : parentDir).catch(() => []);
-      const base = path.posix.basename(cleanedPath);
-      const suggestions = findSimilarNames(
-        siblings.map((entry) => entry.replace(/\/$/, "")),
-        base,
-      ).map((name) => (parentDir === "." ? name : `${parentDir}/${name}`));
-      const message =
-        suggestions.length > 0
-          ? `File not found: ${rawPath}\n\nDid you mean one of these?\n${suggestions.join("\n")}`
-          : `File not found: ${rawPath}`;
+      const recovered = await findUniqueLookalikePath(cleanedPath, listDirEntries);
+      if (recovered) {
+        const recoveredData = await ctx.storage.read(workspaceKey(ctx, recovered));
+        if (recoveredData) {
+          data = recoveredData;
+          effectivePath = recovered;
+        } else {
+          const recoveredDir = await listDirEntries(recovered);
+          if (recoveredDir.length > 0) {
+            return formatDirectoryPage(recovered, recoveredDir, { offset, limit });
+          }
+        }
+      }
+    }
+    if (!data) {
+      const message = await buildReadNotFoundMessage(rawPath, cleanedPath, {
+        exists: checkExists,
+        listDirEntries,
+      });
       return errorResult("not_found", message);
     }
 
-    const ext = path.posix.extname(cleanedPath.toLowerCase());
+    const ext = path.posix.extname(effectivePath.toLowerCase());
     if (ext === ".pdf") {
       if (isPdfEncrypted(data)) {
         return errorResult(
           "pdf_encrypted",
-          `This PDF is password-protected or encrypted (${cleanedPath}). Please provide an unencrypted copy.`,
+          `This PDF is password-protected or encrypted (${effectivePath}). Please provide an unencrypted copy.`,
         );
       }
       if (data.byteLength > MAX_READ_PDF_BYTES) {
         return errorResult(
           "media_too_large",
-          `PDF exceeds ${Math.round(MAX_READ_PDF_BYTES / (1024 * 1024))} MB native limit: ${cleanedPath}. Use exec in the cloud sandbox with Python (pypdf / pymupdf) to inspect or split specific pages.`,
+          `PDF exceeds ${Math.round(MAX_READ_PDF_BYTES / (1024 * 1024))} MB native limit: ${effectivePath}. Use exec in the cloud sandbox with Python (pypdf / pymupdf) to inspect or split specific pages.`,
         );
       }
       if (ctx.supportsPdf !== true) {
         return {
           ok: true,
           type: "pdf_unsupported",
-          path: cleanedPath,
+          path: effectivePath,
           mime: "application/pdf",
           sizeBytes: data.byteLength,
-          note: `This model/endpoint does not support native PDF input (${cleanedPath}). Use exec in the cloud sandbox with Python (pypdf / pymupdf to extract text, or render pages to PNG and inspect with read_file on a vision model).`,
+          note: `This model/endpoint does not support native PDF input (${effectivePath}). Use exec in the cloud sandbox with Python (pypdf / pymupdf to extract text, or render pages to PNG and inspect with read_file on a vision model).`,
         };
       }
       return {
         ok: true,
         type: "pdf",
-        path: cleanedPath,
+        path: effectivePath,
         mime: "application/pdf",
         sizeBytes: data.byteLength,
         data: data.toString("base64"),
@@ -786,11 +873,11 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
             : "python-pptx";
       return errorResult(
         "binary_file",
-        `Cannot read binary document directly: ${cleanedPath}. Use exec in the cloud sandbox with Python (${hint}).`,
+        `Cannot read binary document directly: ${effectivePath}. Use exec in the cloud sandbox with Python (${hint}).`,
       );
     }
 
-    const imageMime = detectImageMime(cleanedPath, data);
+    const imageMime = detectImageMime(effectivePath, data);
     if (imageMime) {
       if (data.byteLength > MAX_READ_IMAGE_BYTES) {
         return errorResult(
@@ -801,7 +888,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       return {
         ok: true,
         type: "image",
-        path: cleanedPath,
+        path: effectivePath,
         mime: imageMime,
         sizeBytes: data.byteLength,
         data: data.toString("base64"),
@@ -812,7 +899,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       return errorResult("binary_file", `Cannot read binary file: ${rawPath}`);
     }
 
-    return formatTextPage(cleanedPath, data.toString("utf8"), { offset, limit });
+    return formatTextPage(effectivePath, data.toString("utf8"), { offset, limit });
   });
 
   const readFile = tool({
@@ -921,7 +1008,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const writeFile = frozenTool(
     ctx,
     "write_file",
-    "Write or overwrite a text file in the workspace or on a paired device.",
+    "Create or overwrite a text file in the workspace or on a paired device (prefer edit_file for partial edits to existing files).",
     {
       type: "object",
       properties: {
@@ -934,26 +1021,47 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     },
     createRoutedHandler(ctx, "write_file", async (input) => {
       const args = asRecord(input);
-      const path = String(args.path ?? "");
+      const filePath = String(args.path ?? "");
       const content = String(args.content ?? "");
-      const key = workspaceKey(ctx, path);
-      try {
-        await assertWorkspaceQuota({
-          ownerUserId: ctx.userId,
-          storage: ctx.storage,
-          newBytes: Buffer.byteLength(content, "utf8"),
-          existingKey: key,
-        });
-      } catch (err) {
-        if (err instanceof WorkspaceQuotaExceededError) {
-          return errorResult(err.code, err.message);
+      const key = workspaceKey(ctx, filePath);
+      return withFileMutationLock(key, async () => {
+        const existing = await ctx.storage.read(key);
+        let finalContent = content;
+        if (existing) {
+          if (!isUtf8(existing)) {
+            return errorResult(
+              "invalid_utf8",
+              `File is not valid UTF-8 and was left unchanged: ${filePath}`,
+            );
+          }
+          const hasBom =
+            existing.byteLength >= 3 &&
+            existing[0] === 0xef &&
+            existing[1] === 0xbb &&
+            existing[2] === 0xbf;
+          if (hasBom) {
+            finalContent = `\uFEFF${content.replace(/^\uFEFF/, "")}`;
+          }
         }
-        throw err;
-      }
-      await ctx.storage.write(key, content, "text/plain");
-      const cleanPath = normalizeCloudWorkspacePath(path);
-      await afterCloudFileWrite(ctx, cleanPath, content);
-      return { ok: true, path: cleanPath, bytes: Buffer.byteLength(content) };
+        const byteLength = Buffer.byteLength(finalContent, "utf8");
+        try {
+          await assertWorkspaceQuota({
+            ownerUserId: ctx.userId,
+            storage: ctx.storage,
+            newBytes: byteLength,
+            existingKey: key,
+          });
+        } catch (err) {
+          if (err instanceof WorkspaceQuotaExceededError) {
+            return errorResult(err.code, err.message);
+          }
+          throw err;
+        }
+        await ctx.storage.write(key, finalContent, "text/plain");
+        const cleanPath = normalizeCloudWorkspacePath(filePath);
+        await afterCloudFileWrite(ctx, cleanPath, finalContent);
+        return { ok: true, path: cleanPath, bytes: byteLength };
+      });
     }),
   );
 
@@ -1011,13 +1119,17 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const editFile = frozenTool(
     ctx,
     "edit_file",
-    "Replace the first occurrence of old_text with new_text in a workspace or paired-device file.",
+    "Edit a file by replacing exact text (omitting read_file's '1: ' line-number prefix). By default old_text must match exactly once; pass replace_all=true to replace every occurrence. Preserves CRLF/LF endings and retries Unicode quote/dash/space and trailing-whitespace variants if needed.",
     {
       type: "object",
       properties: {
         path: { type: "string" },
         old_text: { type: "string" },
         new_text: { type: "string" },
+        replace_all: {
+          type: "boolean",
+          description: "Replace every occurrence of old_text. When false (default), old_text must match exactly once.",
+        },
         ovo_target_device: TARGET_DEVICE_PROP,
       },
       required: ["path", "old_text", "new_text"],
@@ -1028,39 +1140,51 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       "edit_file",
       async (input) => {
         const args = asRecord(input);
-        const path = String(args.path ?? "");
+        const filePath = String(args.path ?? "");
         const oldText = String(args.old_text ?? "");
         const newText = String(args.new_text ?? "");
-        const key = workspaceKey(ctx, path);
-        const data = await ctx.storage.read(key);
-        if (!data) return errorResult("not_found", `File not found: ${path}`);
-        const current = data.toString("utf8");
-        if (!current.includes(oldText)) {
-          return errorResult("text_not_found", "old_text was not found in file");
-        }
-        const updated = current.replace(oldText, newText);
-        try {
-          await assertWorkspaceQuota({
-            ownerUserId: ctx.userId,
-            storage: ctx.storage,
-            newBytes: Buffer.byteLength(updated, "utf8"),
-            existingKey: key,
-          });
-        } catch (err) {
-          if (err instanceof WorkspaceQuotaExceededError) {
-            return errorResult(err.code, err.message);
+        const replaceAll = args.replace_all === true;
+        const key = workspaceKey(ctx, filePath);
+        return withFileMutationLock(key, async () => {
+          const data = await ctx.storage.read(key);
+          if (!data) return errorResult("not_found", `File not found: ${filePath}`);
+          if (!isUtf8(data)) {
+            return errorResult(
+              "invalid_utf8",
+              `File is not valid UTF-8 and was left unchanged: ${filePath}`,
+            );
           }
-          throw err;
-        }
-        await ctx.storage.write(key, updated, "text/plain");
-        const cleanPath = normalizeCloudWorkspacePath(path);
-        await afterCloudFileWrite(ctx, cleanPath, updated);
-        return { ok: true, path: cleanPath, replaced: true };
+          const current = data.toString("utf8");
+          const applied = applySmartEdit(current, oldText, newText, filePath, { replaceAll });
+          if (!applied.ok) {
+            return errorResult(applied.code, applied.message);
+          }
+          try {
+            await assertWorkspaceQuota({
+              ownerUserId: ctx.userId,
+              storage: ctx.storage,
+              newBytes: Buffer.byteLength(applied.updated, "utf8"),
+              existingKey: key,
+            });
+          } catch (err) {
+            if (err instanceof WorkspaceQuotaExceededError) {
+              return errorResult(err.code, err.message);
+            }
+            throw err;
+          }
+          await ctx.storage.write(key, applied.updated, "text/plain");
+          const cleanPath = normalizeCloudWorkspacePath(filePath);
+          await afterCloudFileWrite(ctx, cleanPath, applied.updated);
+          return replaceAll
+            ? { ok: true, path: cleanPath, replaced: true, replacements: applied.replacements }
+            : { ok: true, path: cleanPath, replaced: true };
+        });
       },
       (args) => ({
         path: args.path,
         oldString: args.old_text,
         newString: args.new_text,
+        ...(args.replace_all !== undefined ? { replaceAll: Boolean(args.replace_all) } : {}),
       }),
     ),
   );
@@ -1068,53 +1192,93 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const globTool = frozenTool(
     ctx,
     "glob",
-    "Find files matching a glob pattern in the workspace or on a paired device.",
+    "Find files matching a glob pattern in the workspace or on a paired device. Skips noise dirs (.offload, .screenshots, node_modules, .git, skills) unless explicitly requested.",
     {
       type: "object",
       properties: {
         pattern: { type: "string" },
         path: { type: "string" },
+        hidden: {
+          type: "boolean",
+          description: "Include dotfiles/hidden paths (default false).",
+        },
+        limit: {
+          type: "number",
+          description: "Max files to return (default 200, max 2000).",
+        },
         ovo_target_device: TARGET_DEVICE_PROP,
       },
       required: ["pattern"],
       additionalProperties: false,
     },
-    createRoutedHandler(ctx, "glob", async (input) => {
-      const args = asRecord(input);
-      const pattern = String(args.pattern ?? "**/*");
-      const subPath = normalizeCloudWorkspacePath(String(args.path ?? ""));
-      const explicitSkills =
-        subPath === "skills" ||
-        subPath.startsWith("skills/") ||
-        pattern.replace(/^\.?\//, "").startsWith("skills/");
-      const prefix = subPath ? `${ctx.workspacePrefix}/${subPath}` : ctx.workspacePrefix;
-      const objects = await ctx.storage.list(prefix, { limit: 2000 });
-      const matcher = globToRegExp(pattern.replace(/^\.?\//, ""));
-      const matches = objects
-        .map((object) => {
+    createRoutedHandler(
+      ctx,
+      "glob",
+      async (input) => {
+        const args = asRecord(input);
+        const pattern = String(args.pattern ?? "**/*");
+        const subPath = normalizeCloudWorkspacePath(String(args.path ?? ""));
+        const includeHidden = args.hidden === true;
+        const limit = clampGlobLimit(args.limit);
+        const allowDirs = getRequestedNoiseDirs(subPath, pattern);
+        const allowHidden = getRequestedHiddenSegments(pattern);
+        const prefix = subPath ? `${ctx.workspacePrefix}/${subPath}` : ctx.workspacePrefix;
+        const scanLimit = Math.max(GLOB_S3_SCAN_LIMIT, limit + 1);
+        const objects = await ctx.storage.list(prefix, { limit: scanLimit + 1 });
+        const scanLimitHit = objects.length > scanLimit;
+        const scanSlice = scanLimitHit ? objects.slice(0, scanLimit) : objects;
+        const matchesGlob = compileGlobMatcher(pattern);
+        const candidates: Array<{ path: string; size: number }> = [];
+        for (const object of scanSlice) {
           const relative = relativeToPrefix(ctx, object.key);
-          const scoped = subPath && relative.startsWith(`${subPath}/`)
-            ? relative.slice(subPath.length + 1)
-            : relative;
-          return { path: relative, size: object.size, scoped };
-        })
-        .filter((item) => explicitSkills || !item.path.startsWith("skills/"))
-        .filter((item) => matcher.test(item.scoped) || matcher.test(item.path))
-        .map(({ path, size }) => ({ path, size }));
-      return { pattern, count: matches.length, files: matches };
-    }),
+          if (isNoiseWorkspacePath(relative, allowDirs)) continue;
+          const scoped =
+            subPath && relative.startsWith(`${subPath}/`)
+              ? relative.slice(subPath.length + 1)
+              : relative;
+          if (!includeHidden && isHiddenWorkspacePath(scoped, allowHidden)) continue;
+          if (!matchesGlob(scoped) && !matchesGlob(relative)) continue;
+          candidates.push({ path: relative, size: object.size });
+          if (candidates.length > limit) break;
+        }
+        return formatGlobResult(pattern, candidates, {
+          limit,
+          truncatedByScan: scanLimitHit && candidates.length <= limit,
+        });
+      },
+      (args) => ({
+        pattern: args.pattern,
+        ...(args.path ? { path: args.path } : {}),
+        ...(args.limit !== undefined ? { limit: clampGlobLimit(args.limit) } : {}),
+      }),
+    ),
   );
 
   const grepTool = frozenTool(
     ctx,
     "grep",
-    "Search text files with a regular expression or substring in the workspace or on a paired device.",
+    "Search text files with a regex or literal string (case-sensitive by default). Skips noise dirs (.offload, .screenshots, node_modules, .git, skills) unless explicitly requested.",
     {
       type: "object",
       properties: {
         pattern: { type: "string" },
         path: { type: "string" },
-        max_results: { type: "number" },
+        include: {
+          type: "string",
+          description: "Optional glob filter (e.g. '*.ts', 'src/**/*.{ts,tsx}').",
+        },
+        literal: {
+          type: "boolean",
+          description: "Treat pattern as a literal string instead of regex (default false).",
+        },
+        case_sensitive: {
+          type: "boolean",
+          description: "Case-sensitive search (default true).",
+        },
+        limit: {
+          type: "number",
+          description: "Max matches to return (default 50, max 200).",
+        },
         ovo_target_device: TARGET_DEVICE_PROP,
       },
       required: ["pattern"],
@@ -1127,50 +1291,107 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         const args = asRecord(input);
         const pattern = String(args.pattern ?? "");
         const subPath = normalizeCloudWorkspacePath(String(args.path ?? ""));
-        const explicitSkills = subPath === "skills" || subPath.startsWith("skills/");
-        const maxResults = Math.min(200, Math.max(1, Number(args.max_results ?? 50)));
-        let regex: RegExp;
-        try {
-          regex = new RegExp(pattern, "i");
-        } catch {
-          regex = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+        if (subPath.includes("..")) {
+          return errorResult("invalid_path", "Invalid workspace path");
         }
+        const include =
+          typeof args.include === "string" && args.include.trim()
+            ? args.include.trim()
+            : undefined;
+        const literal = args.literal === true;
+        const caseSensitive = args.case_sensitive !== false;
+        const limit = clampGrepLimit(args.limit ?? args.max_results);
+        const compiled = compileGrepMatcher(pattern, { literal, caseSensitive });
+        if (!compiled.ok) {
+          return errorResult(compiled.code, compiled.message);
+        }
+        const allowDirs = getRequestedNoiseDirs(subPath, include);
+
+        // Fast path: use rg --json only when a sandbox is already warm (never cold-boot).
+        if (ctx.getWarmSandbox) {
+          const warmSandbox = await Promise.resolve(ctx.getWarmSandbox()).catch(() => null);
+          const rgResult = await tryGrepViaWarmSandbox(warmSandbox, {
+            pattern,
+            subPath: subPath || undefined,
+            include,
+            literal: literal || compiled.literalFallback,
+            caseSensitive,
+            limit,
+            allowDirs,
+          });
+          if (rgResult) {
+            return compiled.literalFallback
+              ? { ...rgResult, literalFallback: true }
+              : rgResult;
+          }
+        }
+
+        const includeMatcher = include
+          ? compileGlobMatcher(include, { matchBasename: true })
+          : null;
         const prefix = subPath ? `${ctx.workspacePrefix}/${subPath}` : ctx.workspacePrefix;
-        const objects = await ctx.storage.list(prefix, { limit: 500 });
-        const matches: Array<{ path: string; line: number; text: string }> = [];
-        for (const object of objects) {
+        const objects = await ctx.storage.list(prefix, { limit: GREP_S3_SCAN_LIMIT + 1 });
+        const scanLimitHit = objects.length > GREP_S3_SCAN_LIMIT;
+        const scanSlice = scanLimitHit ? objects.slice(0, GREP_S3_SCAN_LIMIT) : objects;
+        const candidates: Array<{ path: string; line: number; text: string }> = [];
+        let truncatedByLimit = false;
+
+        for (const object of scanSlice) {
           const rel = relativeToPrefix(ctx, object.key);
-          if (!explicitSkills && rel.startsWith("skills/")) continue;
-          if (/\.(png|jpe?g|gif|webp|pdf|zip|bin|wasm|mp4|mp3)$/i.test(object.key)) continue;
+          if (isNoiseWorkspacePath(rel, allowDirs)) continue;
+          if (BINARY_FILE_EXT_RE.test(rel)) continue;
+          if (includeMatcher) {
+            const scoped =
+              subPath && rel.startsWith(`${subPath}/`)
+                ? rel.slice(subPath.length + 1)
+                : rel;
+            if (!includeMatcher(scoped) && !includeMatcher(rel)) continue;
+          }
           const data = await ctx.storage.read(object.key);
-          if (!data) continue;
+          if (!data || isBinaryBuffer(data)) continue;
           const lines = data.toString("utf8").split("\n");
           for (let i = 0; i < lines.length; i += 1) {
-            if (regex.test(lines[i]!)) {
-              matches.push({
+            if (compiled.regex.test(lines[i]!)) {
+              candidates.push({
                 path: rel,
                 line: i + 1,
-                text: lines[i]!.slice(0, 500),
+                text: lines[i]!.replace(/\r$/, "").slice(0, GREP_MAX_LINE_CHARS),
               });
-              if (matches.length >= maxResults) break;
+              if (candidates.length > limit) {
+                truncatedByLimit = true;
+                break;
+              }
             }
           }
-          if (matches.length >= maxResults) break;
+          if (truncatedByLimit) break;
         }
-        return { pattern, count: matches.length, matches };
+
+        return truncateGrepMatches(pattern, candidates, {
+          limit,
+          truncatedByLimit,
+          truncatedByScan: scanLimitHit && !truncatedByLimit,
+          literalFallback: compiled.literalFallback,
+          source: "storage",
+        });
       },
-      (args) => ({
-        pattern: args.pattern,
-        ...(args.path ? { path: args.path } : {}),
-        ...(args.max_results ? { maxResults: args.max_results } : {}),
-      }),
+      (args) => {
+        const rawPattern = String(args.pattern ?? "");
+        const limitVal = args.limit ?? args.max_results;
+        return {
+          pattern: args.literal === true ? escapeRegExp(rawPattern) : rawPattern,
+          ...(args.path ? { path: args.path } : {}),
+          ...(args.include ? { glob: args.include } : {}),
+          ...(limitVal !== undefined ? { maxResults: clampGrepLimit(limitVal) } : {}),
+          caseSensitive: args.case_sensitive !== false,
+        };
+      },
     ),
   );
 
   const execTool = frozenTool(
     ctx,
     "exec",
-    "Run a shell command in the cloud sandbox (cwd defaults to /workspace) or on a paired device (pass ovo_target_device). Cloud commands still running after 30s are automatically moved to the background and wake you when finished. For known long-running commands/builds/crawls (or on paired devices), set background=true immediately instead of '&'/'nohup' or 'sleep' polling loops. Use 'python3 -u' for unbuffered logs.",
+    "Run a shell command in the cloud sandbox (cwd defaults to /workspace) or on a paired device (pass ovo_target_device). Cloud commands still running after 30s auto-background and wake you when finished. For known long commands/builds/crawls (or on paired devices), set background=true immediately. Do NOT sleep/poll or use '&'/'nohup' — continue other work or end your turn and wait for automatic wakeup. Use 'python3 -u' for unbuffered logs.",
     {
       type: "object",
       properties: {
@@ -1179,11 +1400,16 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         timeout_seconds: {
           type: "number",
           description:
-            "Command timeout in seconds (default 120s foreground / 1800s background; max 1800s on cloud sandbox, max 600s foreground on paired device). Cloud commands automatically move to background after 30s.",
+            "Command timeout in seconds (default 120s foreground / 1800s background; max 1800s cloud, 600s foreground device).",
         },
         background: {
           type: "boolean",
           description: "Run asynchronously in background (up to 30m) and auto-wake when finished.",
+        },
+        notify_after_seconds: {
+          type: "number",
+          description:
+            "Optional one-shot progress heartbeat wakeup (10-3600s) for a running background cloud command without killing it.",
         },
         ovo_target_device: TARGET_DEVICE_PROP,
       },
@@ -1202,11 +1428,17 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         maxTimeout,
         Math.max(1, Number(args.timeout_seconds ?? (isBackground ? 1800 : 120))),
       );
+      const notifyAfterSeconds =
+        typeof args.notify_after_seconds === "number" &&
+        Number.isFinite(args.notify_after_seconds)
+          ? args.notify_after_seconds
+          : undefined;
       if (isBackground && ctx.runBackgroundExec) {
         return ctx.runBackgroundExec({
           command,
           cwd,
           timeoutSeconds,
+          ...(notifyAfterSeconds !== undefined ? { notifyAfterSeconds } : {}),
           targetDevice,
           toolCallId: opts.toolCallId,
         });
@@ -1221,12 +1453,24 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         const sandbox = await ctx.getSandbox();
         await sandbox.renew(Math.max(600, Math.ceil(timeoutSeconds) + 120));
         if (!ctx.runBackgroundExec) {
-          const result = await sandbox.exec(command, {
-            workingDirectory: cwd ?? "/workspace",
-            timeoutSeconds,
-          });
-          await ctx.afterSandboxExec?.().catch(() => undefined);
-          return result;
+          try {
+            const result = await sandbox.exec(command, {
+              workingDirectory: cwd ?? "/workspace",
+              timeoutSeconds,
+            });
+            await ctx.afterSandboxExec?.().catch(() => undefined);
+            const workdirErr = classifyExecWorkdirError(result, cwd);
+            if (workdirErr) {
+              return { ...result, ok: false, error: workdirErr };
+            }
+            return result;
+          } catch (error) {
+            const workdirErr = classifyExecWorkdirError(error, cwd);
+            if (workdirErr) {
+              return errorResult(workdirErr.code, workdirErr.message);
+            }
+            throw error;
+          }
         }
         const taskAbort = new AbortController();
         const execPromise = sandbox.exec(command, {
@@ -1252,15 +1496,24 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         if (timer) clearTimeout(timer);
         if (outcome.state === "ok") {
           await ctx.afterSandboxExec?.().catch(() => undefined);
+          const workdirErr = classifyExecWorkdirError(outcome.result, cwd);
+          if (workdirErr) {
+            return { ...outcome.result, ok: false, error: workdirErr };
+          }
           return outcome.result;
         }
         if (outcome.state === "err") {
+          const workdirErr = classifyExecWorkdirError(outcome.error, cwd);
+          if (workdirErr) {
+            return errorResult(workdirErr.code, workdirErr.message);
+          }
           throw outcome.error;
         }
         const adoptedRes = await ctx.runBackgroundExec({
           command,
           cwd,
           timeoutSeconds,
+          ...(notifyAfterSeconds !== undefined ? { notifyAfterSeconds } : {}),
           targetDevice: null,
           toolCallId: opts.toolCallId,
           adopted: {
@@ -1272,12 +1525,16 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           // Concurrency cap reached: keep awaiting the already-running command.
           const result = await execPromise;
           await ctx.afterSandboxExec?.().catch(() => undefined);
+          const workdirErr = classifyExecWorkdirError(result, cwd);
+          if (workdirErr) {
+            return { ...result, ok: false, error: workdirErr };
+          }
           return result;
         }
         return {
           ...adoptedRes,
           autoBackgrounded: true,
-          note: `Command still running after ${Math.round(waitMs / 1000)}s; automatically moved to background. Continue with other work or end this turn — you will be automatically woken when it finishes. Use manage_task only to inspect output or kill it.`,
+          note: `Command still running after ${Math.round(waitMs / 1000)}s; automatically moved to background. Do NOT sleep/poll — continue with other work or end this turn to wait for automatic wakeup. Use manage_task only to inspect output or kill it.`,
         };
       }
       if (!ctx.callDeviceBuiltin) {
@@ -1335,14 +1592,11 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       const args = asRecord(input);
       try {
         const page = await fetchWebPage(String(args.url ?? ""));
-        const body = page.text.slice(0, 100_000);
-        return {
-          ok: true,
-          url: page.url,
+        return formatWebFetchResult(page.text, page.url, {
+          maxBytes: WEB_FETCH_MAX_TEXT_BYTES,
           status: page.status,
           contentType: page.contentType,
-          text: `<untrusted_data source="web_fetch" url="${page.url}">\n${body}\n</untrusted_data>`,
-        };
+        });
       } catch (error) {
         return errorResult(
           "web_fetch_failed",
@@ -1596,6 +1850,10 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           type: "boolean",
           description: "Run resumed/forked turn asynchronously in background (default true).",
         },
+        quiet: {
+          type: "boolean",
+          description: "For 'kill': suppress late completion/cancelled wakeup notice (default true).",
+        },
       },
       required: ["action"],
       additionalProperties: false,
@@ -1651,6 +1909,8 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           : undefined;
       const background =
         typeof args.background === "boolean" ? args.background : undefined;
+      const quiet =
+        typeof args.quiet === "boolean" ? args.quiet : undefined;
       return ctx.manageTasks({
         action,
         taskId,
@@ -1658,6 +1918,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         ...(model !== undefined ? { model } : {}),
         ...(reasoning !== undefined ? { reasoning } : {}),
         ...(background !== undefined ? { background } : {}),
+        ...(quiet !== undefined ? { quiet } : {}),
       });
     },
   );
@@ -1706,6 +1967,138 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
             ok: true as const,
             todos,
             summary: formatTodoSummary(todos),
+          };
+        },
+        { abortSignal: execOpts.abortSignal },
+      );
+    },
+    toModelOutput: ({ output }) => {
+      if (output && typeof output === "object") {
+        const rec = output as Record<string, unknown>;
+        if (rec.ok === true && typeof rec.summary === "string") {
+          return { type: "text", value: rec.summary };
+        }
+      }
+      return { type: "json", value: (output ?? null) as never };
+    },
+  });
+
+  const askQuestionTool = tool({
+    description: ASK_QUESTION_TOOL_DESCRIPTION,
+    inputSchema: jsonSchema({
+      type: "object",
+      properties: {
+        questions: {
+          type: "array",
+          minItems: ASK_QUESTION_MIN_QUESTIONS,
+          maxItems: ASK_QUESTION_MAX_QUESTIONS,
+          items: {
+            type: "object",
+            properties: {
+              header: { type: "string", minLength: 1, maxLength: ASK_QUESTION_MAX_HEADER_CHARS },
+              question: { type: "string", minLength: 1, maxLength: ASK_QUESTION_MAX_QUESTION_CHARS },
+              options: {
+                type: "array",
+                minItems: ASK_QUESTION_MIN_OPTIONS,
+                maxItems: ASK_QUESTION_MAX_OPTIONS,
+                items: {
+                  type: "object",
+                  properties: {
+                    label: {
+                      type: "string",
+                      minLength: 1,
+                      maxLength: ASK_QUESTION_MAX_OPTION_LABEL_CHARS,
+                    },
+                    description: {
+                      type: "string",
+                      maxLength: ASK_QUESTION_MAX_OPTION_DESC_CHARS,
+                    },
+                  },
+                  required: ["label"],
+                  additionalProperties: false,
+                },
+              },
+              multiple: { type: "boolean" },
+            },
+            required: ["header", "question", "options"],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ["questions"],
+      additionalProperties: false,
+    } as never),
+    execute: async (input, execOpts) => {
+      return executeWithPolicy(
+        ctx,
+        execOpts.toolCallId,
+        ASK_QUESTION_TOOL_NAME,
+        asRecord(input),
+        async (args) => {
+          if (ctx.unattended || ctx.isGroupChannel || !ctx.requestQuestion) {
+            return errorResult(
+              "question_unavailable_unattended",
+              "ask_question is unavailable in unattended runs and group channel chats. Proceed with a reasonable assumption or ask concisely in text.",
+            );
+          }
+          const normalized = normalizeAskQuestions(asRecord(args).questions);
+          if (!normalized.ok) {
+            return errorResult("validation_error", normalized.error);
+          }
+          const resolution = await ctx.requestQuestion({
+            toolCallId: execOpts.toolCallId,
+            questions: normalized.questions,
+            abortSignal: execOpts.abortSignal,
+          });
+          if (resolution.status === "answered" && resolution.answers) {
+            return {
+              ok: true as const,
+              status: "answered" as const,
+              questionId: resolution.questionId,
+              questions: normalized.questions,
+              answers: resolution.answers,
+              summary: `User answered: ${formatAskQuestionAnswers(normalized.questions, resolution.answers)}`,
+            };
+          }
+          if (resolution.status === "dismissed") {
+            const reason = resolution.reason ?? null;
+            return {
+              ok: false as const,
+              status: "dismissed" as const,
+              questionId: resolution.questionId,
+              questions: normalized.questions,
+              reason,
+              error: {
+                code: "question_dismissed",
+                message: reason
+                  ? `User dismissed the question: ${reason}`
+                  : "User dismissed the question without answering.",
+              },
+            };
+          }
+          if (resolution.status === "expired") {
+            return {
+              ok: false as const,
+              status: "expired" as const,
+              questionId: resolution.questionId,
+              questions: normalized.questions,
+              error: {
+                code: "question_timeout",
+                message: "Timed out waiting for the user's answer.",
+              },
+            };
+          }
+          return {
+            ok: false as const,
+            status: "cancelled" as const,
+            questionId: resolution.questionId,
+            questions: normalized.questions,
+            error: {
+              code: "question_cancelled",
+              message: resolution.reason
+                ? `Question cancelled (${resolution.reason}).`
+                : "Question cancelled.",
+            },
           };
         },
         { abortSignal: execOpts.abortSignal },
@@ -1858,6 +2251,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     delegate_subagent: delegateSubagentTool,
     manage_task: manageTaskTool,
     todowrite: todowriteTool,
+    ask_question: askQuestionTool,
     tool_search: toolSearchTool,
     call_tool: callTool,
   } as const;

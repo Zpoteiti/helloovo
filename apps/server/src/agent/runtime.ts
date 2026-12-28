@@ -37,6 +37,11 @@ import {
   approvalSignaturePayload,
   cancelPendingApprovalsForConversation,
 } from "./approvals.js";
+import {
+  ASK_QUESTION_TIMEOUT_MS,
+  askQuestionManager,
+  cancelPendingQuestionsForConversation,
+} from "./ask-question.js";
 import { eventBus, type RunEventInput } from "./event-bus.js";
 import {
   createFrozenTools,
@@ -45,20 +50,30 @@ import {
 import { createSharedToolCallbacks } from "./tool-context.js";
 import {
   BACKGROUND_EXEC_TIMEOUT_MS,
+  BG_EXEC_LOG_PREVIEW_BYTES,
+  BG_EXEC_LOG_TAIL_BYTES,
   MAX_BACKGROUND_WAKEUP_DEPTH,
+  backgroundExecLogRelPath,
+  backgroundExecWorkspaceLogPath,
   buildBackgroundTaskNoticeParts,
   cancelBackgroundTasksForParentRun,
+  checkDueBackgroundTaskNotifications,
+  clampNotifyAfterSeconds,
   clearRunWakeups,
   countWakeupDepth,
   drainRunWakeups,
   enqueueRunWakeup,
+  extractUtf8Tail,
   formatBackgroundTaskNotice,
   registerBackgroundTask,
   reserveBackgroundTaskSlot,
+  setBackgroundTaskNotifyTimer,
   unregisterBackgroundTask,
   type BackgroundTaskNotice,
   type BackgroundTaskStatus,
 } from "./background-tasks.js";
+import { formatKeepEndsPreview } from "./tool-output-persistence.js";
+import type { SandboxExecResult } from "./sandbox.js";
 import {
   createManageTasksHandler,
   createRunSubagentHandler,
@@ -82,6 +97,7 @@ import {
   REPLICA_ID,
   isReplicaAlive,
   publishJson,
+  subscribeJson,
 } from "../infra/redis.js";
 import {
   SELF_CONFIG_TOOLS,
@@ -157,6 +173,30 @@ import { scoreToolSearchMatch } from "./tool-search.js";
 const LEASE_DURATION_MS = 60_000;
 const LEASE_HEARTBEAT_MS = 20_000;
 const APPROVAL_TIMEOUT_MS = 10 * 60_000;
+const REMOTE_EXEC_BUFFER_MAX_CHARS = 500_000;
+
+export interface RunBackgroundExecInput {
+  command: string;
+  cwd?: string;
+  timeoutSeconds: number;
+  targetDevice: string | null;
+  toolCallId: string;
+  notifyAfterSeconds?: number;
+  adopted?: {
+    promise: Promise<SandboxExecResult>;
+    abort: AbortController;
+  };
+}
+
+export interface RunBackgroundExecResult {
+  ok: boolean;
+  taskId?: string;
+  status?: "running";
+  logPath?: string;
+  notifyAt?: string | null;
+  note?: string;
+  error?: { code: string; message: string };
+}
 
 export function resolveMirrorFallbackReply(input: {
   conversationKind: string;
@@ -682,6 +722,7 @@ async function executeRun(runId: string): Promise<void> {
         targetDevice: row.targetDevice,
       })),
       getSandbox: managedSandbox.getSandbox,
+      getWarmSandbox: managedSandbox.getWarmSandbox,
       onCloudFileWrite: managedSandbox.onCloudFileWrite,
       afterSandboxExec: managedSandbox.afterSandboxExec,
       emit: (payload) => emit(runId, payload),
@@ -831,6 +872,54 @@ async function executeRun(runId: string): Promise<void> {
           secretValues: decision.secretValues,
         };
       },
+      requestQuestion: async (questionInput) => {
+        const questionId = crypto.randomUUID();
+        const expiresAt = new Date(Date.now() + ASK_QUESTION_TIMEOUT_MS);
+        const record = {
+          questionId,
+          runId,
+          conversationId: run.conversationId,
+          toolCallId: questionInput.toolCallId,
+          userId: run.userId,
+          questions: questionInput.questions,
+          expiresAt: expiresAt.toISOString(),
+          ownerReplicaId: REPLICA_ID,
+        };
+        const waitSignal = questionInput.abortSignal
+          ? AbortSignal.any([abort.signal, questionInput.abortSignal])
+          : abort.signal;
+        emit(runId, {
+          type: "ask_question_requested",
+          questionId,
+          conversationId: run.conversationId,
+          toolCallId: questionInput.toolCallId,
+          questions: questionInput.questions,
+          requiredUserId: run.userId,
+          expiresAt: record.expiresAt,
+        });
+        const resolution = await askQuestionManager.registerAndWait(
+          record,
+          ASK_QUESTION_TIMEOUT_MS,
+          waitSignal,
+        );
+        if (!resolution.emittedByHandler) {
+          emit(runId, {
+            type: "ask_question_resolved",
+            questionId,
+            conversationId: run.conversationId,
+            status: resolution.status,
+            ...(resolution.answers !== undefined ? { answers: resolution.answers } : {}),
+            reason: resolution.reason ?? null,
+            resolvedByUserId: resolution.resolvedByUserId ?? null,
+          });
+        }
+        return {
+          questionId,
+          status: resolution.status,
+          ...(resolution.answers !== undefined ? { answers: resolution.answers } : {}),
+          reason: resolution.reason ?? null,
+        };
+      },
       callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
       mcpSearchTools: async (query, targetDevice) => {
         const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
@@ -915,7 +1004,7 @@ async function executeRun(runId: string): Promise<void> {
         callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
         onBackgroundWakeup: (convId) => triggerBackgroundWakeupRun(convId),
       }),
-      runBackgroundExec: async (execInput) => {
+      runBackgroundExec: async (execInput: RunBackgroundExecInput): Promise<RunBackgroundExecResult> => {
         const target = execInput.targetDevice ?? "server";
         const isCloud = isReservedCloudTarget(execInput.targetDevice);
         if (isCloud && !sandboxProvider.enabled) {
@@ -928,6 +1017,13 @@ async function executeRun(runId: string): Promise<void> {
           };
         }
         const taskId = crypto.randomUUID();
+        const notifyAfterSeconds = clampNotifyAfterSeconds(execInput.notifyAfterSeconds);
+        const notifyAt =
+          notifyAfterSeconds !== null
+            ? new Date(Date.now() + notifyAfterSeconds * 1000)
+            : null;
+        const logRelPath = backgroundExecLogRelPath(taskId);
+        const workspaceLogPath = backgroundExecWorkspaceLogPath(taskId);
         const commandSummary = execInput.command.trim().replace(/\s+/g, " ").slice(0, 200);
         const reserved = await reserveBackgroundTaskSlot({
           taskId,
@@ -939,6 +1035,7 @@ async function executeRun(runId: string): Promise<void> {
           label: commandSummary || "exec",
           targetDevice: target,
           commandSummary,
+          notifyAt,
           permissionMode: run.permissionMode,
           triggerSource: run.triggerSource,
         });
@@ -950,13 +1047,26 @@ async function executeRun(runId: string): Promise<void> {
         }
         const taskAbort = execInput.adopted?.abort ?? new AbortController();
         const timeoutMs = Math.min(BACKGROUND_EXEC_TIMEOUT_MS, execInput.timeoutSeconds * 1000);
+        let liveStdout = "";
+        let liveStderr = "";
         registerBackgroundTask({
           taskId,
           conversationId: run.conversationId,
           parentRunId: runId,
           userId: run.userId,
           abort: taskAbort,
+          getLogTail: () => {
+            const joined = [liveStdout, liveStderr].filter(Boolean).join("\n");
+            return joined ? extractUtf8Tail(joined, BG_EXEC_LOG_TAIL_BYTES) : "";
+          },
         });
+        if (notifyAfterSeconds !== null) {
+          const timer = setTimeout(() => {
+            void checkDueBackgroundTaskNotifications({ taskId }).catch(() => 0);
+          }, notifyAfterSeconds * 1000);
+          timer.unref?.();
+          setBackgroundTaskNotifyTimer(taskId, timer);
+        }
         const convId = run.conversationId;
         const finishExec = async (
           finalStatus: BackgroundTaskStatus,
@@ -966,12 +1076,23 @@ async function executeRun(runId: string): Promise<void> {
         ) => {
           unregisterBackgroundTask(taskId);
           if (finalStatus === "cancelled") {
+            let savedLogPath: string | null = null;
+            if (summaryText.length > 0) {
+              try {
+                await workspaceStorage.write(`${workspacePrefix}/${logRelPath}`, summaryText, "text/plain");
+                savedLogPath = workspaceLogPath;
+              } catch {
+                savedLogPath = null;
+              }
+            }
             await db
               .update(backgroundTasks)
               .set({
                 status: "cancelled",
                 errorCode,
                 errorMessage,
+                ...(savedLogPath ? { logPath: savedLogPath } : {}),
+                notifyAt: null,
                 wakePending: false,
                 finishedAt: new Date(),
                 updatedAt: new Date(),
@@ -980,18 +1101,34 @@ async function executeRun(runId: string): Promise<void> {
               .catch(() => undefined);
             return;
           }
-          let finalSummary = summaryText;
-          if (summaryText.length > 8000) {
-            const spillRel = `.offload/exec-${taskId}.log`;
-            const spillKey = `${workspacePrefix}/${spillRel}`;
-            await workspaceStorage.write(spillKey, summaryText, "text/plain").catch(() => undefined);
-            finalSummary = `${summaryText.slice(-6000)}\n\n[Full output saved to /workspace/${spillRel}]`;
+          let savedLogPath: string | null = null;
+          if (summaryText.length > 0) {
+            try {
+              await workspaceStorage.write(`${workspacePrefix}/${logRelPath}`, summaryText, "text/plain");
+              savedLogPath = workspaceLogPath;
+            } catch {
+              savedLogPath = null;
+            }
           }
+          let finalSummary = summaryText;
+          if (Buffer.byteLength(summaryText, "utf8") > BG_EXEC_LOG_PREVIEW_BYTES) {
+            finalSummary = savedLogPath
+              ? formatKeepEndsPreview(summaryText, savedLogPath, {
+                  headBytes: 1024,
+                  tailBytes: 4000,
+                })
+              : extractUtf8Tail(summaryText, 6000);
+          }
+          const logTail = summaryText
+            ? extractUtf8Tail(summaryText, BG_EXEC_LOG_TAIL_BYTES)
+            : null;
           const [settled] = await db
             .update(backgroundTasks)
             .set({
               status: finalStatus,
               resultSummary: finalSummary || null,
+              logPath: savedLogPath,
+              notifyAt: null,
               errorCode,
               errorMessage,
               wakePending: true,
@@ -1006,6 +1143,8 @@ async function executeRun(runId: string): Promise<void> {
             kind: "exec",
             role: `exec (${target})`,
             status: finalStatus,
+            logPath: savedLogPath,
+            logTail,
             steps: 1,
             toolCallCount: 1,
             summary: finalSummary,
@@ -1092,8 +1231,6 @@ async function executeRun(runId: string): Promise<void> {
               .catch(() => undefined);
             let outOffset = 0;
             let errOffset = 0;
-            let stdoutAcc = "";
-            let stderrAcc = "";
             const deadline = Date.now() + timeoutMs + 30_000;
             let delayMs = 1500;
             let consecutivePollErrors = 0;
@@ -1110,7 +1247,7 @@ async function executeRun(runId: string): Promise<void> {
                 await sharedCallbacks
                   .callDeviceBuiltin!(target, "exec_kill", { jobId })
                   .catch(() => undefined);
-                await finishExec("failed", `${stdoutAcc}\n${stderrAcc}`, "timeout", "Background exec timed out");
+                await finishExec("failed", `${liveStdout}\n${liveStderr}`, "timeout", "Background exec timed out");
                 return;
               }
               await new Promise((r) => setTimeout(r, delayMs));
@@ -1134,7 +1271,7 @@ async function executeRun(runId: string): Promise<void> {
                 const msg = pollErr instanceof Error ? pollErr.message : String(pollErr);
                 await finishExec(
                   "failed",
-                  `${stdoutAcc}\n${stderrAcc}`.trim(),
+                  `${liveStdout}\n${liveStderr}`.trim(),
                   "poll_failed",
                   `Failed polling remote exec after ${consecutivePollErrors} attempts: ${msg}`,
                 );
@@ -1147,18 +1284,22 @@ async function executeRun(runId: string): Promise<void> {
                 stderr?: string;
                 offsets?: { stdout?: number; stderr?: number };
               };
-              if (poll.stdout) stdoutAcc += poll.stdout;
-              if (poll.stderr) stderrAcc += poll.stderr;
+              if (poll.stdout) liveStdout += poll.stdout;
+              if (poll.stderr) liveStderr += poll.stderr;
               if (typeof poll.offsets?.stdout === "number") outOffset = poll.offsets.stdout;
               if (typeof poll.offsets?.stderr === "number") errOffset = poll.offsets.stderr;
-              if (stdoutAcc.length > 100_000) stdoutAcc = stdoutAcc.slice(-100_000);
-              if (stderrAcc.length > 100_000) stderrAcc = stderrAcc.slice(-100_000);
+              if (liveStdout.length > REMOTE_EXEC_BUFFER_MAX_CHARS) {
+                liveStdout = liveStdout.slice(-REMOTE_EXEC_BUFFER_MAX_CHARS);
+              }
+              if (liveStderr.length > REMOTE_EXEC_BUFFER_MAX_CHARS) {
+                liveStderr = liveStderr.slice(-REMOTE_EXEC_BUFFER_MAX_CHARS);
+              }
               if (poll.status === "exited") {
                 const code = typeof poll.exitCode === "number" ? poll.exitCode : 0;
                 const combined = [
                   `exit_code: ${code}`,
-                  stdoutAcc ? `stdout:\n${stdoutAcc}` : "",
-                  stderrAcc ? `stderr:\n${stderrAcc}` : "",
+                  liveStdout ? `stdout:\n${liveStdout}` : "",
+                  liveStderr ? `stderr:\n${liveStderr}` : "",
                 ]
                   .filter(Boolean)
                   .join("\n\n");
@@ -1190,7 +1331,11 @@ async function executeRun(runId: string): Promise<void> {
           ok: true,
           taskId,
           status: "running" as const,
-          note: `Background exec launched on ${target}. Continue with other work; you will be automatically notified when it finishes. Use manage_task only to inspect output or kill it.`,
+          logPath: workspaceLogPath,
+          ...(notifyAt ? { notifyAt: notifyAt.toISOString() } : {}),
+          note: notifyAt
+            ? `Background exec launched on ${target} (progress check scheduled in ${notifyAfterSeconds}s). Continue with other work; you will be automatically notified. Full logs will be saved to ${workspaceLogPath} when complete. Use manage_task only to inspect output or kill it.`
+            : `Background exec launched on ${target}. Continue with other work; you will be automatically notified when it finishes. Full logs will be saved to ${workspaceLogPath} when complete. Use manage_task only to inspect output or kill it.`,
         };
       },
       manageTasks: createManageTasksHandler({
@@ -1370,26 +1515,37 @@ async function executeRun(runId: string): Promise<void> {
                 and(
                   eq(backgroundTasks.conversationId, run.conversationId),
                   eq(backgroundTasks.wakePending, true),
-                  inArray(backgroundTasks.status, ["completed", "failed", "interrupted"]),
+                  inArray(backgroundTasks.status, [
+                    "completed",
+                    "failed",
+                    "cancelled",
+                    "interrupted",
+                  ]),
                 ),
               )
               .returning()
               .catch(() => []);
         const fresh: BackgroundTaskNotice[] = [];
         for (const notice of memNotices) {
-          if (seenWakeupIds.has(notice.taskId)) continue;
-          seenWakeupIds.add(notice.taskId);
+          const wakeupKey = `${notice.taskId}:${notice.noticeKind ?? "completed"}`;
+          if (seenWakeupIds.has(wakeupKey)) continue;
+          seenWakeupIds.add(wakeupKey);
           fresh.push(notice);
         }
         for (const row of dbNotices) {
-          if (seenWakeupIds.has(row.id)) continue;
-          seenWakeupIds.add(row.id);
+          const wakeupKey = `${row.id}:completed`;
+          if (seenWakeupIds.has(wakeupKey)) continue;
+          seenWakeupIds.add(wakeupKey);
           fresh.push({
             taskId: row.id,
             kind: row.kind,
             role: row.role ?? "Subagent",
             modelId: row.modelId,
             status: row.status as BackgroundTaskStatus,
+            logPath: row.logPath ?? null,
+            logTail: row.resultSummary
+              ? extractUtf8Tail(row.resultSummary, BG_EXEC_LOG_TAIL_BYTES)
+              : null,
             steps: row.steps,
             toolCallCount: row.toolCallCount,
             summary: row.resultSummary ?? "",
@@ -1756,6 +1912,68 @@ async function enqueueRun(
   return runId;
 }
 
+let unsubscribeProgressWakeup: (() => void) | null = null;
+
+export function initProgressWakeupCluster(): void {
+  unsubscribeProgressWakeup?.();
+  unsubscribeProgressWakeup = subscribeJson(
+    REDIS_CHANNELS.CTRL_WAKE_PROGRESS,
+    (payload) => {
+      const msg = payload as {
+        runId?: unknown;
+        notice?: BackgroundTaskNotice;
+      } | null;
+      if (!msg || typeof msg.runId !== "string" || !msg.runId || !msg.notice) {
+        return;
+      }
+      if (hasActiveRunHandle(msg.runId)) {
+        enqueueRunWakeup(msg.runId, msg.notice);
+      }
+    },
+  );
+}
+
+export async function triggerBackgroundProgressWakeup(
+  conversationId: string,
+  notice: BackgroundTaskNotice,
+): Promise<void> {
+  const active = await findActiveRun(conversationId);
+  if (active) {
+    if (hasActiveRunHandle(active.id)) {
+      enqueueRunWakeup(active.id, notice);
+    } else {
+      await publishJson(REDIS_CHANNELS.CTRL_WAKE_PROGRESS, {
+        runId: active.id,
+        notice,
+      });
+    }
+    return;
+  }
+  if (await hasActiveVoiceCallAsync(conversationId)) return;
+  const conversation = await findConversationById(conversationId);
+  if (!conversation) return;
+  const recentMessages = await listMessages(conversationId);
+  if (countWakeupDepth(recentMessages) >= MAX_BACKGROUND_WAKEUP_DEPTH) {
+    console.warn(
+      `[tasks] wakeup chain depth limit (${MAX_BACKGROUND_WAKEUP_DEPTH}) reached for conversation ${conversationId}; skipping progress wakeup run`,
+    );
+    return;
+  }
+  await appendMessage({
+    conversationId,
+    role: "system_divider",
+    partsJson: buildBackgroundTaskNoticeParts([notice]),
+    userId: conversation.ownerUserId,
+  });
+  await enqueueRun({
+    conversationId,
+    userId: conversation.ownerUserId,
+    triggerSource: "heartbeat",
+    modelJson: conversation.lastUsedModelJson,
+    permissionMode: conversation.permissionMode,
+  });
+}
+
 export async function triggerBackgroundWakeupRun(conversationId: string): Promise<void> {
   const active = await findActiveRun(conversationId);
   if (active) return;
@@ -1767,7 +1985,12 @@ export async function triggerBackgroundWakeupRun(conversationId: string): Promis
       and(
         eq(backgroundTasks.conversationId, conversationId),
         eq(backgroundTasks.wakePending, true),
-        inArray(backgroundTasks.status, ["completed", "failed", "interrupted"]),
+        inArray(backgroundTasks.status, [
+          "completed",
+          "failed",
+          "cancelled",
+          "interrupted",
+        ]),
       ),
     );
   if (settled.length === 0) return;
@@ -1804,6 +2027,10 @@ export async function triggerBackgroundWakeupRun(conversationId: string): Promis
         role: row.role ?? "Subagent",
         modelId: row.modelId,
         status: row.status as BackgroundTaskStatus,
+        logPath: row.logPath ?? null,
+        logTail: row.resultSummary
+          ? extractUtf8Tail(row.resultSummary, BG_EXEC_LOG_TAIL_BYTES)
+          : null,
         steps: row.steps,
         toolCallCount: row.toolCallCount,
         summary: row.resultSummary ?? "",
@@ -2018,6 +2245,10 @@ export async function dispatchUserMessage(input: {
   }
 
   if (active) {
+    await cancelPendingQuestionsForConversation(
+      input.conversationId,
+      "superseded_by_new_message",
+    );
     const [pendingRow] = await db
       .insert(pendingMessages)
       .values({
@@ -2179,6 +2410,7 @@ export async function cancelRun(runId: string): Promise<boolean> {
   if (run.status === "waiting_approval") {
     await cancelPendingApprovalsForConversation(run.conversationId, "run_cancelled");
   }
+  await cancelPendingQuestionsForConversation(run.conversationId, "run_cancelled");
   const localHandle = getActiveRunHandle(runId);
   localHandle?.abort.abort(new Error("cancelled"));
   let remoteOwnerAlive = false;

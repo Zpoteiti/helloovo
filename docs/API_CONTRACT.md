@@ -84,10 +84,15 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `GET /api/approvals/saved`
 - `DELETE /api/approvals/saved/:id`
 
+### `ask-questions.ts`
+- `POST /api/conversations/:id/questions/:questionId/answer`
+- `POST /api/conversations/:id/questions/:questionId/dismiss`
+
 ### `automations.ts`
 - `GET /api/automations`
 - `POST /api/automations/crons`
 - `DELETE /api/automations/crons/:id`
+- `PATCH /api/automations/crons/:id`
 - `PUT /api/automations/dream`
 - `PUT /api/automations/heartbeat`
 - `POST /api/automations/webhooks`
@@ -156,6 +161,8 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `DELETE /api/mcp/servers/:id`
 
 ### `me.ts`
+- `POST /api/account/password`
+- `GET /api/account/password-status`
 - `GET /api/avatars/:userId/:filename`
 - `DELETE /api/me`
 - `GET /api/me`
@@ -229,6 +236,7 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `GET /api/voice/models`
 
 ### `workspaces.ts`
+- `GET /api/attachments/raw`
 - `GET /api/workspaces`
 - `POST /api/workspaces`
 - `DELETE /api/workspaces/:id`

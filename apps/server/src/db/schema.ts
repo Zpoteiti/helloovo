@@ -561,6 +561,8 @@ export const backgroundTasks = pgTable(
     steps: integer("steps").notNull().default(0),
     toolCallCount: integer("tool_call_count").notNull().default(0),
     wakePending: boolean("wake_pending").notNull().default(false),
+    logPath: text("log_path"),
+    notifyAt: timestamp("notify_at", { withTimezone: true }),
     startedAt: timestamp("started_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -573,6 +575,9 @@ export const backgroundTasks = pgTable(
       table.status,
     ),
     index("background_tasks_user_status_idx").on(table.userId, table.status),
+    index("background_tasks_notify_due_idx")
+      .on(table.status, table.notifyAt)
+      .where(sql`${table.status} = 'running' AND ${table.notifyAt} IS NOT NULL`),
   ],
 );
 

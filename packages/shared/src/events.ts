@@ -1,5 +1,17 @@
 import { z } from "zod";
 import { ApprovalStatusSchema, RunStatusSchema } from "./enums.js";
+import {
+  AskQuestionAnswersSchema,
+  AskQuestionPromptSchema,
+} from "./ask-question.js";
+
+export const AskQuestionStatusSchema = z.enum([
+  "answered",
+  "dismissed",
+  "expired",
+  "cancelled",
+]);
+export type AskQuestionStatus = z.infer<typeof AskQuestionStatusSchema>;
 
 export const ToolResultImageSchema = z.object({
   url: z.string(),
@@ -69,6 +81,28 @@ export const RunStreamEventSchema = z.discriminatedUnion("type", [
     approvalId: z.string(),
     status: ApprovalStatusSchema,
     decidedByUserId: z.string().nullable(),
+  }),
+  z.object({
+    seq: z.number().int().nonnegative(),
+    runId: z.string(),
+    type: z.literal("ask_question_requested"),
+    questionId: z.string(),
+    conversationId: z.string(),
+    toolCallId: z.string(),
+    questions: z.array(AskQuestionPromptSchema),
+    requiredUserId: z.string(),
+    expiresAt: z.string(),
+  }),
+  z.object({
+    seq: z.number().int().nonnegative(),
+    runId: z.string(),
+    type: z.literal("ask_question_resolved"),
+    questionId: z.string(),
+    conversationId: z.string(),
+    status: AskQuestionStatusSchema,
+    answers: AskQuestionAnswersSchema.optional(),
+    reason: z.string().nullable().optional(),
+    resolvedByUserId: z.string().nullable(),
   }),
   z.object({
     seq: z.number().int().nonnegative(),

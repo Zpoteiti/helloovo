@@ -2,15 +2,17 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { useNavigate, useParams, useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
-import { api, attachmentRawUrl, errorText } from "../lib/api";
+import { ApiError, api, attachmentRawUrl, errorText } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useI18n } from "../lib/i18n";
 import { buildBuiltinSkills } from "../lib/skills";
 import type {
+  AskQuestionAnswers,
   Attachment,
   ChatMessage,
   ModelRef,
   PendingApproval,
+  PendingQuestion,
   PermissionMode,
   Skill,
   Workspace,
@@ -121,6 +123,7 @@ export function ChatPage() {
 
   const [optimistic, setOptimistic] = useState<ChatMessage[]>([]);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
+  const [pendingQuestions, setPendingQuestions] = useState<PendingQuestion[]>([]);
   const [model, setModel] = useState<ModelRef | null>(null);
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("build");
   const [allowOthers, setAllowOthers] = useState(false);
@@ -169,6 +172,7 @@ export function ChatPage() {
       }
       queryClient.setQueryData(["messages", requestedId], res);
       if (res.pendingApprovals) setApprovals(res.pendingApprovals);
+      if (res.pendingQuestions) setPendingQuestions(res.pendingQuestions);
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
       return res.messages;
     } catch {
@@ -184,6 +188,18 @@ export function ChatPage() {
     },
     onApprovalResolved: (approvalId) => {
       setApprovals((prev) => prev.filter((item) => item.id !== approvalId));
+    },
+    onAskQuestionRequested: (question) => {
+      setPendingQuestions((prev) =>
+        prev.some((item) => item.questionId === question.questionId)
+          ? prev
+          : [...prev, question],
+      );
+    },
+    onAskQuestionResolved: (event) => {
+      setPendingQuestions((prev) =>
+        prev.filter((item) => item.questionId !== event.questionId),
+      );
     },
     onUsage: (next) => {
       setUsage({ used: next.used, limit: next.limit });
@@ -222,6 +238,7 @@ export function ChatPage() {
         if (!res.activeRunId) {
           setActiveRunId(null);
           setOptimistic([]);
+          setPendingQuestions([]);
           clear();
         }
       })();
@@ -289,6 +306,7 @@ export function ChatPage() {
     clear();
     setOptimistic([]);
     setApprovals([]);
+    setPendingQuestions([]);
     setNotice(null);
     setSendError(null);
     setUsage({ used: null, limit: null });
@@ -315,6 +333,7 @@ export function ChatPage() {
     const data = messagesQuery.data;
     if (!data) return;
     setApprovals(data.pendingApprovals ?? []);
+    if (data.pendingQuestions) setPendingQuestions(data.pendingQuestions);
     if (data.permissionMode) setPermissionMode(data.permissionMode);
     setAllowOthers(Boolean(data.allowOthersPersonalResources));
   }, [messagesQuery.data]);
@@ -607,6 +626,7 @@ export function ChatPage() {
     }
     stop();
     setActiveRunId(null);
+    setPendingQuestions([]);
     setNotice(t("chat.runCancelled"));
   };
 
@@ -675,6 +695,37 @@ export function ChatPage() {
       void queryClient.invalidateQueries({ queryKey: ["messages", conversationId] });
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
     }
+  };
+
+  const handleAnswerQuestion = async (
+    questionId: string,
+    answers: AskQuestionAnswers,
+  ) => {
+    if (!conversationId) return;
+    try {
+      await api.answerQuestion(conversationId, questionId, answers);
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 409)) throw error;
+    }
+    setPendingQuestions((prev) =>
+      prev.filter((item) => item.questionId !== questionId),
+    );
+    void queryClient.invalidateQueries({ queryKey: ["messages", conversationId] });
+    void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+  };
+
+  const handleDismissQuestion = async (questionId: string, reason?: string) => {
+    if (!conversationId) return;
+    try {
+      await api.dismissQuestion(conversationId, questionId, reason);
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 409)) throw error;
+    }
+    setPendingQuestions((prev) =>
+      prev.filter((item) => item.questionId !== questionId),
+    );
+    void queryClient.invalidateQueries({ queryKey: ["messages", conversationId] });
+    void queryClient.invalidateQueries({ queryKey: ["conversations"] });
   };
 
   const latestTodos = useMemo(
@@ -788,10 +839,13 @@ export function ChatPage() {
           onSoulSkip={handleSoulSkip}
           showStarterChips={showStarterChips}
           approvals={approvals}
+          questions={pendingQuestions}
           notice={notice}
           sendError={sendError}
           timezone={timezone}
           onDecision={handleDecision}
+          onAnswerQuestion={handleAnswerQuestion}
+          onDismissQuestion={handleDismissQuestion}
         />
       </div>
       <ChatComposerBar

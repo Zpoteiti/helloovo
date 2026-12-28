@@ -26,6 +26,8 @@ import {
   countSubagentSteers,
   drainSubagentSteers,
   enqueueRunWakeup,
+  extractUtf8Tail,
+  getActiveBackgroundTaskLogTail,
   getBackgroundTaskForUser,
   hasActiveBackgroundTaskAsync,
   killBackgroundTask,
@@ -135,6 +137,57 @@ interface ResolvedSubagentModelInfo {
   reasoning?: Exclude<ReasoningTier, "provider-default">;
 }
 
+function normalizeOptionalString(value?: string | null): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+export function formatSubagentTurnSummary(
+  out: {
+    text?: string | null;
+    stoppedBy?: string | null;
+    finishReason?: string | null;
+    steps?: ReadonlyArray<unknown> | null;
+  },
+  maxSteps: number,
+  taskId?: string,
+): { summary: string; hitStepLimit: boolean } {
+  const baseText = (out.text ?? "").trim();
+  const stepCount = Array.isArray(out.steps) ? out.steps.length : 0;
+  const hitStepLimit =
+    out.stoppedBy === "stop-condition" ||
+    (stepCount >= maxSteps && (!baseText || out.finishReason === "tool-calls"));
+  const resumeArg = taskId ? `, task_id='${taskId}'` : "";
+  const note = hitStepLimit
+    ? `[Reached max_steps limit (${maxSteps}) before finishing. Resume this subagent with manage_task(action='send'${resumeArg}, message='Continue from where you left off').]`
+    : "";
+  if (!baseText) {
+    return {
+      summary: note || "(subagent returned no text summary)",
+      hitStepLimit,
+    };
+  }
+  if (!note) {
+    return { summary: baseText.slice(0, 8000), hitStepLimit: false };
+  }
+  const budget = Math.max(0, 8000 - note.length - 2);
+  return {
+    summary: `${baseText.slice(0, budget)}\n\n${note}`,
+    hitStepLimit: true,
+  };
+}
+
+export interface ManageTasksHandlerInput {
+  action: "list" | "status" | "kill" | "send" | "fork";
+  taskId?: string;
+  message?: string;
+  model?: string;
+  reasoning?: string;
+  background?: boolean;
+  quiet?: boolean;
+}
+
 async function resolveSavedOrOverrideSubagentModel(input: {
   ctx: SubagentSessionContext;
   savedCredentialId?: string | null;
@@ -143,11 +196,14 @@ async function resolveSavedOrOverrideSubagentModel(input: {
   requestedModel?: string | null;
   requestedReasoning?: string | null;
 }): Promise<ResolvedSubagentModelInfo> {
-  if (input.requestedModel?.trim()) {
+  const requestedModel = normalizeOptionalString(input.requestedModel);
+  const requestedReasoning = normalizeOptionalString(input.requestedReasoning);
+  const savedReasoning = normalizeOptionalString(input.savedReasoning);
+  if (requestedModel) {
     return resolveSubagentModel({
       userId: input.ctx.userId,
-      requestedModel: input.requestedModel,
-      requestedReasoning: input.requestedReasoning,
+      requestedModel,
+      requestedReasoning,
       userDefault: input.ctx.userDefaultSubagentModel ?? null,
       fallbackModelRef: input.ctx.fallbackModelRef ?? null,
       parent: input.ctx.parent ?? null,
@@ -170,7 +226,7 @@ async function resolveSavedOrOverrideSubagentModel(input: {
         modelId: input.savedModelId,
         reasoning: validateReasoningForModel(
           input.savedModelId,
-          input.requestedReasoning ?? input.savedReasoning ?? undefined,
+          requestedReasoning ?? savedReasoning,
         ),
       };
     }
@@ -178,7 +234,7 @@ async function resolveSavedOrOverrideSubagentModel(input: {
 
   return resolveSubagentModel({
     userId: input.ctx.userId,
-    requestedReasoning: input.requestedReasoning ?? input.savedReasoning ?? undefined,
+    requestedReasoning: requestedReasoning ?? savedReasoning,
     userDefault: input.ctx.userDefaultSubagentModel ?? null,
     fallbackModelRef: input.ctx.fallbackModelRef ?? null,
     parent: input.ctx.parent ?? null,
@@ -576,8 +632,16 @@ async function executeSubagentTurn(input: {
         messages: input.history,
         abortSignal: signal,
       });
-      summary = (out.text ?? "").trim().slice(0, 8000);
-      if (!summary) summary = "(subagent returned no text summary)";
+      summary = formatSubagentTurnSummary(
+        out as {
+          text?: string | null;
+          stoppedBy?: string | null;
+          finishReason?: string | null;
+          steps?: ReadonlyArray<unknown> | null;
+        },
+        input.maxSteps,
+        taskId,
+      ).summary;
     } catch (error) {
       if (timeoutSignal.aborted && !taskAbort.signal.aborted) {
         finalStatus = "failed";
@@ -628,6 +692,7 @@ async function executeSubagentTurn(input: {
             steps: totalSteps,
             toolCallCount: totalToolCalls,
             wakePending: false,
+            notifyAt: null,
             finishedAt: new Date(),
             updatedAt: new Date(),
           })
@@ -650,6 +715,7 @@ async function executeSubagentTurn(input: {
           steps: totalSteps,
           toolCallCount: totalToolCalls,
           wakePending: true,
+          notifyAt: null,
           finishedAt: new Date(),
           updatedAt: new Date(),
         })
@@ -879,7 +945,9 @@ export function createRunSubagentHandler(
       ctx.permissionMode,
       subInput.mode,
     );
-    const roleLabel = subInput.role ?? "Subagent";
+    const roleLabel = normalizeOptionalString(subInput.role) ?? "Subagent";
+    const requestedModel = normalizeOptionalString(subInput.model);
+    const requestedReasoning = normalizeOptionalString(subInput.reasoning);
     const maxSteps = Math.min(25, Math.max(1, subInput.maxSteps ?? 15));
     const isBackground = ctx.forceBackground === true ? true : Boolean(subInput.background);
 
@@ -887,8 +955,8 @@ export function createRunSubagentHandler(
     try {
       resolved = await resolveSubagentModel({
         userId: ctx.userId,
-        requestedModel: subInput.model,
-        requestedReasoning: subInput.reasoning,
+        requestedModel,
+        requestedReasoning,
         userDefault: ctx.userDefaultSubagentModel ?? null,
         fallbackModelRef: ctx.fallbackModelRef ?? null,
         parent: ctx.parent ?? null,
@@ -990,8 +1058,10 @@ export function createRunSubagentHandler(
 
 export function createManageTasksHandler(
   ctx: CreateManageTasksHandlerInput,
-): NonNullable<ToolContext["manageTasks"]> {
-  return async ({ action, taskId, message, model, reasoning, background }) => {
+): (input: ManageTasksHandlerInput) => Promise<unknown> {
+  return async ({ action, taskId, message, model, reasoning, background, quiet }) => {
+    const normalizedModel = normalizeOptionalString(model);
+    const normalizedReasoning = normalizeOptionalString(reasoning);
     if (action === "list") {
       const rows = await listBackgroundTasksForConversation(
         ctx.conversationId,
@@ -1012,6 +1082,8 @@ export function createManageTasksHandler(
           queuedSteers: countSubagentSteers(row.id),
           steps: row.steps,
           toolCallCount: row.toolCallCount,
+          logPath: row.logPath ?? null,
+          notifyAt: row.notifyAt ?? null,
           summary: row.resultSummary?.slice(0, 400) ?? null,
           errorMessage: row.errorMessage ?? null,
           startedAt: row.startedAt,
@@ -1029,26 +1101,33 @@ export function createManageTasksHandler(
         };
       }
       let liveOutput: string | undefined;
-      if (
-        row.kind === "exec" &&
-        row.status === "running" &&
-        row.targetDevice &&
-        !isReservedCloudTarget(row.targetDevice) &&
-        row.remoteJobId &&
-        ctx.callDeviceBuiltin
-      ) {
-        try {
-          const pollRaw = await ctx.callDeviceBuiltin(
-            row.targetDevice,
-            "exec_poll",
-            { jobId: row.remoteJobId },
-          );
-          const poll = unwrapMcpPayload(pollRaw) as { stdout?: string; stderr?: string };
-          liveOutput = [poll.stdout, poll.stderr].filter(Boolean).join("\n").slice(-2000) || undefined;
-        } catch {
-          // ignore transient poll error
+      if (row.kind === "exec" && row.status === "running") {
+        const localTail = getActiveBackgroundTaskLogTail(row.id);
+        if (localTail) {
+          liveOutput = extractUtf8Tail(localTail, 2000);
+        } else if (
+          row.targetDevice &&
+          !isReservedCloudTarget(row.targetDevice) &&
+          row.remoteJobId &&
+          ctx.callDeviceBuiltin
+        ) {
+          try {
+            const pollRaw = await ctx.callDeviceBuiltin(
+              row.targetDevice,
+              "exec_poll",
+              { jobId: row.remoteJobId },
+            );
+            const poll = unwrapMcpPayload(pollRaw) as { stdout?: string; stderr?: string };
+            const joined = [poll.stdout, poll.stderr].filter(Boolean).join("\n");
+            liveOutput = joined ? extractUtf8Tail(joined, 2000) : undefined;
+          } catch {
+            // ignore transient poll error
+          }
         }
       }
+      const logTail =
+        liveOutput ??
+        (row.resultSummary ? extractUtf8Tail(row.resultSummary, 2000) : null);
       return {
         ok: true,
         task: {
@@ -1066,6 +1145,9 @@ export function createManageTasksHandler(
           queuedSteers: countSubagentSteers(row.id),
           steps: row.steps,
           toolCallCount: row.toolCallCount,
+          logPath: row.logPath ?? null,
+          notifyAt: row.notifyAt ?? null,
+          logTail,
           summary: row.resultSummary ?? liveOutput ?? null,
           errorCode: row.errorCode,
           errorMessage: row.errorMessage,
@@ -1077,9 +1159,12 @@ export function createManageTasksHandler(
 
     if (action === "kill" && taskId) {
       const row = await getBackgroundTaskForUser(taskId, ctx.userId);
+      const killResult = await killBackgroundTask(taskId, ctx.userId, ctx.conversationId, {
+        quiet: quiet ?? true,
+      });
       if (
+        killResult.outcome === "cancelled" &&
         row?.kind === "exec" &&
-        row.status === "running" &&
         row.targetDevice &&
         !isReservedCloudTarget(row.targetDevice) &&
         row.remoteJobId &&
@@ -1089,7 +1174,7 @@ export function createManageTasksHandler(
           .callDeviceBuiltin(row.targetDevice, "exec_kill", { jobId: row.remoteJobId })
           .catch(() => undefined);
       }
-      return killBackgroundTask(taskId, ctx.userId, ctx.conversationId);
+      return killResult;
     }
 
     if (action === "send" && taskId) {
@@ -1127,7 +1212,7 @@ export function createManageTasksHandler(
           };
         }
         const queuedSteers = await sendSteerToBackgroundTaskAsync(taskId, trimmedMessage);
-        const note = model?.trim()
+        const note = normalizedModel
           ? "Steer message queued for the next step of the running subagent. Model switching applies once the current turn finishes; send again after completion to switch models."
           : "Steer message queued for the next step of the running subagent.";
         return {
@@ -1156,8 +1241,8 @@ export function createManageTasksHandler(
         savedCredentialId: row.credentialId,
         savedModelId: row.modelId,
         savedReasoning: row.reasoning,
-        requestedModel: model,
-        requestedReasoning: reasoning,
+        requestedModel: normalizedModel,
+        requestedReasoning: normalizedReasoning,
       });
       if (!modelRes.ok) {
         return { ok: false, error: modelRes.error };
@@ -1247,8 +1332,8 @@ export function createManageTasksHandler(
         savedCredentialId: source.credentialId,
         savedModelId: source.modelId,
         savedReasoning: source.reasoning,
-        requestedModel: model,
-        requestedReasoning: reasoning,
+        requestedModel: normalizedModel,
+        requestedReasoning: normalizedReasoning,
       });
       if (!modelRes.ok) {
         return { ok: false, error: modelRes.error };

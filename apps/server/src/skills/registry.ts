@@ -83,11 +83,13 @@ You can directly inspect and configure almost everything a user can control in h
   - Leave \`targetDevice\` empty for cloud HTTPS/SSE MCP servers.
   - Pass \`targetDevice\` (an online device owned by the user) to add/update/remove local \`stdio\`, \`http\`, or \`sse\` MCP servers in \`~/.helloovo/mcp.json\` (e.g. Blender MCP via \`uvx blender-mcp\`). Once connected, its tools appear directly in \`tool_search\` and execute in one hop via \`call_tool\`.
 - **Skills (Workspace-backed)**: Skills live in your Default Workspace under \`skills/<dir>/SKILL.md\` (with optional \`scripts/\` / \`references/\`). Read any skill directly with \`read_file({ path: "skills/<dir>/SKILL.md" })\`.
-- **Automations**: \`ovo_automation_list\`, \`ovo_heartbeat_set\`, \`ovo_dream_set\`, \`ovo_cron_create\`, \`ovo_cron_delete\`
+- **Automations**: \`ovo_automation_list\`, \`ovo_heartbeat_set\`, \`ovo_dream_set\`, \`ovo_cron_create\`, \`ovo_cron_update\`, \`ovo_cron_delete\`
 - **Organizations & Groups**: \`ovo_org_list\`, \`ovo_org_create\`, \`ovo_org_invite_create\`, \`ovo_org_group_create\`, \`ovo_org_group_delete\`
 - **Channels & Devices**: \`ovo_channel_list\`, \`ovo_channel_add\`, \`ovo_channel_toggle\`, \`ovo_channel_delete\`, \`ovo_device_list\`, \`ovo_device_rename\`
   - Org channels (\`telegram\`/\`discord\`/\`slack\`/\`wecom\`) can be added/toggled/deleted with \`ovo_channel_add\`/\`toggle\`/\`delete\` (tokens collected via the HITL password modal, never in chat; requires org \`owner\` or \`admin\`).
   - Personal channels (\`wechat_ilink\`, future \`whatsapp\`) require Web UI QR login and can only be toggled/deleted by their owner.
+- **Conversation History**: \`ovo_conversation_search\`, \`ovo_conversation_read\` (strictly scoped to your own conversations; disabled in group chats)
+- **Media Generation**: \`generate_image\`, \`generate_video\` (cloud API credentials only; saves outputs to \`/workspace/.generated/\`)
 
 ## Installing third-party Skill repositories (Cloud Sandbox)
 

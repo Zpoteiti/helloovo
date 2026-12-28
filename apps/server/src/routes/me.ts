@@ -1,9 +1,13 @@
 import { Hono } from "hono";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
-import { ModelRefSchema } from "@helloovo/shared";
+import { APIError } from "better-auth/api";
+import { ErrorCodes, ModelRefSchema } from "@helloovo/shared";
+import { auth } from "../auth/index.js";
+import { config } from "../config.js";
 import { db } from "../db/index.js";
 import {
+  accounts,
   agentRuns,
   channelConnections,
   devices,
@@ -583,4 +587,207 @@ meRoutes.delete("/api/me", async (c) => {
     { append: true },
   );
   return c.json({ ok: true });
+});
+
+/* ── Account password management (reuses better-auth setPassword/changePassword) ── */
+
+export const ACCOUNT_MIN_PASSWORD_LENGTH = 8;
+export const ACCOUNT_MAX_PASSWORD_LENGTH = 128;
+
+const accountPasswordBodySchema = z
+  .object({
+    newPassword: z.string(),
+    currentPassword: z.string().optional(),
+    revokeOtherSessions: z.boolean().optional(),
+  })
+  .strict();
+
+function getTrustedAccountOrigins(): Set<string> {
+  const origins = new Set<string>();
+  for (const raw of [config.publicBaseUrl, config.desktopServerUrl]) {
+    try {
+      origins.add(new URL(raw).origin);
+    } catch {
+      // Ignore malformed env values here; auth/index.ts validates at boot.
+    }
+  }
+  return origins;
+}
+
+export function isTrustedAccountMutationRequest(headers: Headers): boolean {
+  const secFetchSite = headers.get("sec-fetch-site")?.trim().toLowerCase();
+  if (secFetchSite === "cross-site") return false;
+  const origin = headers.get("origin")?.trim();
+  if (!origin) return true;
+  let parsedOrigin: string;
+  try {
+    parsedOrigin = new URL(origin).origin;
+  } catch {
+    return false;
+  }
+  return getTrustedAccountOrigins().has(parsedOrigin);
+}
+
+function mapBetterAuthPasswordError(error: unknown): ApiHttpError | null {
+  if (!(error instanceof APIError)) return null;
+  const body = (error.body ?? {}) as { code?: unknown; message?: unknown };
+  const code = typeof body.code === "string" ? body.code : "";
+  if (code === "INVALID_PASSWORD") {
+    return new ApiHttpError(400, "invalid_password", "Current password is incorrect.");
+  }
+  if (code === "PASSWORD_TOO_SHORT") {
+    return new ApiHttpError(
+      400,
+      ErrorCodes.VALIDATION_ERROR,
+      `Password must be at least ${ACCOUNT_MIN_PASSWORD_LENGTH} characters.`,
+    );
+  }
+  if (code === "PASSWORD_TOO_LONG") {
+    return new ApiHttpError(
+      400,
+      ErrorCodes.VALIDATION_ERROR,
+      `Password must be at most ${ACCOUNT_MAX_PASSWORD_LENGTH} characters.`,
+    );
+  }
+  if (code === "PASSWORD_ALREADY_SET") {
+    return new ApiHttpError(
+      409,
+      ErrorCodes.CONFLICT,
+      "A password is already set. Provide your current password to change it.",
+    );
+  }
+  if (code === "CREDENTIAL_ACCOUNT_NOT_FOUND") {
+    return new ApiHttpError(
+      409,
+      ErrorCodes.CONFLICT,
+      "No password is set yet. Refresh and use Set password.",
+    );
+  }
+  if (error.status === "UNAUTHORIZED" || error.statusCode === 401) {
+    return new ApiHttpError(401, ErrorCodes.UNAUTHORIZED, "Authentication required");
+  }
+  return new ApiHttpError(
+    error.statusCode >= 400 && error.statusCode < 500 ? error.statusCode : 400,
+    ErrorCodes.VALIDATION_ERROR,
+    typeof body.message === "string" && body.message.trim()
+      ? body.message
+      : "Unable to update password.",
+  );
+}
+
+async function getUserAccountPasswordStatus(userId: string): Promise<{
+  hasPassword: boolean;
+  providers: string[];
+}> {
+  const rows = await db
+    .select({
+      providerId: accounts.providerId,
+      password: accounts.password,
+    })
+    .from(accounts)
+    .where(eq(accounts.userId, userId));
+  const providers = [...new Set(rows.map((row) => row.providerId))];
+  const hasPassword = rows.some(
+    (row) =>
+      row.providerId === "credential" &&
+      typeof row.password === "string" &&
+      row.password.length > 0,
+  );
+  return { hasPassword, providers };
+}
+
+meRoutes.get("/api/account/password-status", async (c) => {
+  const user = await requireUser(c);
+  const { hasPassword, providers } = await getUserAccountPasswordStatus(user.id);
+  return c.json({
+    hasPassword,
+    providers,
+    minPasswordLength: ACCOUNT_MIN_PASSWORD_LENGTH,
+    maxPasswordLength: ACCOUNT_MAX_PASSWORD_LENGTH,
+  });
+});
+
+meRoutes.post("/api/account/password", async (c) => {
+  if (!isTrustedAccountMutationRequest(c.req.raw.headers)) {
+    throw new ApiHttpError(403, ErrorCodes.FORBIDDEN, "Cross-origin password change rejected");
+  }
+  // Strictly require an interactive cookie session (PAT bearer tokens cannot change/set passwords).
+  const session = await auth.api
+    .getSession({ headers: c.req.raw.headers })
+    .catch(() => null);
+  if (!session?.user) {
+    throw new ApiHttpError(401, ErrorCodes.UNAUTHORIZED, "Active session required");
+  }
+
+  const body = await parseJsonBody(c, accountPasswordBodySchema);
+  if (body.newPassword.length < ACCOUNT_MIN_PASSWORD_LENGTH) {
+    throw new ApiHttpError(
+      400,
+      ErrorCodes.VALIDATION_ERROR,
+      `Password must be at least ${ACCOUNT_MIN_PASSWORD_LENGTH} characters.`,
+    );
+  }
+  if (body.newPassword.length > ACCOUNT_MAX_PASSWORD_LENGTH) {
+    throw new ApiHttpError(
+      400,
+      ErrorCodes.VALIDATION_ERROR,
+      `Password must be at most ${ACCOUNT_MAX_PASSWORD_LENGTH} characters.`,
+    );
+  }
+
+  const { hasPassword } = await getUserAccountPasswordStatus(session.user.id);
+  try {
+    if (!hasPassword) {
+      await auth.api.setPassword({
+        body: { newPassword: body.newPassword },
+        headers: c.req.raw.headers,
+      });
+      return c.json({ ok: true, action: "set" as const, hasPassword: true });
+    }
+
+    if (!body.currentPassword) {
+      throw new ApiHttpError(
+        400,
+        ErrorCodes.VALIDATION_ERROR,
+        "Current password is required to change your password.",
+      );
+    }
+    if (body.currentPassword.length > ACCOUNT_MAX_PASSWORD_LENGTH) {
+      throw new ApiHttpError(
+        400,
+        ErrorCodes.VALIDATION_ERROR,
+        `Current password must be at most ${ACCOUNT_MAX_PASSWORD_LENGTH} characters.`,
+      );
+    }
+
+    const result = await auth.api.changePassword({
+      body: {
+        currentPassword: body.currentPassword,
+        newPassword: body.newPassword,
+        ...(body.revokeOtherSessions !== undefined
+          ? { revokeOtherSessions: body.revokeOtherSessions }
+          : {}),
+      },
+      headers: c.req.raw.headers,
+      returnHeaders: true,
+    });
+    const setCookies =
+      typeof result.headers?.getSetCookie === "function"
+        ? result.headers.getSetCookie()
+        : [];
+    if (setCookies.length > 0) {
+      for (const cookie of setCookies) {
+        c.header("Set-Cookie", cookie, { append: true });
+      }
+    } else {
+      const single = result.headers?.get("set-cookie");
+      if (single) c.header("Set-Cookie", single, { append: true });
+    }
+    return c.json({ ok: true, action: "changed" as const, hasPassword: true });
+  } catch (error) {
+    if (error instanceof ApiHttpError) throw error;
+    const mapped = mapBetterAuthPasswordError(error);
+    if (mapped) throw mapped;
+    throw error;
+  }
 });

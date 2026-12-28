@@ -46,11 +46,25 @@ import { findCatalogEntry } from "../models/catalog.js";
 import { parseReasoningLevelsJson } from "../models/connection-test.js";
 import { scoreToolSearchMatch } from "./tool-search.js";
 import {
+  readConversation,
+  searchConversations,
+} from "./conversation-search.js";
+import {
   syncCronSchedule,
   syncDreamSchedule,
   syncHeartbeatSchedule,
   unscheduleCron,
 } from "../scheduler/boss.js";
+import {
+  CRON_SELF_TOOL_UPDATABLE_FIELDS,
+  buildCronConfigJsonWithCancelCondition,
+  buildCronUpdatePatch,
+  computeNextCronRun,
+  decorateCronJobForModel,
+  decorateCronJobsForModel,
+  normalizeTimezone,
+  parseCronExpression,
+} from "../scheduler/automation-helpers.js";
 import {
   canAccessModelCredential,
   getOrgRole,
@@ -68,6 +82,7 @@ import {
 } from "../skills/registry.js";
 import { workspaceStorage } from "../storage/index.js";
 import { invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
+import { createMediaGenSelfTools } from "./media-gen.js";
 import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
 
 export interface SelfConfigToolDef {
@@ -79,6 +94,7 @@ export interface SelfConfigToolDef {
 interface SelfToolContext {
   userId: string;
   secretValues?: Record<string, string>;
+  isGroupChannel?: boolean;
 }
 
 interface SelfToolSpec<TSchema extends z.ZodTypeAny = z.ZodTypeAny> {
@@ -1045,7 +1061,8 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
 
   defineSelfTool({
     name: "ovo_automation_list",
-    description: "List current Heartbeat, Dream, and Cron automation configurations.",
+    description:
+      "List current Heartbeat, Dream, and Cron automation configurations, including UTC `now` and timezone-formatted `nextDueAt` (plus ISO UTC `nextRunAt`).",
     schema: EMPTY_SCHEMA,
     run: async ({ userId }) => {
       const [prefs] = await db
@@ -1053,13 +1070,15 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
         .from(userPreferences)
         .where(eq(userPreferences.userId, userId))
         .limit(1);
-      const crons = await db
+      const cronRows = await db
         .select()
         .from(automationJobs)
         .where(and(eq(automationJobs.userId, userId), eq(automationJobs.kind, "cron")))
         .orderBy(desc(automationJobs.createdAt));
+      const { now, crons } = decorateCronJobsForModel(cronRows, new Date());
       return {
         ok: true,
+        now,
         heartbeat: prefs?.heartbeatJson ?? null,
         dream: prefs?.dreamJson ?? null,
         crons,
@@ -1116,6 +1135,12 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
         timezone: z.string().max(80).optional(),
         prompt: z.string().min(1),
         permissionMode: PermissionModeSchema.optional(),
+        cancelOnTaskId: z
+          .string()
+          .max(120)
+          .nullable()
+          .optional()
+          .describe("Optional task/agent ID (or 'any') that cancels this job early once it completes."),
       })
       .strict(),
     run: async ({ userId }, body) => {
@@ -1126,26 +1151,116 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
           "Unattended cron jobs cannot use unrestricted (full access) permission mode",
         );
       }
+      const cronExpression = body.cronExpression.trim();
+      const parsedCron = parseCronExpression(cronExpression);
+      if (!parsedCron.ok) {
+        return fail("validation_error", parsedCron.error);
+      }
+      const tzResult = normalizeTimezone(body.timezone);
+      if (!tzResult.ok) {
+        return fail("validation_error", tzResult.error);
+      }
+      const now = new Date();
+      const nextRunAt = computeNextCronRun(cronExpression, tzResult.timezone, now);
+      const configJson = buildCronConfigJsonWithCancelCondition({}, body.cancelOnTaskId);
       const [created] = await db
         .insert(automationJobs)
         .values({
           userId,
           kind: "cron",
           name: body.name ?? null,
-          cronExpression: body.cronExpression,
-          timezone: body.timezone ?? "UTC",
+          cronExpression,
+          timezone: tzResult.timezone,
           prompt: body.prompt,
           permissionMode,
+          nextRunAt,
+          configJson,
         })
         .returning();
       if (created) {
         await syncCronSchedule({
           jobId: created.id,
-          cronExpression: created.cronExpression ?? body.cronExpression,
+          cronExpression: created.cronExpression ?? cronExpression,
           timezone: created.timezone,
         });
       }
-      return { ok: true, cron: created };
+      return {
+        ok: true,
+        now: now.toISOString(),
+        cron: created ? decorateCronJobForModel(created, now) : null,
+      };
+    },
+  }),
+
+  defineSelfTool({
+    name: "ovo_cron_update",
+    description:
+      "Update an existing Cron automation job owned by the user. Must supply at least one valid updatable field that changes the job.",
+    schema: z
+      .object({
+        jobId: z.string().min(1),
+        name: z.string().max(120).nullable().optional(),
+        cronExpression: z.string().min(5).max(120).optional(),
+        timezone: z.string().max(80).optional(),
+        prompt: z.string().min(1).optional(),
+        permissionMode: PermissionModeSchema.optional(),
+        enabled: z.boolean().optional(),
+        cancelOnTaskId: z.string().max(120).nullable().optional(),
+      })
+      .passthrough(),
+    run: async ({ userId }, body) => {
+      const { jobId, ...rawPatch } = body as Record<string, unknown> & { jobId: string };
+      const [row] = await db
+        .select()
+        .from(automationJobs)
+        .where(
+          and(
+            eq(automationJobs.id, jobId),
+            eq(automationJobs.userId, userId),
+            eq(automationJobs.kind, "cron"),
+          ),
+        )
+        .limit(1);
+      if (!row) return fail("not_found", "Cron job not found");
+
+      const now = new Date();
+      const patch = buildCronUpdatePatch(row, rawPatch, {
+        allowUnrestricted: false,
+        allowedFields: CRON_SELF_TOOL_UPDATABLE_FIELDS,
+        now,
+      });
+      if (!patch.ok) {
+        return fail(patch.code, patch.message);
+      }
+
+      const [updated] = await db
+        .update(automationJobs)
+        .set(patch.updates)
+        .where(eq(automationJobs.id, row.id))
+        .returning();
+
+      if (
+        patch.changedFields.includes("cronExpression") ||
+        patch.changedFields.includes("timezone") ||
+        patch.changedFields.includes("enabled")
+      ) {
+        if (!patch.effectiveEnabled) {
+          await unscheduleCron(row.id);
+        } else if (patch.effectiveCronExpression) {
+          await syncCronSchedule({
+            jobId: row.id,
+            cronExpression: patch.effectiveCronExpression,
+            timezone: patch.effectiveTimezone,
+          });
+        }
+      }
+
+      return {
+        ok: true,
+        now: now.toISOString(),
+        changedFields: patch.changedFields,
+        cron: updated ? decorateCronJobForModel(updated, now) : null,
+      };
     },
   }),
 
@@ -1576,6 +1691,65 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       return { ok: true, device: updated };
     },
   }),
+
+  defineSelfTool({
+    name: "ovo_conversation_search",
+    description:
+      "Search or list the current user's past conversations and subagent sessions (omit query to list newest conversations). Returns compact snippets only; strictly scoped to the caller and disabled in group chats.",
+    schema: z
+      .object({
+        query: z.string().trim().max(300).optional(),
+        conversation_id: z.string().trim().min(1).max(120).optional(),
+        include_subagents: z.boolean().optional(),
+        since: z.string().trim().min(1).max(64).optional(),
+        until: z.string().trim().min(1).max(64).optional(),
+        limit: z.number().int().min(1).max(100).optional(),
+        offset: z.number().int().min(0).max(10_000).optional(),
+      })
+      .strict(),
+    run: async ({ userId, isGroupChannel }, body) =>
+      searchConversations({
+        userId,
+        isGroupChannel,
+        ...body,
+      }),
+  }),
+
+  defineSelfTool({
+    name: "ovo_conversation_read",
+    description:
+      "Read messages from one of the current user's conversations (optionally around/before/after a message_id anchor). Hides bulky tool outputs by default unless full=true; disabled in group chats.",
+    schema: z
+      .object({
+        conversation_id: z.string().trim().min(1).max(120),
+        message_id: z.string().trim().min(1).max(120).optional(),
+        direction: z.enum(["around", "before", "after"]).optional(),
+        limit: z.number().int().min(1).max(50).optional(),
+        full: z.boolean().optional(),
+      })
+      .strict(),
+    run: async ({ userId, isGroupChannel }, body) =>
+      readConversation({
+        userId,
+        isGroupChannel,
+        ...body,
+      }),
+  }),
+  ...createMediaGenSelfTools(async (userId) => {
+    const ws = await getOrCreateDefaultWorkspace(userId);
+    return {
+      userId,
+      workspacePrefix: ws.storagePrefix,
+      storage: workspaceStorage,
+    };
+  }).map((spec) =>
+    defineSelfTool({
+      name: spec.name,
+      description: spec.description,
+      schema: spec.schema,
+      run: async (ctx, args) => spec.run(ctx, args as Record<string, unknown>),
+    }),
+  ),
 ];
 
 export const SELF_CONFIG_TOOLS: readonly SelfConfigToolDef[] = SELF_TOOL_REGISTRY.map(
@@ -1657,6 +1831,7 @@ export async function callSelfConfigTool(
   toolName: string,
   rawArgs: Record<string, unknown>,
   secretValues?: Record<string, string>,
+  options?: { isGroupChannel?: boolean },
 ): Promise<unknown> {
   const spec = SELF_TOOL_MAP.get(toolName);
   if (!spec) {
@@ -1670,7 +1845,10 @@ export async function callSelfConfigTool(
         return fail("forbidden", "Organization owner/admin role required");
       }
     }
-    return await spec.run({ userId, secretValues }, parsed);
+    return await spec.run(
+      { userId, secretValues, isGroupChannel: options?.isGroupChannel },
+      parsed,
+    );
   } catch (error) {
     if (error instanceof z.ZodError) {
       return fail(
