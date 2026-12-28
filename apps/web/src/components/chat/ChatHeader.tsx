@@ -1,6 +1,7 @@
-import { Lock, MessageCircle } from "lucide-react";
+import { Lock, Menu, MessageCircle } from "lucide-react";
 import { useI18n } from "../../lib/i18n";
 import type { Device } from "../../lib/types";
+import { useMobileMenu } from "../Layout";
 import { OvOLogo } from "../Logo";
 import { Badge, Switch } from "../ui";
 import { DevicesPopover } from "./DevicesPopover";
@@ -42,13 +43,26 @@ export function ChatHeader({
   onToggleVoice?: () => void;
 }) {
   const { t } = useI18n();
+  const { isMobile, drawerOpen, openMobileDrawer } = useMobileMenu();
   const statusLabel = streaming ? t("chat.activeRun") : t("chat.statusReady");
 
   return (
     <>
-      <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-bg/70 px-4 backdrop-blur">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <OvOLogo size={24} />
+      <header className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-border bg-bg/80 px-2.5 pt-[max(0.25rem,env(safe-area-inset-top))] pb-1 backdrop-blur sm:h-14 sm:min-h-0 sm:gap-3 sm:px-4 sm:py-0">
+        <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
+          {isMobile ? (
+            <button
+              type="button"
+              onClick={openMobileDrawer}
+              aria-label={t("nav.expand")}
+              aria-expanded={drawerOpen}
+              aria-controls="ovo-mobile-drawer"
+              className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-text transition-colors hover:bg-surface2"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+          ) : null}
+          <OvOLogo size={isMobile ? 20 : 24} />
           <span className="text-sm font-semibold text-text">{t("chat.assistantName")}</span>
           <span
             className={`h-1.5 w-1.5 shrink-0 rounded-full ${

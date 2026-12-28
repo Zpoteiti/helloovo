@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router";
 import { useQuery } from "@tanstack/react-query";
@@ -29,6 +29,22 @@ import { OvOLogo } from "./Logo";
 import { Avatar, cn } from "./ui";
 
 const SIDEBAR_STORAGE = "ovo:sidebar-collapsed";
+
+interface MobileMenuContextValue {
+  isMobile: boolean;
+  drawerOpen: boolean;
+  openMobileDrawer: () => void;
+}
+
+const MobileMenuContext = createContext<MobileMenuContextValue>({
+  isMobile: false,
+  drawerOpen: false,
+  openMobileDrawer: () => undefined,
+});
+
+export function useMobileMenu(): MobileMenuContextValue {
+  return useContext(MobileMenuContext);
+}
 
 function NavItem({
   to,
@@ -545,15 +561,15 @@ export function Layout({ children }: { children: ReactNode }) {
       )}
 
       <div className="flex h-dvh min-w-0 flex-1 flex-col overflow-hidden">
-        {isMobile ? (
-          <div className="flex min-h-12 shrink-0 items-center gap-2 border-b border-border bg-surface/85 px-2.5 pt-[max(0.375rem,env(safe-area-inset-top))] pb-1.5 backdrop-blur-xl">
+        {isMobile && !(location.pathname === "/" || location.pathname.startsWith("/c/")) ? (
+          <div className="flex min-h-11 shrink-0 items-center gap-2 border-b border-border bg-surface/85 px-2.5 pt-[max(0.25rem,env(safe-area-inset-top))] pb-1 backdrop-blur-xl">
             <button
               type="button"
               onClick={() => void openMobileDrawer()}
               aria-label={t("nav.expand")}
               aria-expanded={drawerOpen}
               aria-controls="ovo-mobile-drawer"
-              className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-lg text-text transition-colors hover:bg-surface2"
+              className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-text transition-colors hover:bg-surface2"
             >
               <Menu className="h-5 w-5" />
             </button>
@@ -562,14 +578,18 @@ export function Layout({ children }: { children: ReactNode }) {
               onClick={() => navigate("/")}
               className="flex min-w-0 cursor-pointer items-center gap-2"
             >
-              <OvOLogo size={24} />
-              <span className="truncate text-[15px] font-semibold tracking-tight text-text">
+              <OvOLogo size={20} />
+              <span className="truncate text-[14px] font-semibold tracking-tight text-text">
                 helloovo
               </span>
             </button>
           </div>
         ) : null}
-        <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">{children}</main>
+        <MobileMenuContext.Provider
+          value={{ isMobile, drawerOpen, openMobileDrawer: () => void openMobileDrawer() }}
+        >
+          <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">{children}</main>
+        </MobileMenuContext.Provider>
       </div>
     </div>
   );

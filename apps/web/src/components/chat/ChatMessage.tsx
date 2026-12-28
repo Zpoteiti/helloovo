@@ -149,12 +149,15 @@ export function ChatMessageView({
   const showEmptyStreaming = streaming && !content && !thinking && !showTrace;
 
   return (
-    <div className="flex gap-3">
-      <div className="mt-0.5 shrink-0">
-        <OvOLogo size={26} />
+    <div className="flex gap-2 sm:gap-3">
+      <div className="mt-0.5 hidden shrink-0 sm:block">
+        <OvOLogo size={24} />
       </div>
       <div className="min-w-0 flex-1">
-        <div className="mb-1.5 flex items-center gap-2 text-[11px] text-faint">
+        <div className="mb-1 flex items-center gap-1.5 text-[11px] text-faint sm:mb-1.5 sm:gap-2">
+          <span className="shrink-0 sm:hidden">
+            <OvOLogo size={18} />
+          </span>
           <span className="font-medium text-muted">{t("chat.assistantName")}</span>
           {timestamp ? <span>{formatTime(timestamp, timezone, lang)}</span> : null}
           {source === "voice" ? (

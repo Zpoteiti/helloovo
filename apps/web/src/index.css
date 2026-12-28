@@ -208,7 +208,9 @@ html[data-theme="light"] .prose-ovo pre {
   margin-top: 0.3em;
 }
 .prose-ovo table {
+  display: block;
   width: 100%;
+  overflow-x: auto;
   border-collapse: collapse;
   font-size: 0.9rem;
 }
@@ -226,6 +228,16 @@ html[data-theme="light"] .prose-ovo pre {
 .prose-ovo input[type="checkbox"] {
   margin-right: 0.4em;
   accent-color: var(--color-accent);
+}
+@media (max-width: 639px) {
+  .prose-ovo {
+    font-size: 0.95rem;
+    line-height: 1.62;
+  }
+  .prose-ovo code {
+    font-size: 0.82em;
+    padding: 0.06em 0.28em;
+  }
 }
 
 @keyframes ovo-fade-up {

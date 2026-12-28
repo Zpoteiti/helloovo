@@ -455,10 +455,10 @@ export function Composer({
           rows={1}
           disabled={disabled}
           placeholder={t("chat.placeholder")}
-          className="max-h-[200px] w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-sm leading-relaxed text-text placeholder:text-faint focus:outline-none disabled:cursor-not-allowed"
+          className="max-h-[200px] w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-sm leading-relaxed text-text placeholder:text-faint focus:outline-none disabled:cursor-not-allowed sm:px-4 sm:pt-3.5"
         />
 
-        <div className="flex flex-wrap items-center gap-1 px-2.5 pt-1 pb-2.5">
+        <div className="flex flex-nowrap items-center gap-1 px-2 pt-1 pb-2 sm:px-2.5 sm:pb-2.5">
           <input
             ref={fileInputRef}
             type="file"
@@ -484,7 +484,7 @@ export function Composer({
             placement="top"
             align="left"
             showCapabilityFilter={false}
-            className="min-w-0"
+            className="min-w-0 shrink [&>button]:max-w-full"
           />
 
           {model && availableReasoningTiers.length > 1 ? (
@@ -614,7 +614,7 @@ export function Composer({
               onClick={onStop}
               title={t("chat.stopGenerating")}
               aria-label={t("chat.stopGenerating")}
-              className="h-9 w-9 rounded-xl"
+              className="h-8 w-8 shrink-0 rounded-xl sm:h-9 sm:w-9"
             >
               <Square className="h-3.5 w-3.5 fill-current" />
             </Button>
@@ -626,7 +626,7 @@ export function Composer({
               disabled={!canSend || submitting}
               title={t("chat.sendMessage")}
               aria-label={t("chat.sendMessage")}
-              className="h-9 w-9 rounded-xl"
+              className="h-8 w-8 shrink-0 rounded-xl sm:h-9 sm:w-9"
             >
               {submitting ? <Spinner className="h-4 w-4" /> : <Send className="h-4 w-4" />}
             </Button>
