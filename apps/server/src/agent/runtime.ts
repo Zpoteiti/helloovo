@@ -1376,6 +1376,7 @@ async function executeRun(runId: string): Promise<void> {
         sessionId: run.conversationId,
         traceName: `run:${runId}`,
         tags: [run.triggerSource],
+        optIn: Boolean(preference?.telemetryOptIn),
       },
       async () => {
         const stream = await agent.stream({

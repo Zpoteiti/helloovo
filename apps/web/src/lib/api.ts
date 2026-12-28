@@ -118,6 +118,7 @@ export const api = {
     lastUsedModel?: ModelRef | null;
     subagentModel?: ModelRef | null;
     favoriteModels?: string[];
+    telemetryOptIn?: boolean;
     name?: string;
     language?: "en" | "zh";
   }) => request<MeResponse>("/api/me", { method: "PATCH", body: input }),

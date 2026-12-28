@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   Camera,
   LogOut,
+  ShieldAlert,
   Trash2,
 } from "lucide-react";
 import { api, errorText } from "../../lib/api";
@@ -17,6 +18,7 @@ import {
   Input,
   Modal,
   Spinner,
+  Switch,
 } from "../ui";
 import { PushNotificationsCard } from "./PushNotificationsCard";
 
@@ -38,6 +40,32 @@ export function SettingsAccount() {
   const [confirmEmail, setConfirmEmail] = useState("");
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [telemetrySaving, setTelemetrySaving] = useState(false);
+  const [telemetryNotice, setTelemetryNotice] = useState<string | null>(null);
+  const [telemetryError, setTelemetryError] = useState<string | null>(null);
+
+  const toggleTelemetry = async (next: boolean) => {
+    setTelemetrySaving(true);
+    setTelemetryError(null);
+    setTelemetryNotice(null);
+    try {
+      const updated = await api.patchMe({ telemetryOptIn: next });
+      if (me) {
+        setMe({
+          ...me,
+          ...updated,
+          telemetryOptIn: next,
+        });
+      }
+      await queryClient.invalidateQueries({ queryKey: ["me"] });
+      setTelemetryNotice(t("settings.telemetrySaved"));
+      window.setTimeout(() => setTelemetryNotice(null), 2500);
+    } catch (err) {
+      setTelemetryError(errorText(err, t("common.error")));
+    } finally {
+      setTelemetrySaving(false);
+    }
+  };
 
   useEffect(() => {
     setName(me?.user?.name ?? "");
@@ -257,6 +285,38 @@ export function SettingsAccount() {
             {t("settings.deleteAccount")}
           </Button>
         </div>
+      </Card>
+
+      <Card className="p-5">
+        <div className="flex items-start justify-between gap-4">
+          <div className="min-w-0 space-y-1">
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="h-4 w-4 shrink-0 text-warning" />
+              <h3 className="text-sm font-semibold text-text">
+                {t("settings.telemetryTitle")}
+              </h3>
+            </div>
+            <p className="text-xs leading-relaxed text-muted">
+              {t("settings.telemetryDesc")}
+            </p>
+          </div>
+          <Switch
+            checked={Boolean(me?.telemetryOptIn)}
+            onChange={(next) => void toggleTelemetry(next)}
+            disabled={telemetrySaving}
+            label={t("settings.telemetryToggleLabel")}
+          />
+        </div>
+        {telemetryNotice ? (
+          <div className="mt-3">
+            <InlineAlert tone="success">{telemetryNotice}</InlineAlert>
+          </div>
+        ) : null}
+        {telemetryError ? (
+          <div className="mt-3">
+            <InlineAlert tone="error">{telemetryError}</InlineAlert>
+          </div>
+        ) : null}
       </Card>
 
       <PushNotificationsCard />

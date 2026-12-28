@@ -941,8 +941,9 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         throw err;
       }
       await ctx.storage.write(key, content, "text/plain");
-      await afterCloudFileWrite(ctx, path, content);
-      return { ok: true, path, bytes: Buffer.byteLength(content) };
+      const cleanPath = normalizeCloudWorkspacePath(path);
+      await afterCloudFileWrite(ctx, cleanPath, content);
+      return { ok: true, path: cleanPath, bytes: Buffer.byteLength(content) };
     }),
   );
 
@@ -1042,8 +1043,9 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           throw err;
         }
         await ctx.storage.write(key, updated, "text/plain");
-        await afterCloudFileWrite(ctx, path, updated);
-        return { ok: true, path, replaced: true };
+        const cleanPath = normalizeCloudWorkspacePath(path);
+        await afterCloudFileWrite(ctx, cleanPath, updated);
+        return { ok: true, path: cleanPath, replaced: true };
       },
       (args) => ({
         path: args.path,
@@ -1158,7 +1160,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const execTool = frozenTool(
     ctx,
     "exec",
-    "Execute a shell command in the cloud sandbox (ovo_target_device empty or \"server\") or on a paired device. Set background=true for long-running commands/test suites to return immediately and wake up automatically when finished.",
+    "Run a shell command in the cloud sandbox (cwd defaults to /workspace) or on a paired device (pass ovo_target_device). For long-running commands/builds/crawls, set background=true instead of '&'/'nohup' or 'sleep' polling loops — you will be woken automatically when it finishes. Use 'python3 -u' for unbuffered logs.",
     {
       type: "object",
       properties: {

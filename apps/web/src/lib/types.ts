@@ -62,6 +62,7 @@ export interface MeResponse {
   lastUsedModel?: ModelRef | null;
   subagentModel?: ModelRef | null;
   favoriteModels?: string[];
+  telemetryOptIn?: boolean;
   hasAnyModel?: boolean;
   hasAnyOrg?: boolean;
   needsSetup?: boolean;
