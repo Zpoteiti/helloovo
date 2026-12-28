@@ -716,6 +716,7 @@ async function executeRun(runId: string): Promise<void> {
         targetDevice: row.targetDevice,
       })),
       getSandbox: managedSandbox.getSandbox,
+      getWarmSandbox: managedSandbox.getWarmSandbox,
       onCloudFileWrite: managedSandbox.onCloudFileWrite,
       afterSandboxExec: managedSandbox.afterSandboxExec,
       emit: (payload) => emit(runId, payload),

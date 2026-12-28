@@ -88,6 +88,7 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `GET /api/automations`
 - `POST /api/automations/crons`
 - `DELETE /api/automations/crons/:id`
+- `PATCH /api/automations/crons/:id`
 - `PUT /api/automations/dream`
 - `PUT /api/automations/heartbeat`
 - `POST /api/automations/webhooks`
@@ -229,6 +230,7 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `GET /api/voice/models`
 
 ### `workspaces.ts`
+- `GET /api/attachments/raw`
 - `GET /api/workspaces`
 - `POST /api/workspaces`
 - `DELETE /api/workspaces/:id`
