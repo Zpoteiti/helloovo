@@ -948,7 +948,7 @@ async function executeRun(runId: string): Promise<void> {
             error: { code: reserved.code, message: reserved.message },
           };
         }
-        const taskAbort = new AbortController();
+        const taskAbort = execInput.adopted?.abort ?? new AbortController();
         const timeoutMs = Math.min(BACKGROUND_EXEC_TIMEOUT_MS, execInput.timeoutSeconds * 1000);
         registerBackgroundTask({
           taskId,
@@ -1039,16 +1039,16 @@ async function executeRun(runId: string): Promise<void> {
                 }
                 taskAbort.signal.addEventListener("abort", onAbort, { once: true });
               });
-              let res;
-              try {
-                res = await Promise.race([
-                  sbx.exec(execInput.command, {
+              const execCall = execInput.adopted
+                ? execInput.adopted.promise
+                : sbx.exec(execInput.command, {
                     workingDirectory: execInput.cwd ?? "/workspace",
                     timeoutSeconds: Math.ceil(timeoutMs / 1000),
                     signal: taskAbort.signal,
-                  }),
-                  abortPromise,
-                ]);
+                  });
+              let res;
+              try {
+                res = await Promise.race([execCall, abortPromise]);
               } finally {
                 if (onAbort) taskAbort.signal.removeEventListener("abort", onAbort);
               }
