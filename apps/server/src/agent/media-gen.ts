@@ -12,6 +12,7 @@ import {
 } from "../security/access.js";
 import { sanitizeStorageKey, type WorkspaceStorage } from "../storage/index.js";
 import { assertWorkspaceQuota } from "../storage/quota.js";
+import { invalidateWorkspaceArchive } from "./workspace-archive-cache.js";
 import { hasActiveRunHandle } from "./active-runs.js";
 import {
   enqueueRunWakeup,
@@ -948,6 +949,7 @@ export async function executeGenerateImage(
           ...(deps.quotaBytes !== undefined ? { quotaBytes: deps.quotaBytes } : {}),
         });
         await deps.storage.write(storageKey, imageBytes, detected.mime);
+        await invalidateWorkspaceArchive(deps.workspacePrefix).catch(() => undefined);
 
         return {
           ok: true,
@@ -1074,6 +1076,7 @@ export async function executeGenerateVideo(
           ...(deps.quotaBytes !== undefined ? { quotaBytes: deps.quotaBytes } : {}),
         });
         await deps.storage.write(storageKey, generated.bytes, detected.mime);
+        await invalidateWorkspaceArchive(deps.workspacePrefix).catch(() => undefined);
 
         return {
           ok: true,

@@ -581,6 +581,8 @@ export const SELF_CONFIG_READ_TOOLS = new Set([
   "ovo_org_list",
   "ovo_channel_list",
   "ovo_device_list",
+  "ovo_conversation_search",
+  "ovo_conversation_read",
 ]);
 
 export const COBROWSER_INTERACTIVE_TOOLS = new Set([

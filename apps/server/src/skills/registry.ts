@@ -89,6 +89,7 @@ You can directly inspect and configure almost everything a user can control in h
   - Org channels (\`telegram\`/\`discord\`/\`slack\`/\`wecom\`) can be added/toggled/deleted with \`ovo_channel_add\`/\`toggle\`/\`delete\` (tokens collected via the HITL password modal, never in chat; requires org \`owner\` or \`admin\`).
   - Personal channels (\`wechat_ilink\`, future \`whatsapp\`) require Web UI QR login and can only be toggled/deleted by their owner.
 - **Conversation History**: \`ovo_conversation_search\`, \`ovo_conversation_read\` (strictly scoped to your own conversations; disabled in group chats)
+- **Media Generation**: \`generate_image\`, \`generate_video\` (cloud API credentials only; saves outputs to \`/workspace/.generated/\`)
 
 ## Installing third-party Skill repositories (Cloud Sandbox)
 

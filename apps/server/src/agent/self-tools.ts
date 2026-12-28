@@ -82,6 +82,7 @@ import {
 } from "../skills/registry.js";
 import { workspaceStorage } from "../storage/index.js";
 import { invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
+import { createMediaGenSelfTools } from "./media-gen.js";
 import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
 
 export interface SelfConfigToolDef {
@@ -1734,6 +1735,21 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
         ...body,
       }),
   }),
+  ...createMediaGenSelfTools(async (userId) => {
+    const ws = await getOrCreateDefaultWorkspace(userId);
+    return {
+      userId,
+      workspacePrefix: ws.storagePrefix,
+      storage: workspaceStorage,
+    };
+  }).map((spec) =>
+    defineSelfTool({
+      name: spec.name,
+      description: spec.description,
+      schema: spec.schema,
+      run: async (ctx, args) => spec.run(ctx, args as Record<string, unknown>),
+    }),
+  ),
 ];
 
 export const SELF_CONFIG_TOOLS: readonly SelfConfigToolDef[] = SELF_TOOL_REGISTRY.map(
