@@ -2,15 +2,85 @@ import {
   PROVIDER_PRESETS,
   findProviderPreset,
   findProviderPresetForCredential,
+  stripLitellmProviderPrefix,
   type ProviderPreset,
 } from "@helloovo/shared";
-import type { ModelCapability, PermissionMode } from "./types";
+import type {
+  CatalogEntry,
+  ConcreteReasoningTier,
+  ModelCapability,
+  PermissionMode,
+  ProviderCredential,
+  ReasoningTier,
+} from "./types";
 import type { TranslationKey } from "./i18n-en";
 
 export { PROVIDER_PRESETS, findProviderPreset, findProviderPresetForCredential };
 export type { ProviderPreset };
 
 export const CAPABILITIES: ModelCapability[] = ["chat", "voice_realtime"];
+
+export const CONCRETE_REASONING_TIERS: readonly ConcreteReasoningTier[] = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+export function isCustomProviderCredential(
+  credential: Pick<ProviderCredential, "provider" | "baseUrl"> | null | undefined,
+): boolean {
+  if (!credential) return false;
+  return Boolean(
+    findProviderPresetForCredential(credential.provider, credential.baseUrl)?.isCustom,
+  );
+}
+
+/**
+ * Resolve concrete reasoning tiers available in the Composer for a selected model.
+ * Custom/third-party providers NEVER fall back to LiteLLM catalog entries.
+ */
+export function resolveReasoningTiersForModel(
+  modelId: string,
+  credential: Pick<ProviderCredential, "provider" | "baseUrl" | "endpoints"> | null | undefined,
+  catalog: readonly CatalogEntry[],
+): ReasoningTier[] {
+  const isCustom = isCustomProviderCredential(credential);
+  const endpoint = credential?.endpoints?.find(
+    (item) => item.modelId.toLowerCase() === modelId.toLowerCase(),
+  );
+
+  if (endpoint?.reasoningLevels && endpoint.reasoningLevels.length > 0) {
+    const valid = endpoint.reasoningLevels.filter((tier) =>
+      (CONCRETE_REASONING_TIERS as readonly string[]).includes(tier),
+    );
+    return ["provider-default", ...Array.from(new Set(valid))];
+  }
+
+  if (isCustom) {
+    return ["provider-default"];
+  }
+
+  const targetLower = modelId.toLowerCase();
+  const matched = catalog.find((entry) => {
+    const bare = stripLitellmProviderPrefix(entry.modelId, entry.litellmProvider);
+    return (
+      entry.modelId.toLowerCase() === targetLower ||
+      bare.toLowerCase() === targetLower
+    );
+  });
+  if (!matched) {
+    return ["provider-default", "low", "medium", "high"];
+  }
+  if (matched.supportsReasoning === false) return [];
+  if (matched.reasoningLevels && matched.reasoningLevels.length > 0) {
+    return matched.reasoningLevels;
+  }
+  return ["provider-default", "low", "medium", "high"];
+}
 
 export const PERMISSION_MODES: readonly PermissionMode[] = [
   "plan",

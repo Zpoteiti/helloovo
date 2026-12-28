@@ -7,6 +7,7 @@ import {
   PermissionModeSchema,
   ProviderKindSchema,
   ReasoningTierSchema,
+  findProviderPresetForCredential,
 } from "@helloovo/shared";
 import { config } from "../config.js";
 import { db } from "../db/index.js";
@@ -42,6 +43,7 @@ import {
 } from "../mcp/device-gateway.js";
 import { registerDeviceOAuthRelayState, startMcpOAuth } from "../mcp/oauth.js";
 import { findCatalogEntry } from "../models/catalog.js";
+import { parseReasoningLevelsJson } from "../models/connection-test.js";
 import { scoreToolSearchMatch } from "./tool-search.js";
 import {
   syncCronSchedule,
@@ -146,12 +148,32 @@ async function requireOptionalOrgAdmin(
 function validateModelReasoning(
   modelId: string,
   requested?: z.infer<typeof ReasoningTierSchema>,
+  options?: {
+    isCustom?: boolean;
+    endpointReasoningLevels?: readonly Exclude<z.infer<typeof ReasoningTierSchema>, "provider-default">[] | null;
+  },
 ):
   | { ok: true; reasoning: z.infer<typeof ReasoningTierSchema> }
   | ReturnType<typeof fail> {
-  const allowed = findCatalogEntry(modelId)?.reasoningLevels ?? [];
   const reasoning = requested ?? "provider-default";
-  if (reasoning !== "provider-default" && allowed.length > 0 && !allowed.includes(reasoning)) {
+  if (reasoning === "provider-default") return { ok: true, reasoning };
+  if (options?.endpointReasoningLevels && options.endpointReasoningLevels.length > 0) {
+    if (!options.endpointReasoningLevels.includes(reasoning)) {
+      return fail(
+        "validation_error",
+        `Reasoning "${reasoning}" not supported by ${modelId}. Allowed: ${options.endpointReasoningLevels.join(", ")}`,
+      );
+    }
+    return { ok: true, reasoning };
+  }
+  if (options?.isCustom) {
+    return fail(
+      "validation_error",
+      `Reasoning "${reasoning}" is not configured for custom model ${modelId}. Allowed: provider-default`,
+    );
+  }
+  const allowed = findCatalogEntry(modelId)?.reasoningLevels ?? [];
+  if (allowed.length > 0 && !allowed.includes(reasoning)) {
     return fail(
       "validation_error",
       `Reasoning "${reasoning}" not supported by ${modelId}. Allowed: ${allowed.join(", ")}`,
@@ -179,7 +201,23 @@ async function resolveAccessibleChatModelRef(
     const role = cred.orgId ? await getOrgRole(userId, cred.orgId) : null;
     if (!role) return fail("forbidden", "Credential is not accessible");
   }
-  const reasoningRes = validateModelReasoning(modelId, requestedReasoning);
+  const isCustom = Boolean(
+    findProviderPresetForCredential(cred.provider, cred.baseUrl)?.isCustom,
+  );
+  const [ep] = await db
+    .select({ reasoningLevelsJson: modelEndpoints.reasoningLevelsJson })
+    .from(modelEndpoints)
+    .where(
+      and(
+        eq(modelEndpoints.credentialId, cred.id),
+        eq(modelEndpoints.modelId, modelId),
+      ),
+    )
+    .limit(1);
+  const reasoningRes = validateModelReasoning(modelId, requestedReasoning, {
+    isCustom,
+    endpointReasoningLevels: parseReasoningLevelsJson(ep?.reasoningLevelsJson),
+  });
   if (!reasoningRes.ok) return reasoningRes;
   return {
     ok: true as const,

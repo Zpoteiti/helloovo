@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm";
 import {
   findProviderPresetForCredential,
+  type ConcreteReasoningTier,
   type ProviderKind,
   type ToolResultImage,
 } from "@helloovo/shared";
@@ -8,6 +9,7 @@ import { config } from "../config.js";
 import { db } from "../db/index.js";
 import { modelEndpoints, providerCredentials, usageLedger } from "../db/schema.js";
 import { computeUsageCost, findCatalogEntry, resolveUsageRates } from "../models/catalog.js";
+import { parseReasoningLevelsJson } from "../models/connection-test.js";
 import { listAccessibleWorkspacesForUser } from "../security/access.js";
 import { invalidateSkillsIndex, shouldInvalidateSkillsForPath } from "../skills/registry.js";
 import type { WorkspaceStorage } from "../storage/index.js";
@@ -33,16 +35,16 @@ export function resolveVisionSupport(input: {
   catalogSupportsVision?: boolean;
   endpointSupportsVision?: boolean;
 }): boolean {
-  if (input.isCustom && input.endpointSupportsVision !== undefined) {
+  if (input.isCustom) {
+    return input.endpointSupportsVision ?? false;
+  }
+  if (input.endpointSupportsVision !== undefined) {
     return input.endpointSupportsVision;
   }
   if (input.catalogSupportsVision !== undefined) {
     return input.catalogSupportsVision;
   }
-  if (input.endpointSupportsVision !== undefined) {
-    return input.endpointSupportsVision;
-  }
-  return input.isCustom ? false : true;
+  return true;
 }
 
 /**
@@ -87,9 +89,12 @@ export function unwrapMcpPayload(res: unknown): Record<string, unknown> {
 }
 
 export interface ChatModelCapabilities {
+  isCustom: boolean;
   catalogEntry: ReturnType<typeof findCatalogEntry>;
   supportsVision: boolean;
   supportsPdf: boolean;
+  contextWindow: number | null;
+  reasoningLevels: ConcreteReasoningTier[] | null;
   pricingOverride: Awaited<ReturnType<typeof fetchPricingOverride>>;
 }
 
@@ -98,34 +103,60 @@ export async function resolveChatModelCapabilities(input: {
   modelId: string;
   userId: string;
 }): Promise<ChatModelCapabilities> {
-  const catalogEntry = findCatalogEntry(input.modelId);
   const preset = findProviderPresetForCredential(
     input.credential.provider,
     input.credential.baseUrl,
   );
+  const isCustom = Boolean(preset?.isCustom);
+  const catalogEntry = isCustom ? undefined : findCatalogEntry(input.modelId);
   const endpointRows = await db
     .select({
       modelId: modelEndpoints.modelId,
       supportsVision: modelEndpoints.supportsVision,
+      contextWindow: modelEndpoints.contextWindow,
+      reasoningLevelsJson: modelEndpoints.reasoningLevelsJson,
     })
     .from(modelEndpoints)
     .where(eq(modelEndpoints.credentialId, input.credential.id));
+  const exactEndpoint = endpointRows.find((row) => row.modelId === input.modelId);
   const explicitEndpoint =
-    endpointRows.find((row) => row.modelId === input.modelId) ??
-    endpointRows.find((row) => row.modelId === "*");
+    exactEndpoint ?? endpointRows.find((row) => row.modelId === "*");
   const supportsVision = resolveVisionSupport({
-    isCustom: Boolean(preset?.isCustom),
+    isCustom,
     catalogSupportsVision: catalogEntry?.supportsVision,
     endpointSupportsVision: explicitEndpoint?.supportsVision,
   });
   const supportsPdf = resolvePdfSupport({
     provider: input.credential.provider,
-    isCustom: Boolean(preset?.isCustom),
+    isCustom,
     supportsVision,
     catalogSupportsPdf: catalogEntry?.supportsPdf,
   });
+  const contextWindow =
+    exactEndpoint?.contextWindow ??
+    (isCustom ? null : (catalogEntry?.contextWindow ?? null));
+  const endpointLevels = parseReasoningLevelsJson(
+    exactEndpoint?.reasoningLevelsJson,
+  );
+  const catalogLevels =
+    !isCustom && catalogEntry?.reasoningLevels
+      ? catalogEntry.reasoningLevels.filter(
+          (tier): tier is ConcreteReasoningTier => tier !== "provider-default",
+        )
+      : null;
+  const reasoningLevels =
+    endpointLevels ??
+    (catalogLevels && catalogLevels.length > 0 ? catalogLevels : null);
   const pricingOverride = await fetchPricingOverride(input.modelId, input.userId);
-  return { catalogEntry, supportsVision, supportsPdf, pricingOverride };
+  return {
+    isCustom,
+    catalogEntry,
+    supportsVision,
+    supportsPdf,
+    contextWindow,
+    reasoningLevels,
+    pricingOverride,
+  };
 }
 
 export function computeStepUsageCost(input: {

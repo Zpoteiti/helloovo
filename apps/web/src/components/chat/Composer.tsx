@@ -17,7 +17,6 @@ import { api } from "../../lib/api";
 import { formatBytes } from "../../lib/format";
 import { useClickOutside } from "../../lib/hooks";
 import { useI18n } from "../../lib/i18n";
-import { stripLitellmProviderPrefix } from "@helloovo/shared";
 import type {
   Attachment,
   ModelRef,
@@ -25,7 +24,7 @@ import type {
   ReasoningTier,
   Skill,
 } from "../../lib/types";
-import { permissionLabelKey } from "../../lib/models";
+import { permissionLabelKey, resolveReasoningTiersForModel } from "../../lib/models";
 import { ModelPicker } from "../ModelPicker";
 import { SlashMenu } from "../SlashMenu";
 import type { SlashItem } from "../SlashMenu";
@@ -344,6 +343,14 @@ export function Composer({
     }
   };
 
+  const credentialsQuery = useQuery({
+    queryKey: ["credentials"],
+    queryFn: api.getCredentials,
+    staleTime: 60_000,
+    enabled: Boolean(model),
+    retry: false,
+  });
+
   const catalogQuery = useQuery({
     queryKey: ["catalog", "chat"],
     queryFn: () => api.getCatalog("chat"),
@@ -352,32 +359,26 @@ export function Composer({
     retry: false,
   });
 
+  const selectedCredential = useMemo(() => {
+    if (!model || !credentialsQuery.data) return null;
+    const all = [
+      ...credentialsQuery.data.personal,
+      ...credentialsQuery.data.orgs.flatMap((org) => org.credentials),
+    ];
+    return all.find((cred) => cred.id === model.credentialId) ?? null;
+  }, [model, credentialsQuery.data]);
+
   const availableReasoningTiers = useMemo(() => {
     if (!model) return [];
-    const targetLower = model.modelId.toLowerCase();
-    const matched = (catalogQuery.data ?? []).find((entry) => {
-      const bare = stripLitellmProviderPrefix(entry.modelId, entry.litellmProvider);
-      return (
-        entry.modelId.toLowerCase() === targetLower ||
-        bare.toLowerCase() === targetLower
-      );
-    });
-    if (!matched) {
-      // Unknown custom model: expose safe baseline choices without none/xhigh/max guesses.
-      return REASONING_TIERS.filter((item) =>
-        ["provider-default", "low", "medium", "high"].includes(item.value),
-      );
-    }
-    if (matched.supportsReasoning === false) return [];
-    if (matched.reasoningLevels && matched.reasoningLevels.length > 0) {
-      return REASONING_TIERS.filter((item) =>
-        matched.reasoningLevels!.includes(item.value),
-      );
-    }
-    return REASONING_TIERS.filter((item) =>
-      ["provider-default", "low", "medium", "high"].includes(item.value),
+    const allowed = new Set(
+      resolveReasoningTiersForModel(
+        model.modelId,
+        selectedCredential,
+        catalogQuery.data ?? [],
+      ),
     );
-  }, [model, catalogQuery.data]);
+    return REASONING_TIERS.filter((item) => allowed.has(item.value));
+  }, [model, selectedCredential, catalogQuery.data]);
 
   const currentReasoning = model?.reasoning ?? "provider-default";
   const safeReasoning = availableReasoningTiers.some((item) => item.value === currentReasoning)

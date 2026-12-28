@@ -3,6 +3,7 @@ import {
   ReasoningTierSchema,
   findProviderPresetForCredential,
   stripLitellmProviderPrefix,
+  type ConcreteReasoningTier,
   type ModelRef,
   type ProviderKind,
   type ReasoningTier,
@@ -15,6 +16,7 @@ import {
 } from "../db/schema.js";
 import { listAccessibleProviderCredentials } from "../security/access.js";
 import { findCatalogEntry, getModelCatalog } from "../models/catalog.js";
+import { parseReasoningLevelsJson } from "../models/connection-test.js";
 import { pickDefaultModelIdForCredential } from "../agent/run-resources.js";
 import type { ChannelKind } from "./types.js";
 
@@ -35,6 +37,8 @@ export interface ModelCandidate {
   sourceLabel: string;
   favorite: boolean;
   isLast: boolean;
+  isCustom?: boolean;
+  reasoningLevels?: ConcreteReasoningTier[] | null;
 }
 
 export interface ProviderBucket {
@@ -599,7 +603,12 @@ export class ModelsMenuService {
       return { ok: true, reasoning: "provider-default" };
     }
     const parsed = ReasoningTierSchema.safeParse(rawReasoning.toLowerCase());
-    const allowed = findCatalogEntry(candidate.modelId)?.reasoningLevels ?? [];
+    const allowed: ReasoningTier[] =
+      candidate.reasoningLevels && candidate.reasoningLevels.length > 0
+        ? ["provider-default", ...candidate.reasoningLevels]
+        : candidate.isCustom
+          ? ["provider-default"]
+          : (findCatalogEntry(candidate.modelId)?.reasoningLevels ?? []);
     if (!parsed.success) {
       const choices = allowed.length > 0 ? allowed : ReasoningTierSchema.options;
       return {
@@ -896,15 +905,21 @@ export async function listCallableModelsForUser(
     .select({
       credentialId: modelEndpoints.credentialId,
       modelId: modelEndpoints.modelId,
+      reasoningLevelsJson: modelEndpoints.reasoningLevelsJson,
     })
     .from(modelEndpoints)
     .where(inArray(modelEndpoints.credentialId, credentialIds));
   const endpointsByCredential = new Map<string, string[]>();
+  const reasoningByCredModel = new Map<string, ConcreteReasoningTier[] | null>();
   for (const endpoint of endpointRows) {
     if (!endpoint.modelId || endpoint.modelId === "*") continue;
     const list = endpointsByCredential.get(endpoint.credentialId) ?? [];
     list.push(endpoint.modelId);
     endpointsByCredential.set(endpoint.credentialId, list);
+    reasoningByCredModel.set(
+      `${endpoint.credentialId}::${endpoint.modelId}`,
+      parseReasoningLevelsJson(endpoint.reasoningLevelsJson),
+    );
   }
 
   const [prefs] = await database
@@ -1016,6 +1031,10 @@ export async function listCallableModelsForUser(
         sourceLabel,
         favorite: favSet.size > 0 ? isStarred : isLast,
         isLast,
+        ...(preset?.isCustom ? { isCustom: true } : {}),
+        ...(reasoningByCredModel.get(key)
+          ? { reasoningLevels: reasoningByCredModel.get(key)! }
+          : {}),
       });
     }
   }

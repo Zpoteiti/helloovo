@@ -34,6 +34,32 @@ export const SendMessageInputSchema = z.object({
 });
 export type SendMessageInput = z.infer<typeof SendMessageInputSchema>;
 
+export const ConcreteReasoningTierSchema = ReasoningTierSchema.exclude([
+  "provider-default",
+]);
+export type ConcreteReasoningTier = z.infer<typeof ConcreteReasoningTierSchema>;
+
+const ConcreteReasoningLevelsSchema = z
+  .array(ConcreteReasoningTierSchema)
+  .transform((tiers) => Array.from(new Set(tiers)));
+
+export const ModelEndpointConfigSchema = z.object({
+  modelId: z.string().trim().min(1).max(200),
+  supportsVision: z.boolean().optional(),
+  contextWindow: z.number().int().positive().max(10_000_000).nullable().optional(),
+  reasoningLevels: ConcreteReasoningLevelsSchema.nullable().optional(),
+});
+export type ModelEndpointConfig = z.infer<typeof ModelEndpointConfigSchema>;
+
+export const DiscoveredModelSchema = z.object({
+  id: z.string().min(1).max(200),
+  supportsVision: z.boolean().optional(),
+  contextWindow: z.number().int().positive().max(10_000_000).nullable().optional(),
+  reasoningLevels: ConcreteReasoningLevelsSchema.nullable().optional(),
+  supportsReasoning: z.boolean().optional(),
+});
+export type DiscoveredModel = z.infer<typeof DiscoveredModelSchema>;
+
 export const CreateProviderCredentialSchema = z.object({
   label: z.string().min(1).max(80),
   orgId: z.string().nullable().default(null),
@@ -44,8 +70,22 @@ export const CreateProviderCredentialSchema = z.object({
   modelIds: z.array(z.string().min(1)).default([]),
   /** Explicit vision support override (primarily for Custom OpenAI-compatible providers). */
   supportsVision: z.boolean().optional(),
+  /** Optional per-model endpoint configuration (preferred for Custom providers). */
+  endpoints: z.array(ModelEndpointConfigSchema).max(500).optional(),
 });
 export type CreateProviderCredentialInput = z.infer<typeof CreateProviderCredentialSchema>;
+
+export const UpdateProviderCredentialSchema = z.object({
+  label: z.string().min(1).max(120).optional(),
+  provider: ProviderKindSchema.optional(),
+  baseUrl: z.string().url().nullable().optional(),
+  apiKey: z.string().min(1).optional(),
+  capability: ModelCapabilitySchema.optional(),
+  modelIds: z.array(z.string().min(1)).optional(),
+  supportsVision: z.boolean().optional(),
+  endpoints: z.array(ModelEndpointConfigSchema).max(500).optional(),
+});
+export type UpdateProviderCredentialInput = z.infer<typeof UpdateProviderCredentialSchema>;
 
 export const TestConnectionSchema = z.object({
   provider: ProviderKindSchema,

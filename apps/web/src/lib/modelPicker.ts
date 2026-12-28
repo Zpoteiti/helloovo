@@ -64,6 +64,30 @@ export function mergeCatalogModels(
   credential: ProviderCredential,
   catalog: CatalogEntry[],
 ): ModelOption[] {
+  const preset = findProviderPresetForCredential(
+    credential.provider,
+    credential.baseUrl,
+  );
+  if (preset?.isCustom) {
+    const endpointById = new Map(
+      (credential.endpoints ?? []).map((ep) => [ep.modelId, ep]),
+    );
+    const ids = Array.from(
+      new Set([
+        ...(credential.endpoints ?? []).map((ep) => ep.modelId),
+        ...(credential.modelIds ?? []),
+      ]),
+    ).filter(Boolean);
+    return ids.map((modelId) => {
+      const ep = endpointById.get(modelId);
+      return {
+        modelId,
+        name: modelId,
+        ...(ep?.contextWindow ? { contextWindow: ep.contextWindow } : {}),
+      };
+    });
+  }
+
   const byId = new Map<string, CatalogEntry>();
   for (const entry of catalog) {
     const rawId = entryId(entry);
@@ -75,12 +99,16 @@ export function mergeCatalogModels(
   }
 
   if (credential.modelIds && credential.modelIds.length > 0) {
+    const endpointById = new Map(
+      (credential.endpoints ?? []).map((ep) => [ep.modelId, ep]),
+    );
     return credential.modelIds.filter(Boolean).map((modelId) => {
       const entry = byId.get(modelId);
+      const ep = endpointById.get(modelId);
       return {
         modelId,
         name: entry?.displayName || entry?.name || modelId,
-        contextWindow: entry?.contextWindow,
+        contextWindow: ep?.contextWindow ?? entry?.contextWindow,
       };
     });
   }

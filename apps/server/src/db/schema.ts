@@ -620,6 +620,7 @@ export const modelEndpoints = pgTable(
     supportsVision: boolean("supports_vision").notNull().default(false),
     supportsTools: boolean("supports_tools").notNull().default(true),
     supportsReasoning: boolean("supports_reasoning").notNull().default(false),
+    reasoningLevelsJson: text("reasoning_levels_json"),
     modalitiesJson: jsonb("modalities_json").$type<string[]>().default([]),
     inputCostPerMillion: numeric("input_cost_per_million", { mode: "number" }),
     outputCostPerMillion: numeric("output_cost_per_million", { mode: "number" }),
