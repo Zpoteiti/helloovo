@@ -277,5 +277,47 @@ describe("workspace storage quota", () => {
       { callDevice, resolveDevice, issueTicket },
     );
     expect(issuedTickets[1]?.ownerUserId).toBeUndefined();
+
+    // Writing into a shared workspace charges the destination workspace owner, not the caller.
+    await executeFileTransfer(
+      {
+        userId: "u-collaborator",
+        ownerUserId: "u-owner",
+        runId: "r1",
+        workspacePrefix: "workspaces/shared-ws",
+        storage: fullStorage,
+      },
+      { src_device: "laptop", src_path: "a.bin", dst_device: "server", dst_path: "inbox/shared.bin" },
+      { callDevice, resolveDevice, issueTicket },
+    );
+    expect(issuedTickets.at(-1)?.ownerUserId).toBe("u-owner");
+  });
+
+  it("grants non-owner org members workspace access strictly via resource_shares, never implicit orgId", async () => {
+    const { resolveResourceRole } = await import("../src/security/access.js");
+    const makeAccessDb = (shares: Array<{ role: "viewer" | "editor" | "admin" }>) => {
+      let step = 0;
+      return {
+        select: () => ({
+          from: () => ({
+            where: () => {
+              step += 1;
+              if (step === 1) {
+                return {
+                  limit: async () => [{ ownerUserId: "u-owner" }],
+                };
+              }
+              return Promise.resolve(shares);
+            },
+          }),
+        }),
+      } as never;
+    };
+    const ctx = { orgIds: ["org-1"], groupIds: [] };
+    expect(await resolveResourceRole("u-member", "workspace", "ws-1", makeAccessDb([]), ctx)).toBeNull();
+    expect(
+      await resolveResourceRole("u-member", "workspace", "ws-1", makeAccessDb([{ role: "editor" }]), ctx),
+    ).toBe("editor");
+    expect(await resolveResourceRole("u-owner", "workspace", "ws-1", makeAccessDb([]), ctx)).toBe("admin");
   });
 });

@@ -224,6 +224,15 @@ describe("POST /api/workspaces/:id/files/presign", () => {
 });
 
 describe("workspace route traversal guards & purgeStoragePrefix", () => {
+  it("rejects orgId on POST /api/workspaces under owner-only workspaces", async () => {
+    const res = await app.request("/api/workspaces", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Team", orgId: "org-1" }),
+    });
+    expect(res.status).toBe(400);
+  });
+
   it("rejects traversal paths consistently across list, raw, content, PUT, and DELETE routes", async () => {
     for (const [method, url] of [
       ["GET", "/api/workspaces/ws-1/files?path=../ws-2"],

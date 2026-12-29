@@ -29,6 +29,13 @@
       "when": 1798465709311,
       "tag": "0003_background_task_notify_log",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798512000000,
+      "tag": "0004_workspaces_owner_not_null",
+      "breakpoints": true
     }
   ]
 }

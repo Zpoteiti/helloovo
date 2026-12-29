@@ -742,5 +742,19 @@ describe("workspaceHelpers", () => {
     expect(
       formatWorkspaceLabel({ id: "w2", name: "Docs", orgId: "o1", orgName: "Acme" }, labels),
     ).toBe("Acme · Docs");
+    expect(
+      formatWorkspaceLabel(
+        { id: "w3", name: "Team", ownerUserId: "u-owner", ownerName: "Alice" },
+        labels,
+        "u-viewer",
+      ),
+    ).toBe("Alice · Team");
+    expect(
+      formatWorkspaceLabel(
+        { id: "w4", name: "Mine", ownerUserId: "u-viewer", ownerName: "Me" },
+        labels,
+        "u-viewer",
+      ),
+    ).toBe("Personal · Mine");
   });
 });

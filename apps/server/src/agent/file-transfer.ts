@@ -162,6 +162,8 @@ async function defaultResolveDevice(
 export async function executeFileTransfer(
   ctx: {
     userId: string;
+    /** Owner of `workspacePrefix` charged against quota (defaults to `userId`). */
+    ownerUserId?: string;
     runId: string;
     workspacePrefix: string;
     storage: Pick<WorkspaceStorage, "list" | "read" | "write" | "delete" | "exists">;
@@ -169,6 +171,7 @@ export async function executeFileTransfer(
   input: FileTransferInput,
   deps: FileTransferDeps = {},
 ): Promise<FileTransferResult> {
+  const quotaOwnerUserId = ctx.ownerUserId ?? ctx.userId;
   const mode = input.mode ?? "copy";
   const overwrite = Boolean(input.overwrite);
   const srcRel = normalizeRel(input.src_path);
@@ -202,7 +205,7 @@ export async function executeFileTransfer(
       if (!data) continue;
       if (mode !== "move") {
         await assertWorkspaceQuota({
-          ownerUserId: ctx.userId,
+          ownerUserId: quotaOwnerUserId,
           storage: ctx.storage as WorkspaceStorage,
           existingKey: targetKey,
           newBytes: data.byteLength,
@@ -316,7 +319,7 @@ export async function executeFileTransfer(
           direction: "upload",
           storageKey: targetKey,
           maxBytes: TRANSFER_MAX_FILE_BYTES,
-          ownerUserId: ctx.userId,
+          ownerUserId: quotaOwnerUserId,
           workspacePrefix: ctx.workspacePrefix,
         }),
       });

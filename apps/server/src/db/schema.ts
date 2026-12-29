@@ -881,9 +881,12 @@ export const workspaces = pgTable(
   "workspaces",
   {
     id: id(),
-    ownerUserId: text("owner_user_id").references(() => users.id, {
-      onDelete: "cascade",
-    }),
+    ownerUserId: text("owner_user_id")
+      .notNull()
+      .references(() => users.id, {
+        onDelete: "cascade",
+      }),
+    /** @deprecated Kept nullable during rolling deploy; always NULL under Plan A owner-only workspaces. */
     orgId: text("org_id").references(() => organizations.id, {
       onDelete: "cascade",
     }),

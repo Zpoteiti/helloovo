@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
+  ArrowRightLeft,
   Laptop,
   Monitor,
   Pencil,
@@ -13,10 +14,12 @@ import {
   X,
 } from "lucide-react";
 import { api, errorText } from "../../lib/api";
+import { useAuth } from "../../lib/auth";
 import { formatDateTime } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import type { Device } from "../../lib/types";
 import { ResourceShareDialog } from "../ResourceShareDialog";
+import { ResourceTransferDialog } from "../ResourceTransferDialog";
 import { DeviceLocalMcpDialog } from "./DeviceLocalMcpDialog";
 import { Badge, Button, EmptyState, InlineAlert, Input, Spinner, cn } from "../ui";
 
@@ -48,11 +51,14 @@ export function DeviceList({
   devices: Device[];
 }) {
   const { t, lang } = useI18n();
+  const { me } = useAuth();
+  const currentUserId = me?.user?.id ?? null;
   const queryClient = useQueryClient();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [shareDevice, setShareDevice] = useState<Device | null>(null);
+  const [transferDevice, setTransferDevice] = useState<Device | null>(null);
   const [localMcpDevice, setLocalMcpDevice] = useState<Device | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -126,6 +132,10 @@ export function DeviceList({
         const isEditing = editingId === device.id;
         const mode = shareModeOf(device);
         const isBusy = busyId === device.id;
+        const canTransfer =
+          !device.isShared &&
+          !device.revokedAt &&
+          (!device.ownerUserId || device.ownerUserId === currentUserId);
         return (
           <div
             key={device.id}
@@ -282,6 +292,16 @@ export function DeviceList({
                   <Share2 className="h-3.5 w-3.5" />
                   {lang === "zh" ? "管理共享" : "Manage sharing"}
                 </Button>
+                {canTransfer ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => setTransferDevice(device)}
+                  >
+                    <ArrowRightLeft className="h-3.5 w-3.5" />
+                    {t("transfer.action")}
+                  </Button>
+                ) : null}
                 {isOnline ? (
                   <Button size="sm" variant="secondary" onClick={() => setLocalMcpDevice(device)}>
                     <Plug className="h-3.5 w-3.5" />
@@ -302,6 +322,19 @@ export function DeviceList({
           resourceId={shareDevice.id}
           resourceName={shareDevice.name}
           onSaved={refresh}
+        />
+      ) : null}
+      {transferDevice ? (
+        <ResourceTransferDialog
+          open={Boolean(transferDevice)}
+          onClose={() => setTransferDevice(null)}
+          resourceType="device"
+          resourceId={transferDevice.id}
+          resourceName={transferDevice.name}
+          onTransferred={() => {
+            setNotice(t("transfer.deviceSuccess"));
+            refresh();
+          }}
         />
       ) : null}
       {localMcpDevice ? (
