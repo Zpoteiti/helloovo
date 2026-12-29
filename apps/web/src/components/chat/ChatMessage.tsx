@@ -324,9 +324,11 @@ export function ChatMessageView({
                 streaming && !trailingWorkIsActive && idx === lastTextIdx,
               );
               return (
-                <div key={seg.key} className={isStreamingText ? "stream-caret" : undefined}>
-                  <Markdown content={seg.content} />
-                </div>
+                <Markdown
+                  key={seg.key}
+                  content={seg.content}
+                  streaming={isStreamingText}
+                />
               );
             })}
           </div>
