@@ -278,6 +278,122 @@ describe("groupDisplayMessages", () => {
     expect(unmerged.liveMerged).toBe(false);
     expect(unmerged.items[3]!.content).toBe("After divider");
   });
+
+  it("strips already-persisted pre-steer segments from the trailing live continuation bubble", () => {
+    const persisted: ChatMessage[] = [
+      { id: "u1", role: "user", content: "Start task", createdAt: "2026-12-29T07:47:00.000Z" },
+      {
+        id: "a1",
+        role: "assistant",
+        content: "收到，马上开工。先配置和工具脚本，再测试连接：",
+        thinking: "先检查账户并创建定时任务",
+        toolCalls: [
+          { toolCallId: "tc-pre-1", toolName: "exec", status: "ok", summary: "ok" },
+        ],
+        createdAt: "2026-12-29T07:48:00.000Z",
+      },
+      { id: "u2", role: "user", content: "你自由发挥即可", createdAt: "2026-12-29T07:50:00.000Z" },
+    ];
+    const live: LiveRun = {
+      runId: "r-steer",
+      startedAt: "2026-12-29T07:47:00.000Z",
+      content: "收到，马上开工。先配置和工具脚本，再测试连接：\n\n好，按你说的改成 build 模式。",
+      thinking: "先检查账户并创建定时任务",
+      thinkingActive: true,
+      pendingStepBoundary: false,
+      toolCalls: [
+        { toolCallId: "tc-pre-1", toolName: "exec", status: "ok", summary: "ok" },
+        { toolCallId: "tc-post-1", toolName: "ovo_cron_update", status: "running" },
+      ],
+      segments: [
+        {
+          kind: "work",
+          key: "r-steer-step-0",
+          steps: [
+            {
+              key: "r-steer-step-0",
+              thinking: "先检查账户并创建定时任务",
+              toolCalls: [
+                { toolCallId: "tc-pre-1", toolName: "exec", status: "ok", summary: "ok" },
+              ],
+            },
+          ],
+        },
+        { kind: "text", key: "r-steer-text-0", content: "收到，马上开工。先配置和工具脚本，再测试连接：" },
+        {
+          kind: "work",
+          key: "r-steer-step-1",
+          steps: [
+            {
+              key: "r-steer-step-1",
+              thinking: "根据用户插队补充更新 cron",
+              toolCalls: [
+                { toolCallId: "tc-post-1", toolName: "ovo_cron_update", status: "running" },
+              ],
+            },
+          ],
+        },
+        { kind: "text", key: "r-steer-text-1", content: "好，按你说的改成 build 模式。" },
+      ],
+      error: null,
+      failed: false,
+      status: "running",
+    };
+
+    // Case 1: steer user row is currently last (no post-steer assistant row persisted yet).
+    const duringSteer = groupDisplayMessages(persisted, live, {
+      canMergeLive: true,
+      streaming: true,
+    });
+    expect(duringSteer.liveMerged).toBe(false);
+    expect(duringSteer.liveRemainder).not.toBeNull();
+    expect(duringSteer.liveRemainder!.timestamp).toBeUndefined();
+    expect(duringSteer.liveRemainder!.content).toBe("好，按你说的改成 build 模式。");
+    expect(duringSteer.liveRemainder!.segments.map((s) => s.key)).toEqual([
+      "r-steer-step-1",
+      "r-steer-text-1",
+    ]);
+
+    // Case 2: post-steer assistant row started persisting; pre-steer steps must not replay inside it.
+    const afterPostStep = groupDisplayMessages(
+      [
+        ...persisted,
+        {
+          id: "a2",
+          role: "assistant",
+          content: "",
+          toolCalls: [{ toolCallId: "tc-post-1", toolName: "ovo_cron_update", status: "ok" }],
+          createdAt: "2026-12-29T07:51:00.000Z",
+        },
+      ],
+      live,
+      { canMergeLive: true, streaming: true },
+    );
+    expect(afterPostStep.liveMerged).toBe(true);
+    expect(afterPostStep.liveRemainder).toBeNull();
+    const postAssistant = afterPostStep.items[3]!;
+    expect(postAssistant.content).toBe("好，按你说的改成 build 模式。");
+    expect(postAssistant.toolCalls.map((tc) => tc.toolCallId)).toEqual(["tc-post-1"]);
+    expect(postAssistant.segments.some((s) => s.kind === "text" && s.content.includes("收到，马上开工"))).toBe(false);
+
+    // Case 3: brand-new unrelated short turn must NOT be stripped against an earlier turn.
+    const freshTurn = groupDisplayMessages(
+      [
+        { id: "u1", role: "user", content: "hi", createdAt: "2026-12-29T07:40:00.000Z" },
+        { id: "a1", role: "assistant", content: "好的", createdAt: "2026-12-29T07:40:05.000Z" },
+        { id: "u2", role: "user", content: "again", createdAt: "2026-12-29T07:41:00.000Z" },
+      ],
+      {
+        ...live,
+        content: "好的",
+        thinking: "",
+        toolCalls: [],
+        segments: [{ kind: "text", key: "fresh-t0", content: "好的" }],
+      },
+      { canMergeLive: true, streaming: true },
+    );
+    expect(freshTurn.liveRemainder).toBeNull();
+  });
 });
 
 describe("Markdown", () => {
