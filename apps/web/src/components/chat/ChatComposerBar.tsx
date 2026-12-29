@@ -63,14 +63,14 @@ export function ChatComposerBar({
 
   if (readOnly) {
     return (
-      <div className="shrink-0 border-t border-border bg-surface/60 px-4 py-3 text-center text-xs text-muted">
+      <div className="ovo-composer-bar shrink-0 border-t border-border bg-surface/60 px-4 py-3 text-center text-xs text-muted">
         {t("chat.channelReadonly")}
       </div>
     );
   }
 
   return (
-    <div className="shrink-0 border-t border-border bg-bg/85 px-4 py-3 backdrop-blur">
+    <div className="ovo-composer-bar shrink-0 border-t border-border bg-bg/85 px-2.5 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur sm:px-4 sm:py-3">
       <div className="mx-auto w-full max-w-3xl">
         {hasNoModel ? (
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface2/60 px-3 py-2 text-xs text-muted">

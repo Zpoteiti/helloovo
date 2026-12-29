@@ -26,6 +26,7 @@ import { useI18n } from "../lib/i18n";
 import { useDesktopAutoPair } from "../lib/useDesktopAutoPair";
 import type { Conversation } from "../lib/types";
 import { OvOLogo } from "./Logo";
+import { MobileBottomNav } from "./MobileBottomNav";
 import { Avatar, cn } from "./ui";
 
 const SIDEBAR_STORAGE = "ovo:sidebar-collapsed";
@@ -208,7 +209,8 @@ export function Layout({ children }: { children: ReactNode }) {
   useDesktopAutoPair(Boolean(me));
   const navigate = useNavigate();
   const location = useLocation();
-  const isMobile = useIsMobile(768);
+  const isMobile = useIsMobile(640);
+  const isTablet = useIsMobile(1024) && !isMobile;
   const [storedCollapsed, setStoredCollapsed] = useState(() => {
     try {
       return localStorage.getItem(SIDEBAR_STORAGE) === "1";
@@ -216,7 +218,8 @@ export function Layout({ children }: { children: ReactNode }) {
       return false;
     }
   });
-  const collapsed = storedCollapsed || isMobile;
+  const [tabletExpanded, setTabletExpanded] = useState(false);
+  const collapsed = isMobile ? false : isTablet ? !tabletExpanded : storedCollapsed;
   const [channelsOpen, setChannelsOpen] = useState(false);
   const [sideOpen, setSideOpen] = useState(false);
 
@@ -236,6 +239,10 @@ export function Layout({ children }: { children: ReactNode }) {
 
   const toggleCollapsed = () => {
     if (isMobile) return;
+    if (isTablet) {
+      setTabletExpanded((prev) => !prev);
+      return;
+    }
     const next = !storedCollapsed;
     setStoredCollapsed(next);
     try {
@@ -332,6 +339,31 @@ export function Layout({ children }: { children: ReactNode }) {
       closeMobileDrawer();
     }
   }, [location.pathname, isMobile, closeMobileDrawer]);
+
+  // Track soft-keyboard focus on composer textarea as a reliable fallback to CSS :has().
+  useEffect(() => {
+    let rafId = 0;
+    const updateFocus = () => {
+      const active = document.activeElement;
+      const inComposer =
+        active instanceof HTMLTextAreaElement && Boolean(active.closest("[data-ovo-composer]"));
+      document.documentElement.dataset.composerFocused = inComposer ? "true" : "false";
+    };
+    const onFocusOut = () => {
+      cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(updateFocus);
+    };
+    document.addEventListener("focusin", updateFocus);
+    document.addEventListener("focusout", onFocusOut);
+    return () => {
+      cancelAnimationFrame(rafId);
+      document.removeEventListener("focusin", updateFocus);
+      document.removeEventListener("focusout", onFocusOut);
+      delete document.documentElement.dataset.composerFocused;
+    };
+  }, []);
+
+  const isChatRoute = location.pathname === "/" || location.pathname.startsWith("/c/");
 
   const hasCobrowser =
     typeof window !== "undefined" &&
@@ -561,7 +593,7 @@ export function Layout({ children }: { children: ReactNode }) {
       )}
 
       <div className="flex h-dvh min-w-0 flex-1 flex-col overflow-hidden">
-        {isMobile && !(location.pathname === "/" || location.pathname.startsWith("/c/")) ? (
+        {isMobile && !isChatRoute ? (
           <div className="flex min-h-11 shrink-0 items-center gap-2 border-b border-border bg-surface/85 px-2.5 pt-[max(0.25rem,env(safe-area-inset-top))] pb-1 backdrop-blur-xl">
             <button
               type="button"
@@ -591,6 +623,7 @@ export function Layout({ children }: { children: ReactNode }) {
           <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">{children}</main>
         </MobileMenuContext.Provider>
       </div>
+      {isMobile ? <MobileBottomNav unreadAutomations={unreadAutomations} /> : null}
     </div>
   );
 }
