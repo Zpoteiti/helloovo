@@ -3,7 +3,7 @@ import type { ZodType } from "zod";
 import { ErrorCodes } from "@helloovo/shared";
 import { config } from "../config.js";
 import { resolveRequestUser, type AuthUser } from "../auth/context.js";
-import { AccessDeniedError, ResourceNotFoundError } from "../security/access.js";
+import { AccessDeniedError, ResourceNotFoundError, type ServiceFailure } from "../security/access.js";
 import { CapabilityMismatchError, ProviderConfigError } from "../models/registry.js";
 import { SsrfBlockedError } from "../lib/safe-fetch.js";
 import { StoragePathError } from "../storage/index.js";
@@ -21,6 +21,16 @@ export class ApiHttpError extends Error {
     super(message);
     this.name = "ApiHttpError";
   }
+}
+
+export function throwServiceError(err: ServiceFailure): never {
+  const code =
+    err.code === "not_found"
+      ? ErrorCodes.NOT_FOUND
+      : err.code === "forbidden"
+        ? ErrorCodes.FORBIDDEN
+        : ErrorCodes.VALIDATION_ERROR;
+  throw new ApiHttpError(err.status, code, err.message);
 }
 
 export function errorResponse(

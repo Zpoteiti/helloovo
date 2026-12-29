@@ -19,7 +19,7 @@ export function AutomationsPage() {
 
   return (
     <div className="h-full overflow-y-auto">
-      <div className="mx-auto w-full max-w-5xl space-y-5 px-4 py-6 sm:px-6">
+      <div className="mx-auto w-full max-w-5xl space-y-4 px-3 py-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:space-y-5 sm:px-6 sm:py-6 sm:pb-6 [@media(max-height:500px)]:pb-4">
         <PageHeader
           title={t("automations.title")}
           subtitle={t("automations.subtitle")}
@@ -50,9 +50,9 @@ export function AutomationsPage() {
         ) : (
           <>
             <HeartbeatCard config={data?.heartbeat} />
-            <DreamCard config={data?.dream} />
+            <CronsCard crons={data?.crons ?? []} />
             <div className="grid gap-4 lg:grid-cols-2">
-              <CronsCard crons={data?.crons ?? []} />
+              <DreamCard config={data?.dream} />
               <WebhooksCard webhooks={data?.webhooks ?? []} />
             </div>
             <RunsList runs={data?.runs ?? []} />

@@ -1,12 +1,19 @@
 import { and, eq } from "drizzle-orm";
+import type { ResourceRole, ResourceType, ShareTargetType } from "@helloovo/shared";
 import { db } from "../db/index.js";
 import { resourceShares, workspaces, type Workspace } from "../db/schema.js";
 import {
   AccessDeniedError,
   ResourceNotFoundError,
   assertResourceAccess,
+  canManageResourceShares,
   listAccessibleWorkspacesForUser,
+  listResourceSharesDetailed,
+  replaceResourceSharesInTx,
+  serviceFail,
+  validateResourceShareTargets,
   type AccessibleWorkspaceInfo,
+  type ServiceFailure,
 } from "../security/access.js";
 import { workspaceStorage, type WorkspaceStorage } from "../storage/index.js";
 import { resolveSandboxMountPlans } from "../agent/sandbox-sync.js";
@@ -123,4 +130,40 @@ export async function deleteWorkspace(
   await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
   await evictSandboxesForWorkspace(workspaceId);
   return { deletedId: workspaceId };
+}
+
+/** Replace shares for a workspace, device, or MCP server, evicting workspace sandboxes when applicable. */
+export async function applyResourceShares(input: {
+  actorUserId: string;
+  resourceType: ResourceType;
+  resourceId: string;
+  shares: ReadonlyArray<{ targetType: ShareTargetType; targetId: string; role?: ResourceRole }>;
+  requireWorkspaceRow?: boolean;
+}): Promise<{ ok: true; shares: Awaited<ReturnType<typeof listResourceSharesDetailed>> } | ServiceFailure> {
+  const allowed = await canManageResourceShares(input.actorUserId, input.resourceType, input.resourceId);
+  if (!allowed.ok) return serviceFail(allowed.status, allowed.message);
+  if (input.resourceType === "workspace") {
+    const [ws] = await db.select().from(workspaces).where(eq(workspaces.id, input.resourceId)).limit(1);
+    if (!ws && input.requireWorkspaceRow) return serviceFail(404, "Workspace not found");
+    if (ws && isDefaultWorkspace(ws)) return serviceFail(400, "Default personal workspace cannot be shared");
+  }
+  const validation = await validateResourceShareTargets(input.actorUserId, [...input.shares]);
+  if (!validation.ok) return serviceFail(403, validation.message);
+  const defaultRole = input.resourceType === "device" ? "operator" : "viewer";
+  await db.transaction((tx) =>
+    replaceResourceSharesInTx(tx, {
+      actorUserId: input.actorUserId,
+      ownerUserId: allowed.ownerUserId,
+      resourceType: input.resourceType,
+      resourceId: input.resourceId,
+      shares: validation.deduped,
+      defaultRole,
+    }),
+  );
+  if (input.resourceType === "workspace") {
+    await evictSandboxesForWorkspace(input.resourceId, {
+      excludeUserIds: allowed.ownerUserId ? new Set([allowed.ownerUserId]) : undefined,
+    });
+  }
+  return { ok: true, shares: await listResourceSharesDetailed(input.resourceType, input.resourceId) };
 }
