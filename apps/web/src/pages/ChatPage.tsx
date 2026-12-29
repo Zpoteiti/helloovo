@@ -651,7 +651,11 @@ export function ChatPage() {
         command as (typeof COMMANDS)[number],
       );
       if (command === "/help") {
-        setNotice(res.content || res.message || t("chat.slashHelpTitle"));
+        setNotice(
+          res.content ||
+            res.message ||
+            (res.help?.length ? res.help.join("\n") : t("chat.slashHelpTitle")),
+        );
         return;
       }
       if (res.message) setNotice(res.message);

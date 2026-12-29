@@ -117,7 +117,15 @@ export function ChatMessageView({
     return (
       <div className="my-4 flex items-center gap-3 text-[11px] text-faint">
         <span className="h-px flex-1 bg-border" />
-        <span className="max-w-[70%] truncate">{content}</span>
+        <span
+          className={
+            content.includes("\n")
+              ? "max-w-[85%] text-center whitespace-pre-line leading-relaxed"
+              : "max-w-[70%] truncate"
+          }
+        >
+          {content}
+        </span>
         <span className="h-px flex-1 bg-border" />
       </div>
     );

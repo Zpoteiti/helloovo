@@ -595,7 +595,9 @@ export class ChannelIngressService {
         if (isGroup && !(await this.canManageGroupConversation(conversation, linkedUserId))) {
           return "⛔ Only the conversation owner or organization admins can undo turns in a group chat.";
         }
-        const rows = await listMessages(conversation.id);
+        const rows = await listMessages(conversation.id, {
+          minSeq: conversation.topicStartSeq,
+        });
         const active = rows.filter((row) => row.supersededBySeq === null);
         let lastUserIndex = -1;
         for (let i = active.length - 1; i >= 0; i -= 1) {

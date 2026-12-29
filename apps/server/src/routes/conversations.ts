@@ -186,6 +186,7 @@ conversationRoutes.post("/api/conversations/side-quest", async (c) => {
         permissionMode: parent?.permissionMode ?? "build",
         allowOthersPersonalResources: false,
         lastUsedModelJson: parent?.lastUsedModelJson ?? null,
+        topicStartSeq: parent?.topicStartSeq ?? 0,
       })
       .returning();
     if (parent && conv) {
@@ -432,7 +433,7 @@ conversationRoutes.post("/api/conversations/:id/commands", async (c) => {
       return c.json({ ok: true, command: body.command, topicStartSeq: divider.seq });
     }
     case "/undo": {
-      const all = await listMessages(id);
+      const all = await listMessages(id, { minSeq: conversation.topicStartSeq });
       const activeMessages = all.filter((row) => row.supersededBySeq === null);
       if (activeMessages.length === 0) {
         return c.json({ ok: true, command: body.command, undone: 0 });
