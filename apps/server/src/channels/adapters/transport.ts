@@ -1,7 +1,10 @@
+import WebSocket from "ws";
 import type {
   ChannelHttpRequest,
   ChannelHttpResponse,
   ChannelHttpTransport,
+  ChannelSendResult,
+  InboundAttachment,
 } from "../types.js";
 
 function combineSignals(
@@ -84,4 +87,100 @@ export function asString(value: unknown): string {
 
 export function randomRequestId(prefix = "ovo"): string {
   return `${prefix}-${crypto.randomUUID()}`;
+}
+
+export function buildUrlAttachment(
+  url: string,
+  filename: string,
+  contentType = "application/octet-stream",
+): InboundAttachment {
+  return {
+    kind: contentType.startsWith("image/") ? "image" : "file",
+    url,
+    filename,
+    contentType,
+  };
+}
+
+export async function bestEffortRequest(
+  request: ChannelHttpRequest,
+  options: { transport?: ChannelHttpTransport } = {},
+): Promise<boolean> {
+  const transport = options.transport ?? defaultHttpTransport;
+  try {
+    await transport({ timeoutMs: 5_000, ...request });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function sendChannelPost(input: {
+  request: ChannelHttpRequest;
+  options?: { transport?: ChannelHttpTransport };
+  fallbackError: string;
+  parseResult: (response: ChannelHttpResponse) => ChannelSendResult;
+}): Promise<ChannelSendResult> {
+  const transport = input.options?.transport ?? defaultHttpTransport;
+  try {
+    const response = await transport({
+      method: "POST",
+      timeoutMs: 15_000,
+      ...input.request,
+    });
+    return input.parseResult(response);
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.name : input.fallbackError,
+    };
+  }
+}
+
+export function closeWsQuietly(ws: WebSocket): void {
+  try {
+    ws.close();
+  } catch {
+    // ignore close errors during teardown
+  }
+}
+
+export async function runChannelWebSocket(opts: {
+  url: string;
+  signal: AbortSignal;
+  onOpen?: (ws: WebSocket) => void;
+  onMessage: (
+    raw: WebSocket.RawData,
+    ws: WebSocket,
+    closeAndFinish: () => void,
+  ) => void;
+  onCleanup?: () => void;
+  cooldownMs?: number;
+}): Promise<void> {
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      opts.onCleanup?.();
+      opts.signal.removeEventListener("abort", onAbort);
+      resolve();
+    };
+    const ws = new WebSocket(opts.url);
+    const closeAndFinish = () => {
+      closeWsQuietly(ws);
+      finish();
+    };
+    const onAbort = () => closeAndFinish();
+    if (opts.signal.aborted) {
+      onAbort();
+      return;
+    }
+    opts.signal.addEventListener("abort", onAbort, { once: true });
+    if (opts.onOpen) ws.on("open", () => opts.onOpen!(ws));
+    ws.on("message", (raw) => opts.onMessage(raw, ws, closeAndFinish));
+    ws.on("close", finish);
+    ws.on("error", closeAndFinish);
+  });
+  await sleepAbortable(opts.cooldownMs ?? 1_000, opts.signal);
 }
