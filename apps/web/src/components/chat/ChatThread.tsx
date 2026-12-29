@@ -251,11 +251,65 @@ export function groupDisplayMessages(
       const priorSegments = collectPriorOverlappingSegments(items, live.segments);
       if (priorSegments.length > 0) {
         const remainingSegments = stripPersistedSegmentsFromLive(priorSegments, live.segments);
-        liveRemainder = {
-          content: joinTextSegments(remainingSegments),
-          segments: remainingSegments,
-          timestamp: undefined,
-        };
+        const remainingContent = joinTextSegments(remainingSegments);
+        if (!opts.streaming) {
+          if (remainingSegments.length > 0 || remainingContent.trim()) {
+            items.push({
+              key: `finished-live-${live.runId}`,
+              role: "assistant",
+              content: remainingContent,
+              thinking: "",
+              toolCalls: collectToolCallsFromSegments(remainingSegments),
+              segments: remainingSegments,
+              error: (live.error as MessageError | null) ?? null,
+              failed: live.failed,
+              streaming: false,
+              thinkingActive: false,
+              timestamp: live.startedAt,
+            });
+          }
+          liveMerged = true;
+        } else {
+          liveRemainder = {
+            content: remainingContent,
+            segments: remainingSegments,
+            timestamp: undefined,
+          };
+        }
+      } else if (!opts.streaming) {
+        const startedMs = new Date(live.startedAt).getTime() - 1200;
+        const alreadyPersisted = Boolean(
+          (live.runId && persisted.some((m) => m.runId === live.runId)) ||
+            persisted.some(
+              (m) =>
+                m.role === "assistant" &&
+                m.createdAt != null &&
+                new Date(m.createdAt).getTime() >= startedMs,
+            ),
+        );
+        const hasVisibleLive = Boolean(
+          live.content.trim() ||
+            live.thinking.trim() ||
+            live.toolCalls.length > 0 ||
+            live.segments.length > 0 ||
+            live.error,
+        );
+        if (!alreadyPersisted && hasVisibleLive) {
+          items.push({
+            key: `finished-live-${live.runId}`,
+            role: "assistant",
+            content: live.content,
+            thinking: live.thinking,
+            toolCalls: [...live.toolCalls],
+            segments: live.segments,
+            error: (live.error as MessageError | null) ?? null,
+            failed: live.failed,
+            streaming: false,
+            thinkingActive: false,
+            timestamp: live.startedAt,
+          });
+        }
+        liveMerged = true;
       }
     }
   }
@@ -369,7 +423,10 @@ export function ChatThread({
           </div>
         ) : (() => {
           const canMergeLive =
-            optimistic.length === 0 && !typingDots && !showSoulCard && !showStarterChips;
+            (optimistic.length === 0 || !streaming) &&
+            !typingDots &&
+            !showSoulCard &&
+            !showStarterChips;
           const { items: displayItems, liveMerged, liveRemainder } = groupDisplayMessages(
             persisted,
             live,
