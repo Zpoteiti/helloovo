@@ -365,8 +365,6 @@ export interface Workspace {
   name: string;
   ownerUserId?: string | null;
   ownerName?: string | null;
-  orgId?: string | null;
-  orgName?: string | null;
   role?: string | null;
   readOnly?: boolean;
   isDefault?: boolean;
