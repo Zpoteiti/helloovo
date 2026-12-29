@@ -1,5 +1,5 @@
-import { useEffect, useRef } from "react";
-import { RefreshCw } from "lucide-react";
+import { ArrowDown, RefreshCw } from "lucide-react";
+import { useStickToBottom } from "use-stick-to-bottom";
 import { useI18n } from "../../lib/i18n";
 import type {
   AskQuestionAnswers,
@@ -213,30 +213,22 @@ export function ChatThread({
   ) => Promise<void>;
   onDismissQuestion?: (questionId: string, reason?: string) => Promise<void>;
 }) {
-  const { t } = useI18n();
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
-  }, [
-    persisted.length,
-    optimistic.length,
-    live?.content,
-    live?.thinking,
-    live?.toolCalls.length,
-    typingDots,
-    showSoulCard,
-    showStarterChips,
-    approvals.length,
-    questions?.length ?? 0,
-    notice,
-  ]);
+  const { t, lang } = useI18n();
+  const { scrollRef, contentRef, isAtBottom, scrollToBottom } = useStickToBottom({
+    resize: "smooth",
+    initial: "instant",
+  });
 
   return (
-    <div ref={scrollRef} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
-      <div className="mx-auto w-full max-w-3xl px-3 py-4 sm:px-6 sm:py-6">
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div
+        ref={scrollRef}
+        className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
+      >
+        <div
+          ref={contentRef}
+          className="mx-auto w-full max-w-3xl px-3 py-4 sm:px-6 sm:py-6"
+        >
         {loading && persisted.length === 0 ? (
           <div className="flex items-center justify-center py-16 text-sm text-muted">
             <Spinner className="mr-2 h-4 w-4" />
@@ -355,7 +347,20 @@ export function ChatThread({
           </div>
           );
         })()}
+        </div>
       </div>
+      {!isAtBottom ? (
+        <button
+          type="button"
+          onClick={() => void scrollToBottom()}
+          aria-label={lang === "zh" ? "回到底部" : "Scroll to bottom"}
+          title={lang === "zh" ? "回到底部" : "Scroll to bottom"}
+          data-ovo-scroll-bottom="1"
+          className="animate-fade-up absolute right-3 bottom-3 z-20 flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-border-strong bg-surface/92 text-text shadow-lg shadow-black/25 backdrop-blur-md transition-colors hover:border-accent/50 hover:text-accent active:scale-95 sm:right-6 sm:bottom-4"
+        >
+          <ArrowDown className="h-4 w-4" />
+        </button>
+      ) : null}
     </div>
   );
 }
