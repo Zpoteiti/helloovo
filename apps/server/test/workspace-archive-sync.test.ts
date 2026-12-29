@@ -527,11 +527,11 @@ describe("per-workspace archive sync & presigned R2 transfer", () => {
       900,
     );
 
+    // Dead run's lease is released while live run's lease remains intact and blocks teardown guard.
     const released = await releaseWarmSandboxLockByRunId("run-dead");
     expect(released).toBe(1);
-    // Dead run's container is now immediately reusable.
-    expect(await acquireWarmSandboxLock("sbx-dead", "run-next")).toBe(true);
-    // Live run's lock remains untouched.
-    expect(await acquireWarmSandboxLock("sbx-live", "run-intruder")).toBe(false);
+    const { acquireWarmSandboxTeardownGuard } = await import("../src/agent/sandbox-registry.js");
+    expect(await acquireWarmSandboxTeardownGuard("sbx-dead", "guard-dead")).toBe(true);
+    expect(await acquireWarmSandboxTeardownGuard("sbx-live", "guard-live")).toBe(false);
   });
 });

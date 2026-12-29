@@ -172,6 +172,63 @@ export class InMemoryRedis implements RedisLikeClient, RedisSubLikeClient {
   }
 
   async eval(script: string, _numkeys: number, ...args: (string | number)[]): Promise<unknown> {
+    if (script.includes('redis.call("hset", KEYS[1], ARGV[1], ARGV[3])')) {
+      const leasesKey = String(args[0]);
+      const teardownKey = String(args[1]);
+      if (this.strings.has(teardownKey)) return -1;
+      const token = String(args[2]);
+      const nowMs = Number(args[3]);
+      const expiresAtMs = String(args[4]);
+      let map = this.hashes.get(leasesKey);
+      if (!map) {
+        map = new Map();
+        this.hashes.set(leasesKey, map);
+      }
+      for (const [k, v] of [...map.entries()]) {
+        const exp = Number(v);
+        if (!Number.isFinite(exp) || exp <= nowMs) map.delete(k);
+      }
+      map.set(token, expiresAtMs);
+      return map.size;
+    }
+    if (script.includes('redis.call("hget", KEYS[1], ARGV[1])')) {
+      const leasesKey = String(args[0]);
+      const token = String(args[1]);
+      const expiresAtMs = String(args[2]);
+      const map = this.hashes.get(leasesKey);
+      if (!map?.has(token)) return 0;
+      map.set(token, expiresAtMs);
+      return 1;
+    }
+    if (script.includes('redis.call("hdel", KEYS[1], ARGV[1])')) {
+      const leasesKey = String(args[0]);
+      const token = String(args[1]);
+      const map = this.hashes.get(leasesKey);
+      if (!map) return 0;
+      const removed = map.delete(token) ? 1 : 0;
+      if (map.size === 0) this.hashes.delete(leasesKey);
+      return removed;
+    }
+    if (script.includes('redis.call("set", KEYS[2], ARGV[1], "EX", ARGV[3])')) {
+      const leasesKey = String(args[0]);
+      const teardownKey = String(args[1]);
+      if (this.strings.has(teardownKey)) return 0;
+      const guard = String(args[2]);
+      const nowMs = Number(args[3]);
+      const map = this.hashes.get(leasesKey);
+      let alive = 0;
+      if (map) {
+        for (const [k, v] of [...map.entries()]) {
+          const exp = Number(v);
+          if (!Number.isFinite(exp) || exp <= nowMs) map.delete(k);
+          else alive += 1;
+        }
+      }
+      if (alive > 0) return 0;
+      this.hashes.delete(leasesKey);
+      this.strings.set(teardownKey, guard);
+      return 1;
+    }
     if (script.includes('redis.call("get", KEYS[1]) == ARGV[1]')) {
       const key = String(args[0]);
       const token = String(args[1]);

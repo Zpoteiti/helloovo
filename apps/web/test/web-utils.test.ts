@@ -5,6 +5,12 @@ import { ApiError, errorText, normalizeMessagesWithToolResults } from "../src/li
 import { Markdown } from "../src/components/Markdown";
 import { formatDuration } from "../src/lib/format";
 import { approvalArgsOf } from "../src/components/chat/ApprovalCard";
+import {
+  applyLiveRunEvent,
+  createInitialLiveRun,
+  mergeLiveSegmentsOntoPersisted,
+} from "../src/components/chat/messageSegments";
+import { extractToolPreview } from "../src/components/chat/WorkSegmentGroup";
 import { groupDisplayMessages } from "../src/components/chat/ChatThread";
 import {
   buildAskQuestionAnswers,
@@ -204,11 +210,29 @@ describe("groupDisplayMessages", () => {
       content: "Final text",
       thinking: "Final thought",
       thinkingActive: true,
+      pendingStepBoundary: false,
       toolCalls: [
         { toolCallId: "tc-3", toolName: "exec", status: "ok", summary: "exit 0" },
       ],
+      segments: [
+        {
+          kind: "work",
+          key: "r1-step-0",
+          steps: [
+            {
+              key: "r1-step-0",
+              thinking: "Final thought",
+              toolCalls: [
+                { toolCallId: "tc-3", toolName: "exec", status: "ok", summary: "exit 0" },
+              ],
+            },
+          ],
+        },
+        { kind: "text", key: "r1-text-1", content: "Final text" },
+      ],
       error: null,
       failed: false,
+      status: "running",
     };
 
     const merged = groupDisplayMessages(persisted, live, {
@@ -760,5 +784,200 @@ describe("workspaceHelpers", () => {
         "u-viewer",
       ),
     ).toBe("Personal · Mine");
+  });
+});
+
+describe("chronological 3-level message segments", () => {
+  it("splits persisted turns as [work(step1+step2)] -> [text] -> [work(step3)] -> [text] and keeps open artifacts inline", () => {
+    const persisted: ChatMessage[] = [
+      {
+        id: "s1",
+        role: "assistant",
+        thinking: "First check logs",
+        toolCalls: [
+          { toolCallId: "tc-1", toolName: "read_file", args: { path: "a.ts" }, status: "ok", durationMs: 40 },
+          { toolCallId: "todo-ok", toolName: "todowrite", ok: true, status: "ok" },
+        ],
+      },
+      { id: "t-1", role: "tool", content: "" },
+      {
+        id: "s2",
+        role: "assistant",
+        // No reasoning on step 2: must flow directly after step 1 without empty reasoning.
+        toolCalls: [
+          { toolCallId: "tc-2", toolName: "exec", args: { command: "npm test" }, ok: false, status: "error" },
+          { toolCallId: "todo-err", toolName: "todowrite", ok: false, status: "error" },
+          {
+            toolCallId: "shot-1",
+            toolName: "browser_screenshot",
+            status: "ok",
+            images: [{ url: "/api/workspaces/w1/files/raw?path=s.png", mime: "image/png", name: "Shot" }],
+          },
+          {
+            toolCallId: "ask-1",
+            toolName: "ask_question",
+            status: "ok",
+            askQuestion: {
+              status: "answered",
+              questions: [{ header: "DB", question: "Which?", options: [{ label: "PG" }] }],
+              answers: [["PG"]],
+            },
+          },
+        ],
+        content: "Found the issue.",
+      },
+      {
+        id: "s3",
+        role: "assistant",
+        thinking: "Now apply fix",
+        toolCalls: [
+          { toolCallId: "tc-3", toolName: "edit_file", args: { file_path: "fix.ts" }, status: "ok", durationMs: 25 },
+        ],
+      },
+      {
+        id: "s4",
+        role: "assistant",
+        content: "All fixed.",
+      },
+    ];
+
+    const { items } = groupDisplayMessages(persisted, null, {
+      canMergeLive: false,
+      streaming: false,
+    });
+    expect(items).toHaveLength(1);
+    const segs = items[0]!.segments;
+    expect(segs.map((s) => s.kind)).toEqual([
+      "work",
+      "images",
+      "ask_question",
+      "text",
+      "work",
+      "text",
+    ]);
+
+    const work1 = segs[0]!;
+    expect(work1.kind).toBe("work");
+    if (work1.kind === "work") {
+      expect(work1.steps).toHaveLength(2);
+      expect(work1.steps[0]!.thinking).toBe("First check logs");
+      expect(work1.steps[0]!.toolCalls.map((c) => c.toolCallId)).toEqual(["tc-1"]);
+      expect(work1.steps[1]!.thinking).toBe("");
+      expect(work1.steps[1]!.toolCalls.map((c) => c.toolCallId)).toEqual([
+        "tc-2",
+        "todo-err",
+        "shot-1",
+      ]);
+    }
+    expect(segs[3]).toMatchObject({ kind: "text", content: "Found the issue." });
+    expect(segs[4]?.kind).toBe("work");
+    expect(segs[5]).toMatchObject({ kind: "text", content: "All fixed." });
+
+    expect(extractToolPreview({ toolCallId: "x", toolName: "exec", args: { command: "ls -la" } })).toBe("ls -la");
+    expect(extractToolPreview({ toolCallId: "y", toolName: "edit_file", args: { file_path: "src/a.ts" } })).toBe("src/a.ts");
+  });
+
+  it("builds ordered live segments across step_start, reasoning, tools, and interleaved text", () => {
+    let state = createInitialLiveRun("run-9", "2026-12-29T10:00:00.000Z");
+    state = applyLiveRunEvent(state, { type: "step_start" });
+    state = applyLiveRunEvent(state, { type: "reasoning_delta", text: "Checking " });
+    state = applyLiveRunEvent(state, { type: "reasoning_delta", text: "logs" });
+    state = applyLiveRunEvent(state, {
+      type: "tool_call",
+      toolCallId: "c1",
+      toolName: "read_file",
+      args: { path: "app.ts" },
+    });
+    state = applyLiveRunEvent(state, {
+      type: "tool_result",
+      toolCallId: "c1",
+      toolName: "read_file",
+      ok: true,
+      durationMs: 18,
+      summary: "ok",
+    });
+    state = applyLiveRunEvent(state, { type: "text_delta", text: "Halfway " });
+    state = applyLiveRunEvent(state, { type: "text_delta", text: "there." });
+    state = applyLiveRunEvent(state, { type: "step_start" });
+    state = applyLiveRunEvent(state, {
+      type: "tool_call",
+      toolCallId: "c2",
+      toolName: "exec",
+      args: { command: "npm test" },
+    });
+    state = applyLiveRunEvent(state, { type: "text_delta", text: "Done!" });
+
+    expect(state.segments.map((s) => s.kind)).toEqual(["work", "text", "work", "text"]);
+    expect(state.content).toBe("Halfway there.Done!");
+    expect(state.thinking).toBe("Checking logs");
+    expect(state.toolCalls.map((c) => c.toolCallId)).toEqual(["c1", "c2"]);
+    if (state.segments[0]?.kind === "work") {
+      expect(state.segments[0].steps[0]!.thinking).toBe("Checking logs");
+      expect(state.segments[0].steps[0]!.toolCalls[0]).toMatchObject({
+        toolCallId: "c1",
+        status: "ok",
+        durationMs: 18,
+      });
+    }
+    if (state.segments[2]?.kind === "work") {
+      expect(state.segments[2].steps[0]!.thinking).toBe("");
+      expect(state.segments[2].steps[0]!.toolCalls[0]!.toolCallId).toBe("c2");
+    }
+  });
+
+  it("deduplicates prefix/suffix/extension overlaps when merging live segments onto partially persisted turns", () => {
+    const extendedText = mergeLiveSegmentsOntoPersisted(
+      [{ kind: "text", key: "t-p", content: "Let me check..." }],
+      [{ kind: "text", key: "t-l", content: "Let me check... Done!" }],
+    );
+    expect(extendedText).toEqual([
+      { kind: "text", key: "t-p", content: "Let me check... Done!" },
+    ]);
+
+    const subsetText = mergeLiveSegmentsOntoPersisted(
+      [{ kind: "text", key: "t-p", content: "Let me check... Done!" }],
+      [{ kind: "text", key: "t-l", content: "Done!" }],
+    );
+    expect(subsetText).toHaveLength(1);
+
+    const nonTrailingPrefix = mergeLiveSegmentsOntoPersisted(
+      [
+        { kind: "text", key: "t-1", content: "Checking files." },
+        {
+          kind: "work",
+          key: "w-1",
+          steps: [{ key: "s-1", thinking: "Inspecting app", toolCalls: [] }],
+        },
+      ],
+      [
+        {
+          kind: "work",
+          key: "w-live",
+          steps: [
+            {
+              key: "s-live",
+              thinking: "Inspecting app and tests",
+              toolCalls: [{ toolCallId: "tc-2", toolName: "exec", status: "ok" }],
+            },
+          ],
+        },
+        { kind: "text", key: "t-live", content: "Checking files. Finished!" },
+      ],
+    );
+    expect(nonTrailingPrefix).toHaveLength(3);
+    expect(nonTrailingPrefix[1]).toMatchObject({
+      kind: "work",
+      steps: [
+        {
+          key: "s-1",
+          thinking: "Inspecting app and tests",
+          toolCalls: [{ toolCallId: "tc-2", toolName: "exec", status: "ok" }],
+        },
+      ],
+    });
+    expect(nonTrailingPrefix[2]).toMatchObject({
+      kind: "text",
+      content: "Finished!",
+    });
   });
 });
