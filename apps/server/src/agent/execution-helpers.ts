@@ -558,7 +558,8 @@ export function createManagedSandbox(input: {
                       await reconnected.close().catch(() => undefined);
                       throw renewErr;
                     }
-                  } catch {
+                  } catch (err) {
+                    console.warn(`${logPrefix} warm sandbox reconnect failed sandbox=${existing.sandboxId}; recreating`, err);
                     await removeWarmSandbox(existing.sandboxId, existing.conversationId);
                     await releaseWarmSandboxLock(existing.sandboxId, lockToken);
                     hasWarmLock = false;
@@ -724,8 +725,8 @@ export function createManagedSandbox(input: {
             await parkWarmSandbox(currentWarm, lockToken, warmTtlSeconds);
             await currentSandbox.close().catch(() => undefined);
             return;
-          } catch {
-            // Container likely disappeared remotely; fall through to kill/cleanup.
+          } catch (err) {
+            console.warn(`${logPrefix} warm sandbox park failed sandbox=${currentWarm.sandboxId}; tearing down`, err);
           }
         }
         if (currentWarm) {

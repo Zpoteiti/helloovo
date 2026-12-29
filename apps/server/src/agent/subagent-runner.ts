@@ -304,7 +304,7 @@ async function markSubagentSetupFailed(
         eq(backgroundTasks.status, "running"),
       ),
     )
-    .catch(() => undefined);
+    .catch((err) => console.warn(`[subagent] failed to mark task failed task=${taskId}`, err));
   return {
     ok: false as const,
     taskId,
@@ -538,7 +538,7 @@ async function executeSubagentTurn(input: {
           reasoningTokens,
           costUsd,
         },
-      }).catch(() => undefined);
+      }).catch((err) => console.warn(`[subagent] usage record failed task=${taskId}`, err));
     },
     prepareStep: async ({ messages: stepMessages }) => {
       const freshSteers = drainSubagentSteers(taskId);
@@ -612,7 +612,7 @@ async function executeSubagentTurn(input: {
       .where(
         and(eq(backgroundTasks.id, taskId), eq(backgroundTasks.status, "running")),
       )
-      .catch(() => undefined);
+      .catch((err) => console.warn(`[subagent] failed to mark task cancelled task=${taskId}`, err));
     return {
       ok: false,
       taskId,
@@ -704,7 +704,7 @@ async function executeSubagentTurn(input: {
               eq(backgroundTasks.status, "running"),
             ),
           )
-          .catch(() => undefined);
+          .catch((err) => console.warn(`[subagent] failed to mark bg task cancelled task=${taskId}`, err));
         return;
       }
       const [settled] = await db
@@ -795,7 +795,7 @@ async function executeSubagentTurn(input: {
     .where(
       and(eq(backgroundTasks.id, taskId), eq(backgroundTasks.status, "running")),
     )
-    .catch(() => undefined);
+    .catch((err) => console.warn(`[subagent] failed to persist task outcome task=${taskId}`, err));
 
   if (outcome.finalStatus === "completed") {
     return {
@@ -849,14 +849,14 @@ async function reserveOrDeleteSubagentConversation(input: {
       await db
         .delete(conversations)
         .where(eq(conversations.id, input.subagentConversationId))
-        .catch(() => undefined);
+        .catch((err) => console.warn(`[subagent] failed to delete orphan conversation conv=${input.subagentConversationId}`, err));
     }
     return reserved;
   } catch (error) {
     await db
       .delete(conversations)
       .where(eq(conversations.id, input.subagentConversationId))
-      .catch(() => undefined);
+      .catch((err) => console.warn(`[subagent] failed to delete orphan conversation conv=${input.subagentConversationId}`, err));
     throw error;
   }
 }
