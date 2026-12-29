@@ -43,34 +43,31 @@ export function collapseDeviceStatusEvents(
   );
 }
 
+function resolveEffectiveTimezone(timezone?: string | null): string {
+  const tz = timezone?.trim() || "UTC";
+  try {
+    new Intl.DateTimeFormat("en-CA", { timeZone: tz });
+    return tz;
+  } catch {
+    return "UTC";
+  }
+}
+
 export function formatTimestampInTimezone(
   date: Date,
   timezone?: string | null,
 ): string {
-  const tz = timezone?.trim() || "UTC";
-  try {
-    const formatted = new Intl.DateTimeFormat("en-CA", {
-      timeZone: tz,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hourCycle: "h23",
-    }).format(date);
-    return formatted.replace(",", "");
-  } catch {
-    const fallback = new Intl.DateTimeFormat("en-CA", {
-      timeZone: "UTC",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hourCycle: "h23",
-    }).format(date);
-    return fallback.replace(",", "");
-  }
+  const tz = resolveEffectiveTimezone(timezone);
+  const formatted = new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(date);
+  return formatted.replace(",", "");
 }
 
 export function formatDeviceUpdates(
@@ -96,6 +93,7 @@ export interface SandboxWorkspaceSummary {
 export function buildTrailingDynamicContext(input: {
   deviceEvents?: DeviceStatusEventLike[];
   timezone?: string | null;
+  now?: Date;
   mcpNamespaces?: McpNamespaceSummary[];
   devices?: AccessibleDeviceSummary[];
   skills?: SkillSummary[];
@@ -113,6 +111,14 @@ export function buildTrailingDynamicContext(input: {
   if (skillsBlock) blocks.push(skillsBlock);
 
   const lines: string[] = [];
+  const now = input.now ?? new Date();
+  const effectiveTz = resolveEffectiveTimezone(input.timezone);
+  const utcNow = formatTimestampInTimezone(now, "UTC");
+  lines.push(
+    effectiveTz === "UTC"
+      ? `Current time: ${utcNow} UTC`
+      : `Current time: ${utcNow} UTC | invoker (${effectiveTz}): ${formatTimestampInTimezone(now, effectiveTz)}`,
+  );
   if (input.defaultSubagentModel?.trim()) {
     lines.push(`Default subagent model: ${input.defaultSubagentModel.trim()}`);
   }

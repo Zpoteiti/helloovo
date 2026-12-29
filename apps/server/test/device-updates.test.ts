@@ -95,8 +95,22 @@ describe("device status event collapsing", () => {
     );
   });
 
-  it("returns null when there is nothing dynamic to report", () => {
-    expect(buildTrailingDynamicContext({})).toBeNull();
+  it("renders both UTC and invoker local time without duplicating UTC or failing on invalid zones", () => {
+    const fixedNow = new Date("2026-12-29T04:08:00Z");
+    expect(
+      buildTrailingDynamicContext({ timezone: "Asia/Shanghai", now: fixedNow }),
+    ).toBe(
+      "<dynamic_context>\nCurrent time: 2026-12-29 04:08 UTC | invoker (Asia/Shanghai): 2026-12-29 12:08\n</dynamic_context>",
+    );
+    expect(
+      buildTrailingDynamicContext({ timezone: "UTC", now: fixedNow }),
+    ).toBe("<dynamic_context>\nCurrent time: 2026-12-29 04:08 UTC\n</dynamic_context>");
+    expect(
+      buildTrailingDynamicContext({ timezone: "Invalid/Zone", now: fixedNow }),
+    ).toBe("<dynamic_context>\nCurrent time: 2026-12-29 04:08 UTC\n</dynamic_context>");
+    expect(buildTrailingDynamicContext({ now: fixedNow })).toBe(
+      "<dynamic_context>\nCurrent time: 2026-12-29 04:08 UTC\n</dynamic_context>",
+    );
   });
 });
 
