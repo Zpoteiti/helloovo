@@ -293,13 +293,29 @@ describe("Markdown", () => {
           "| 1 | 2 |",
           "",
           "[bad](javascript:alert(1))",
+          "[ok](https://example.com)",
+          "[data](data:text/html,<script>alert(1)</script>)",
         ].join("\n"),
       }),
     );
-    expect(html).toContain("<h3>硬件与配额</h3>");
-    expect(html).toContain("<strong>各目录下的 <code>SKILL.md</code></strong>");
-    expect(html).toContain("<table>");
+    expect(html).toMatch(/<h3[^>]*>硬件与配额<\/h3>/);
+    expect(html).toMatch(/data-streamdown="strong"[^>]*>各目录下的 <code[^>]*>SKILL\.md<\/code><\/span>/);
+    expect(html).toMatch(/<table[^>]*>/);
     expect(html).not.toContain("javascript:");
+    expect(html).not.toContain("data:text/html");
+    expect(html).toContain('href="https://example.com/"');
+    expect(html).toContain('rel="noreferrer noopener"');
+  });
+
+  it("renders incomplete streaming markdown without throwing", () => {
+    const html = renderToStaticMarkup(
+      createElement(Markdown, {
+        streaming: true,
+        content: "Checking **bold text\n\n```ts\nconst x = 1;",
+      }),
+    );
+    expect(html).toContain("bold text");
+    expect(html).toContain("const x = 1;");
   });
 });
 
