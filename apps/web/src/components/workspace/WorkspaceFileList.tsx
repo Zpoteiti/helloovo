@@ -192,6 +192,7 @@ export function WorkspaceFileList({
   busyPath,
   sort,
   onToggleSort,
+  viewMode = "list",
 }: {
   workspaceId?: string | null;
   entries: FileEntry[];
@@ -207,12 +208,19 @@ export function WorkspaceFileList({
   busyPath: string | null;
   sort?: WorkspaceSortState;
   onToggleSort?: (field: WorkspaceSortField) => void;
+  viewMode?: "list" | "grid";
 }) {
   const { t, lang } = useI18n();
   const tz = null;
 
   return (
-    <div className="space-y-0.5">
+    <div
+      className={cn(
+        viewMode === "grid"
+          ? "grid grid-cols-2 gap-2 md:block md:space-y-0.5"
+          : "divide-y divide-border/60 md:divide-y-0 md:space-y-0.5",
+      )}
+    >
       <div className="hidden items-center gap-3 px-3 pb-1.5 md:flex">
         <div className="min-w-0 flex-1">
           {sort && onToggleSort ? (
@@ -273,40 +281,78 @@ export function WorkspaceFileList({
           else onSelectFile(entry);
         };
 
+        const fileIcon = isFolder ? (
+          <Folder className="h-4.5 w-4.5 fill-current md:h-4 md:w-4" />
+        ) : isImageName(entry.name) ? (
+          <ImageIcon className="h-4.5 w-4.5 md:h-4 md:w-4" />
+        ) : isCodeName(entry.name) ? (
+          <FileCode className="h-4.5 w-4.5 md:h-4 md:w-4" />
+        ) : (
+          <FileText className="h-4.5 w-4.5 md:h-4 md:w-4" />
+        );
+
         return (
           <div
             key={entry.path}
             className={cn(
-              "group flex min-h-[56px] items-center gap-2 rounded-xl border border-transparent px-2.5 py-2 transition-colors md:min-h-0 md:gap-3 md:px-3 md:py-2.5",
+              "group transition-colors",
+              viewMode === "grid"
+                ? "relative flex min-w-0 flex-col rounded-xl border border-border bg-surface p-2.5 md:flex-row md:items-center md:gap-3 md:border-transparent md:bg-transparent md:px-3 md:py-2.5"
+                : "flex min-h-[56px] items-center gap-2 rounded-none px-2.5 py-2 md:min-h-0 md:gap-3 md:rounded-xl md:border md:border-transparent md:px-3 md:py-2.5",
               selected
-                ? "border-accent/25 bg-accent/10"
-                : "hover:border-border hover:bg-surface2/50 active:bg-surface2/70",
+                ? "bg-accent/10 md:border-accent/25"
+                : "hover:bg-surface2/50 active:bg-surface2/70 md:hover:border-border",
             )}
           >
+            {viewMode === "grid" ? (
+              <div className="mb-2 flex items-start justify-between gap-1 md:hidden">
+                <button
+                  type="button"
+                  onClick={openEntry}
+                  aria-label={entry.name}
+                  className={cn(
+                    "flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-xl border",
+                    isFolder
+                      ? "border-accent/20 bg-accent/10 text-accent"
+                      : "border-border bg-surface2 text-muted",
+                  )}
+                >
+                  {fileIcon}
+                </button>
+                <EntryActionMenu
+                  entry={entry}
+                  workspaceId={workspaceId ?? null}
+                  readOnly={readOnly}
+                  openUp={openUp}
+                  onOpen={openEntry}
+                  onAskOvo={onAskOvo}
+                  onRequestDelete={onRequestDelete ?? ((target) => setConfirmPath(target.path))}
+                />
+              </div>
+            ) : null}
+
             <button
               type="button"
               onClick={openEntry}
-              className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 text-left focus-visible:ring-2 focus-visible:ring-accent/40 focus-visible:outline-none"
+              className={cn(
+                "flex min-w-0 flex-1 cursor-pointer text-left focus-visible:ring-2 focus-visible:ring-accent/40 focus-visible:outline-none",
+                viewMode === "grid"
+                  ? "flex-col items-start gap-0.5 md:flex-row md:items-center md:gap-3"
+                  : "items-center gap-3",
+              )}
             >
               <span
                 className={cn(
                   "flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border md:h-8 md:w-8",
+                  viewMode === "grid" && "hidden md:flex",
                   isFolder
                     ? "border-accent/20 bg-accent/10 text-accent"
                     : "border-border bg-surface2 text-muted",
                 )}
               >
-                {isFolder ? (
-                  <Folder className="h-4.5 w-4.5 fill-current md:h-4 md:w-4" />
-                ) : isImageName(entry.name) ? (
-                  <ImageIcon className="h-4.5 w-4.5 md:h-4 md:w-4" />
-                ) : isCodeName(entry.name) ? (
-                  <FileCode className="h-4.5 w-4.5 md:h-4 md:w-4" />
-                ) : (
-                  <FileText className="h-4.5 w-4.5 md:h-4 md:w-4" />
-                )}
+                {fileIcon}
               </span>
-              <span className="min-w-0 flex-1">
+              <span className="min-w-0 w-full flex-1">
                 <span className="block truncate text-sm font-medium text-text">
                   {entry.name}
                 </span>
@@ -323,16 +369,18 @@ export function WorkspaceFileList({
               {isFolder ? "—" : formattedSize}
             </span>
 
-            {/* Mobile ⋮ overflow action menu */}
-            <EntryActionMenu
-              entry={entry}
-              workspaceId={workspaceId ?? null}
-              readOnly={readOnly}
-              openUp={openUp}
-              onOpen={openEntry}
-              onAskOvo={onAskOvo}
-              onRequestDelete={onRequestDelete ?? ((target) => setConfirmPath(target.path))}
-            />
+            {/* Mobile ⋮ overflow action menu (list mode) */}
+            {viewMode === "list" ? (
+              <EntryActionMenu
+                entry={entry}
+                workspaceId={workspaceId ?? null}
+                readOnly={readOnly}
+                openUp={openUp}
+                onOpen={openEntry}
+                onAskOvo={onAskOvo}
+                onRequestDelete={onRequestDelete ?? ((target) => setConfirmPath(target.path))}
+              />
+            ) : null}
 
             {/* Desktop inline delete confirmation */}
             <span className="hidden w-16 shrink-0 items-center justify-end md:flex">

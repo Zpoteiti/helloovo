@@ -10,6 +10,7 @@ import {
   Download,
   ExternalLink,
   Monitor,
+  Plus,
   RefreshCw,
   Server,
   Terminal,
@@ -71,6 +72,7 @@ export function DevicesPage() {
   const [pairing, setPairing] = useState<PairingCodeResponse | null>(null);
   const [generating, setGenerating] = useState(false);
   const [pairError, setPairError] = useState<string | null>(null);
+  const [connectTab, setConnectTab] = useState<"cli" | "desktop">("cli");
   const [now, setNow] = useState(() => Date.now());
 
   const generateCode = useCallback(async () => {
@@ -148,12 +150,41 @@ export function DevicesPage() {
   ];
   const detectedArtifact = desktopArtifacts.find((item) => item.os === detected);
 
+  const scrollToConnect = () => {
+    document
+      .getElementById("connect-new-device")
+      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
+  const devices = devicesQuery.data?.devices ?? [];
+
   return (
     <div className="h-full overflow-y-auto">
-      <div className="mx-auto w-full max-w-5xl space-y-6 px-4 py-6 sm:px-6">
+      <div className="mx-auto w-full max-w-5xl space-y-5 px-3 py-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:space-y-6 sm:px-6 sm:py-6 sm:pb-6 [@media(max-height:500px)]:pb-4">
+        <div className="flex items-center justify-between gap-3 sm:hidden">
+          <h1 className="truncate font-serif text-2xl font-semibold tracking-tight text-text">
+            {t("devices.title")}
+          </h1>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              variant="ghost"
+              size="iconSm"
+              onClick={() => void queryClient.invalidateQueries({ queryKey: ["devices"] })}
+              aria-label={t("common.refresh")}
+              title={t("common.refresh")}
+            >
+              <RefreshCw className="h-4 w-4" />
+            </Button>
+            <Button variant="secondary" size="sm" onClick={scrollToConnect} className="rounded-full">
+              <Plus className="h-3.5 w-3.5" />
+              {t("devices.addDevice")}
+            </Button>
+          </div>
+        </div>
         <PageHeader
           title={t("devices.title")}
           subtitle={t("devices.subtitle")}
+          className="hidden sm:flex"
           actions={
             <Button
               variant="secondary"
@@ -166,30 +197,70 @@ export function DevicesPage() {
           }
         />
 
+        <div className="flex flex-col gap-5 sm:gap-6">
+        <section id="connect-new-device" className="order-2 space-y-3 lg:order-1">
+          <div className="rounded-2xl border border-border bg-surface p-4 lg:rounded-none lg:border-0 lg:bg-transparent lg:p-0">
+            <div className="mb-3 lg:hidden">
+              <h2 className="font-serif text-lg font-semibold text-text">
+                {t("devices.connectNew")}
+              </h2>
+              <div className="mt-2.5 grid grid-cols-2 gap-1 rounded-xl border border-border bg-surface2/60 p-1">
+                <button
+                  type="button"
+                  onClick={() => setConnectTab("cli")}
+                  className={cn(
+                    "cursor-pointer rounded-lg px-2.5 py-2 text-xs font-medium transition-colors",
+                    connectTab === "cli"
+                      ? "bg-accent/15 text-accent"
+                      : "text-muted hover:text-text",
+                  )}
+                >
+                  {t("devices.cliTab")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConnectTab("desktop")}
+                  className={cn(
+                    "cursor-pointer rounded-lg px-2.5 py-2 text-xs font-medium transition-colors",
+                    connectTab === "desktop"
+                      ? "bg-accent/15 text-accent"
+                      : "text-muted hover:text-text",
+                  )}
+                >
+                  {t("devices.desktopTab")}
+                </button>
+              </div>
+            </div>
+
         <div className="grid gap-4 lg:grid-cols-2">
-          <Card className="flex min-w-0 flex-col p-5">
-            <div className="flex items-start gap-3">
+          <Card
+            className={cn(
+              "min-w-0 flex-col border-0 bg-transparent p-0 lg:flex lg:rounded-xl lg:border lg:bg-surface lg:p-5",
+              connectTab === "cli" ? "flex" : "hidden lg:flex",
+            )}
+          >
+            <div className="hidden items-start gap-3 lg:flex">
               <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-accent/25 bg-accent/10 text-accent">
                 <Terminal className="h-5 w-5" />
               </span>
-              <div>
+              <div className="min-w-0">
                 <h2 className="text-base font-semibold text-text">{t("devices.cliTitle")}</h2>
                 <p className="mt-1 text-xs leading-relaxed text-muted">{t("devices.cliDesc")}</p>
               </div>
             </div>
 
-            <div className="mt-4 space-y-3">
+            <div className="space-y-3 lg:mt-4">
               <div>
                 <div className="mb-1.5 flex items-center justify-between">
                   <span className="text-[11px] font-medium tracking-wide text-muted uppercase">
                     {t("devices.installOneLiner")}
                   </span>
                 </div>
-                <div className="flex items-center gap-2 rounded-lg border border-border bg-bg/70 px-3 py-2">
+                <div className="flex min-w-0 items-center gap-2 rounded-lg border border-border bg-bg/70 px-3 py-2">
                   <code className="min-w-0 flex-1 overflow-x-auto font-mono text-[11px] whitespace-nowrap text-accent">
                     {installCommand}
                   </code>
-                  <CopyButton text={installCommand} />
+                  <CopyButton text={installCommand} className="shrink-0" />
                 </div>
 
                 <details className="ovo-disclosure mt-2.5 rounded-lg border border-border bg-surface2/25">
@@ -259,7 +330,7 @@ export function DevicesPage() {
 
               <div className="rounded-xl border border-border bg-surface2/40 p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
+                  <div className="min-w-0">
                     <p className="text-xs font-medium text-text">{t("devices.pairingCode")}</p>
                     <p className="mt-0.5 text-[11px] text-faint">{t("devices.pairingDesc")}</p>
                   </div>
@@ -293,7 +364,7 @@ export function DevicesPage() {
                     <div className="flex flex-wrap items-center gap-2">
                       <span
                         className={cn(
-                          "rounded-lg border px-3 py-1.5 font-mono text-lg font-semibold tracking-[0.18em]",
+                          "rounded-lg border px-3 py-1.5 font-mono text-lg font-semibold tracking-[0.18em] tabular-nums",
                           expired
                             ? "border-border bg-surface2 text-faint line-through"
                             : "border-accent/30 bg-accent/10 text-accent",
@@ -304,7 +375,7 @@ export function DevicesPage() {
                       <CopyButton text={pairing.code} label={t("devices.copyCode")} />
                       <span
                         className={cn(
-                          "inline-flex items-center gap-1 text-[11px]",
+                          "inline-flex items-center gap-1 text-[11px] tabular-nums",
                           expired ? "text-danger" : "text-muted",
                         )}
                       >
@@ -315,11 +386,11 @@ export function DevicesPage() {
                       </span>
                     </div>
                     {pairCommand ? (
-                      <div className="mt-2 flex items-center gap-2 rounded-lg border border-border bg-bg/60 px-2.5 py-1.5">
+                      <div className="mt-2 flex min-w-0 items-center gap-2 rounded-lg border border-border bg-bg/60 px-2.5 py-1.5">
                         <code className="min-w-0 flex-1 overflow-x-auto font-mono text-[11px] whitespace-nowrap text-muted">
                           {pairCommand}
                         </code>
-                        <CopyButton text={pairCommand} />
+                        <CopyButton text={pairCommand} className="shrink-0" />
                       </div>
                     ) : null}
                   </div>
@@ -338,19 +409,24 @@ export function DevicesPage() {
                 <p className="mb-1.5 text-[11px] font-medium tracking-wide text-muted uppercase">
                   {t("devices.serverUrl")}
                 </p>
-                <div className="flex items-center gap-2 rounded-lg border border-border bg-bg/60 px-3 py-2">
+                <div className="flex min-w-0 items-center gap-2 rounded-lg border border-border bg-bg/60 px-3 py-2">
                   <Server className="h-3.5 w-3.5 shrink-0 text-faint" />
                   <code className="min-w-0 flex-1 overflow-x-auto font-mono text-[11px] whitespace-nowrap text-muted">
                     {serverUrl}
                   </code>
-                  <CopyButton text={serverUrl} />
+                  <CopyButton text={serverUrl} className="shrink-0" />
                 </div>
               </div>
             </div>
           </Card>
 
-          <Card className="flex min-w-0 flex-col p-5">
-            <div className="flex items-start gap-3">
+          <Card
+            className={cn(
+              "min-w-0 flex-col border-0 bg-transparent p-0 lg:flex lg:rounded-xl lg:border lg:bg-surface lg:p-5",
+              connectTab === "desktop" ? "flex" : "hidden lg:flex",
+            )}
+          >
+            <div className="hidden items-start gap-3 lg:flex">
               <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-accent/25 bg-accent/10 text-accent">
                 <Monitor className="h-5 w-5" />
               </span>
@@ -362,15 +438,15 @@ export function DevicesPage() {
               </div>
             </div>
 
-            <div className="mt-4 rounded-xl border border-accent/25 bg-accent/[0.04] p-4">
+            <div className="rounded-xl border border-accent/25 bg-accent/[0.04] p-4 lg:mt-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <span className="flex h-9 w-9 items-center justify-center rounded-lg border border-border bg-surface text-accent">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border bg-surface text-accent">
                     {detectedArtifact?.icon}
                   </span>
-                  <div>
+                  <div className="min-w-0">
                     <p className="text-[11px] text-faint">{t("devices.detectedFor")}</p>
-                    <p className="text-sm font-semibold text-text">
+                    <p className="truncate text-sm font-semibold text-text">
                       {detectedLabel}{" "}
                       <span className="font-normal text-muted">· {detectedArtifact?.files}</span>
                     </p>
@@ -440,13 +516,26 @@ export function DevicesPage() {
             </div>
           </Card>
         </div>
+          </div>
+        </section>
 
-        <section className="space-y-3">
+        <section className="order-1 space-y-2 sm:space-y-3 lg:order-2">
           <div className="flex flex-wrap items-end justify-between gap-2">
             <div>
-              <h2 className="text-base font-semibold text-text">{t("devices.connectedTitle")}</h2>
-              <p className="mt-0.5 text-xs text-muted">{t("devices.connectedDesc")}</p>
-              <p className="mt-0.5 text-[11px] text-faint">{t("devices.reservedNames")}</p>
+              <h2 className="text-sm font-semibold text-muted sm:text-base sm:text-text">
+                {t("devices.connectedTitle")}
+                {devices.length > 0 ? (
+                  <span className="ml-1.5 font-mono text-xs text-faint tabular-nums">
+                    ({devices.length})
+                  </span>
+                ) : null}
+              </h2>
+              <p className="mt-0.5 hidden text-xs text-muted sm:block">
+                {t("devices.connectedDesc")}
+              </p>
+              <p className="mt-0.5 hidden text-[11px] text-faint sm:block">
+                {t("devices.reservedNames")}
+              </p>
             </div>
           </div>
           {devicesQuery.isLoading ? (
@@ -457,9 +546,10 @@ export function DevicesPage() {
           ) : devicesQuery.isError ? (
             <InlineAlert tone="error">{t("common.networkError")}</InlineAlert>
           ) : (
-            <DeviceList devices={devicesQuery.data?.devices ?? []} />
+            <DeviceList devices={devices} />
           )}
         </section>
+        </div>
       </div>
     </div>
   );

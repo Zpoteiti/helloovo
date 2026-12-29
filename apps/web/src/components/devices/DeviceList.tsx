@@ -4,6 +4,7 @@ import {
   ArrowRightLeft,
   Laptop,
   Monitor,
+  MoreVertical,
   Pencil,
   Plug,
   Server,
@@ -16,6 +17,7 @@ import {
 import { api, errorText } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { formatDateTime } from "../../lib/format";
+import { useClickOutside } from "../../lib/hooks";
 import { useI18n } from "../../lib/i18n";
 import type { Device } from "../../lib/types";
 import { ResourceShareDialog } from "../ResourceShareDialog";
@@ -43,6 +45,120 @@ function shareModeOf(device: Device): "personal" | "orgs" {
   }
   if (typeof shares === "string") return shares === "orgs" || shares === "shared" ? "orgs" : "personal";
   return "personal";
+}
+
+function MobileDeviceMenu({
+  isOnline,
+  canTransfer,
+  openUp,
+  onRename,
+  onShare,
+  onTransfer,
+  onLocalMcp,
+  onRemove,
+}: {
+  isOnline: boolean;
+  canTransfer: boolean;
+  openUp?: boolean;
+  onRename: () => void;
+  onShare: () => void;
+  onTransfer: () => void;
+  onLocalMcp: () => void;
+  onRemove: () => void;
+}) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const menuRef = useClickOutside<HTMLDivElement>(() => setOpen(false), open);
+
+  return (
+    <div ref={menuRef} className="relative shrink-0 sm:hidden">
+      <button
+        type="button"
+        onClick={() => setOpen((prev) => !prev)}
+        aria-label={t("workspace.moreActions")}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-muted transition-colors hover:bg-surface2 hover:text-text focus-visible:ring-2 focus-visible:ring-accent/40 focus-visible:outline-none"
+      >
+        <MoreVertical className="h-4 w-4" />
+      </button>
+      {open ? (
+        <div
+          role="menu"
+          className={cn(
+            "animate-fade-up absolute right-0 z-30 min-w-[176px] overflow-hidden rounded-xl border border-border bg-surface py-1 shadow-xl shadow-black/35",
+            openUp ? "bottom-full mb-1" : "top-full mt-1",
+          )}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              onRename();
+            }}
+            className="flex w-full cursor-pointer items-center gap-2.5 px-3 py-2.5 text-left text-xs text-text hover:bg-surface2"
+          >
+            <Pencil className="h-4 w-4 text-muted" />
+            <span>{t("devices.rename")}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              onShare();
+            }}
+            className="flex w-full cursor-pointer items-center gap-2.5 px-3 py-2.5 text-left text-xs text-text hover:bg-surface2"
+          >
+            <Share2 className="h-4 w-4 text-muted" />
+            <span>{t("devices.manageSharing")}</span>
+          </button>
+          {canTransfer ? (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onTransfer();
+              }}
+              className="flex w-full cursor-pointer items-center gap-2.5 px-3 py-2.5 text-left text-xs text-text hover:bg-surface2"
+            >
+              <ArrowRightLeft className="h-4 w-4 text-muted" />
+              <span>{t("transfer.action")}</span>
+            </button>
+          ) : null}
+          {isOnline ? (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onLocalMcp();
+              }}
+              className="flex w-full cursor-pointer items-center gap-2.5 px-3 py-2.5 text-left text-xs text-text hover:bg-surface2"
+            >
+              <Plug className="h-4 w-4 text-accent" />
+              <span>{t("devices.localMcp")}</span>
+            </button>
+          ) : null}
+          <div className="my-1 border-t border-border/70" />
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              onRemove();
+            }}
+            className="flex w-full cursor-pointer items-center gap-2.5 px-3 py-2.5 text-left text-xs text-danger hover:bg-danger/10"
+          >
+            <Trash2 className="h-4 w-4" />
+            <span>{t("devices.removeDevice")}</span>
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 export function DeviceList({
@@ -124,10 +240,11 @@ export function DeviceList({
   }
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-2 sm:space-y-3">
       {error ? <InlineAlert tone="error">{error}</InlineAlert> : null}
       {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
-      {devices.map((device) => {
+      <div className="divide-y divide-border/70 sm:space-y-3 sm:divide-y-0">
+      {devices.map((device, idx) => {
         const isOnline = Boolean(device.online || device.status === "online");
         const isEditing = editingId === device.id;
         const mode = shareModeOf(device);
@@ -136,24 +253,42 @@ export function DeviceList({
           !device.isShared &&
           !device.revokedAt &&
           (!device.ownerUserId || device.ownerUserId === currentUserId);
+        const openUp = devices.length >= 3 && idx >= devices.length - 1;
+        const displayName =
+          device.isShared && device.ownerName
+            ? `${device.ownerName}/${device.name}`
+            : device.name;
+        const mobileMeta = [
+          device.platform || t("common.unknown"),
+          device.lastSeenAt
+            ? formatDateTime(device.lastSeenAt, null, lang)
+            : t("devices.neverConnected"),
+        ].join(" · ");
         return (
           <div
             key={device.id}
-            className="rounded-xl border border-border bg-surface p-4 transition-colors hover:border-border-strong"
+            className="min-w-0 py-3 transition-colors sm:rounded-xl sm:border sm:border-border sm:bg-surface sm:p-4 sm:hover:border-border-strong"
           >
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="flex min-w-0 items-start gap-3">
+            <div className="flex items-start justify-between gap-2.5 sm:flex-wrap sm:gap-3">
+              <div className="flex min-w-0 flex-1 items-start gap-3">
                 <span
                   className={cn(
-                    "flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border",
+                    "relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border sm:h-9 sm:w-9 sm:rounded-lg",
                     isOnline
                       ? "border-accent/25 bg-accent/10 text-accent"
                       : "border-border bg-surface2 text-muted",
                   )}
                 >
                   {platformIcon(device.platform)}
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full border-2 border-bg sm:hidden",
+                      isOnline ? "bg-success" : "bg-faint",
+                    )}
+                  />
                 </span>
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   {isEditing ? (
                     <div className="space-y-1.5">
                       <div className="flex items-center gap-1.5">
@@ -161,7 +296,7 @@ export function DeviceList({
                           value={draftName}
                           onChange={(event) => setDraftName(event.target.value)}
                           placeholder={t("devices.deviceNamePlaceholder")}
-                          className="h-8 w-52 text-xs"
+                          className="h-8 min-w-0 flex-1 sm:w-52 sm:flex-none text-xs"
                           autoFocus
                           onKeyDown={(event) => {
                             if (event.key === "Enter") void saveRename(device);
@@ -189,29 +324,38 @@ export function DeviceList({
                       <p className="text-[11px] text-faint">{t("devices.reservedHint")}</p>
                     </div>
                   ) : (
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                       <h3 className="truncate text-sm font-semibold text-text">
-                        {device.isShared && device.ownerName
-                          ? `${device.ownerName}/${device.name}`
-                          : device.name}
+                        {displayName}
                       </h3>
                       {device.isShared ? (
                         <Badge tone="info">{device.ownerName ?? "Shared"}</Badge>
+                      ) : mode === "orgs" ? (
+                        <span className="inline-flex sm:hidden">
+                          <Badge tone="accent">{t("workspace.shared")}</Badge>
+                        </span>
                       ) : null}
-                      <Badge tone={isOnline ? "success" : "default"}>
-                        {isOnline ? (
-                          <Wifi className="h-3 w-3" />
-                        ) : (
-                          <WifiOff className="h-3 w-3" />
-                        )}
-                        {isOnline ? t("devices.online") : t("devices.offline")}
-                      </Badge>
+                      <span className="hidden sm:inline-flex">
+                        <Badge tone={isOnline ? "success" : "default"}>
+                          {isOnline ? (
+                            <Wifi className="h-3 w-3" />
+                          ) : (
+                            <WifiOff className="h-3 w-3" />
+                          )}
+                          {isOnline ? t("devices.online") : t("devices.offline")}
+                        </Badge>
+                      </span>
                       {device.appVersion ? (
-                        <span className="font-mono text-[10px] text-faint">{device.appVersion}</span>
+                        <span className="hidden font-mono text-[10px] text-faint sm:inline">
+                          {device.appVersion}
+                        </span>
                       ) : null}
                     </div>
                   )}
-                  <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-faint">
+                  <p className="mt-0.5 truncate text-xs text-faint sm:hidden">
+                    {mobileMeta}
+                  </p>
+                  <div className="mt-1 hidden flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-faint sm:flex">
                     <span>{device.platform || t("common.unknown")}</span>
                     <span>
                       {device.lastSeenAt
@@ -222,7 +366,7 @@ export function DeviceList({
                     </span>
                   </div>
                   {!isEditing && (device.capabilities?.length ?? 0) > 0 ? (
-                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    <div className="mt-2 hidden flex-wrap items-center gap-1.5 sm:flex">
                       {(device.capabilities ?? []).map((cap) => (
                         <span
                           key={cap}
@@ -237,60 +381,90 @@ export function DeviceList({
               </div>
 
               {!device.isShared ? (
-                <div className="flex shrink-0 items-center gap-1.5">
-                  {!isEditing ? (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => startRename(device)}
-                      title={t("devices.rename")}
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                      <span className="hidden sm:inline">{t("devices.rename")}</span>
-                    </Button>
+                <>
+                  {!isEditing && confirmId !== device.id ? (
+                    <MobileDeviceMenu
+                      isOnline={isOnline}
+                      canTransfer={canTransfer}
+                      openUp={openUp}
+                      onRename={() => startRename(device)}
+                      onShare={() => setShareDevice(device)}
+                      onTransfer={() => setTransferDevice(device)}
+                      onLocalMcp={() => setLocalMcpDevice(device)}
+                      onRemove={() => setConfirmId(device.id)}
+                    />
                   ) : null}
-                  {confirmId === device.id ? (
-                    <>
+                  <div className="hidden shrink-0 items-center gap-1.5 sm:flex">
+                    {!isEditing ? (
                       <Button
                         size="sm"
-                        variant="danger"
-                        onClick={() => void removeDevice(device)}
-                        disabled={isBusy}
+                        variant="ghost"
+                        onClick={() => startRename(device)}
+                        title={t("devices.rename")}
                       >
-                        {isBusy ? <Spinner className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
-                        {t("common.confirm")}
+                        <Pencil className="h-3.5 w-3.5" />
+                        <span>{t("devices.rename")}</span>
                       </Button>
-                      <Button size="sm" variant="ghost" onClick={() => setConfirmId(null)}>
-                        {t("common.cancel")}
+                    ) : null}
+                    {confirmId === device.id ? (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          onClick={() => void removeDevice(device)}
+                          disabled={isBusy}
+                        >
+                          {isBusy ? <Spinner className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
+                          {t("common.confirm")}
+                        </Button>
+                        <Button size="sm" variant="ghost" onClick={() => setConfirmId(null)}>
+                          {t("common.cancel")}
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setConfirmId(device.id)}
+                        title={t("devices.removeDevice")}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
                       </Button>
-                    </>
-                  ) : (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => setConfirmId(device.id)}
-                      title={t("devices.removeDevice")}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
-                  )}
-                </div>
+                    )}
+                  </div>
+                </>
               ) : null}
             </div>
 
             {!device.isShared && confirmId === device.id ? (
-              <p className="mt-2 text-xs text-danger">{t("devices.removeConfirm")}</p>
+              <div className="mt-2.5 space-y-2 rounded-lg border border-danger/35 bg-danger/5 px-3 py-2 sm:mt-2 sm:border-0 sm:bg-transparent sm:p-0">
+                <p className="text-xs text-danger">{t("devices.removeConfirm")}</p>
+                <div className="flex items-center gap-2 sm:hidden">
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    onClick={() => void removeDevice(device)}
+                    disabled={isBusy}
+                  >
+                    {isBusy ? <Spinner className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
+                    {t("common.confirm")}
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => setConfirmId(null)}>
+                    {t("common.cancel")}
+                  </Button>
+                </div>
+              </div>
             ) : null}
 
             {!device.isShared ? (
-              <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/70 pt-3">
+              <div className="mt-3 hidden flex-wrap items-center gap-2 border-t border-border/70 pt-3 sm:flex">
                 <span className="text-[11px] font-medium text-muted">{t("devices.shareTitle")}</span>
                 <Badge tone={mode === "orgs" ? "accent" : "default"}>
                   {mode === "orgs" ? t("devices.shareOrgs") : t("devices.sharePersonal")}
                 </Badge>
                 <Button size="sm" variant="secondary" onClick={() => setShareDevice(device)}>
                   <Share2 className="h-3.5 w-3.5" />
-                  {lang === "zh" ? "管理共享" : "Manage sharing"}
+                  {t("devices.manageSharing")}
                 </Button>
                 {canTransfer ? (
                   <Button
@@ -305,7 +479,7 @@ export function DeviceList({
                 {isOnline ? (
                   <Button size="sm" variant="secondary" onClick={() => setLocalMcpDevice(device)}>
                     <Plug className="h-3.5 w-3.5" />
-                    {lang === "zh" ? "本地 MCP" : "Local MCP"}
+                    {t("devices.localMcp")}
                   </Button>
                 ) : null}
                 <span className="text-[11px] text-faint">{t("devices.shareHint")}</span>
@@ -314,6 +488,7 @@ export function DeviceList({
           </div>
         );
       })}
+      </div>
       {shareDevice ? (
         <ResourceShareDialog
           open={Boolean(shareDevice)}
