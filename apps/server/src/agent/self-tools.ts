@@ -26,13 +26,17 @@ import {
   resourceShares,
   userPreferences,
   users,
-  workspaces,
 } from "../db/schema.js";
 import { encryptAtRest, generateOpaqueCode } from "../lib/crypto.js";
 import { assertSafeHttpsCredentialUrl } from "../lib/safe-fetch.js";
 import { wechatQrManager } from "../channels/adapters/wechat-ilink.js";
 import { requiredCredentialsForKind } from "../channels/types.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
+import {
+  createCloudMcpServer,
+  deleteCloudMcpServer,
+  findManageableMcpServer,
+} from "../mcp/service.js";
 import {
   callDeviceTool,
   createAmbiguousDeviceError,
@@ -45,6 +49,10 @@ import {
 } from "../mcp/device-gateway.js";
 import { registerDeviceOAuthRelayState, startMcpOAuth } from "../mcp/oauth.js";
 import { findCatalogEntry } from "../models/catalog.js";
+import {
+  createProviderCredential,
+  deleteProviderCredential,
+} from "../models/credentials-service.js";
 import { parseReasoningLevelsJson } from "../models/connection-test.js";
 import { scoreToolSearchMatch } from "./tool-search.js";
 import {
@@ -52,20 +60,17 @@ import {
   searchConversations,
 } from "./conversation-search.js";
 import {
-  syncCronSchedule,
   syncDreamSchedule,
   syncHeartbeatSchedule,
-  unscheduleCron,
 } from "../scheduler/boss.js";
 import {
+  createCronJob,
+  deleteCronJob,
+  updateCronJob,
+} from "../scheduler/cron-service.js";
+import {
   CRON_SELF_TOOL_UPDATABLE_FIELDS,
-  buildCronConfigJsonWithCancelCondition,
-  buildCronUpdatePatch,
-  computeNextCronRun,
-  decorateCronJobForModel,
   decorateCronJobsForModel,
-  normalizeTimezone,
-  parseCronExpression,
 } from "../scheduler/automation-helpers.js";
 import {
   canAccessModelCredential,
@@ -74,15 +79,11 @@ import {
   listAccessibleDeviceIds,
   listAccessibleWorkspacesForUser,
   listResourceSharesDetailed,
-  replaceResourceSharesInTx,
   requireOrgAdminRole,
-  validateResourceShareTargets,
 } from "../security/access.js";
-import { isGlobalProviderCredential } from "../models/system-free.js";
-import { evictSandboxesForWorkspace } from "./sandbox-registry.js";
 import { resolveSandboxMountPlans } from "./sandbox-sync.js";
-import { isDefaultWorkspace } from "../workspaces/default.js";
 import {
+  applyResourceShares,
   createWorkspace,
   deleteWorkspace,
   listEnrichedWorkspaces,
@@ -562,36 +563,28 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       if (!apiKey) {
         return fail("secret_required", "API key was not supplied through the secure HITL modal");
       }
-      const [created] = await db
-        .insert(providerCredentials)
-        .values({
-          userId: body.orgId ? null : userId,
-          orgId: body.orgId ?? null,
-          label: body.label,
-          provider: body.provider,
-          capability: body.capability,
-          baseUrl: body.baseUrl ?? null,
-          encryptedApiKey: encryptAtRest(apiKey),
-          modelIdsJson: body.modelIds ?? [],
-        })
-        .returning({
-          id: providerCredentials.id,
-          label: providerCredentials.label,
-          provider: providerCredentials.provider,
-          capability: providerCredentials.capability,
-          orgId: providerCredentials.orgId,
-        });
-      if (created && body.supportsVision !== undefined) {
-        await db.insert(modelEndpoints).values({
-          credentialId: created.id,
-          modelId: "*",
-          capability: body.capability,
-          supportsVision: body.supportsVision,
-        });
-      }
+      const created = await createProviderCredential({
+        userId,
+        orgId: body.orgId ?? null,
+        label: body.label,
+        provider: body.provider,
+        capability: body.capability,
+        baseUrl: body.baseUrl ?? null,
+        apiKey,
+        modelIds: body.modelIds ?? [],
+        supportsVision: body.supportsVision,
+        endpointMode: "wildcard_only",
+      });
       return {
         ok: true,
-        credential: { ...created, hasApiKey: true },
+        credential: {
+          id: created.id,
+          label: created.label,
+          provider: created.provider,
+          capability: created.capability,
+          orgId: created.orgId,
+          hasApiKey: true,
+        },
         secretSubmitted: true,
         note: "User approved and submitted the API key securely via the modal. It is now encrypted and saved — do not ask the user to enter it again.",
       };
@@ -604,27 +597,13 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       "Delete a personal model credential or an organization credential (requires org owner/admin).",
     schema: z.object({ credentialId: z.string().min(1) }).strict(),
     run: async ({ userId }, body) => {
-      const [row] = await db
-        .select()
-        .from(providerCredentials)
-        .where(eq(providerCredentials.id, body.credentialId))
-        .limit(1);
-      if (!row) return fail("not_found", "Credential not found");
-      if (isGlobalProviderCredential(row)) {
-        return fail(
-          "forbidden",
-          "Global provider credentials are read-only and managed by server configuration.",
-        );
-      }
-      const auth = await requireOwnedOrOrgAdmin(
+      const res = await deleteProviderCredential(
         userId,
-        row.userId,
-        row.orgId,
+        body.credentialId,
         "Not allowed to delete this credential",
       );
-      if (!auth.ok) return auth;
-      await db.delete(providerCredentials).where(eq(providerCredentials.id, row.id));
-      return { ok: true, deletedId: row.id };
+      if (!res.ok) return fail(res.code, res.message);
+      return { ok: true, deletedId: res.deletedId };
     },
   }),
 
@@ -745,50 +724,40 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       if (body.authType === "bearer" && !bearerSecret) {
         return fail("secret_required", "Bearer token was not supplied through the secure HITL modal");
       }
-      const [created] = await db
-        .insert(mcpServers)
-        .values({
-          ownerUserId: body.orgId ? null : userId,
-          orgId: body.orgId ?? null,
-          name: body.name,
-          url: body.url,
-          transport: body.transport,
-          authType: body.authType,
-          encryptedSecret:
-            body.authType === "bearer" && bearerSecret ? encryptAtRest(bearerSecret) : null,
-        })
-        .returning({
-          id: mcpServers.id,
-          name: mcpServers.name,
-          url: mcpServers.url,
-          transport: mcpServers.transport,
-          authType: mcpServers.authType,
-          orgId: mcpServers.orgId,
-          enabled: mcpServers.enabled,
-        });
+      const createdRow = await createCloudMcpServer({
+        userId,
+        orgId: body.orgId ?? null,
+        name: body.name,
+        url: body.url,
+        transport: body.transport,
+        authType: body.authType,
+        secret: body.authType === "bearer" ? (bearerSecret ?? null) : null,
+      });
+      const created = {
+        id: createdRow.id,
+        name: createdRow.name,
+        url: createdRow.url,
+        transport: createdRow.transport,
+        authType: createdRow.authType,
+        orgId: createdRow.orgId,
+        enabled: createdRow.enabled,
+      };
       let authorizeUrl: string | undefined;
       let authNote: string | undefined;
-      if (created && body.authType === "oauth") {
-        const [fullServer] = await db
-          .select()
-          .from(mcpServers)
-          .where(eq(mcpServers.id, created.id))
-          .limit(1);
-        if (fullServer) {
-          try {
-            const redirectUri = `${config.publicBaseUrl.replace(/\/+$/, "")}/api/mcp/oauth/callback`;
-            const started = await startMcpOAuth({
-              userId,
-              server: fullServer,
-              redirectUri,
-              allowMetadataUpdate: true,
-            });
-            authorizeUrl = started.authorizeUrl;
-            authNote =
-              "Share authorizeUrl with the user to complete OAuth (10-minute link). Tokens are stored per user and isolated from other members.";
-          } catch (err) {
-            authNote = `MCP server saved, but OAuth discovery failed (${err instanceof Error ? err.message : String(err)}). Complete authorization in MCP & Skills.`;
-          }
+      if (body.authType === "oauth") {
+        try {
+          const redirectUri = `${config.publicBaseUrl.replace(/\/+$/, "")}/api/mcp/oauth/callback`;
+          const started = await startMcpOAuth({
+            userId,
+            server: createdRow,
+            redirectUri,
+            allowMetadataUpdate: true,
+          });
+          authorizeUrl = started.authorizeUrl;
+          authNote =
+            "Share authorizeUrl with the user to complete OAuth (10-minute link). Tokens are stored per user and isolated from other members.";
+        } catch (err) {
+          authNote = `MCP server saved, but OAuth discovery failed (${err instanceof Error ? err.message : String(err)}). Complete authorization in MCP & Skills.`;
         }
       }
       const bearerSaved = body.authType === "bearer" && Boolean(bearerSecret);
@@ -850,19 +819,13 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       if (!body.serverId) {
         return fail("validation_error", "serverId is required for cloud MCP updates");
       }
-      const [row] = await db
-        .select()
-        .from(mcpServers)
-        .where(eq(mcpServers.id, body.serverId))
-        .limit(1);
-      if (!row) return fail("not_found", "MCP server not found");
-      const auth = await requireOwnedOrOrgAdmin(
+      const found = await findManageableMcpServer(
         userId,
-        row.ownerUserId,
-        row.orgId,
+        body.serverId,
         "Not allowed to update this MCP server",
       );
-      if (!auth.ok) return auth;
+      if (!found.ok) return fail(found.code, found.message);
+      const row = found.server;
       if (body.url) {
         await assertSafeHttpsCredentialUrl(body.url, { requireHttps: row.authType !== "none" });
       }
@@ -912,22 +875,13 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       if (!body.serverId) {
         return fail("validation_error", "serverId is required for cloud MCP deletion");
       }
-      const [row] = await db
-        .select()
-        .from(mcpServers)
-        .where(eq(mcpServers.id, body.serverId))
-        .limit(1);
-      if (!row) return fail("not_found", "MCP server not found");
-      const auth = await requireOwnedOrOrgAdmin(
+      const res = await deleteCloudMcpServer(
         userId,
-        row.ownerUserId,
-        row.orgId,
+        body.serverId,
         "Not allowed to delete this MCP server",
       );
-      if (!auth.ok) return auth;
-      await db.delete(mcpServers).where(eq(mcpServers.id, row.id));
-      await cloudMcpHub.invalidateServer(row.id);
-      return { ok: true, deletedId: row.id };
+      if (!res.ok) return fail(res.code, res.message);
+      return { ok: true, deletedId: res.deletedId };
     },
   }),
 
@@ -997,20 +951,6 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       })
       .strict(),
     run: async ({ userId }, body) => {
-      const allowed = await canManageResourceShares(userId, "workspace", body.workspaceId);
-      if (!allowed.ok) {
-        return fail(allowed.status === 404 ? "not_found" : "forbidden", allowed.message);
-      }
-      const [ws] = await db
-        .select()
-        .from(workspaces)
-        .where(eq(workspaces.id, body.workspaceId))
-        .limit(1);
-      if (!ws) return fail("not_found", "Workspace not found");
-      if (isDefaultWorkspace(ws)) {
-        return fail("validation_error", "Default personal workspace cannot be shared");
-      }
-
       let resolvedTargetId = body.targetId?.trim() ?? "";
       if (!resolvedTargetId && body.targetType === "user" && body.targetEmail) {
         const [u] = await db
@@ -1024,7 +964,6 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       if (!resolvedTargetId) {
         return fail("validation_error", "targetId (or targetEmail for user) is required");
       }
-
       const existing = await db
         .select({
           targetType: resourceShares.targetType,
@@ -1038,7 +977,6 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
             eq(resourceShares.resourceId, body.workspaceId),
           ),
         );
-
       const nextShares = existing
         .filter((s) => !(s.targetType === body.targetType && s.targetId === resolvedTargetId))
         .map((s) => ({
@@ -1053,26 +991,15 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
           role: body.role ?? "viewer",
         });
       }
-
-      const validation = await validateResourceShareTargets(userId, nextShares);
-      if (!validation.ok) {
-        return fail("forbidden", validation.message);
-      }
-      await db.transaction(async (tx) => {
-        await replaceResourceSharesInTx(tx, {
-          actorUserId: userId,
-          ownerUserId: allowed.ownerUserId,
-          resourceType: "workspace",
-          resourceId: body.workspaceId,
-          shares: validation.deduped,
-          defaultRole: "viewer",
-        });
+      const res = await applyResourceShares({
+        actorUserId: userId,
+        resourceType: "workspace",
+        resourceId: body.workspaceId,
+        shares: nextShares,
+        requireWorkspaceRow: true,
       });
-      await evictSandboxesForWorkspace(body.workspaceId, {
-        excludeUserIds: allowed.ownerUserId ? new Set([allowed.ownerUserId]) : undefined,
-      });
-      const shares = await listResourceSharesDetailed("workspace", body.workspaceId);
-      return { ok: true, workspaceId: body.workspaceId, shares };
+      if (!res.ok) return fail(res.code, res.message);
+      return { ok: true, workspaceId: body.workspaceId, shares: res.shares };
     },
   }),
 
@@ -1172,51 +1099,18 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       })
       .strict(),
     run: async ({ userId }, body) => {
-      const permissionMode = body.permissionMode ?? "plan";
-      if (permissionMode === "unrestricted") {
-        return fail(
-          "forbidden",
-          "Unattended cron jobs cannot use unrestricted (full access) permission mode",
-        );
-      }
-      const cronExpression = body.cronExpression.trim();
-      const parsedCron = parseCronExpression(cronExpression);
-      if (!parsedCron.ok) {
-        return fail("validation_error", parsedCron.error);
-      }
-      const tzResult = normalizeTimezone(body.timezone);
-      if (!tzResult.ok) {
-        return fail("validation_error", tzResult.error);
-      }
-      const now = new Date();
-      const nextRunAt = computeNextCronRun(cronExpression, tzResult.timezone, now);
-      const configJson = buildCronConfigJsonWithCancelCondition({}, body.cancelOnTaskId);
-      const [created] = await db
-        .insert(automationJobs)
-        .values({
-          userId,
-          kind: "cron",
-          name: body.name ?? null,
-          cronExpression,
-          timezone: tzResult.timezone,
-          prompt: body.prompt,
-          permissionMode,
-          nextRunAt,
-          configJson,
-        })
-        .returning();
-      if (created) {
-        await syncCronSchedule({
-          jobId: created.id,
-          cronExpression: created.cronExpression ?? cronExpression,
-          timezone: created.timezone,
-        });
-      }
-      return {
-        ok: true,
-        now: now.toISOString(),
-        cron: created ? decorateCronJobForModel(created, now) : null,
-      };
+      const res = await createCronJob({
+        userId,
+        name: body.name ?? null,
+        cronExpression: body.cronExpression,
+        timezone: body.timezone,
+        prompt: body.prompt,
+        permissionMode: body.permissionMode ?? "plan",
+        cancelOnTaskId: body.cancelOnTaskId,
+        allowUnrestricted: false,
+      });
+      if (!res.ok) return fail(res.code, res.message);
+      return { ok: true, now: res.now, cron: res.cron };
     },
   }),
 
@@ -1238,56 +1132,19 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       .passthrough(),
     run: async ({ userId }, body) => {
       const { jobId, ...rawPatch } = body as Record<string, unknown> & { jobId: string };
-      const [row] = await db
-        .select()
-        .from(automationJobs)
-        .where(
-          and(
-            eq(automationJobs.id, jobId),
-            eq(automationJobs.userId, userId),
-            eq(automationJobs.kind, "cron"),
-          ),
-        )
-        .limit(1);
-      if (!row) return fail("not_found", "Cron job not found");
-
-      const now = new Date();
-      const patch = buildCronUpdatePatch(row, rawPatch, {
+      const res = await updateCronJob({
+        userId,
+        jobId,
+        rawPatch,
         allowUnrestricted: false,
         allowedFields: CRON_SELF_TOOL_UPDATABLE_FIELDS,
-        now,
       });
-      if (!patch.ok) {
-        return fail(patch.code, patch.message);
-      }
-
-      const [updated] = await db
-        .update(automationJobs)
-        .set(patch.updates)
-        .where(eq(automationJobs.id, row.id))
-        .returning();
-
-      if (
-        patch.changedFields.includes("cronExpression") ||
-        patch.changedFields.includes("timezone") ||
-        patch.changedFields.includes("enabled")
-      ) {
-        if (!patch.effectiveEnabled) {
-          await unscheduleCron(row.id);
-        } else if (patch.effectiveCronExpression) {
-          await syncCronSchedule({
-            jobId: row.id,
-            cronExpression: patch.effectiveCronExpression,
-            timezone: patch.effectiveTimezone,
-          });
-        }
-      }
-
+      if (!res.ok) return fail(res.code, res.message);
       return {
         ok: true,
-        now: now.toISOString(),
-        changedFields: patch.changedFields,
-        cron: updated ? decorateCronJobForModel(updated, now) : null,
+        now: res.now,
+        changedFields: res.changedFields,
+        cron: res.cron,
       };
     },
   }),
@@ -1297,21 +1154,9 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
     description: "Delete a Cron automation job owned by the user.",
     schema: z.object({ jobId: z.string().min(1) }).strict(),
     run: async ({ userId }, body) => {
-      const [row] = await db
-        .select({ id: automationJobs.id })
-        .from(automationJobs)
-        .where(
-          and(
-            eq(automationJobs.id, body.jobId),
-            eq(automationJobs.userId, userId),
-            eq(automationJobs.kind, "cron"),
-          ),
-        )
-        .limit(1);
-      if (!row) return fail("not_found", "Cron job not found");
-      await db.delete(automationJobs).where(eq(automationJobs.id, row.id));
-      await unscheduleCron(row.id);
-      return { ok: true, deletedId: row.id };
+      const res = await deleteCronJob(userId, body.jobId);
+      if (!res.ok) return fail(res.code, res.message);
+      return { ok: true, deletedId: res.deletedId };
     },
   }),
 

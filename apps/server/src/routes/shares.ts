@@ -13,16 +13,12 @@ import {
   orgGroups,
   organizations,
   users,
-  workspaces,
 } from "../db/schema.js";
 import {
   canManageResourceShares,
   listResourceSharesDetailed,
-  replaceResourceSharesInTx,
-  validateResourceShareTargets,
 } from "../security/access.js";
-import { isDefaultWorkspace } from "../workspaces/default.js";
-import { evictSandboxesForWorkspace } from "../agent/sandbox-registry.js";
+import { applyResourceShares } from "../workspaces/service.js";
 import { ApiHttpError, parseJsonBody, requireUser } from "./helpers.js";
 
 export const shareRoutes = new Hono();
@@ -120,44 +116,25 @@ shareRoutes.put("/api/shares/:resourceType/:resourceId", async (c) => {
   }
   const resourceType = parsedType.data;
   const resourceId = c.req.param("resourceId");
-  const allowed = await canManageResourceShares(user.id, resourceType, resourceId);
-  if (!allowed.ok) {
-    throw new ApiHttpError(allowed.status, allowed.status === 404 ? ErrorCodes.NOT_FOUND : ErrorCodes.FORBIDDEN, allowed.message);
-  }
-  if (resourceType === "workspace") {
-    const [ws] = await db
-      .select()
-      .from(workspaces)
-      .where(eq(workspaces.id, resourceId))
-      .limit(1);
-    if (ws && isDefaultWorkspace(ws)) {
+  const body = await parseJsonBody(c, putSharesSchema);
+  const res = await applyResourceShares({
+    actorUserId: user.id,
+    resourceType,
+    resourceId,
+    shares: body.shares,
+  });
+  if (!res.ok) {
+    if (res.status === 400) {
       return c.json(
-        { error: { code: ErrorCodes.VALIDATION_ERROR, message: "Default personal workspace cannot be shared" } },
+        { error: { code: ErrorCodes.VALIDATION_ERROR, message: res.message } },
         400,
       );
     }
+    throw new ApiHttpError(
+      res.status,
+      res.code === "not_found" ? ErrorCodes.NOT_FOUND : ErrorCodes.FORBIDDEN,
+      res.message,
+    );
   }
-  const body = await parseJsonBody(c, putSharesSchema);
-  const validation = await validateResourceShareTargets(user.id, body.shares);
-  if (!validation.ok) {
-    throw new ApiHttpError(403, ErrorCodes.FORBIDDEN, validation.message);
-  }
-  const defaultRole = resourceType === "device" ? "operator" : "viewer";
-  await db.transaction(async (tx) => {
-    await replaceResourceSharesInTx(tx, {
-      actorUserId: user.id,
-      ownerUserId: allowed.ownerUserId,
-      resourceType,
-      resourceId,
-      shares: validation.deduped,
-      defaultRole,
-    });
-  });
-  if (resourceType === "workspace") {
-    await evictSandboxesForWorkspace(resourceId, {
-      excludeUserIds: allowed.ownerUserId ? new Set([allowed.ownerUserId]) : undefined,
-    });
-  }
-  const shares = await listResourceSharesDetailed(resourceType, resourceId);
-  return c.json({ ok: true, shares });
+  return c.json({ ok: true, shares: res.shares });
 });

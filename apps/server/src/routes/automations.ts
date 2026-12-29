@@ -25,20 +25,17 @@ import {
 } from "../lib/crypto.js";
 import {
   enqueueWebhookRun,
-  syncCronSchedule,
   syncDreamSchedule,
   syncHeartbeatSchedule,
-  unscheduleCron,
 } from "../scheduler/boss.js";
 import {
-  buildCronConfigJsonWithCancelCondition,
-  buildCronUpdatePatch,
+  createCronJob,
+  deleteCronJob,
+  updateCronJob,
+} from "../scheduler/cron-service.js";
+import {
   buildWebhookUpdatePatch,
-  computeNextCronRun,
-  decorateCronJobForModel,
   decorateCronJobsForModel,
-  normalizeTimezone,
-  parseCronExpression,
 } from "../scheduler/automation-helpers.js";
 import { ApiHttpError, parseJsonBody, requireUser } from "./helpers.js";
 
@@ -172,116 +169,53 @@ automationRoutes.put("/api/automations/dream", async (c) => {
   return c.json({ ok: true, dream: body });
 });
 
+function throwCronServiceError(err: { status: 400 | 403 | 404; code: string; message: string }): never {
+  const errorCode =
+    err.code === "not_found"
+      ? ErrorCodes.NOT_FOUND
+      : err.code === "forbidden"
+        ? ErrorCodes.FORBIDDEN
+        : ErrorCodes.VALIDATION_ERROR;
+  throw new ApiHttpError(err.status, errorCode, err.message);
+}
+
 automationRoutes.post("/api/automations/crons", async (c) => {
   const user = await requireUser(c);
   const body = await parseJsonBody(c, cronCreateSchema);
-  const cronExpression = body.cronExpression.trim();
-  const parsedCron = parseCronExpression(cronExpression);
-  if (!parsedCron.ok) {
-    throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, parsedCron.error);
-  }
-  const tzResult = normalizeTimezone(body.timezone);
-  if (!tzResult.ok) {
-    throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, tzResult.error);
-  }
-  const now = new Date();
-  const nextRunAt = computeNextCronRun(cronExpression, tzResult.timezone, now);
-  const configJson = buildCronConfigJsonWithCancelCondition({}, body.cancelOnTaskId);
-  const [created] = await db
-    .insert(automationJobs)
-    .values({
-      userId: user.id,
-      kind: "cron",
-      name: body.name ?? null,
-      cronExpression,
-      timezone: tzResult.timezone,
-      prompt: body.prompt,
-      modelJson: body.model ?? null,
-      permissionMode: body.permissionMode ?? "plan",
-      nextRunAt,
-      configJson,
-    })
-    .returning();
-  if (created) {
-    await syncCronSchedule({
-      jobId: created.id,
-      cronExpression: created.cronExpression ?? cronExpression,
-      timezone: created.timezone,
-    });
-  }
-  return c.json(created ? decorateCronJobForModel(created, now) : created, 201);
+  const res = await createCronJob({
+    userId: user.id,
+    name: body.name ?? null,
+    cronExpression: body.cronExpression,
+    timezone: body.timezone,
+    prompt: body.prompt,
+    model: body.model ?? null,
+    permissionMode: body.permissionMode ?? "plan",
+    cancelOnTaskId: body.cancelOnTaskId,
+    allowUnrestricted: true,
+  });
+  if (!res.ok) throwCronServiceError(res);
+  return c.json(res.cron, 201);
 });
 
 automationRoutes.patch("/api/automations/crons/:id", async (c) => {
   const user = await requireUser(c);
   const id = c.req.param("id");
   const body = await parseJsonBody(c, cronPatchSchema);
-  const [row] = await db
-    .select()
-    .from(automationJobs)
-    .where(
-      and(
-        eq(automationJobs.id, id),
-        eq(automationJobs.userId, user.id),
-        eq(automationJobs.kind, "cron"),
-      ),
-    )
-    .limit(1);
-  if (!row) {
-    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Cron job not found");
-  }
-  const now = new Date();
-  const patch = buildCronUpdatePatch(row, body as Record<string, unknown>, {
+  const res = await updateCronJob({
+    userId: user.id,
+    jobId: id,
+    rawPatch: body as Record<string, unknown>,
     allowUnrestricted: true,
-    now,
   });
-  if (!patch.ok) {
-    const status = patch.code === "forbidden" ? 403 : 400;
-    const code = patch.code === "forbidden" ? ErrorCodes.FORBIDDEN : ErrorCodes.VALIDATION_ERROR;
-    throw new ApiHttpError(status, code, patch.message);
-  }
-  const [updated] = await db
-    .update(automationJobs)
-    .set(patch.updates)
-    .where(eq(automationJobs.id, id))
-    .returning();
-  if (
-    patch.changedFields.includes("cronExpression") ||
-    patch.changedFields.includes("timezone") ||
-    patch.changedFields.includes("enabled")
-  ) {
-    if (!patch.effectiveEnabled) {
-      await unscheduleCron(id);
-    } else if (patch.effectiveCronExpression) {
-      await syncCronSchedule({
-        jobId: id,
-        cronExpression: patch.effectiveCronExpression,
-        timezone: patch.effectiveTimezone,
-      });
-    }
-  }
-  return c.json(decorateCronJobForModel(updated!, now));
+  if (!res.ok) throwCronServiceError(res);
+  return c.json(res.cron);
 });
 
 automationRoutes.delete("/api/automations/crons/:id", async (c) => {
   const user = await requireUser(c);
   const id = c.req.param("id");
-  const [row] = await db
-    .select()
-    .from(automationJobs)
-    .where(
-      and(
-        eq(automationJobs.id, id),
-        eq(automationJobs.userId, user.id),
-        eq(automationJobs.kind, "cron"),
-      ),
-    )
-    .limit(1);
-  if (!row) {
-    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Cron job not found");
-  }
-  await db.delete(automationJobs).where(eq(automationJobs.id, id));
-  await unscheduleCron(id);
+  const res = await deleteCronJob(user.id, id);
+  if (!res.ok) throwCronServiceError(res);
   return c.json({ ok: true });
 });
 

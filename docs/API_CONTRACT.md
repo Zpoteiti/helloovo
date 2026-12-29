@@ -143,12 +143,15 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `PUT /api/devices/:id/local-mcp`
 - `DELETE /api/devices/:id/local-mcp/:name`
 - `POST /api/devices/:id/local-mcp/:name/oauth/start`
+- `POST /api/devices/:id/transfer`
 - `POST /api/devices/pairing-codes`
 
 ### `health.ts`
 - `GET /api/auth/config`
 - `GET /health`
 - `GET /install.sh`
+- `GET /install/ovo.mjs`
+- `GET /install/ovo.mjs.sha256`
 - `GET /privacy`
 - `GET /ready`
 - `GET /terms`
@@ -246,5 +249,6 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `PUT /api/workspaces/:id/files/content`
 - `POST /api/workspaces/:id/files/presign`
 - `GET /api/workspaces/:id/files/raw`
+- `POST /api/workspaces/:id/transfer`
 
 <!-- END GENERATED ROUTES -->

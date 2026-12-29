@@ -1,13 +1,13 @@
 import { Hono } from "hono";
-import { and, eq, inArray } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { ErrorCodes } from "@helloovo/shared";
 import { config } from "../config.js";
 import { db } from "../db/index.js";
-import { members, mcpServers } from "../db/schema.js";
+import { mcpServers } from "../db/schema.js";
 import { encryptAtRest } from "../lib/crypto.js";
 import { assertSafeOutboundUrl } from "../lib/safe-fetch.js";
-import { cloudMcpHub } from "../mcp/cloud-hub.js";
+import { createCloudMcpServer, deleteCloudMcpServer } from "../mcp/service.js";
 import {
   listUserConnectedOAuthServerIds,
   routeMcpOAuthCallback,
@@ -112,23 +112,17 @@ mcpRoutes.post("/api/mcp/servers", async (c) => {
             : {}),
         }
       : null;
-  const [created] = await db
-    .insert(mcpServers)
-    .values({
-      ownerUserId: body.orgId ? null : user.id,
-      orgId: body.orgId ?? null,
-      name: body.name,
-      url: body.url,
-      transport: body.transport,
-      authType: body.authType,
-      oauthMetadataJson,
-      encryptedSecret:
-        body.authType === "none" || body.authType === "oauth" || !body.secret
-          ? null
-          : encryptAtRest(body.secret),
-    })
-    .returning();
-  return c.json(sanitizeServer(created!, new Set()), 201);
+  const created = await createCloudMcpServer({
+    userId: user.id,
+    orgId: body.orgId ?? null,
+    name: body.name,
+    url: body.url,
+    transport: body.transport,
+    authType: body.authType,
+    oauthMetadataJson,
+    secret: body.secret ?? null,
+  });
+  return c.json(sanitizeServer(created, new Set()), 201);
 });
 
 mcpRoutes.post("/api/mcp/:id/oauth/start", async (c) => {
@@ -212,28 +206,13 @@ mcpRoutes.get("/api/mcp/oauth/callback", async (c) => {
 mcpRoutes.delete("/api/mcp/servers/:id", async (c) => {
   const user = await requireUser(c);
   const id = c.req.param("id");
-  const [row] = await db
-    .select()
-    .from(mcpServers)
-    .where(eq(mcpServers.id, id))
-    .limit(1);
-  if (!row) {
-    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "MCP server not found");
+  const res = await deleteCloudMcpServer(user.id, id);
+  if (!res.ok) {
+    throw new ApiHttpError(
+      res.status,
+      res.code === "not_found" ? ErrorCodes.NOT_FOUND : ErrorCodes.FORBIDDEN,
+      res.message,
+    );
   }
-  if (row.ownerUserId !== user.id) {
-    if (!row.orgId) {
-      throw new ApiHttpError(403, ErrorCodes.FORBIDDEN, "Forbidden");
-    }
-    const [member] = await db
-      .select({ role: members.role })
-      .from(members)
-      .where(and(eq(members.userId, user.id), eq(members.organizationId, row.orgId)))
-      .limit(1);
-    if (!member || !["owner", "admin"].includes(member.role)) {
-      throw new ApiHttpError(403, ErrorCodes.FORBIDDEN, "Organization admin required");
-    }
-  }
-  await db.delete(mcpServers).where(eq(mcpServers.id, id));
-  await cloudMcpHub.invalidateServer(id);
   return c.json({ ok: true });
 });
