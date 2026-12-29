@@ -400,6 +400,34 @@ describe("groupDisplayMessages", () => {
     );
     expect(freshTurn.liveRemainder).toBeNull();
   });
+
+  it("splits compacted summary messages behind a visible Compacted divider instead of merging into prior assistant turns", () => {
+    const grouped = groupDisplayMessages(
+      [
+        { id: "a1", role: "assistant", content: "Old reply", createdAt: "2026-12-29T12:00:00.000Z" },
+        {
+          id: "sum1",
+          role: "assistant",
+          content: "[Compacted summary of 17 messages]\n\n目标与约束\n- 保持配置",
+          isCompactedSummary: true,
+          createdAt: "2026-12-29T12:05:00.000Z",
+        },
+        { id: "u2", role: "user", content: "Next question", createdAt: "2026-12-29T12:06:00.000Z" },
+      ],
+      null,
+      { canMergeLive: true, streaming: false },
+    );
+
+    expect(grouped.items.map((item) => item.role)).toEqual([
+      "assistant",
+      "system_divider",
+      "assistant",
+      "user",
+    ]);
+    expect(grouped.items[0]!.content).toBe("Old reply");
+    expect(grouped.items[1]!.content).toBe("Compacted · 17 messages");
+    expect(grouped.items[2]!.content).toBe("目标与约束\n- 保持配置");
+  });
 });
 
 describe("Markdown", () => {

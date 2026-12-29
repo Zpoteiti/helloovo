@@ -12,6 +12,7 @@ import type {
   ChatMessage,
   ModelRef,
   PendingApproval,
+  PendingMessageItem,
   PendingQuestion,
   PermissionMode,
   Skill,
@@ -133,6 +134,8 @@ export function ChatPage() {
   });
   const [sendError, setSendError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [commandStatus, setCommandStatus] = useState<{ label: string; detail?: string } | null>(null);
+  const [optimisticQueued, setOptimisticQueued] = useState<PendingMessageItem[]>([]);
   const [composerInitial, setComposerInitial] = useState("");
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [visibleLimit, setVisibleLimit] = useState<number | null>(null);
@@ -152,6 +155,7 @@ export function ChatPage() {
   const seedStartedRef = useRef<string | null>(null);
   const revealTimersRef = useRef<number[]>([]);
   const refreshSeqRef = useRef(0);
+  const commandInFlightRef = useRef(false);
 
   const currentUserName = me?.user?.name || me?.user?.email || t("common.you");
 
@@ -308,7 +312,10 @@ export function ChatPage() {
     setApprovals([]);
     setPendingQuestions([]);
     setNotice(null);
+    setCommandStatus(null);
+    setOptimisticQueued([]);
     setSendError(null);
+    commandInFlightRef.current = false;
     setUsage({ used: null, limit: null });
     setVisibleLimit(null);
     setTypingDots(false);
@@ -484,7 +491,10 @@ export function ChatPage() {
     retry: false,
     refetchInterval: streaming ? 1_500 : false,
   });
-  const queuedMessages = pendingMessagesQuery.data ?? [];
+  const queuedMessages = useMemo(
+    () => [...(pendingMessagesQuery.data ?? []), ...optimisticQueued],
+    [pendingMessagesQuery.data, optimisticQueued],
+  );
   const prevQueuedCountRef = useRef(0);
   useEffect(() => {
     if (
@@ -575,6 +585,17 @@ export function ChatPage() {
           })),
         },
       ]);
+    } else {
+      setOptimisticQueued((prev) => [
+        ...prev,
+        {
+          id: optimisticId,
+          content,
+          attachments,
+          steer: false,
+          createdAt: now,
+        },
+      ]);
     }
     try {
       const res = await api.sendMessage(conversationId, {
@@ -590,8 +611,10 @@ export function ChatPage() {
         await queryClient.invalidateQueries({
           queryKey: ["pending-messages", conversationId],
         });
+        setOptimisticQueued((prev) => prev.filter((item) => item.id !== optimisticId));
         return true;
       }
+      setOptimisticQueued((prev) => prev.filter((item) => item.id !== optimisticId));
       if (res.runId) {
         setActiveRunId(res.runId);
         resumedRef.current = res.runId;
@@ -610,6 +633,7 @@ export function ChatPage() {
       return true;
     } catch (error) {
       setOptimistic((prev) => prev.filter((item) => item.id !== optimisticId));
+      setOptimisticQueued((prev) => prev.filter((item) => item.id !== optimisticId));
       setSendError(errorText(error, t("common.error")));
       return false;
     }
@@ -634,12 +658,30 @@ export function ChatPage() {
     command: string,
     payload?: { text: string; attachments: Attachment[] },
   ) => {
-    if (!conversationId) return;
+    if (!conversationId || commandInFlightRef.current) return;
     setSendError(null);
+    setNotice(null);
     const followUpText = payload?.text?.trim() ?? "";
     const followUpAttachments = payload?.attachments ?? [];
-    if (command === "/btw") {
-      try {
+    const statusLabel =
+      command === "/compact"
+        ? t("chat.commandRunningCompact")
+        : command === "/new"
+          ? t("chat.commandRunningNew")
+          : command === "/btw"
+            ? t("chat.commandRunningBtw")
+            : command === "/undo"
+              ? t("chat.commandRunningUndo")
+              : t("chat.commandRunningGeneric", { command });
+    commandInFlightRef.current = true;
+    setCommandStatus({
+      label: statusLabel,
+      ...(followUpText && (command === "/compact" || command === "/btw" || command === "/new")
+        ? { detail: followUpText }
+        : {}),
+    });
+    try {
+      if (command === "/btw") {
         const res = await api.createSideQuest({ parentConversationId: conversationId });
         const newId = res.id ?? res.conversationId;
         void queryClient.invalidateQueries({ queryKey: ["conversations"] });
@@ -656,13 +698,9 @@ export function ChatPage() {
           }
           navigate(`/c/${newId}`);
         }
-      } catch (error) {
-        setSendError(errorText(error, t("common.error")));
+        return;
       }
-      return;
-    }
-    if (!COMMANDS.includes(command as (typeof COMMANDS)[number])) return;
-    try {
+      if (!COMMANDS.includes(command as (typeof COMMANDS)[number])) return;
       const instruction = command === "/compact" && followUpText ? followUpText : undefined;
       const res = await api.sendCommand(
         conversationId,
@@ -678,17 +716,37 @@ export function ChatPage() {
         );
         return;
       }
-      if (res.message) setNotice(res.message);
+      if (command === "/compact") {
+        setNotice(
+          res.message ||
+            (res.compacted
+              ? t("chat.commandCompacted", { count: res.summarizedCount ?? 0 })
+              : t("chat.commandNothingToCompact")),
+        );
+      } else if (command === "/undo") {
+        setNotice(
+          res.message ||
+            ((res.undone ?? 0) > 0
+              ? t("chat.commandUndone", { count: res.undone ?? 0 })
+              : t("chat.commandNothingToUndo")),
+        );
+      } else if (res.message) {
+        setNotice(res.message);
+      }
       if (command === "/new" || command === "/undo") {
         clear();
         setOptimistic([]);
       }
       await refreshMessages();
       if (command === "/new" && (followUpText || followUpAttachments.length > 0)) {
+        setCommandStatus(null);
         await handleSend(followUpText, followUpAttachments, model, permissionMode);
       }
     } catch (error) {
       setSendError(errorText(error, t("common.error")));
+    } finally {
+      commandInFlightRef.current = false;
+      setCommandStatus(null);
     }
   };
 
@@ -868,6 +926,7 @@ export function ChatPage() {
           approvals={approvals}
           questions={pendingQuestions}
           notice={notice}
+          commandStatus={commandStatus}
           sendError={sendError}
           timezone={timezone}
           onDecision={handleDecision}

@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { ArrowDown, RefreshCw } from "lucide-react";
 import { useStickToBottom } from "use-stick-to-bottom";
 import { useI18n } from "../../lib/i18n";
@@ -97,6 +98,8 @@ export interface LiveRemainder {
   timestamp?: string;
 }
 
+const COMPACTED_HEADER_RE = /^\[Compacted summary of (\d+) messages\]\s*/i;
+
 export function groupDisplayMessages(
   persisted: ChatMessage[],
   live: LiveRun | null,
@@ -112,6 +115,44 @@ export function groupDisplayMessages(
       continue;
     }
     if (message.role === "assistant") {
+      const compactMatch = COMPACTED_HEADER_RE.exec(content.trim());
+      if (message.isCompactedSummary || compactMatch) {
+        const count = compactMatch?.[1];
+        const dividerLabel = count ? `Compacted · ${count} messages` : "Compacted";
+        const body = compactMatch ? content.trim().slice(compactMatch[0].length).trim() : content;
+        items.push({
+          key: `compact-divider-${message.id}`,
+          role: "system_divider",
+          content: dividerLabel,
+          thinking: "",
+          toolCalls: [],
+          segments: [],
+          error: null,
+          failed: false,
+          streaming: false,
+          thinkingActive: false,
+          timestamp: message.createdAt,
+        });
+        items.push({
+          key: message.id,
+          role: "assistant",
+          authorName: message.authorName,
+          content: body,
+          thinking: "",
+          toolCalls: [],
+          segments: body.trim()
+            ? [{ kind: "text", key: `text-${message.id}`, content: body }]
+            : [],
+          attachments: message.attachments,
+          error: message.error ?? null,
+          failed: message.status === "failed",
+          streaming: false,
+          thinkingActive: false,
+          timestamp: message.createdAt,
+          source: message.source,
+        });
+        continue;
+      }
       const prev = items[items.length - 1];
       if (prev && prev.role === "assistant") {
         prev.content = joinNonEmpty(prev.content, content);
@@ -241,6 +282,7 @@ export function ChatThread({
   approvals,
   questions,
   notice,
+  commandStatus,
   sendError,
   timezone,
   onDecision,
@@ -266,6 +308,7 @@ export function ChatThread({
   approvals: PendingApproval[];
   questions?: PendingQuestion[];
   notice: string | null;
+  commandStatus?: { label: string; detail?: string } | null;
   sendError: string | null;
   timezone: string | null;
   onDecision: (
@@ -288,6 +331,16 @@ export function ChatThread({
     resize: "smooth",
     initial: "instant",
   });
+  const prevOptimisticCountRef = useRef(optimistic.length);
+
+  // Ensure a freshly submitted message or in-flight command indicator scrolls into view.
+  useEffect(() => {
+    const grew = optimistic.length > prevOptimisticCountRef.current;
+    prevOptimisticCountRef.current = optimistic.length;
+    if (grew || commandStatus) {
+      void scrollToBottom("smooth");
+    }
+  }, [optimistic.length, commandStatus, scrollToBottom]);
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -416,6 +469,22 @@ export function ChatThread({
                 userName={currentUserName}
                 content={notice}
               />
+            ) : null}
+            {commandStatus ? (
+              <div
+                data-ovo-command-status="1"
+                className="flex justify-center py-1"
+              >
+                <div className="inline-flex max-w-[90%] items-center gap-2 rounded-full border border-accent/25 bg-accent/10 px-3.5 py-1.5 text-xs text-accent">
+                  <Spinner className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate font-medium">{commandStatus.label}</span>
+                  {commandStatus.detail ? (
+                    <span className="max-w-[200px] truncate text-muted">
+                      · {commandStatus.detail}
+                    </span>
+                  ) : null}
+                </div>
+              </div>
             ) : null}
             {sendError ? <InlineAlert tone="error">{sendError}</InlineAlert> : null}
           </div>
