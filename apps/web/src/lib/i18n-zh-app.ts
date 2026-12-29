@@ -85,6 +85,13 @@ export const zhApp = {
   "automations.nextRun": "下次运行",
   "automations.openRun": "打开运行线程",
   "automations.trigger": "触发",
+  "automations.cronTimezone": "时区",
+  "automations.cronCancelOnTask": "任务完成后取消",
+  "automations.cronCancelOnTaskPlaceholder": "可选任务 ID",
+  "automations.cronCancelBadge": "任务 {taskId} 完成时取消",
+  "automations.defaultModel": "默认模型",
+  "automations.showFullPrompt": "展开完整提示词",
+  "automations.collapsePrompt": "收起",
 
   // MCP
   "mcp.title": "MCP 与技能",
