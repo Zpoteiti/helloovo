@@ -1350,6 +1350,26 @@ export class SandboxSyncSession {
         return null;
       });
     if (!objects) return;
+    // On cold attachWarm(), seed manifest ETags so unchanged files skip re-download.
+    const manifestEtags = new Map<string, { hash: string; size: number; etag: string }>();
+    const hasMissingBaselineEtag = [...baseline.values()].some((e) => !e.etag);
+    if (hasMissingBaselineEtag) {
+      const pointer = await getWorkspaceArchivePointer(plan.storagePrefix);
+      const manifest = pointer
+        ? this.parseValidArchiveManifest(
+            await this.storage.read(pointer.manifestKey).catch(() => null),
+            pointer.gen,
+          )
+        : null;
+      if (manifest) {
+        for (const [rel, entry] of Object.entries(manifest.files)) {
+          const etag = normalizeEtag(entry?.etag);
+          if (etag && typeof entry.hash === "string" && typeof entry.size === "number") {
+            manifestEtags.set(rel, { hash: entry.hash, size: entry.size, etag });
+          }
+        }
+      }
+    }
     const prefixWithSlash = `${plan.storagePrefix}/`;
     const toFetch: PullCandidate[] = [];
     for (const obj of objects) {
@@ -1357,7 +1377,18 @@ export class SandboxSyncSession {
       if (!relPath || isSkippedRelPath(relPath, "pull")) continue;
       const etag = normalizeEtag(obj.etag);
       const prev = baseline.get(relPath);
-      if (prev && prev.size === obj.size && prev.etag && etag && prev.etag === etag) continue;
+      if (prev && prev.size === obj.size) {
+        const knownEtag = prev.etag;
+        if (knownEtag && etag && knownEtag === etag) continue;
+        // On cold attachWarm(), match disk sha256+size against manifest entry to hydrate ETag and skip download.
+        if (!knownEtag && etag) {
+          const m = manifestEtags.get(relPath);
+          if (m && m.etag === etag && m.size === prev.size && m.hash === prev.hash) {
+            prev.etag = etag;
+            continue;
+          }
+        }
+      }
       if (obj.size > SANDBOX_MAX_FILE_BYTES) continue;
       toFetch.push({ key: obj.key, size: obj.size, etag, relPath });
     }

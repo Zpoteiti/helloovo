@@ -423,6 +423,7 @@ interface SharedSandboxController {
   targetTimeoutSeconds: number;
   sandbox: SandboxInstance | null;
   warmRecord: WarmSandboxRecord | null;
+  mountedWorkspaceIds: string[];
   hasWarmLock: boolean;
   sandboxEvicted: boolean;
   syncSession: SandboxSyncSession | null;
@@ -497,6 +498,7 @@ export function createManagedSandbox(input: {
         targetTimeoutSeconds,
         sandbox: null,
         warmRecord: null,
+        mountedWorkspaceIds: [],
         hasWarmLock: false,
         sandboxEvicted: false,
         syncSession: null,
@@ -516,6 +518,9 @@ export function createManagedSandbox(input: {
   ctrl.activeLeases += 1;
   ctrl.holderRunIds.add(holderId);
 
+  // Optional per-holder fallback ephemeral sandbox when mounted workspaces change
+  // while another lease still actively holds the shared conversation container.
+  let fallbackManaged: ManagedSandbox | null = null;
   let holderReleased = false;
   let cleanupPromise: Promise<void> | null = null;
 
@@ -680,8 +685,28 @@ export function createManagedSandbox(input: {
   };
 
   return {
+    // Also honor mounted-workspace mismatch when a concurrent holder's getSandbox()
+    // runs in parallel with the first holder before ctrl.sandbox is populated.
     getSandbox: async () => {
+      if (fallbackManaged) return fallbackManaged.getSandbox();
       if (ctrl.sandbox) {
+        if (isShared && canReuseShared) {
+          const accessibleNow = await listAccessibleWorkspacesForUser(input.userId);
+          const nowIds = [...new Set(accessibleNow.map((ws) => ws.id))].sort();
+          if (
+            ctrl.mountedWorkspaceIds.length > 0 &&
+            !sameSortedIds(ctrl.mountedWorkspaceIds, nowIds)
+          ) {
+            console.info(
+              `${logPrefix} mounted workspaces changed while shared sandbox busy; running ephemerally`,
+            );
+            fallbackManaged = createManagedSandbox({
+              ...input,
+              warm: false,
+            });
+            return fallbackManaged.getSandbox();
+          }
+        }
         if (ctrl.warmRecord) registerLocalEviction(new Set(ctrl.warmRecord.mountedWorkspaceIds));
         return ctrl.sandbox;
       }
@@ -803,6 +828,7 @@ export function createManagedSandbox(input: {
           }
 
           ctrl.sandbox = instance;
+          ctrl.mountedWorkspaceIds = mountedIds;
           ctrl.lastRenewedAt = Date.now();
           if (ctrl.warmRecord) {
             const sbxRef = instance;
@@ -836,19 +862,52 @@ export function createManagedSandbox(input: {
         });
       }
       const inst = await ctrl.sandboxPromise;
+      if (isShared && canReuseShared && ctrl.mountedWorkspaceIds.length > 0) {
+        const accessibleNow = await listAccessibleWorkspacesForUser(input.userId);
+        const nowIds = [...new Set(accessibleNow.map((ws) => ws.id))].sort();
+        if (!sameSortedIds(ctrl.mountedWorkspaceIds, nowIds)) {
+          console.info(
+            `${logPrefix} mounted workspaces changed during shared sandbox init; running ephemerally`,
+          );
+          fallbackManaged = createManagedSandbox({
+            ...input,
+            warm: false,
+          });
+          return fallbackManaged.getSandbox();
+        }
+      }
       if (ctrl.warmRecord) registerLocalEviction(new Set(ctrl.warmRecord.mountedWorkspaceIds));
       return inst;
     },
 
-    getWarmSandbox: () => (ctrl.sandboxEvicted ? null : ctrl.sandbox),
+    getWarmSandbox: () =>
+      fallbackManaged
+        ? fallbackManaged.getWarmSandbox()
+        : ctrl.sandboxEvicted
+          ? null
+          : ctrl.sandbox,
 
     invalidateSandbox: async () => {
+      if (fallbackManaged) {
+        await fallbackManaged.invalidateSandbox();
+        return;
+      }
+      // Do not tear down syncSession/warm record while a sibling lease (e.g. bg exec)
+      // still holds this shared container; only evict/invalidate if we're the sole holder.
+      if (ctrl.activeLeases > 1) {
+        console.warn(
+          `${logPrefix} skipping invalidateSandbox while ${ctrl.activeLeases} shared leases are active`,
+        );
+        return;
+      }
+      ctrl.sandboxEvicted = true;
       removeFromSharedMap();
       const currentWarm = ctrl.warmRecord;
       const currentSandbox = ctrl.sandbox;
       const locked = ctrl.hasWarmLock;
       ctrl.warmRecord = null;
       ctrl.sandbox = null;
+      ctrl.mountedWorkspaceIds = [];
       ctrl.hasWarmLock = false;
       ctrl.syncSession = null;
       ctrl.sandboxPromise = null;
@@ -865,6 +924,10 @@ export function createManagedSandbox(input: {
     },
 
     onCloudFileWrite: async (relPath, data, storagePrefix) => {
+      if (fallbackManaged) {
+        await fallbackManaged.onCloudFileWrite(relPath, data, storagePrefix);
+        return;
+      }
       if (!ctrl.syncSession) return;
       const targetPrefix = storagePrefix ?? input.workspacePrefix;
       await ctrl.syncSession.mirrorWrite(targetPrefix, relPath, data);
@@ -874,11 +937,19 @@ export function createManagedSandbox(input: {
     },
 
     afterSandboxExec: async () => {
+      if (fallbackManaged) {
+        await fallbackManaged.afterSandboxExec();
+        return;
+      }
       if (!ctrl.syncSession) return;
       await runSerializedPush(ctrl.syncSession, "push");
     },
 
     refreshFromRemote: async () => {
+      if (fallbackManaged) {
+        await fallbackManaged.refreshFromRemote();
+        return;
+      }
       if (!ctrl.syncSession || ctrl.sandboxEvicted) return;
       const res = await ctrl.syncSession.refreshFromRemote();
       if (res.warnings.length > 0) {
@@ -887,6 +958,7 @@ export function createManagedSandbox(input: {
     },
 
     holdLease: () => {
+      if (fallbackManaged) return fallbackManaged.holdLease();
       ctrl.activeLeases += 1;
       let released = false;
       return async () => {
@@ -896,13 +968,23 @@ export function createManagedSandbox(input: {
       };
     },
 
-    forceKill,
+    forceKill: async () => {
+      if (fallbackManaged) {
+        await fallbackManaged.forceKill();
+        return;
+      }
+      await forceKill();
+    },
 
     cleanup: async () => {
       if (cleanupPromise) return cleanupPromise;
       cleanupPromise = (async () => {
         if (holderReleased) return;
         holderReleased = true;
+        if (fallbackManaged) {
+          await fallbackManaged.cleanup().catch(() => undefined);
+          fallbackManaged = null;
+        }
         await releaseOneLease({
           runIdToUnregister: input.registerRunId,
           flushIfShared: true,

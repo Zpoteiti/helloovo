@@ -449,4 +449,190 @@ describe("shared warm sandbox leases, safe reconnect, and idle archive packing",
     expect(uploadedTarballs).toHaveLength(1);
     expect(uploadedManifests).toHaveLength(1);
   });
+
+  it("handles mountedIds mismatch ephemerally, guards invalidateSandbox under sibling lease, and hydrates manifest ETags on attachWarm", async () => {
+    const prefix = "users/u-shared/workspace";
+    const store = new Map<string, Buffer>([
+      [`${prefix}/unchanged.txt`, Buffer.from("same", "utf8")],
+      [`${prefix}/changed.txt`, Buffer.from("v2", "utf8")],
+    ]);
+    const archKey = archiveKeyForGen(prefix, 0);
+    const manKey = manifestKeyForGen(prefix, 0);
+    store.set(
+      manKey,
+      Buffer.from(
+        JSON.stringify({
+          gen: 0,
+          files: {
+            "unchanged.txt": { hash: sha("same"), size: 4, etag: `etag-${sha("same").slice(0, 8)}` },
+            "changed.txt": { hash: sha("v1"), size: 2, etag: `etag-${sha("v1").slice(0, 8)}` },
+          },
+        }),
+        "utf8",
+      ),
+    );
+    const readSpy = vi.fn(async (k: string) => store.get(k) ?? null);
+    const storage: SyncStorage = {
+      list: async (p) => {
+        const norm = p.endsWith("/") ? p : `${p}/`;
+        return [...store.entries()]
+          .filter(([k]) => k.startsWith(norm))
+          .map(([key, buf]) => ({ key, size: buf.byteLength, etag: `etag-${sha(buf).slice(0, 8)}` }));
+      },
+      read: readSpy,
+      write: async () => undefined,
+      delete: async () => undefined,
+      head: async (k) => {
+        const b = store.get(k);
+        return b ? { size: b.byteLength, etag: `etag-${sha(b).slice(0, 8)}` } : null;
+      },
+    };
+    const fs = new Map<string, Buffer>([
+      ["/workspaces/default/unchanged.txt", Buffer.from("same", "utf8")],
+      ["/workspaces/default/changed.txt", Buffer.from("v1", "utf8")],
+    ]);
+    const makeSbx = (id: string): SandboxInstance => ({
+      id,
+      exec: async (cmd) => {
+        if (cmd.includes("sha256sum -z -- ")) {
+          const quoted = cmd.split("sha256sum -z -- ")[1] ?? "";
+          const rels = [...quoted.matchAll(/'((?:[^']|'\\'')*)'/g)].map((m) =>
+            m[1]!.replace(/'\\''/g, "'"),
+          );
+          return {
+            exitCode: 0,
+            stdout: rels
+              .map((rel) => {
+                const b = fs.get(`/workspaces/default/${rel}`);
+                return b ? `${sha(b)}  ${rel}\0` : "";
+              })
+              .join(""),
+            stderr: "",
+          };
+        }
+        if (cmd.includes("__OVO_SIZES__")) {
+          const h: string[] = [];
+          const s: string[] = [];
+          for (const [abs, buf] of fs.entries()) {
+            const rel = abs.replace("/workspaces/default/", "");
+            h.push(`${sha(buf)}  ./${rel}`);
+            s.push(String(buf.byteLength), `./${rel}`);
+          }
+          return { exitCode: 0, stdout: `${h.join("\0")}\0__OVO_SIZES__\0${s.join("\0")}\0`, stderr: "" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+      readFile: async (p) => fs.get(p) ?? Buffer.alloc(0),
+      writeFile: async (p, d) => {
+        fs.set(p, typeof d === "string" ? Buffer.from(d, "utf8") : Buffer.from(d));
+      },
+      listFiles: async () => [],
+      renew: async () => undefined,
+      kill: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+    });
+
+    const client = getRedisClient();
+    const origEval = client.eval.bind(client);
+    vi.spyOn(client, "eval").mockImplementation(async (script, numkeys, ...args) => {
+      if (script.includes("local cur = tonumber")) {
+        const genKey = String(args[0]);
+        const archRedisKey = String(args[1]);
+        const expected = Number.parseInt(String(args[2]), 10);
+        const payload = String(args[3]);
+        const cur = Number.parseInt((await client.get(genKey)) ?? "0", 10);
+        if (cur !== expected) return [0, null];
+        const prev = await client.get(archRedisKey);
+        await client.set(archRedisKey, payload);
+        return [1, prev];
+      }
+      return origEval(script, numkeys, ...args);
+    });
+    await client.del(`ovo:sandbox:gen:sbx-etag:${sha(prefix).slice(0, 16)}`);
+    await setWorkspaceArchivePointer(prefix, { gen: 0, archiveKey: archKey, manifestKey: manKey }, 0);
+    await invalidateWorkspaceArchive(prefix);
+
+    // 1. Cold attachWarm() skips unchanged.txt by hydrating ETag from manifest and downloads only changed.txt.
+    const session = new SandboxSyncSession(
+      makeSbx("sbx-etag"),
+      storage,
+      resolveSandboxMountPlans([
+        {
+          id: "ws-shared-1",
+          name: "Default",
+          storagePrefix: prefix,
+          ownerUserId: "u-shared",
+          role: "admin",
+          writable: true,
+          isDefault: true,
+        },
+      ]),
+    );
+    const attached = await session.attachWarm();
+    expect(attached.pulledFiles).toBe(1);
+    expect(readSpy).toHaveBeenCalledWith(`${prefix}/changed.txt`);
+    expect(readSpy).not.toHaveBeenCalledWith(`${prefix}/unchanged.txt`);
+
+    // 2. mountedIds mismatch while shared sandbox is leased runs second caller ephemerally;
+    //    invalidateSandbox on one holder refuses to wipe sibling syncSession.
+    const sbxMain = makeSbx("sbx-mm-main");
+    const sbxEph = makeSbx("sbx-mm-eph");
+    let createSeq = 0;
+    const provider: SandboxProvider = {
+      enabled: true,
+      kind: "opensandbox",
+      warmTtlSeconds: 900,
+      maxActive: 4,
+      create: vi.fn(async () => (++createSeq === 1 ? sbxMain : sbxEph)),
+      connect: vi.fn(async () => sbxMain),
+    };
+    const wsStorage = {
+      ...storage,
+      kind: "s3" as const,
+      exists: async (k: string) => store.has(k),
+    };
+    const r1 = createManagedSandbox({
+      userId: "u-shared",
+      conversationId: "conv-mm-test",
+      warm: true,
+      workspaceId: "ws-shared-1",
+      workspacePrefix: prefix,
+      storage: wsStorage,
+      sandboxProvider: provider,
+      registerRunId: "r-mm-1",
+    });
+    const r2 = createManagedSandbox({
+      userId: "u-shared",
+      conversationId: "conv-mm-test",
+      warm: true,
+      workspaceId: "ws-shared-1",
+      workspacePrefix: prefix,
+      storage: wsStorage,
+      sandboxProvider: provider,
+      registerRunId: "r-mm-2",
+    });
+    expect((await r1.getSandbox()).id).toBe("sbx-mm-main");
+    // invalidateSandbox refused while r2 shares the lease -> r1 stays healthy.
+    await r1.invalidateSandbox();
+    expect(r1.getWarmSandbox()).toBe(sbxMain);
+
+    // Add a newly shared workspace -> r2 gets ephemeral fallback sandbox instead of stale mount set.
+    mockWorkspaces.rows = [
+      ...mockWorkspaces.rows,
+      {
+        id: "ws-shared-2",
+        name: "Extra",
+        storagePrefix: "workspaces/ws-shared-2",
+        ownerUserId: "u-other",
+        role: "editor",
+        writable: true,
+        isDefault: false,
+      },
+    ];
+    expect((await r2.getSandbox()).id).toBe("sbx-mm-eph");
+    await r2.cleanup();
+    expect(sbxEph.kill).toHaveBeenCalledTimes(1);
+    expect(sbxMain.kill).not.toHaveBeenCalled();
+    await r1.cleanup();
+  });
 });
