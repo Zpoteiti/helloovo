@@ -728,6 +728,11 @@ async function executeRun(runId: string): Promise<void> {
       userId: run.userId,
       conversationId: run.conversationId,
       isGroupChannel,
+      onWorkspacesChanged: async () => {
+        const refreshed = await listAccessibleWorkspacesForUser(run.userId);
+        const freshPlans = resolveSandboxMountPlans(refreshed);
+        sandboxPlans.splice(0, sandboxPlans.length, ...freshPlans);
+      },
     });
     const ctx: ToolContext = {
       runId,

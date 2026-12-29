@@ -23,8 +23,10 @@ import {
   orgGroups,
   organizations,
   providerCredentials,
+  resourceShares,
   userPreferences,
   users,
+  workspaces,
 } from "../db/schema.js";
 import { encryptAtRest, generateOpaqueCode } from "../lib/crypto.js";
 import { assertSafeHttpsCredentialUrl } from "../lib/safe-fetch.js";
@@ -66,24 +68,32 @@ import {
   parseCronExpression,
 } from "../scheduler/automation-helpers.js";
 import {
+  assertResourceAccess,
   canAccessModelCredential,
+  canManageResourceShares,
   getOrgRole,
   listAccessibleDeviceIds,
+  listAccessibleWorkspacesForUser,
+  listResourceSharesDetailed,
+  replaceResourceSharesInTx,
   requireOrgAdminRole,
+  validateResourceShareTargets,
 } from "../security/access.js";
 import { isGlobalProviderCredential } from "../models/system-free.js";
-import {
-  SKILLS_DIR,
-  invalidateSkillsIndex,
-  listWorkspaceSkills,
-  markBuiltinSkillDeleted,
-  parseSkillFrontmatter,
-  slugifySkillId,
-} from "../skills/registry.js";
 import { workspaceStorage } from "../storage/index.js";
-import { invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
-import { createMediaGenSelfTools } from "./media-gen.js";
-import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
+import {
+  deleteWorkspaceArchiveCache,
+} from "../agent/workspace-archive-cache.js";
+import { evictSandboxesForWorkspace } from "./sandbox-registry.js";
+import { resolveSandboxMountPlans } from "./sandbox-sync.js";
+import {
+  getOrCreateDefaultWorkspace,
+  isDefaultWorkspace,
+} from "../workspaces/default.js";
+import {
+  ResourceRoleSchema,
+  ShareTargetTypeSchema,
+} from "@helloovo/shared";
 
 export interface SelfConfigToolDef {
   name: string;
@@ -254,26 +264,6 @@ function slugifyOrg(name: string): string {
     .replace(/^-+|-+$/g, "")
     .slice(0, 40);
   return `${base || "org"}-${generateOpaqueCode(6).toLowerCase()}`;
-}
-
-function formatSkillMarkdown(input: {
-  name: string;
-  description: string;
-  category: string;
-  enabled: boolean;
-  body: string;
-}): string {
-  return [
-    "---",
-    `name: ${JSON.stringify(input.name)}`,
-    `description: ${JSON.stringify(input.description)}`,
-    `category: ${JSON.stringify(input.category || "Custom")}`,
-    ...(input.enabled ? [] : ["disabled: true"]),
-    "---",
-    "",
-    input.body.trim(),
-    "",
-  ].join("\n");
 }
 
 function mergeDeviceMcpPayload(
@@ -461,97 +451,94 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
   }),
 
   defineSelfTool({
-    name: "ovo_models_set_default",
+    name: "ovo_models_update",
     description:
-      "Set the user's global cross-channel default chat model (and optional validated reasoning tier).",
+      "Update the user's cross-channel default chat model, default delegate_subagent model (pass null to clear and inherit main model), and/or synced favorite model list ('<credentialId>:<modelId>').",
     schema: z
       .object({
-        credentialId: z.string().min(1),
-        modelId: z.string().trim().min(1),
-        reasoning: ReasoningTierSchema.optional(),
-      })
-      .strict(),
-    run: async ({ userId }, body) => {
-      const res = await resolveAccessibleChatModelRef(
-        userId,
-        body.credentialId,
-        body.modelId,
-        body.reasoning,
-      );
-      if (!("ref" in res)) return res;
-      await db
-        .insert(userPreferences)
-        .values({ userId, lastUsedModelJson: res.ref })
-        .onConflictDoUpdate({
-          target: userPreferences.userId,
-          set: { lastUsedModelJson: res.ref, updatedAt: new Date() },
-        });
-      return { ok: true, lastUsedModel: res.ref };
-    },
-  }),
-
-  defineSelfTool({
-    name: "ovo_models_set_subagent",
-    description:
-      "Set the user's default model for delegate_subagent (e.g. a faster/cheaper model). Pass credentialId=null or modelId=null to clear and inherit the main chat model.",
-    schema: z
-      .object({
-        credentialId: z.string().min(1).nullable().optional(),
-        modelId: z.string().trim().min(1).nullable().optional(),
-        reasoning: ReasoningTierSchema.optional(),
-      })
-      .strict(),
-    run: async ({ userId }, body) => {
-      if (!body.credentialId || !body.modelId) {
-        await db
-          .insert(userPreferences)
-          .values({ userId, subagentModelJson: null })
-          .onConflictDoUpdate({
-            target: userPreferences.userId,
-            set: { subagentModelJson: null, updatedAt: new Date() },
-          });
-        return { ok: true, subagentModel: null };
-      }
-      const res = await resolveAccessibleChatModelRef(
-        userId,
-        body.credentialId,
-        body.modelId,
-        body.reasoning,
-      );
-      if (!("ref" in res)) return res;
-      await db
-        .insert(userPreferences)
-        .values({ userId, subagentModelJson: res.ref })
-        .onConflictDoUpdate({
-          target: userPreferences.userId,
-          set: { subagentModelJson: res.ref, updatedAt: new Date() },
-        });
-      return { ok: true, subagentModel: res.ref };
-    },
-  }),
-
-  defineSelfTool({
-    name: "ovo_models_set_favorites",
-    description:
-      "Replace the user's synced favorite model list (format: '<credentialId>:<modelId>').",
-    schema: z
-      .object({
+        defaultModel: z
+          .object({
+            credentialId: z.string().min(1),
+            modelId: z.string().trim().min(1),
+            reasoning: ReasoningTierSchema.optional(),
+          })
+          .strict()
+          .optional(),
+        subagentModel: z
+          .union([
+            z.null(),
+            z
+              .object({
+                credentialId: z.string().min(1),
+                modelId: z.string().trim().min(1),
+                reasoning: ReasoningTierSchema.optional(),
+              })
+              .strict(),
+          ])
+          .optional(),
         favorites: z
           .array(z.string().trim().min(1).max(300))
           .max(50)
-          .describe("Array of '<credentialId>:<modelId>' strings."),
+          .optional()
+          .describe("Replacement array of '<credentialId>:<modelId>' strings."),
       })
-      .strict(),
+      .strict()
+      .refine(
+        (v) =>
+          v.defaultModel !== undefined ||
+          v.subagentModel !== undefined ||
+          v.favorites !== undefined,
+        { message: "Provide at least one of defaultModel, subagentModel, or favorites." },
+      ),
     run: async ({ userId }, body) => {
-      const deduped = [...new Set(body.favorites)];
+      const insertVals: typeof userPreferences.$inferInsert = { userId };
+      const updateSet: Record<string, unknown> = { updatedAt: new Date() };
+      const out: Record<string, unknown> = { ok: true };
+
+      if (body.defaultModel !== undefined) {
+        const res = await resolveAccessibleChatModelRef(
+          userId,
+          body.defaultModel.credentialId,
+          body.defaultModel.modelId,
+          body.defaultModel.reasoning,
+        );
+        if (!("ref" in res)) return res;
+        insertVals.lastUsedModelJson = res.ref;
+        updateSet.lastUsedModelJson = res.ref;
+        out.lastUsedModel = res.ref;
+      }
+      if (body.subagentModel !== undefined) {
+        if (body.subagentModel === null) {
+          insertVals.subagentModelJson = null;
+          updateSet.subagentModelJson = null;
+          out.subagentModel = null;
+        } else {
+          const res = await resolveAccessibleChatModelRef(
+            userId,
+            body.subagentModel.credentialId,
+            body.subagentModel.modelId,
+            body.subagentModel.reasoning,
+          );
+          if (!("ref" in res)) return res;
+          insertVals.subagentModelJson = res.ref;
+          updateSet.subagentModelJson = res.ref;
+          out.subagentModel = res.ref;
+        }
+      }
+      if (body.favorites !== undefined) {
+        const deduped = [...new Set(body.favorites)];
+        insertVals.favoriteModelsJson = deduped;
+        updateSet.favoriteModelsJson = deduped;
+        out.favoriteModels = deduped;
+      }
       await db
         .insert(userPreferences)
-        .values({ userId, favoriteModelsJson: deduped })
+        .values(insertVals)
         .onConflictDoUpdate({
           target: userPreferences.userId,
-          set: { favoriteModelsJson: deduped, updatedAt: new Date() },
+          set: updateSet,
         });
-      return { ok: true, favoriteModels: deduped };
+      return out;
     },
   }),
 
@@ -948,114 +935,229 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
   }),
 
   defineSelfTool({
-    name: "ovo_skill_list",
-    description: "List all built-in and custom user skills (including enabled flag and source).",
+    name: "ovo_workspace_list",
+    description:
+      "List all accessible personal, organization, and shared cloud workspaces along with their actual sandbox mount path (/workspaces/default or /workspaces/<slug>), role, writable flag, and isDefault.",
     schema: EMPTY_SCHEMA,
     run: async ({ userId }) => {
-      const defaultWs = await getOrCreateDefaultWorkspace(userId);
-      const all = await listWorkspaceSkills(userId, workspaceStorage, defaultWs.storagePrefix, {
-        ensureBuiltins: true,
-      });
+      await getOrCreateDefaultWorkspace(userId);
+      const accessible = await listAccessibleWorkspacesForUser(userId);
+      const plans = resolveSandboxMountPlans(accessible);
       return {
         ok: true,
-        builtin: all.filter((s) => s.source === "builtin"),
-        custom: all.filter((s) => s.source !== "builtin"),
+        workspaces: plans.map((plan) => {
+          const meta = accessible.find((w) => w.id === plan.workspaceId);
+          return {
+            id: plan.workspaceId,
+            name: plan.name,
+            mountPath: plan.mountPath,
+            orgId: meta?.orgId ?? null,
+            orgName: plan.orgName ?? null,
+            ownerUserId: plan.ownerUserId ?? null,
+            ownerName: plan.ownerName ?? null,
+            role: meta?.role ?? "viewer",
+            writable: plan.writable,
+            isDefault: plan.isDefault,
+            shareable: !plan.isDefault,
+          };
+        }),
       };
     },
   }),
 
   defineSelfTool({
-    name: "ovo_skill_upsert",
+    name: "ovo_workspace_shares_list",
     description:
-      "Create or update a reusable skill inside the user's Default Workspace (skills/<id>/SKILL.md) so it becomes readable via read_file.",
+      "List current share entries (targetType, targetId, label, role) for a workspace the user can manage.",
+    schema: z.object({ workspaceId: z.string().min(1) }).strict(),
+    run: async ({ userId }, body) => {
+      const allowed = await canManageResourceShares(userId, "workspace", body.workspaceId);
+      if (!allowed.ok) {
+        return fail(allowed.status === 404 ? "not_found" : "forbidden", allowed.message);
+      }
+      const shares = await listResourceSharesDetailed("workspace", body.workspaceId);
+      return { ok: true, workspaceId: body.workspaceId, shares };
+    },
+  }),
+
+  defineSelfTool({
+    name: "ovo_workspace_create",
+    description:
+      "Create a new persistent personal or organization cloud workspace. Returns its /workspaces/<slug> mount path.",
     schema: z
       .object({
-        id: z.string().min(1).max(64).optional().describe("Optional skill directory ID (slug)."),
-        name: z.string().trim().min(1).max(80),
-        description: z.string().trim().max(500).default(""),
-        category: z.string().trim().max(40).default("Custom"),
-        content: z.string().max(100_000).describe("Full Markdown instructions for the skill."),
-        enabled: z.boolean().optional(),
+        name: z.string().trim().min(1).max(120),
+        orgId: z.string().min(1).optional().describe("Optional organization ID (must be a member)."),
       })
       .strict(),
     run: async ({ userId }, body) => {
-      const id = slugifySkillId(body.id ?? body.name);
-      const defaultWs = await getOrCreateDefaultWorkspace(userId);
-      const key = `${defaultWs.storagePrefix}/${SKILLS_DIR}/${id}/SKILL.md`;
-      await workspaceStorage.write(
-        key,
-        formatSkillMarkdown({
+      if (body.orgId) {
+        const [member] = await db
+          .select({ id: members.id })
+          .from(members)
+          .where(and(eq(members.userId, userId), eq(members.organizationId, body.orgId)))
+          .limit(1);
+        if (!member) {
+          return fail("forbidden", "Not a member of that organization");
+        }
+      }
+      const id = crypto.randomUUID();
+      const [created] = await db
+        .insert(workspaces)
+        .values({
+          id,
+          ownerUserId: body.orgId ? null : userId,
+          orgId: body.orgId ?? null,
           name: body.name,
-          description: body.description,
-          category: body.category,
-          enabled: body.enabled ?? true,
-          body: body.content,
-        }),
-        "text/markdown",
-      );
-      await invalidateWorkspaceArchive(defaultWs.storagePrefix).catch(() => undefined);
-      await invalidateSkillsIndex(userId, workspaceStorage, defaultWs.storagePrefix);
+          storagePrefix: `workspaces/${id}`,
+        })
+        .returning();
+      const accessible = await listAccessibleWorkspacesForUser(userId);
+      const plan = resolveSandboxMountPlans(accessible).find((p) => p.workspaceId === id);
       return {
         ok: true,
-        skill: {
-          id,
-          name: body.name,
-          description: body.description,
-          category: body.category || "Custom",
-          path: `${SKILLS_DIR}/${id}/SKILL.md`,
-          enabled: body.enabled ?? true,
+        workspace: {
+          ...created,
+          mountPath: plan?.mountPath ?? null,
+          isDefault: false,
+          shareable: true,
         },
       };
     },
   }),
 
   defineSelfTool({
-    name: "ovo_skill_toggle",
-    description: "Enable or disable a custom user skill.",
-    schema: z.object({ id: z.string().min(1), enabled: z.boolean() }).strict(),
+    name: "ovo_workspace_share",
+    description:
+      "Share (action='upsert') or revoke sharing (action='revoke') of a non-default workspace with a user (by targetId or targetEmail), org, or org_group.",
+    schema: z
+      .object({
+        workspaceId: z.string().min(1),
+        action: z.enum(["upsert", "revoke"]),
+        targetType: ShareTargetTypeSchema,
+        targetId: z.string().min(1).optional(),
+        targetEmail: z.string().email().optional().describe("Optional user email when targetType='user'."),
+        role: ResourceRoleSchema.optional().describe("Required/defaults to 'viewer' when action='upsert'."),
+      })
+      .strict(),
     run: async ({ userId }, body) => {
-      const id = slugifySkillId(body.id);
-      const defaultWs = await getOrCreateDefaultWorkspace(userId);
-      const key = `${defaultWs.storagePrefix}/${SKILLS_DIR}/${id}/SKILL.md`;
-      const buf = await workspaceStorage.read(key);
-      if (!buf) return fail("not_found", "Skill not found");
-      const parsed = parseSkillFrontmatter(buf.toString("utf8"), id);
-      await workspaceStorage.write(
-        key,
-        formatSkillMarkdown({
-          name: parsed.name,
-          description: parsed.description,
-          category: parsed.category,
-          enabled: body.enabled,
-          body: parsed.body,
-        }),
-        "text/markdown",
-      );
-      await invalidateWorkspaceArchive(defaultWs.storagePrefix).catch(() => undefined);
-      await invalidateSkillsIndex(userId, workspaceStorage, defaultWs.storagePrefix);
-      return { ok: true, skill: { id, name: parsed.name, enabled: body.enabled } };
+      const allowed = await canManageResourceShares(userId, "workspace", body.workspaceId);
+      if (!allowed.ok) {
+        return fail(allowed.status === 404 ? "not_found" : "forbidden", allowed.message);
+      }
+      const [ws] = await db
+        .select()
+        .from(workspaces)
+        .where(eq(workspaces.id, body.workspaceId))
+        .limit(1);
+      if (!ws) return fail("not_found", "Workspace not found");
+      if (isDefaultWorkspace(ws)) {
+        return fail("validation_error", "Default personal workspace cannot be shared");
+      }
+
+      let resolvedTargetId = body.targetId?.trim() ?? "";
+      if (!resolvedTargetId && body.targetType === "user" && body.targetEmail) {
+        const [u] = await db
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(users.email, body.targetEmail.trim().toLowerCase()))
+          .limit(1);
+        if (!u) return fail("not_found", "Target user not found");
+        resolvedTargetId = u.id;
+      }
+      if (!resolvedTargetId) {
+        return fail("validation_error", "targetId (or targetEmail for user) is required");
+      }
+
+      const existing = await db
+        .select({
+          targetType: resourceShares.targetType,
+          targetId: resourceShares.targetId,
+          role: resourceShares.role,
+        })
+        .from(resourceShares)
+        .where(
+          and(
+            eq(resourceShares.resourceType, "workspace"),
+            eq(resourceShares.resourceId, body.workspaceId),
+          ),
+        );
+
+      const nextShares = existing
+        .filter((s) => !(s.targetType === body.targetType && s.targetId === resolvedTargetId))
+        .map((s) => ({
+          targetType: s.targetType,
+          targetId: s.targetId,
+          role: s.role,
+        }));
+      if (body.action === "upsert") {
+        nextShares.push({
+          targetType: body.targetType,
+          targetId: resolvedTargetId,
+          role: body.role ?? "viewer",
+        });
+      }
+
+      const validation = await validateResourceShareTargets(userId, nextShares);
+      if (!validation.ok) {
+        return fail("forbidden", validation.message);
+      }
+      await db.transaction(async (tx) => {
+        await replaceResourceSharesInTx(tx, {
+          actorUserId: userId,
+          ownerUserId: allowed.ownerUserId,
+          resourceType: "workspace",
+          resourceId: body.workspaceId,
+          shares: validation.deduped,
+          defaultRole: "viewer",
+        });
+      });
+      await evictSandboxesForWorkspace(body.workspaceId, {
+        excludeUserIds: allowed.ownerUserId ? new Set([allowed.ownerUserId]) : undefined,
+      });
+      const shares = await listResourceSharesDetailed("workspace", body.workspaceId);
+      return { ok: true, workspaceId: body.workspaceId, shares };
     },
   }),
 
   defineSelfTool({
-    name: "ovo_skill_delete",
-    description: "Delete a custom user skill.",
-    schema: z.object({ id: z.string().min(1) }).strict(),
+    name: "ovo_workspace_delete",
+    description:
+      "Permanently delete a non-default workspace (requires admin role). Deletes all stored files, archive cache, and shares, and evicts active sandboxes mounting it.",
+    schema: z.object({ workspaceId: z.string().min(1) }).strict(),
     run: async ({ userId }, body) => {
-      const id = slugifySkillId(body.id);
-      const defaultWs = await getOrCreateDefaultWorkspace(userId);
-      const objects = await workspaceStorage.list(
-        `${defaultWs.storagePrefix}/${SKILLS_DIR}/${id}`,
-        { limit: 1000 },
-      );
-      if (objects.length === 0) return fail("not_found", "Skill not found");
-      for (const obj of objects) {
-        await workspaceStorage.delete(obj.key);
+      await assertResourceAccess(userId, "workspace", body.workspaceId, "admin");
+      const [workspace] = await db
+        .select()
+        .from(workspaces)
+        .where(eq(workspaces.id, body.workspaceId))
+        .limit(1);
+      if (!workspace) return fail("not_found", "Workspace not found");
+      if (isDefaultWorkspace(workspace)) {
+        return fail("forbidden", "The Default workspace cannot be deleted");
       }
-      await markBuiltinSkillDeleted(id, workspaceStorage, defaultWs.storagePrefix);
-      await invalidateWorkspaceArchive(defaultWs.storagePrefix).catch(() => undefined);
-      await invalidateSkillsIndex(userId, workspaceStorage, defaultWs.storagePrefix);
-      return { ok: true, deletedId: id };
+      for (;;) {
+        const objects = await workspaceStorage.list(workspace.storagePrefix, { limit: 1000 });
+        if (objects.length === 0) break;
+        for (const obj of objects) {
+          await workspaceStorage.delete(obj.key).catch(() => undefined);
+        }
+        if (objects.length < 1000) break;
+      }
+      await deleteWorkspaceArchiveCache(workspace.storagePrefix, workspaceStorage).catch(
+        () => undefined,
+      );
+      await db
+        .delete(resourceShares)
+        .where(
+          and(
+            eq(resourceShares.resourceType, "workspace"),
+            eq(resourceShares.resourceId, body.workspaceId),
+          ),
+        );
+      await db.delete(workspaces).where(eq(workspaces.id, body.workspaceId));
+      await evictSandboxesForWorkspace(body.workspaceId);
+      return { ok: true, deletedId: body.workspaceId };
     },
   }),
 
@@ -1735,21 +1837,6 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
         ...body,
       }),
   }),
-  ...createMediaGenSelfTools(async (userId) => {
-    const ws = await getOrCreateDefaultWorkspace(userId);
-    return {
-      userId,
-      workspacePrefix: ws.storagePrefix,
-      storage: workspaceStorage,
-    };
-  }).map((spec) =>
-    defineSelfTool({
-      name: spec.name,
-      description: spec.description,
-      schema: spec.schema,
-      run: async (ctx, args) => spec.run(ctx, args as Record<string, unknown>),
-    }),
-  ),
 ];
 
 export const SELF_CONFIG_TOOLS: readonly SelfConfigToolDef[] = SELF_TOOL_REGISTRY.map(
