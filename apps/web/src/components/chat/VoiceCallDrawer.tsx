@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { formatDuration } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
+import { buildVoiceModelSources } from "../../lib/modelPicker";
 import {
   PERMISSION_MODES,
   PERMISSION_RANK,
@@ -18,7 +19,8 @@ import {
   permissionLabelKey,
 } from "../../lib/models";
 import { useVoiceCall } from "../../lib/voice/useVoiceCall";
-import type { PermissionMode, VoiceModelOption } from "../../lib/types";
+import type { ModelRef, PermissionMode, VoiceModelOption } from "../../lib/types";
+import { ModelPicker } from "../ModelPicker";
 import { Badge, Button, Field, InlineAlert, Select, Spinner, cn } from "../ui";
 import type { VoiceButtonStatus } from "./VoiceCallButton";
 
@@ -70,8 +72,18 @@ export function VoiceCallDrawer({
   const [selectedVoice, setSelectedVoice] = useState<string>(
     () => models[0]?.defaultVoice ?? "",
   );
+  const [selectedReasoning, setSelectedReasoning] = useState<ModelRef["reasoning"]>("provider-default");
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(
     conversationPermissionMode,
+  );
+
+  const voiceSources = useMemo(
+    () =>
+      buildVoiceModelSources(models, {
+        personal: t("chat.voiceScopePersonal"),
+        shared: t("chat.voiceScopeShared"),
+      }),
+    [models, t],
   );
 
   useEffect(() => {
@@ -139,10 +151,17 @@ export function VoiceCallDrawer({
     return t("chat.voiceStatusIdle");
   })();
 
-  const handleModelSelect = (nextKey: string) => {
-    setSelectedKey(nextKey);
-    const next = models.find((item) => `${item.credentialId}::${item.modelId}` === nextKey);
-    setSelectedVoice(next?.defaultVoice ?? next?.voices[0] ?? "");
+  const handlePickerChange = (next: ModelRef | null) => {
+    if (!next) return;
+    const nextKey = `${next.credentialId}::${next.modelId}`;
+    if (nextKey !== selectedKey) {
+      setSelectedKey(nextKey);
+      const matched = models.find(
+        (item) => `${item.credentialId}::${item.modelId}` === nextKey,
+      );
+      setSelectedVoice(matched?.defaultVoice ?? matched?.voices[0] ?? "");
+    }
+    setSelectedReasoning(next.reasoning ?? "provider-default");
   };
 
   const handleStart = () => {
@@ -212,25 +231,32 @@ export function VoiceCallDrawer({
             </p>
           ) : (
             <div className="space-y-3">
-              <Field label={t("chat.voiceModel")}>
-                <Select
-                  value={selectedKey}
-                  onChange={(event) => handleModelSelect(event.target.value)}
-                >
-                  {models.map((item) => {
-                    const key = `${item.credentialId}::${item.modelId}`;
-                    const scopeTag =
-                      item.scope === "personal"
-                        ? t("chat.voiceScopePersonal")
-                        : item.orgName || t("chat.voiceScopeShared");
-                    return (
-                      <option key={key} value={key}>
-                        {item.modelId} · {item.label} ({scopeTag})
-                      </option>
-                    );
-                  })}
-                </Select>
-              </Field>
+              <div className="space-y-1.5">
+                <span className="block text-xs font-medium tracking-wide text-muted">
+                  {t("chat.voiceModel")}
+                </span>
+                <ModelPicker
+                  capability="voice_realtime"
+                  sourcesOverride={voiceSources}
+                  allowCustomModel={false}
+                  showCapabilityFilter={false}
+                  showReasoning
+                  placement="bottom"
+                  align="right"
+                  value={
+                    selectedModel
+                      ? {
+                          credentialId: selectedModel.credentialId,
+                          modelId: selectedModel.modelId,
+                          reasoning: selectedReasoning,
+                        }
+                      : null
+                  }
+                  onChange={handlePickerChange}
+                  className="w-full"
+                  buttonClassName="h-9 w-full max-w-none"
+                />
+              </div>
 
               {selectedModel ? (
                 <div className="flex flex-wrap items-center gap-1.5">

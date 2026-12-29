@@ -28,7 +28,11 @@ import {
 } from "../src/components/workspace/workspaceHelpers";
 import { validatePasswordForm } from "../src/components/settings/AccountPasswordCard";
 import { resolveReasoningTiersForModel } from "../src/lib/models";
-import { mergeCatalogModels } from "../src/lib/modelPicker";
+import {
+  buildVoiceModelSources,
+  computeDesktopPopoverStyle,
+  mergeCatalogModels,
+} from "../src/lib/modelPicker";
 import type { CatalogEntry, ChatMessage, ProviderCredential } from "../src/lib/types";
 import type { LiveRun } from "../src/components/chat/useRunStream";
 
@@ -979,5 +983,131 @@ describe("chronological 3-level message segments", () => {
       kind: "text",
       content: "Finished!",
     });
+  });
+});
+
+describe("voice model sources and desktop popover clamping", () => {
+  it("groups voice models by personal / org / shared preserving provider credentials", () => {
+    const sources = buildVoiceModelSources(
+      [
+        {
+          credentialId: "c-shared",
+          label: "Team Voice",
+          provider: "openai",
+          protocol: "openai_webrtc",
+          modelId: "gpt-4o-realtime-preview",
+          scope: "shared",
+          orgId: null,
+          orgName: null,
+          defaultVoice: "alloy",
+          voices: ["alloy"],
+        },
+        {
+          credentialId: "c-org",
+          label: "Acme Gemini",
+          provider: "google",
+          protocol: "gemini_live_ws",
+          modelId: "gemini-2.5-flash-live",
+          scope: "org",
+          orgId: "org-1",
+          orgName: "Acme",
+          defaultVoice: "Puck",
+          voices: ["Puck"],
+        },
+        {
+          credentialId: "c-me",
+          label: "My OpenAI",
+          provider: "openai",
+          protocol: "openai_webrtc",
+          modelId: "gpt-realtime",
+          scope: "personal",
+          orgId: null,
+          orgName: null,
+          defaultVoice: "verse",
+          voices: ["verse"],
+        },
+        {
+          credentialId: "c-me",
+          label: "My OpenAI",
+          provider: "openai",
+          protocol: "openai_webrtc",
+          modelId: "gpt-realtime-mini",
+          scope: "personal",
+          orgId: null,
+          orgName: null,
+          defaultVoice: "verse",
+          voices: ["verse"],
+        },
+      ],
+      { personal: "Personal", shared: "Shared" },
+    );
+
+    expect(sources.map((s) => s.id)).toEqual(["personal", "org-1", "shared"]);
+    expect(sources[0]!.credentials[0]!.modelIds).toEqual([
+      "gpt-realtime",
+      "gpt-realtime-mini",
+    ]);
+    expect(sources[1]!.name).toBe("Acme");
+    expect(sources[2]!.credentials[0]!.isShared).toBe(true);
+  });
+
+  it("clamps desktop popover horizontally and flips vertically when space is tight", () => {
+    const clamped = computeDesktopPopoverStyle({
+      trigger: { top: 680, bottom: 712, left: 900, right: 1120 },
+      desiredWidth: 760,
+      placement: "bottom",
+      align: "right",
+      viewportWidth: 1280,
+      viewportHeight: 740,
+    });
+    expect(clamped.width).toBe(760);
+    expect(clamped.left).toBe(360);
+    expect(clamped.bottom).toBe(68);
+    expect(clamped.top).toBeUndefined();
+
+    const narrow = computeDesktopPopoverStyle({
+      trigger: { top: 100, bottom: 132, left: 20, right: 200 },
+      desiredWidth: 760,
+      placement: "bottom",
+      align: "left",
+      viewportWidth: 700,
+      viewportHeight: 800,
+    });
+    expect(narrow.width).toBe(676);
+    expect(narrow.left).toBe(12);
+    expect(narrow.top).toBe(140);
+  });
+
+  it("hides fallback reasoning tiers for unmatched voice_realtime models while honoring explicit catalog tiers", () => {
+    expect(
+      resolveReasoningTiersForModel(
+        "gpt-4o-realtime-preview",
+        { provider: "openai", capability: "voice_realtime" },
+        [],
+      ),
+    ).toEqual(["provider-default"]);
+
+    expect(
+      resolveReasoningTiersForModel(
+        "gemini-2.5-flash-native-audio-preview",
+        { provider: "google", capability: "voice_realtime" },
+        [
+          {
+            modelId: "gemini-2.5-flash-native-audio-preview",
+            provider: "google",
+            litellmProvider: "gemini",
+            reasoningLevels: ["provider-default", "low", "high"],
+          },
+        ],
+      ),
+    ).toEqual(["provider-default", "low", "high"]);
+
+    expect(
+      resolveReasoningTiersForModel(
+        "gpt-4o-realtime-preview",
+        { provider: "openai", capability: "chat" },
+        [],
+      ),
+    ).toEqual(["provider-default", "low", "medium", "high"]);
   });
 });
