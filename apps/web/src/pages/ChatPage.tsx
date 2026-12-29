@@ -156,6 +156,7 @@ export function ChatPage() {
   const revealTimersRef = useRef<number[]>([]);
   const refreshSeqRef = useRef(0);
   const commandInFlightRef = useRef(false);
+  const currentStreamRef = useRef<{ runId: string; startedAtMs: number } | null>(null);
 
   const currentUserName = me?.user?.name || me?.user?.email || t("common.you");
 
@@ -210,13 +211,27 @@ export function ChatPage() {
     },
     onDone: (runId, _status, finalLive) => {
       const doneConversationId = conversationIdRef.current;
+      if (currentStreamRef.current && currentStreamRef.current.runId !== runId) {
+        return;
+      }
       setActiveRunId(null);
       void (async () => {
         const persisted = await refreshMessages();
         if (conversationIdRef.current !== doneConversationId) return;
-        if (persisted.length > 0) setOptimistic([]);
+        if (currentStreamRef.current && currentStreamRef.current.runId !== runId) {
+          return;
+        }
+        const runStartedMs = new Date(finalLive.startedAt).getTime();
+        if (persisted.length > 0) {
+          setOptimistic((prev) =>
+            prev.filter((item) => {
+              const createdMs = item.createdAt ? new Date(item.createdAt).getTime() : 0;
+              return createdMs > runStartedMs;
+            }),
+          );
+        }
         const hasRun = persisted.some((message) => message.runId === runId);
-        const startedMs = new Date(finalLive.startedAt).getTime() - 1200;
+        const startedMs = runStartedMs - 1200;
         const hasAssistant = persisted.some(
           (message) =>
             message.role === "assistant" &&
@@ -227,21 +242,37 @@ export function ChatPage() {
         void queryClient.invalidateQueries({
           queryKey: ["pending-messages", doneConversationId],
         });
-        if (hasRun || hasAssistant) clear();
+        if (hasRun || hasAssistant) {
+          currentStreamRef.current = null;
+          clear();
+        }
       })();
     },
-    onDisconnect: () => {
+    onDisconnect: (runId) => {
       const disconnectConversationId = conversationIdRef.current;
+      if (currentStreamRef.current && currentStreamRef.current.runId !== runId) {
+        return;
+      }
       void (async () => {
         const res = disconnectConversationId
           ? await api.getMessages(disconnectConversationId).catch(() => null)
           : null;
         if (!res || conversationIdRef.current !== disconnectConversationId) return;
+        if (currentStreamRef.current && currentStreamRef.current.runId !== runId) {
+          return;
+        }
         queryClient.setQueryData(["messages", disconnectConversationId], res);
         if (res.pendingApprovals) setApprovals(res.pendingApprovals);
         if (!res.activeRunId) {
+          const startedAtMs = currentStreamRef.current?.startedAtMs ?? Date.now();
+          currentStreamRef.current = null;
           setActiveRunId(null);
-          setOptimistic([]);
+          setOptimistic((prev) =>
+            prev.filter((item) => {
+              const createdMs = item.createdAt ? new Date(item.createdAt).getTime() : 0;
+              return createdMs > startedAtMs;
+            }),
+          );
           setPendingQuestions([]);
           clear();
         }
@@ -324,6 +355,7 @@ export function ChatPage() {
     setVoiceOpen(false);
     setVoiceState({ status: "idle", durationSeconds: 0, hasError: false });
     refreshSeqRef.current += 1;
+    currentStreamRef.current = null;
     resumedRef.current = null;
     seedStartedRef.current = null;
   }, [conversationId, clear]);
@@ -354,6 +386,7 @@ export function ChatPage() {
     const active = messagesQuery.data?.activeRunId;
     if (!active || streaming || resumedRef.current === active) return;
     resumedRef.current = active;
+    currentStreamRef.current = { runId: active, startedAtMs: Date.now() };
     setActiveRunId(active);
     start(active, 0);
   }, [messagesQuery.data?.activeRunId, streaming, start]);
@@ -562,11 +595,12 @@ export function ChatPage() {
     setSendError(null);
     setNotice(null);
     setPermissionMode(mode);
+    const sendConversationId = conversationId;
     const wasStreaming = streaming;
+    const hadUnpersistedLive = !wasStreaming && Boolean(live);
     const now = new Date().toISOString();
     const optimisticId = `optimistic-${Date.now()}`;
     if (!wasStreaming) {
-      clear();
       setOptimistic((prev) => [
         ...prev,
         {
@@ -598,7 +632,7 @@ export function ChatPage() {
       ]);
     }
     try {
-      const res = await api.sendMessage(conversationId, {
+      const res = await api.sendMessage(sendConversationId, {
         content,
         attachments,
         ...(selectedModel ? { model: selectedModel } : {}),
@@ -606,26 +640,39 @@ export function ChatPage() {
         steer: false,
         interrupt: false,
       });
+      if (conversationIdRef.current !== sendConversationId) return true;
       if (res.queued) {
         setOptimistic((prev) => prev.filter((item) => item.id !== optimisticId));
         await queryClient.invalidateQueries({
-          queryKey: ["pending-messages", conversationId],
+          queryKey: ["pending-messages", sendConversationId],
         });
         setOptimisticQueued((prev) => prev.filter((item) => item.id !== optimisticId));
         return true;
       }
       setOptimisticQueued((prev) => prev.filter((item) => item.id !== optimisticId));
       if (res.runId) {
-        setActiveRunId(res.runId);
-        resumedRef.current = res.runId;
-        start(res.runId, 0);
-        // Move the persisted user prompt into query cache promptly so a failed
-        // or dropped SSE stream never hides it when the next message is sent.
-        void refreshMessages().then((rows) => {
+        if (hadUnpersistedLive) {
+          // Pull the just-finished turn and new user row before replacing `live`
+          // so the prior assistant reply never vanishes between the two user bubbles.
+          const rows = await refreshMessages();
+          if (conversationIdRef.current !== sendConversationId) return true;
           if (rows.length > 0) {
             setOptimistic((prev) => prev.filter((item) => item.id !== optimisticId));
           }
-        });
+        }
+        currentStreamRef.current = { runId: res.runId, startedAtMs: Date.now() };
+        setActiveRunId(res.runId);
+        resumedRef.current = res.runId;
+        start(res.runId, 0);
+        if (!hadUnpersistedLive) {
+          // Move the persisted user prompt into query cache promptly so a failed
+          // or dropped SSE stream never hides it when the next message is sent.
+          void refreshMessages().then((rows) => {
+            if (rows.length > 0) {
+              setOptimistic((prev) => prev.filter((item) => item.id !== optimisticId));
+            }
+          });
+        }
       } else {
         await refreshMessages();
         setOptimistic((prev) => prev.filter((item) => item.id !== optimisticId));
@@ -649,6 +696,7 @@ export function ChatPage() {
       }
     }
     stop();
+    currentStreamRef.current = null;
     setActiveRunId(null);
     setPendingQuestions([]);
     setNotice(t("chat.runCancelled"));
@@ -734,6 +782,7 @@ export function ChatPage() {
         setNotice(res.message);
       }
       if (command === "/new" || command === "/undo") {
+        currentStreamRef.current = null;
         clear();
         setOptimistic([]);
       }

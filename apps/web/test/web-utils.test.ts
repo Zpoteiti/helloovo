@@ -428,6 +428,78 @@ describe("groupDisplayMessages", () => {
     expect(grouped.items[1]!.content).toBe("Compacted · 17 messages");
     expect(grouped.items[2]!.content).toBe("目标与约束\n- 保持配置");
   });
+
+  it("places a finished unpersisted live reply before optimistic follow-ups without duplicating persisted runs", () => {
+    const liveReply = {
+      runId: "run-prev",
+      startedAt: "2026-12-29T14:42:38.000Z",
+      thinkingActive: false,
+      pendingStepBoundary: false,
+      content: "我检查了一下，Alpaca news 接口是通的。",
+      thinking: "",
+      toolCalls: [],
+      segments: [
+        {
+          kind: "text" as const,
+          key: "run-prev-text-0",
+          content: "我检查了一下，Alpaca news 接口是通的。",
+        },
+      ],
+      error: null,
+      failed: false,
+      status: "completed",
+    };
+
+    const unpersisted = groupDisplayMessages(
+      [{ id: "u1", role: "user", content: "你上哪儿读新闻？", createdAt: "2026-12-29T14:42:38.000Z" }],
+      liveReply,
+      { canMergeLive: true, streaming: false },
+    );
+    expect(unpersisted.liveMerged).toBe(true);
+    expect(unpersisted.items.map((item) => item.role)).toEqual(["user", "assistant"]);
+    expect(unpersisted.items[1]!.content).toBe("我检查了一下，Alpaca news 接口是通的。");
+
+    const alreadyPersisted = groupDisplayMessages(
+      [
+        { id: "u1", role: "user", content: "你上哪儿读新闻？", createdAt: "2026-12-29T14:42:38.000Z" },
+        {
+          id: "a1",
+          role: "assistant",
+          content: "我检查了一下，Alpaca news 接口是通的。",
+          createdAt: "2026-12-29T14:43:08.000Z",
+        },
+        { id: "u2", role: "user", content: "下一句", createdAt: "2026-12-29T14:43:13.000Z" },
+      ],
+      liveReply,
+      { canMergeLive: true, streaming: false },
+    );
+    expect(alreadyPersisted.liveMerged).toBe(true);
+    expect(alreadyPersisted.items.map((item) => item.role)).toEqual([
+      "user",
+      "assistant",
+      "user",
+    ]);
+
+    const shortAlreadyPersisted = groupDisplayMessages(
+      [
+        { id: "u1", role: "user", content: "hi", createdAt: "2026-12-29T14:42:38.000Z" },
+        { id: "a1", role: "assistant", content: "好的", createdAt: "2026-12-29T14:42:40.000Z" },
+        { id: "u2", role: "user", content: "next", createdAt: "2026-12-29T14:42:41.000Z" },
+      ],
+      {
+        ...liveReply,
+        content: "好的",
+        segments: [{ kind: "text" as const, key: "short-t0", content: "好的" }],
+      },
+      { canMergeLive: true, streaming: false },
+    );
+    expect(shortAlreadyPersisted.liveMerged).toBe(true);
+    expect(shortAlreadyPersisted.items.map((item) => item.role)).toEqual([
+      "user",
+      "assistant",
+      "user",
+    ]);
+  });
 });
 
 describe("Markdown", () => {
