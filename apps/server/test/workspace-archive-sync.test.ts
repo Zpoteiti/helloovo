@@ -49,9 +49,10 @@ function installArchiveRedisLuaSupport(): void {
       const expected = Number.parseInt(String(args[2]), 10);
       const payload = String(args[3]);
       const cur = Number.parseInt((await client.get(genKey)) ?? "0", 10);
-      if (cur !== expected) return 0;
+      if (cur !== expected) return [0, null];
+      const prev = await client.get(archKey);
       await client.set(archKey, payload);
-      return 1;
+      return [1, prev];
     }
     return origEval(script, numkeys, ...args);
   };

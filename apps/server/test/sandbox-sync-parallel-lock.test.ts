@@ -226,3 +226,263 @@ describe("sandbox-registry warm busy-lock heartbeat renewal", () => {
     expect(expireSpy).not.toHaveBeenCalled();
   });
 });
+
+describe("sandbox-sync curl retry, per-file fallback, and ETag normalization", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("retries transient curl exit 35 without disabling direct transfer for the session", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const prefix = "users/u-retry/workspace";
+    const store = new Map<string, Buffer>([[`${prefix}/a.txt`, Buffer.from("v1")]]);
+    const writeSpy = vi.fn(async (k: string, d: string | Buffer | Uint8Array) => {
+      store.set(k, typeof d === "string" ? Buffer.from(d) : Buffer.from(d));
+    });
+    const readSpy = vi.fn(async (k: string) => store.get(k) ?? null);
+    const storage: SyncStorage = {
+      list: async () => [{ key: `${prefix}/a.txt`, size: 2, etag: '"etag-a1"' }],
+      read: readSpy,
+      write: writeSpy,
+      delete: async (k) => {
+        store.delete(k);
+      },
+      head: async (k) => {
+        const b = store.get(k);
+        return b ? { size: b.byteLength, etag: '"etag-a1"' } : null;
+      },
+      presignGet: async (k) => `https://r2.example/${k}?sig=get`,
+      presignPut: async (k) => `https://r2.example/${k}?sig=put`,
+    };
+
+    let uploadAttempts = 0;
+    let downloadAttempts = 0;
+    let localContent = "v1";
+    const sandbox: SandboxInstance = {
+      id: "sbx-retry-1",
+      async exec(cmd) {
+        if (cmd.includes("command -v curl")) return { exitCode: 0, stdout: "", stderr: "" };
+        if (cmd.includes("readlink -f --")) return { exitCode: 0, stdout: "", stderr: "" };
+        if (cmd.includes("curl --parallel")) {
+          downloadAttempts += 1;
+          return downloadAttempts === 1
+            ? { exitCode: 35, stdout: "", stderr: "TLS handshake blip" }
+            : { exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("upload-file = ") && !cmd.includes("tar -czf")) {
+          uploadAttempts += 1;
+          return uploadAttempts === 1
+            ? { exitCode: 35, stdout: "", stderr: "TLS handshake blip" }
+            : { exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("__OVO_SIZES__")) {
+          const h = sha(localContent);
+          return {
+            exitCode: 0,
+            stdout: [`${h}  ./a.txt`, "__OVO_SIZES__", "2", "./a.txt", ""].join("\0"),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+      readFile: async () => Buffer.from(localContent),
+      writeFile: async () => undefined,
+      listFiles: async () => [],
+      renew: async () => undefined,
+      kill: async () => undefined,
+      close: async () => undefined,
+    };
+
+    const [plan] = resolveSandboxMountPlans([
+      {
+        id: "ws-retry",
+        name: "Default",
+        storagePrefix: prefix,
+        ownerUserId: "u-retry",
+        orgId: null,
+        role: "owner",
+        writable: true,
+        isDefault: true,
+      },
+    ]);
+    const session = new SandboxSyncSession(sandbox, storage, [plan!]);
+    const pulled = await session.pullAll();
+    expect(downloadAttempts).toBe(2);
+    expect(session.isDirectTransferEnabled).toBe(true);
+    expect(pulled.warnings).toHaveLength(0);
+
+    // Push also retries exit 35, matches quoted head() ETag against unquoted baseline (no read/conflict), and avoids relay.
+    localContent = "v2";
+    readSpy.mockClear();
+    const pushed = await session.pushAll();
+    expect(uploadAttempts).toBe(2);
+    expect(pushed.pushedFiles).toBe(1);
+    expect(readSpy).not.toHaveBeenCalled();
+    expect(writeSpy.mock.calls.some((args) => args[0] === `${prefix}/a.txt`)).toBe(false);
+    expect(session.isDirectTransferEnabled).toBe(true);
+    expect(pushed.warnings).toHaveLength(0);
+  });
+
+  it("falls back per-file without disabling direct transfer when a sibling succeeds, and disables immediately on fatal exit 60", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const prefix = "users/u-perfile/workspace";
+    const store = new Map<string, Buffer>();
+    const relayWrites: string[] = [];
+    const storage: SyncStorage = {
+      list: async () => [],
+      read: async (k) => store.get(k) ?? null,
+      write: async (k, d) => {
+        relayWrites.push(k);
+        store.set(k, typeof d === "string" ? Buffer.from(d) : Buffer.from(d));
+      },
+      delete: async (k) => {
+        store.delete(k);
+      },
+      head: async (k) => {
+        const b = store.get(k);
+        return b ? { size: b.byteLength, etag: '"e"' } : null;
+      },
+      presignGet: async (k) => `https://r2.example/${k}?sig=get`,
+      presignPut: async (k) => `https://r2.example/${k}?sig=put`,
+    };
+
+    let badCalls = 0;
+    const sandbox: SandboxInstance = {
+      id: "sbx-perfile-1",
+      async exec(cmd) {
+        if (cmd.includes("command -v curl")) return { exitCode: 0, stdout: "", stderr: "" };
+        if (cmd.includes("readlink -f --")) return { exitCode: 0, stdout: "", stderr: "" };
+        if (cmd.startsWith("python3 -c ")) return { exitCode: 127, stdout: "", stderr: "" };
+        if (cmd.startsWith("[ ! -L ")) return { exitCode: 0, stdout: "3", stderr: "" };
+        if (cmd.includes("curl ") && cmd.includes("bad.txt")) {
+          badCalls += 1;
+          return { exitCode: 56, stdout: "", stderr: "recv failure" };
+        }
+        if (cmd.includes("__OVO_SIZES__")) {
+          return {
+            exitCode: 0,
+            stdout: [
+              `${sha("bad")}  ./bad.txt`,
+              `${sha("ok")}  ./ok.txt`,
+              "__OVO_SIZES__",
+              "3",
+              "./bad.txt",
+              "2",
+              "./ok.txt",
+              "",
+            ].join("\0"),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+      readFile: async () => Buffer.from("bad"),
+      writeFile: async () => undefined,
+      listFiles: async () => [],
+      renew: async () => undefined,
+      kill: async () => undefined,
+      close: async () => undefined,
+    };
+
+    const [plan] = resolveSandboxMountPlans([
+      {
+        id: "ws-perfile",
+        name: "Default",
+        storagePrefix: prefix,
+        ownerUserId: "u-perfile",
+        orgId: null,
+        role: "owner",
+        writable: true,
+        isDefault: true,
+      },
+    ]);
+    const session = new SandboxSyncSession(sandbox, storage, [plan!]);
+    await session.pullAll();
+    const pushed = await session.pushAll();
+    expect(badCalls).toBe(3);
+    expect(pushed.pushedFiles).toBe(2);
+    expect(relayWrites).toContain(`${prefix}/bad.txt`);
+    expect(relayWrites).not.toContain(`${prefix}/ok.txt`);
+    expect(session.isDirectTransferEnabled).toBe(true);
+
+    // Fatal CA cert failure (exit 60) disables immediately on first attempt.
+    let certCalls = 0;
+    const fatalSandbox: SandboxInstance = {
+      ...sandbox,
+      id: "sbx-fatal-1",
+      async exec(cmd) {
+        if (cmd.includes("command -v curl")) return { exitCode: 0, stdout: "", stderr: "" };
+        if (cmd.includes("curl --parallel")) {
+          certCalls += 1;
+          return { exitCode: 60, stdout: "", stderr: "SSL certificate problem" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    };
+    const fatalStorage: SyncStorage = {
+      ...storage,
+      list: async () => [{ key: `${prefix}/a.txt`, size: 2 }],
+      read: async () => Buffer.from("hi"),
+    };
+    const fatalSession = new SandboxSyncSession(fatalSandbox, fatalStorage, [plan!]);
+    await fatalSession.pullAll();
+    expect(certCalls).toBe(1);
+    expect(fatalSession.isDirectTransferEnabled).toBe(false);
+  });
+
+  it("cleans up uploaded archive tarball when manifest write throws", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const prefix = "users/u-orphan/workspace";
+    const deleted: string[] = [];
+    const storage: SyncStorage = {
+      list: async () => [{ key: `${prefix}/a.txt`, size: 2, etag: "ea" }],
+      read: async () => Buffer.from("hi"),
+      write: async (key) => {
+        if (key.endsWith(".manifest.json")) throw new Error("R2 write boom");
+      },
+      delete: async (key) => {
+        deleted.push(key);
+      },
+      head: async () => ({ size: 2, etag: "ea" }),
+      presignGet: async (k) => `https://r2.example/${k}?sig=get`,
+      presignPut: async (k) => `https://r2.example/${k}?sig=put`,
+    };
+    const sandbox: SandboxInstance = {
+      id: "sbx-orphan-1",
+      async exec(cmd) {
+        if (cmd.includes("__OVO_SIZES__")) {
+          return {
+            exitCode: 0,
+            stdout: [`${sha("hi")}  ./a.txt`, "__OVO_SIZES__", "2", "./a.txt", ""].join("\0"),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+      readFile: async () => Buffer.alloc(0),
+      writeFile: async () => undefined,
+      listFiles: async () => [],
+      renew: async () => undefined,
+      kill: async () => undefined,
+      close: async () => undefined,
+    };
+    const [plan] = resolveSandboxMountPlans([
+      {
+        id: "ws-orphan",
+        name: "Default",
+        storagePrefix: prefix,
+        ownerUserId: "u-orphan",
+        orgId: null,
+        role: "owner",
+        writable: true,
+        isDefault: true,
+      },
+    ]);
+    const session = new SandboxSyncSession(sandbox, storage, [plan!]);
+    await session.pullAll();
+    expect(deleted.some((k) => k.endsWith(".tar.gz"))).toBe(true);
+  });
+});
