@@ -212,7 +212,7 @@ export function OrganizationsPage() {
 
   return (
     <div className="h-full overflow-y-auto">
-      <div className="mx-auto w-full max-w-5xl space-y-5 px-4 py-6 sm:px-6">
+      <div className="mx-auto w-full max-w-5xl space-y-4 px-3 py-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:space-y-5 sm:px-6 sm:py-6 sm:pb-6 [@media(max-height:500px)]:pb-4">
         <PageHeader
           title={t("orgs.title")}
           subtitle={t("orgs.subtitle")}
@@ -318,12 +318,12 @@ export function OrganizationsPage() {
           </div>
         ) : (
           <>
-            <Card className="flex flex-wrap items-center justify-between gap-3 p-3.5">
-              <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+            <Card className="flex min-w-0 flex-wrap items-center justify-between gap-2.5 p-3 sm:gap-3 sm:p-3.5">
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 sm:gap-2.5">
                 <Select
                   value={selectedOrg.id}
                   onChange={(event) => setSelectedOrgId(event.target.value)}
-                  className="h-9 w-auto min-w-[190px] max-w-[280px] text-sm font-medium"
+                  className="h-9 min-w-0 flex-1 text-sm font-medium sm:w-auto sm:min-w-[190px] sm:max-w-[280px] sm:flex-none"
                   aria-label={t("orgs.selectOrg")}
                 >
                   {organizations.map((org) => (
@@ -350,7 +350,7 @@ export function OrganizationsPage() {
                   </span>
                 ) : null}
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <Button
                   variant="ghost"
                   size="sm"
@@ -404,7 +404,7 @@ export function OrganizationsPage() {
             ) : null}
 
             {tab === "mcp" ? (
-              <Card className="p-5">
+              <Card className="min-w-0 p-3.5 sm:p-5">
                 <h3 className="text-base font-semibold text-text">{t("orgs.sharedMcp")}</h3>
                 <p className="mt-1 mb-4 text-xs leading-relaxed text-muted">
                   {t("orgs.sharedMcpDesc")}

@@ -57,8 +57,8 @@ export function ChatHeader({
 
   return (
     <>
-      <header className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-border bg-bg/80 px-2.5 pt-[max(0.25rem,env(safe-area-inset-top))] pb-1 backdrop-blur sm:h-14 sm:min-h-0 sm:gap-3 sm:px-4 sm:py-0">
-        <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
+      <header className="ovo-chat-header flex min-h-12 shrink-0 items-center justify-between gap-1.5 border-b border-border bg-bg/85 px-2.5 pt-[max(0.25rem,env(safe-area-inset-top))] pb-1 backdrop-blur sm:h-14 sm:min-h-0 sm:gap-3 sm:px-4 sm:py-0">
+        <div className="flex min-w-0 items-center gap-1.5 sm:gap-2.5">
           {isMobile ? (
             <button
               type="button"
@@ -71,8 +71,10 @@ export function ChatHeader({
               <Menu className="h-5 w-5" />
             </button>
           ) : null}
-          <OvOLogo size={isMobile ? 20 : 24} />
-          <span className="text-sm font-semibold text-text">{t("chat.assistantName")}</span>
+          <OvOLogo size={isMobile ? 22 : 24} />
+          <span className="truncate font-serif text-[15px] font-semibold text-text sm:font-sans sm:text-sm">
+            {t("chat.assistantName")}
+          </span>
           <span
             className={`h-1.5 w-1.5 shrink-0 rounded-full ${
               streaming ? "animate-pulse-dot bg-accent" : "bg-emerald-400"
@@ -80,20 +82,24 @@ export function ChatHeader({
           />
           <span className="hidden truncate text-xs text-muted sm:inline">{statusLabel}</span>
           {isChannelMirror ? (
-            <Badge tone="info">
+            <Badge tone="info" className="hidden sm:inline-flex">
               <Lock className="h-3 w-3" />
               {t("chat.readOnlyBadge")}
             </Badge>
           ) : null}
-          {isGroupMirror ? <Badge tone="default">{t("chat.groupMirrorBadge")}</Badge> : null}
+          {isGroupMirror ? (
+            <Badge tone="default" className="hidden sm:inline-flex">
+              {t("chat.groupMirrorBadge")}
+            </Badge>
+          ) : null}
           {isSideQuest ? (
-            <Badge tone="accent">
+            <Badge tone="accent" className="hidden sm:inline-flex">
               <MessageCircle className="h-3 w-3" />
               {t("nav.sideQuests")}
             </Badge>
           ) : null}
         </div>
-        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+        <div className="flex shrink-0 items-center gap-1 sm:gap-2">
           {!isChannelMirror && onToggleVoice && voiceModels.length > 0 ? (
             <VoiceCallButton
               models={voiceModels}
@@ -114,7 +120,9 @@ export function ChatHeader({
           {onKillTask && backgroundTasks.length > 0 ? (
             <BackgroundTasksPopover tasks={backgroundTasks} onKill={onKillTask} />
           ) : null}
-          <DevicesPopover devices={devices} loading={devicesLoading} />
+          <div className="ovo-header-devices">
+            <DevicesPopover devices={devices} loading={devicesLoading} />
+          </div>
         </div>
       </header>
 

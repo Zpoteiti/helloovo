@@ -17,9 +17,9 @@
   --color-warning: #fbbf24;
   --color-success: #34d399;
   --color-info: #60a5fa;
-  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --font-serif: "Newsreader", "Source Serif 4", Georgia, "Times New Roman", serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: "DM Sans Variable", "DM Sans", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Noto Sans SC", "Segoe UI", sans-serif;
+  --font-serif: "Source Serif 4 Variable", "Source Serif 4", "Noto Serif SC", Georgia, "Times New Roman", serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 :root {
@@ -54,22 +54,23 @@ body,
 
 #root {
   box-sizing: border-box;
-  padding-bottom: env(safe-area-inset-bottom);
   padding-left: env(safe-area-inset-left);
   padding-right: env(safe-area-inset-right);
 }
 
-body {
-  margin: 0;
-  background: var(--color-bg);
-  color: var(--color-text);
-  font-family: var(--font-sans);
-  -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
-}
+@layer base {
+  body {
+    margin: 0;
+    background: var(--color-bg);
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
 
-* {
-  border-color: var(--color-border);
+  * {
+    border-color: var(--color-border);
+  }
 }
 
 ::selection {
@@ -117,7 +118,7 @@ select {
 /* Assistant reading typography */
 .prose-ovo {
   font-family: var(--font-serif);
-  font-size: 1.0625rem;
+  font-size: 1rem;
   line-height: 1.75;
   color: var(--color-text);
   letter-spacing: 0.002em;
@@ -231,12 +232,55 @@ html[data-theme="light"] .prose-ovo pre {
 }
 @media (max-width: 639px) {
   .prose-ovo {
-    font-size: 0.95rem;
-    line-height: 1.62;
+    font-size: 1rem;
+    line-height: 1.72;
   }
   .prose-ovo code {
     font-size: 0.82em;
     padding: 0.06em 0.28em;
+  }
+}
+
+/* Mobile 4-tab bottom bar (portrait <640px & tall enough; hidden in landscape or while typing) */
+.ovo-mobile-tabbar {
+  display: flex;
+  padding-bottom: env(safe-area-inset-bottom);
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
+}
+@media (min-width: 640px), (max-height: 500px) {
+  .ovo-mobile-tabbar {
+    display: none;
+  }
+}
+[data-composer-focused="true"] .ovo-mobile-tabbar,
+body:has([data-ovo-composer] textarea:focus) .ovo-mobile-tabbar {
+  display: none;
+}
+@media (max-width: 639px) and (min-height: 501px) {
+  .ovo-composer-bar {
+    padding-bottom: calc(3.75rem + env(safe-area-inset-bottom));
+  }
+  [data-composer-focused="true"] .ovo-composer-bar,
+  body:has([data-ovo-composer] textarea:focus) .ovo-composer-bar {
+    padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+  }
+}
+@media (max-width: 639px) {
+  .ovo-header-devices > div > button > span:first-of-type {
+    display: none;
+  }
+  .ovo-header-devices > div > button {
+    padding-left: 0.5rem;
+    padding-right: 0.5rem;
+  }
+}
+@media (max-height: 500px) {
+  .ovo-chat-header {
+    min-height: 2.5rem;
+    height: 2.5rem;
+    padding-top: max(0.125rem, env(safe-area-inset-top));
+    padding-bottom: 0.125rem;
   }
 }
 

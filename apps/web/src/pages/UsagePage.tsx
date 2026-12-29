@@ -90,7 +90,7 @@ export function UsagePage() {
 
   return (
     <div className="h-full overflow-y-auto">
-      <div className="mx-auto w-full max-w-5xl space-y-5 px-4 py-6 sm:px-6">
+      <div className="mx-auto w-full max-w-5xl space-y-4 px-3 py-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:space-y-5 sm:px-6 sm:py-6 sm:pb-6 [@media(max-height:500px)]:pb-4">
         <PageHeader
           title={t("usage.title")}
           subtitle={t("usage.subtitle")}
@@ -135,11 +135,11 @@ export function UsagePage() {
         />
 
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs text-muted">{t("usage.orgFilter")}</span>
+          <span className="shrink-0 text-xs text-muted">{t("usage.orgFilter")}</span>
           <Select
             value={orgId}
             onChange={(event) => setOrgId(event.target.value)}
-            className="h-8 w-auto min-w-[200px] text-xs"
+            className="h-8 min-w-0 flex-1 text-xs sm:w-auto sm:min-w-[200px] sm:flex-none"
           >
             <option value="">{t("usage.allOrgs")}</option>
             <option value="personal">{t("usage.personalByok")}</option>
@@ -160,32 +160,34 @@ export function UsagePage() {
           <InlineAlert tone="error">{t("common.networkError")}</InlineAlert>
         ) : (
           <>
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4">
               {summaryCards.map((card) => (
-                <Card key={card.key} className="p-4">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-medium tracking-wide text-muted uppercase">
+                <Card key={card.key} className="min-w-0 p-3 sm:p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate text-[10px] font-medium tracking-wide text-muted uppercase sm:text-[11px]">
                       {card.label}
                     </span>
-                    <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-accent/20 bg-accent/10 text-accent">
+                    <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-accent/20 bg-accent/10 text-accent sm:h-7 sm:w-7">
                       {card.icon}
                     </span>
                   </div>
-                  <p className="mt-2.5 text-2xl font-semibold tracking-tight text-text">
+                  <p className="mt-2 truncate text-xl font-semibold tracking-tight text-text tabular-nums sm:mt-2.5 sm:text-2xl">
                     {card.value}
                   </p>
-                  <p className="mt-1 text-[11px] leading-relaxed text-faint">{card.sub}</p>
+                  <p className="mt-1 line-clamp-2 text-[10px] leading-relaxed text-faint tabular-nums sm:text-[11px]">
+                    {card.sub}
+                  </p>
                 </Card>
               ))}
             </div>
 
-            <Card className="p-5">
-              <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
-                <div>
+            <Card className="min-w-0 p-3.5 sm:p-5">
+              <div className="mb-3 flex flex-wrap items-start justify-between gap-2 sm:mb-4">
+                <div className="min-w-0">
                   <h2 className="text-sm font-semibold text-text">{t("usage.dailyActivity")}</h2>
                   <p className="mt-0.5 text-xs text-muted">{t("usage.dailyActivityDesc")}</p>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <div className="flex items-center gap-1 rounded-lg border border-border bg-surface2/50 p-0.5">
                     {BUCKETS.map((b) => (
                       <button
@@ -213,7 +215,9 @@ export function UsagePage() {
                       </button>
                     ))}
                   </div>
-                  <Badge tone="default">{t("usage.membersCanView")}</Badge>
+                  <span className="hidden sm:inline-flex">
+                    <Badge tone="default">{t("usage.membersCanView")}</Badge>
+                  </span>
                 </div>
               </div>
               {bucket === "day" ? (
@@ -231,20 +235,20 @@ export function UsagePage() {
                       const tokens = point.inputTokens + point.outputTokens;
                       const pct = Math.max(2, Math.round((point.costUsd / maxCost) * 100));
                       return (
-                        <div key={point.period} className="flex items-center gap-3 text-xs">
-                          <span className="w-24 shrink-0 font-mono text-[11px] text-muted">
+                        <div key={point.period} className="flex min-w-0 items-center gap-2 text-xs sm:gap-3">
+                          <span className="w-16 shrink-0 truncate font-mono text-[11px] text-muted sm:w-24">
                             {point.period}
                           </span>
-                          <div className="h-3 flex-1 overflow-hidden rounded-full bg-surface2">
+                          <div className="h-3 min-w-0 flex-1 overflow-hidden rounded-full bg-surface2">
                             <div
                               className="h-full rounded-full bg-accent/70"
                               style={{ width: `${pct}%` }}
                             />
                           </div>
-                          <span className="w-20 shrink-0 text-right font-mono text-[11px] text-text">
+                          <span className="w-14 shrink-0 text-right font-mono text-[11px] text-text tabular-nums sm:w-20">
                             {formatCost(point.costUsd)}
                           </span>
-                          <span className="w-20 shrink-0 text-right text-[11px] text-faint">
+                          <span className="hidden w-20 shrink-0 text-right text-[11px] text-faint tabular-nums sm:inline">
                             {formatCompactNumber(tokens)}
                           </span>
                         </div>
@@ -256,7 +260,7 @@ export function UsagePage() {
             </Card>
 
             <div className="grid gap-4 lg:grid-cols-2">
-              <Card className="overflow-hidden">
+              <Card className="min-w-0 overflow-hidden">
                 <div className="flex items-center gap-2 border-b border-border px-4 py-3">
                   <Cpu className="h-4 w-4 text-accent" />
                   <h2 className="text-sm font-semibold text-text">{t("usage.byModel")}</h2>
@@ -264,50 +268,87 @@ export function UsagePage() {
                 {(data?.byModel?.length ?? 0) === 0 ? (
                   <p className="px-4 py-10 text-center text-xs text-muted">{t("usage.noUsage")}</p>
                 ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-xs">
-                      <thead className="border-b border-border bg-surface2/40 text-[10px] tracking-wider text-faint uppercase">
-                        <tr>
-                          <th className="px-4 py-2.5 font-medium">{t("usage.model")}</th>
-                          <th className="px-3 py-2.5 text-right font-medium">{t("usage.tokensCol")}</th>
-                          <th className="px-3 py-2.5 text-right font-medium">{t("usage.costCol")}</th>
-                          <th className="px-4 py-2.5 text-right font-medium">{t("usage.reqCol")}</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-border/60">
-                        {(data?.byModel ?? []).map((row, index) => {
-                          const model = row.modelId || row.model || t("common.unknown");
-                          const tokens =
-                            row.totalTokens ??
-                            (row.inputTokens ?? 0) + (row.outputTokens ?? 0);
-                          return (
-                            <tr key={`${model}-${index}`} className="hover:bg-surface2/30">
-                              <td className="max-w-[220px] px-4 py-2.5">
-                                <div className="truncate font-mono text-[11px] text-text">{model}</div>
-                                {row.provider ? (
-                                  <div className="text-[10px] text-faint">{row.provider}</div>
-                                ) : null}
-                              </td>
-                              <td className="px-3 py-2.5 text-right text-muted">
+                  <>
+                    <div className="divide-y divide-border/60 sm:hidden">
+                      {(data?.byModel ?? []).map((row, index) => {
+                        const model = row.modelId || row.model || t("common.unknown");
+                        const tokens =
+                          row.totalTokens ??
+                          (row.inputTokens ?? 0) + (row.outputTokens ?? 0);
+                        return (
+                          <div key={`${model}-${index}`} className="px-4 py-3">
+                            <div className="flex items-baseline justify-between gap-2">
+                              <span className="min-w-0 truncate font-mono text-xs font-medium text-text">
+                                {model}
+                              </span>
+                              <span className="shrink-0 font-mono text-xs font-medium text-text tabular-nums">
                                 {formatCompactNumber(tokens)}
-                              </td>
-                              <td className="px-3 py-2.5 text-right text-muted">
+                              </span>
+                            </div>
+                            <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-faint tabular-nums">
+                              <span className="min-w-0 truncate">
+                                {[
+                                  row.provider,
+                                  t("usage.reqsShort", {
+                                    count: formatCompactNumber(row.requests ?? 0),
+                                  }),
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </span>
+                              <span className="shrink-0 font-mono text-accent">
                                 {formatCost(row.costUsd)}
-                              </td>
-                              <td className="px-4 py-2.5 text-right text-faint">
-                                {formatCompactNumber(row.requests ?? 0)}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <div className="hidden overflow-x-auto sm:block">
+                      <table className="w-full text-left text-xs">
+                        <thead className="border-b border-border bg-surface2/40 text-[10px] tracking-wider text-faint uppercase">
+                          <tr>
+                            <th className="px-4 py-2.5 font-medium">{t("usage.model")}</th>
+                            <th className="px-3 py-2.5 text-right font-medium">{t("usage.tokensCol")}</th>
+                            <th className="px-3 py-2.5 text-right font-medium">{t("usage.costCol")}</th>
+                            <th className="px-4 py-2.5 text-right font-medium">{t("usage.reqCol")}</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-border/60">
+                          {(data?.byModel ?? []).map((row, index) => {
+                            const model = row.modelId || row.model || t("common.unknown");
+                            const tokens =
+                              row.totalTokens ??
+                              (row.inputTokens ?? 0) + (row.outputTokens ?? 0);
+                            return (
+                              <tr key={`${model}-${index}`} className="hover:bg-surface2/30">
+                                <td className="max-w-[220px] px-4 py-2.5">
+                                  <div className="truncate font-mono text-[11px] text-text">{model}</div>
+                                  {row.provider ? (
+                                    <div className="text-[10px] text-faint">{row.provider}</div>
+                                  ) : null}
+                                </td>
+                                <td className="px-3 py-2.5 text-right text-muted tabular-nums">
+                                  {formatCompactNumber(tokens)}
+                                </td>
+                                <td className="px-3 py-2.5 text-right text-muted tabular-nums">
+                                  {formatCost(row.costUsd)}
+                                </td>
+                                <td className="px-4 py-2.5 text-right text-faint tabular-nums">
+                                  {formatCompactNumber(row.requests ?? 0)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
                 )}
               </Card>
 
               {isOrgScope ? (
-                <Card className="overflow-hidden">
+                <Card className="min-w-0 overflow-hidden">
                   <div className="flex items-center gap-2 border-b border-border px-4 py-3">
                     <Users className="h-4 w-4 text-accent" />
                     <h2 className="text-sm font-semibold text-text">{t("usage.byUser")}</h2>
@@ -315,50 +356,86 @@ export function UsagePage() {
                   {(data?.byUser?.length ?? 0) === 0 ? (
                     <p className="px-4 py-10 text-center text-xs text-muted">{t("usage.noUsage")}</p>
                   ) : (
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-xs">
-                        <thead className="border-b border-border bg-surface2/40 text-[10px] tracking-wider text-faint uppercase">
-                          <tr>
-                            <th className="px-4 py-2.5 font-medium">{t("usage.user")}</th>
-                            <th className="px-3 py-2.5 text-right font-medium">{t("usage.tokensCol")}</th>
-                            <th className="px-3 py-2.5 text-right font-medium">{t("usage.costCol")}</th>
-                            <th className="px-4 py-2.5 text-right font-medium">{t("usage.reqCol")}</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-border/60">
-                          {(data?.byUser ?? []).map((row, index) => {
-                            const tokens =
-                              row.totalTokens ??
-                              (row.inputTokens ?? 0) + (row.outputTokens ?? 0);
-                            return (
-                              <tr key={`${row.userId ?? row.user ?? index}`} className="hover:bg-surface2/30">
-                                <td className="max-w-[220px] px-4 py-2.5">
-                                  <div className="truncate text-xs text-text">
-                                    {row.name || row.user || row.email || row.userId || t("common.unknown")}
-                                  </div>
-                                  {row.email && row.name ? (
-                                    <div className="truncate text-[10px] text-faint">{row.email}</div>
-                                  ) : null}
-                                </td>
-                                <td className="px-3 py-2.5 text-right text-muted">
+                    <>
+                      <div className="divide-y divide-border/60 sm:hidden">
+                        {(data?.byUser ?? []).map((row, index) => {
+                          const tokens =
+                            row.totalTokens ??
+                            (row.inputTokens ?? 0) + (row.outputTokens ?? 0);
+                          return (
+                            <div key={`${row.userId ?? row.user ?? index}`} className="px-4 py-3">
+                              <div className="flex items-baseline justify-between gap-2">
+                                <span className="min-w-0 truncate text-xs font-medium text-text">
+                                  {row.name || row.user || row.email || row.userId || t("common.unknown")}
+                                </span>
+                                <span className="shrink-0 font-mono text-xs font-medium text-text tabular-nums">
                                   {formatCompactNumber(tokens)}
-                                </td>
-                                <td className="px-3 py-2.5 text-right text-muted">
+                                </span>
+                              </div>
+                              <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-faint tabular-nums">
+                                <span className="min-w-0 truncate">
+                                  {[
+                                    row.email && row.name ? row.email : null,
+                                    t("usage.reqsShort", {
+                                      count: formatCompactNumber(row.requests ?? 0),
+                                    }),
+                                  ]
+                                    .filter(Boolean)
+                                    .join(" · ")}
+                                </span>
+                                <span className="shrink-0 font-mono text-accent">
                                   {formatCost(row.costUsd)}
-                                </td>
-                                <td className="px-4 py-2.5 text-right text-faint">
-                                  {formatCompactNumber(row.requests ?? 0)}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div className="hidden overflow-x-auto sm:block">
+                        <table className="w-full text-left text-xs">
+                          <thead className="border-b border-border bg-surface2/40 text-[10px] tracking-wider text-faint uppercase">
+                            <tr>
+                              <th className="px-4 py-2.5 font-medium">{t("usage.user")}</th>
+                              <th className="px-3 py-2.5 text-right font-medium">{t("usage.tokensCol")}</th>
+                              <th className="px-3 py-2.5 text-right font-medium">{t("usage.costCol")}</th>
+                              <th className="px-4 py-2.5 text-right font-medium">{t("usage.reqCol")}</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-border/60">
+                            {(data?.byUser ?? []).map((row, index) => {
+                              const tokens =
+                                row.totalTokens ??
+                                (row.inputTokens ?? 0) + (row.outputTokens ?? 0);
+                              return (
+                                <tr key={`${row.userId ?? row.user ?? index}`} className="hover:bg-surface2/30">
+                                  <td className="max-w-[220px] px-4 py-2.5">
+                                    <div className="truncate text-xs text-text">
+                                      {row.name || row.user || row.email || row.userId || t("common.unknown")}
+                                    </div>
+                                    {row.email && row.name ? (
+                                      <div className="truncate text-[10px] text-faint">{row.email}</div>
+                                    ) : null}
+                                  </td>
+                                  <td className="px-3 py-2.5 text-right text-muted tabular-nums">
+                                    {formatCompactNumber(tokens)}
+                                  </td>
+                                  <td className="px-3 py-2.5 text-right text-muted tabular-nums">
+                                    {formatCost(row.costUsd)}
+                                  </td>
+                                  <td className="px-4 py-2.5 text-right text-faint tabular-nums">
+                                    {formatCompactNumber(row.requests ?? 0)}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </>
                   )}
                 </Card>
               ) : (
-                <Card className="overflow-hidden">
+                <Card className="min-w-0 overflow-hidden">
                   <div className="flex items-center gap-2 border-b border-border px-4 py-3">
                     <Building2 className="h-4 w-4 text-accent" />
                     <h2 className="text-sm font-semibold text-text">{t("usage.bySource")}</h2>
@@ -366,45 +443,76 @@ export function UsagePage() {
                   {(data?.bySource?.length ?? 0) === 0 ? (
                     <p className="px-4 py-10 text-center text-xs text-muted">{t("usage.noUsage")}</p>
                   ) : (
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-xs">
-                        <thead className="border-b border-border bg-surface2/40 text-[10px] tracking-wider text-faint uppercase">
-                          <tr>
-                            <th className="px-4 py-2.5 font-medium">{t("usage.sourceCol")}</th>
-                            <th className="px-3 py-2.5 text-right font-medium">{t("usage.tokensCol")}</th>
-                            <th className="px-3 py-2.5 text-right font-medium">{t("usage.costCol")}</th>
-                            <th className="px-4 py-2.5 text-right font-medium">{t("usage.reqCol")}</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-border/60">
-                          {(data?.bySource ?? []).map((row) => {
-                            const tokens = (row.inputTokens ?? 0) + (row.outputTokens ?? 0);
-                            return (
-                              <tr key={row.sourceKey} className="hover:bg-surface2/30">
-                                <td className="max-w-[220px] px-4 py-2.5">
-                                  <div className="flex items-center gap-2">
-                                    <Badge tone={row.sourceType === "org" ? "accent" : "default"}>
-                                      {row.sourceType === "org"
-                                        ? row.orgName || t("workspace.shared")
-                                        : t("usage.personalByok")}
-                                    </Badge>
-                                  </div>
-                                </td>
-                                <td className="px-3 py-2.5 text-right text-muted">
+                    <>
+                      <div className="divide-y divide-border/60 sm:hidden">
+                        {(data?.bySource ?? []).map((row) => {
+                          const tokens = (row.inputTokens ?? 0) + (row.outputTokens ?? 0);
+                          return (
+                            <div key={row.sourceKey} className="px-4 py-3">
+                              <div className="flex items-center justify-between gap-2">
+                                <Badge tone={row.sourceType === "org" ? "accent" : "default"}>
+                                  {row.sourceType === "org"
+                                    ? row.orgName || t("workspace.shared")
+                                    : t("usage.personalByok")}
+                                </Badge>
+                                <span className="shrink-0 font-mono text-xs font-medium text-text tabular-nums">
                                   {formatCompactNumber(tokens)}
-                                </td>
-                                <td className="px-3 py-2.5 text-right text-muted">
+                                </span>
+                              </div>
+                              <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-faint tabular-nums">
+                                <span>
+                                  {t("usage.reqsShort", {
+                                    count: formatCompactNumber(row.requests ?? 0),
+                                  })}
+                                </span>
+                                <span className="shrink-0 font-mono text-accent">
                                   {formatCost(row.costUsd)}
-                                </td>
-                                <td className="px-4 py-2.5 text-right text-faint">
-                                  {formatCompactNumber(row.requests ?? 0)}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div className="hidden overflow-x-auto sm:block">
+                        <table className="w-full text-left text-xs">
+                          <thead className="border-b border-border bg-surface2/40 text-[10px] tracking-wider text-faint uppercase">
+                            <tr>
+                              <th className="px-4 py-2.5 font-medium">{t("usage.sourceCol")}</th>
+                              <th className="px-3 py-2.5 text-right font-medium">{t("usage.tokensCol")}</th>
+                              <th className="px-3 py-2.5 text-right font-medium">{t("usage.costCol")}</th>
+                              <th className="px-4 py-2.5 text-right font-medium">{t("usage.reqCol")}</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-border/60">
+                            {(data?.bySource ?? []).map((row) => {
+                              const tokens = (row.inputTokens ?? 0) + (row.outputTokens ?? 0);
+                              return (
+                                <tr key={row.sourceKey} className="hover:bg-surface2/30">
+                                  <td className="max-w-[220px] px-4 py-2.5">
+                                    <div className="flex items-center gap-2">
+                                      <Badge tone={row.sourceType === "org" ? "accent" : "default"}>
+                                        {row.sourceType === "org"
+                                          ? row.orgName || t("workspace.shared")
+                                          : t("usage.personalByok")}
+                                      </Badge>
+                                    </div>
+                                  </td>
+                                  <td className="px-3 py-2.5 text-right text-muted tabular-nums">
+                                    {formatCompactNumber(tokens)}
+                                  </td>
+                                  <td className="px-3 py-2.5 text-right text-muted tabular-nums">
+                                    {formatCost(row.costUsd)}
+                                  </td>
+                                  <td className="px-4 py-2.5 text-right text-faint tabular-nums">
+                                    {formatCompactNumber(row.requests ?? 0)}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </>
                   )}
                 </Card>
               )}
