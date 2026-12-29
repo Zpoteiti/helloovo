@@ -172,7 +172,6 @@ describe("workspace storage quota", () => {
         name: "Default",
         storagePrefix: "users/u1/workspace",
         ownerUserId: "u1",
-        orgId: null,
         role: "admin",
         writable: true,
         isDefault: true,

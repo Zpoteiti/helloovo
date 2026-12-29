@@ -205,21 +205,18 @@ describe("POST /api/workspaces/:id/transfer", () => {
       {
         id: "ws-default",
         ownerUserId: "u-alice",
-        orgId: null,
         name: "Default",
         storagePrefix: "users/u-alice/workspace",
       },
       {
         id: "ws-proj",
         ownerUserId: "u-alice",
-        orgId: null,
         name: "Project",
         storagePrefix: "workspaces/ws-proj",
       },
       {
         id: "ws-bob-default",
         ownerUserId: "u-bob",
-        orgId: null,
         name: "Default",
         storagePrefix: "users/u-bob/workspace",
       },

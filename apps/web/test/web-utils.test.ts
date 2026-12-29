@@ -740,8 +740,12 @@ describe("workspaceHelpers", () => {
       "Default · Private",
     );
     expect(
-      formatWorkspaceLabel({ id: "w2", name: "Docs", orgId: "o1", orgName: "Acme" }, labels),
-    ).toBe("Acme · Docs");
+      formatWorkspaceLabel(
+        { id: "w2", name: "Docs", ownerUserId: "u-other" },
+        labels,
+        "u-viewer",
+      ),
+    ).toBe("Shared · Docs");
     expect(
       formatWorkspaceLabel(
         { id: "w3", name: "Team", ownerUserId: "u-owner", ownerName: "Alice" },

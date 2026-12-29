@@ -51,7 +51,6 @@ export async function createWorkspace(
     .values({
       id,
       ownerUserId: userId,
-      orgId: null,
       name: input.name,
       storagePrefix: `workspaces/${id}`,
     })

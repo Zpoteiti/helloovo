@@ -79,10 +79,7 @@ export function isSharedWorkspace(
   currentUserId?: string | null,
 ): boolean {
   if (workspace.isDefault) return false;
-  if (currentUserId && workspace.ownerUserId) {
-    return workspace.ownerUserId !== currentUserId;
-  }
-  return Boolean(workspace.orgId);
+  return Boolean(currentUserId && workspace.ownerUserId && workspace.ownerUserId !== currentUserId);
 }
 
 export function formatWorkspaceLabel(
@@ -99,7 +96,7 @@ export function formatWorkspaceLabel(
     return `${labels.defaultLabel} · ${labels.privateLabel}`;
   }
   if (isSharedWorkspace(workspace, currentUserId)) {
-    return `${workspace.ownerName || workspace.orgName || labels.shared} · ${workspace.name}`;
+    return `${workspace.ownerName || labels.shared} · ${workspace.name}`;
   }
   return `${labels.personal} · ${workspace.name}`;
 }

@@ -458,7 +458,7 @@ export function WorkspacePage() {
                   {t("workspace.defaultBadge")}
                 </Badge>
               ) : isSharedWorkspace(workspace, currentUserId) ? (
-                <Badge tone="accent">{workspace.ownerName || workspace.orgName || t("workspace.shared")}</Badge>
+                <Badge tone="accent">{workspace.ownerName || t("workspace.shared")}</Badge>
               ) : (
                 <Badge tone="default">{t("workspace.personal")}</Badge>
               )
