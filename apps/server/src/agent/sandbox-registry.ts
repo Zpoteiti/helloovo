@@ -97,7 +97,8 @@ async function listWarmSandboxRecords(): Promise<WarmSandboxRecord[]> {
       }
     }
     return out;
-  } catch {
+  } catch (err) {
+    console.warn("[sandbox-registry] list failed", err);
     return [];
   }
 }
@@ -115,7 +116,8 @@ export async function getWarmSandboxForConversation(
       return null;
     }
     return JSON.parse(raw) as WarmSandboxRecord;
-  } catch {
+  } catch (err) {
+    console.warn(`[sandbox-registry] lookup failed conv=${conversationId}`, err);
     return null;
   }
 }
@@ -138,7 +140,8 @@ export async function acquireWarmSandboxLock(
       return true;
     }
     return false;
-  } catch {
+  } catch (err) {
+    console.warn(`[sandbox-registry] lock acquire failed sandbox=${sandboxId}`, err);
     return false;
   }
 }
@@ -183,7 +186,8 @@ export async function releaseWarmSandboxLockByRunId(
       if (Number(res) > 0) released += 1;
     }
     return released;
-  } catch {
+  } catch (err) {
+    console.warn(`[sandbox-registry] lock release by run failed run=${runId}`, err);
     return 0;
   }
 }
@@ -201,8 +205,8 @@ export async function registerWarmSandbox(
     }
     await client.set(warmBusyKey(record.sandboxId), runId, "EX", WARM_BUSY_TTL_SECONDS);
     ownedWarmLocks.set(record.sandboxId, runId);
-  } catch {
-    // Best-effort; container still works for current run.
+  } catch (err) {
+    console.warn(`[sandbox-registry] register failed sandbox=${record.sandboxId}`, err);
   }
 }
 
@@ -219,8 +223,8 @@ export async function parkWarmSandbox(
     const updated: WarmSandboxRecord = { ...record, lastUsedAt: Date.now() };
     await client.hset(WARM_HASH_KEY, updated.sandboxId, JSON.stringify(updated));
     await client.set(warmConvKey(updated.conversationId), updated.sandboxId, "EX", ttlSeconds);
-  } catch {
-    // Ignore transient Redis errors.
+  } catch (err) {
+    console.warn(`[sandbox-registry] park failed sandbox=${record.sandboxId}`, err);
   } finally {
     await releaseWarmSandboxLock(record.sandboxId, runId);
   }

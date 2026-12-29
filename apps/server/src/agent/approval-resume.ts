@@ -202,14 +202,15 @@ async function executeApprovedTool(
           resolvedSecrets = JSON.parse(
             decryptAtRest(approval.secretValuesEncrypted),
           ) as Record<string, string>;
-        } catch {
+        } catch (err) {
+          console.warn(`[approvals] failed to decrypt/parse secrets id=${approval.id} errType=${err instanceof Error ? err.name : typeof err}`);
           resolvedSecrets = undefined;
         }
         await db
           .update(pendingApprovals)
           .set({ secretValuesEncrypted: null })
           .where(eq(pendingApprovals.id, approval.id))
-          .catch(() => undefined);
+          .catch((err) => console.warn(`[approvals] failed to clear secrets id=${approval.id}`, err));
       }
       return resolvedSecrets;
     },
@@ -493,7 +494,7 @@ export async function processApprovalResume(
           eq(agentRuns.leaseOwner, resumeLeaseOwner),
         ),
       )
-      .catch(() => undefined);
+      .catch((err) => console.warn(`[approvals] failed to release resume lease run=${run.id}`, err));
   }
 }
 
