@@ -132,7 +132,8 @@ export async function setWorkspaceArchivePointer(
       let prev: Partial<WorkspaceArchivePointer> | null = null;
       try {
         prev = JSON.parse(prevRaw) as Partial<WorkspaceArchivePointer>;
-      } catch {
+      } catch (err) {
+        console.warn("[archive-cache] failed to parse previous pointer", err);
         prev = null;
       }
       const toDelete = [prev?.archiveKey, prev?.manifestKey].filter(
@@ -145,7 +146,8 @@ export async function setWorkspaceArchivePointer(
       await Promise.all(toDelete.map((key) => storage.delete(key).catch(() => undefined)));
     }
     return ok;
-  } catch {
+  } catch (err) {
+    console.warn(`[archive-cache] pointer swap failed prefix=${storagePrefix}`, err);
     return false;
   }
 }
@@ -155,7 +157,8 @@ export async function invalidateWorkspaceArchive(storagePrefix: string): Promise
     const client = getRedisClient();
     const next = await client.incr(genRedisKey(storagePrefix));
     return Number.isFinite(next) ? next : 0;
-  } catch {
+  } catch (err) {
+    console.warn(`[archive-cache] invalidate failed prefix=${storagePrefix}`, err);
     return 0;
   }
 }
@@ -171,6 +174,6 @@ export async function deleteWorkspaceArchiveCache(
     // Best-effort Redis cleanup.
   }
   const cachePrefix = archivePrefixForStorage(storagePrefix);
-  const objects = await storage.list(cachePrefix, { limit: 1000 }).catch(() => []);
+  const objects = await storage.list(cachePrefix, { limit: 1000 }).catch((err) => { console.warn(`[archive-cache] list failed prefix=${cachePrefix}`, err); return []; });
   await Promise.all(objects.map((obj) => storage.delete(obj.key).catch(() => undefined)));
 }

@@ -1540,7 +1540,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       if (body.enabled) {
         void loadChannelManager()
           .then((manager) => manager.refreshConnection(created.id))
-          .catch(() => undefined);
+          .catch((err) => console.warn(`[self-tools] channel refresh failed id=${created.id}`, err));
       }
       return {
         ok: true,
@@ -1598,7 +1598,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       if (body.enabled) {
         void loadChannelManager()
           .then((manager) => manager.refreshConnection(row.id))
-          .catch(() => undefined);
+          .catch((err) => console.warn(`[self-tools] channel refresh failed id=${row.id}`, err));
       } else {
         const manager = await loadChannelManager();
         await manager.stopConnection(row.id);
