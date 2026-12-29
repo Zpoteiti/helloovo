@@ -230,7 +230,16 @@ export const api = {
     args?: string,
     instruction?: string,
   ) =>
-    request<{ ok?: boolean; message?: string; content?: string; help?: string[] }>(
+    request<{
+      ok?: boolean;
+      message?: string;
+      content?: string;
+      help?: string[];
+      compacted?: boolean;
+      summarizedCount?: number;
+      keptCount?: number;
+      undone?: number;
+    }>(
       `/api/conversations/${encodeURIComponent(conversationId)}/commands`,
       {
         method: "POST",

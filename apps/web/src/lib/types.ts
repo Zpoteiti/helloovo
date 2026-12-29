@@ -207,6 +207,7 @@ export interface ChatMessage {
   model?: string | null;
   source?: "voice";
   voiceCallId?: string | null;
+  isCompactedSummary?: boolean;
 }
 
 export interface PendingApproval {

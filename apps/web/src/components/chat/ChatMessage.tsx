@@ -114,19 +114,34 @@ export function ChatMessageView({
 
   if (role === "system_divider" || role === "tool") {
     if (!content) return null;
+    const isMultiline = content.includes("\n");
+    const compactMatch = /^Compacted(?: · (\d+) messages)?$/i.exec(content.trim());
+    const displayLabel =
+      lang === "zh"
+        ? content.trim() === "New topic"
+          ? "新话题"
+          : compactMatch
+            ? compactMatch[1]
+              ? `已压缩上下文 · ${compactMatch[1]} 条消息`
+              : "已压缩上下文"
+            : content
+        : content;
     return (
-      <div className="my-4 flex items-center gap-3 text-[11px] text-faint">
-        <span className="h-px flex-1 bg-border" />
+      <div
+        data-ovo-divider="1"
+        className="my-6 flex items-center gap-3 text-[11px] font-medium tracking-wide text-muted"
+      >
+        <span className="h-px flex-1 bg-border-strong" />
         <span
           className={
-            content.includes("\n")
-              ? "max-w-[85%] text-center whitespace-pre-line leading-relaxed"
-              : "max-w-[70%] truncate"
+            isMultiline
+              ? "max-w-[85%] rounded-xl border border-border bg-surface2/80 px-3.5 py-2 text-center leading-relaxed whitespace-pre-line text-muted"
+              : "max-w-[75%] truncate rounded-full border border-border-strong/70 bg-surface2/80 px-3 py-0.5 text-muted"
           }
         >
-          {content}
+          {displayLabel}
         </span>
-        <span className="h-px flex-1 bg-border" />
+        <span className="h-px flex-1 bg-border-strong" />
       </div>
     );
   }
