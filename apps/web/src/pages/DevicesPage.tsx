@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Apple,
   Check,
+  ChevronRight,
   Clock,
   Copy,
   Download,
@@ -46,6 +47,17 @@ function formatCountdown(ms: number): string {
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+function CommandRow({ command }: { command: string }) {
+  return (
+    <div className="mt-1.5 flex min-w-0 items-center gap-2 rounded-md border border-border bg-bg/70 px-2.5 py-1.5">
+      <code className="min-w-0 flex-1 overflow-x-auto font-mono text-[11px] whitespace-nowrap text-text">
+        {command}
+      </code>
+      <CopyButton text={command} className="shrink-0" />
+    </div>
+  );
 }
 
 export function DevicesPage() {
@@ -91,6 +103,12 @@ export function DevicesPage() {
   const expiresMs = pairing?.expiresAt ? new Date(pairing.expiresAt).getTime() : 0;
   const remaining = expiresMs - now;
   const expired = pairing ? remaining <= 0 : false;
+  const manualPairingCode = pairing?.code && !expired ? pairing.code : "<PAIRING_CODE>";
+  const manualBundleUrl = `${serverUrl}/install/ovo.mjs`;
+  const manualChecksumUrl = `${serverUrl}/install/ovo.mjs.sha256`;
+  const manualVerifyCommand = "sha256sum -c ovo-daemon.mjs.sha256";
+  const manualPairCommand = `node ovo-daemon.mjs pair --server ${serverUrl} --code ${manualPairingCode} --name "$(hostname)" --root "$HOME"`;
+  const manualStartCommand = "node ovo-daemon.mjs start";
   const detected = detectPlatform();
   const detectedLabel =
     detected === "win32"
@@ -149,7 +167,7 @@ export function DevicesPage() {
         />
 
         <div className="grid gap-4 lg:grid-cols-2">
-          <Card className="flex flex-col p-5">
+          <Card className="flex min-w-0 flex-col p-5">
             <div className="flex items-start gap-3">
               <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-accent/25 bg-accent/10 text-accent">
                 <Terminal className="h-5 w-5" />
@@ -173,6 +191,70 @@ export function DevicesPage() {
                   </code>
                   <CopyButton text={installCommand} />
                 </div>
+
+                <details className="ovo-disclosure mt-2.5 rounded-lg border border-border bg-surface2/25">
+                  <summary className="flex cursor-pointer list-none items-center gap-1.5 px-3 py-2 text-xs font-medium text-muted transition-colors hover:text-text">
+                    <span className="ovo-chev shrink-0 text-faint" aria-hidden="true">
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </span>
+                    <span>{t("devices.manualTitle")}</span>
+                  </summary>
+                  <ol className="space-y-3 border-t border-border/70 px-3 py-3 text-[11px] leading-relaxed text-muted">
+                    <li className="min-w-0">
+                      <p className="font-medium text-text">
+                        1. {t("devices.manualStep1Title")}
+                      </p>
+                      <p className="mt-1">{t("devices.manualStep1Body")}</p>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <a
+                          href={RELEASES_URL}
+                          target="_blank"
+                          rel="noreferrer noopener"
+                          className="inline-flex items-center gap-1 font-medium text-accent hover:underline"
+                        >
+                          {t("devices.manualReleasesLink")}
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                        <a
+                          href={manualBundleUrl}
+                          target="_blank"
+                          rel="noreferrer noopener"
+                          className="min-w-0 font-mono text-[11px] break-all text-accent hover:underline"
+                        >
+                          {manualBundleUrl}
+                        </a>
+                      </div>
+                    </li>
+
+                    <li className="min-w-0">
+                      <p className="font-medium text-text">
+                        2. {t("devices.manualStep2Title")}
+                      </p>
+                      <CommandRow command={manualVerifyCommand} />
+                      <p className="mt-1 break-words text-faint">
+                        {t("devices.manualStep2Note", {
+                          bundleUrl: manualBundleUrl,
+                          checksumUrl: manualChecksumUrl,
+                        })}
+                      </p>
+                    </li>
+
+                    <li className="min-w-0">
+                      <p className="font-medium text-text">
+                        3. {t("devices.manualStep3Title")}
+                      </p>
+                      <CommandRow command={manualPairCommand} />
+                    </li>
+
+                    <li className="min-w-0">
+                      <p className="font-medium text-text">
+                        4. {t("devices.manualStep4Title")}
+                      </p>
+                      <CommandRow command={manualStartCommand} />
+                      <p className="mt-1 text-faint">{t("devices.manualStep4Note")}</p>
+                    </li>
+                  </ol>
+                </details>
               </div>
 
               <div className="rounded-xl border border-border bg-surface2/40 p-3.5">
@@ -267,12 +349,12 @@ export function DevicesPage() {
             </div>
           </Card>
 
-          <Card className="flex flex-col p-5">
+          <Card className="flex min-w-0 flex-col p-5">
             <div className="flex items-start gap-3">
               <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-accent/25 bg-accent/10 text-accent">
                 <Monitor className="h-5 w-5" />
               </span>
-              <div>
+              <div className="min-w-0">
                 <h2 className="text-base font-semibold text-text">{t("devices.desktopTitle")}</h2>
                 <p className="mt-1 text-xs leading-relaxed text-muted">
                   {t("devices.desktopDesc")}
@@ -315,13 +397,13 @@ export function DevicesPage() {
                   target="_blank"
                   rel="noreferrer noopener"
                   className={cn(
-                    "flex items-center justify-between gap-3 rounded-lg border px-3 py-2 text-xs transition-colors",
+                    "flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors",
                     artifact.os === detected
                       ? "border-accent/25 bg-accent/[0.04] text-text"
                       : "border-border bg-surface2/30 text-muted hover:border-border-strong hover:text-text",
                   )}
                 >
-                  <span className="flex items-center gap-2.5">
+                  <span className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
                     {artifact.icon}
                     <span className="font-medium">{artifact.label}</span>
                     <span className="font-mono text-[10px] text-faint">{artifact.files}</span>
