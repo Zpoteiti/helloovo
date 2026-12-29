@@ -393,13 +393,21 @@ export interface FileContentResponse {
 export interface CronTask {
   id: string;
   name?: string | null;
+  cronExpression?: string | null;
+  timezone?: string | null;
   schedule?: string | null;
   cron?: string | null;
   expression?: string | null;
   prompt?: string | null;
   enabled?: boolean;
+  permissionMode?: PermissionMode | null;
   nextRunAt?: string | null;
+  nextDueAt?: string | null;
+  cancelOnTaskId?: string | null;
   model?: ModelRef | null;
+  modelJson?: ModelRef | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
 }
 
 export interface WebhookTask {
@@ -408,8 +416,14 @@ export interface WebhookTask {
   enabled?: boolean;
   url?: string | null;
   token?: string | null;
+  tokenPrefix?: string | null;
   prompt?: string | null;
+  model?: ModelRef | null;
+  permissionMode?: PermissionMode | null;
   lastRunAt?: string | null;
+  lastTriggeredAt?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
 }
 
 export interface AutomationRun {

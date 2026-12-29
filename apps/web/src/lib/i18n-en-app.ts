@@ -85,6 +85,13 @@ export const enApp = {
   "automations.nextRun": "Next run",
   "automations.openRun": "Open run thread",
   "automations.trigger": "Trigger",
+  "automations.cronTimezone": "Timezone",
+  "automations.cronCancelOnTask": "Cancel when task finishes",
+  "automations.cronCancelOnTaskPlaceholder": "Optional task ID",
+  "automations.cronCancelBadge": "Cancel on {taskId}",
+  "automations.defaultModel": "Default model",
+  "automations.showFullPrompt": "Show full prompt",
+  "automations.collapsePrompt": "Collapse",
 
   // MCP
   "mcp.title": "MCP & Skills",

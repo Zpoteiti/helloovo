@@ -663,12 +663,31 @@ export const api = {
   putDream: (config: DreamConfig) =>
     request<DreamConfig>("/api/automations/dream", { method: "PUT", body: config }),
   createCron: (input: {
-    name: string;
-    schedule: string;
+    name?: string;
+    cronExpression: string;
+    timezone?: string;
     prompt: string;
     model?: ModelRef | null;
-    enabled?: boolean;
+    permissionMode?: PermissionMode;
+    cancelOnTaskId?: string | null;
   }) => request<CronTask>("/api/automations/crons", { method: "POST", body: input }),
+  updateCron: (
+    id: string,
+    patch: {
+      name?: string | null;
+      cronExpression?: string;
+      timezone?: string;
+      prompt?: string;
+      model?: ModelRef | null;
+      permissionMode?: PermissionMode;
+      enabled?: boolean;
+      cancelOnTaskId?: string | null;
+    },
+  ) =>
+    request<CronTask>(`/api/automations/crons/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: patch,
+    }),
   deleteCron: (id: string) =>
     request<{ ok: boolean }>(`/api/automations/crons/${encodeURIComponent(id)}`, {
       method: "DELETE",
