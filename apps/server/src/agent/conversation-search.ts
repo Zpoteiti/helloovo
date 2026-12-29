@@ -13,6 +13,7 @@ import {
   ne,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import { db, type Database } from "../db/index.js";
 import { conversations, messages } from "../db/schema.js";
@@ -82,23 +83,59 @@ export interface ConversationReadMessage {
   isCompactedSummary?: boolean;
 }
 
-function fail(code: string, message: string) {
-  return { ok: false as const, error: { code, message } };
+const READ_MSG_COLUMNS = {
+  id: messages.id,
+  seq: messages.seq,
+  role: messages.role,
+  partsJson: messages.partsJson,
+  isCompactedSummary: messages.isCompactedSummary,
+  createdAt: messages.createdAt,
+};
+
+type RawReadMessage = {
+  id: string;
+  seq: number;
+  role: string;
+  partsJson: unknown;
+  isCompactedSummary: boolean;
+  createdAt: Date;
+};
+
+const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/i;
+
+const fail = (code: string, message: string) => ({ ok: false as const, error: { code, message } });
+
+const clampInt = (raw: number | undefined, fallback: number, min: number, max: number) =>
+  typeof raw === "number" && Number.isFinite(raw) ? Math.min(max, Math.max(min, Math.trunc(raw))) : fallback;
+
+const truncate = (text: string, maxChars: number) =>
+  text.length <= maxChars ? text : `${text.slice(0, Math.max(0, maxChars - 1))}…`;
+
+const slicePage = <T>(rows: T[], limit: number) => ({
+  hasMore: rows.length > limit,
+  items: rows.length > limit ? rows.slice(0, limit) : rows,
+});
+
+function stringifyCompact(value: unknown, maxChars: number): string {
+  if (typeof value === "string") return truncate(value, maxChars);
+  try {
+    return truncate(JSON.stringify(value) ?? "", maxChars);
+  } catch {
+    return "[unserializable]";
+  }
 }
 
 /** Escape LIKE/ILIKE wildcard characters so user terms match literally with `ESCAPE '\'`. */
-export function escapeLikePattern(value: string): string {
-  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
-}
+export const escapeLikePattern = (value: string): string =>
+  value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 
 export function tokenizeSearchTerms(query: string): string[] {
   const seen = new Set<string>();
   const terms: string[] = [];
-  for (const raw of query.trim().split(/\s+/)) {
-    const term = raw.trim();
-    if (!term) continue;
+  for (const term of query.trim().split(/\s+/)) {
     const key = term.toLowerCase();
-    if (seen.has(key)) continue;
+    if (!term || seen.has(key)) continue;
     seen.add(key);
     terms.push(term);
     if (terms.length >= MAX_SEARCH_TERMS) break;
@@ -106,81 +143,51 @@ export function tokenizeSearchTerms(query: string): string[] {
   return terms;
 }
 
-const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
-
 /**
  * Parse a UTC ISO date (`YYYY-MM-DD`) or ISO datetime string strictly.
- * Date-only `since` resolves to `00:00:00.000Z`; date-only `until` resolves to `23:59:59.999Z`.
+ * Date-only `since` -> `00:00:00.000Z`; date-only `until` -> `23:59:59.999Z`.
  */
 export function parseUtcDateBound(
   raw: string,
   bound: "since" | "until",
 ): { ok: true; date: Date } | { ok: false; message: string } {
   const value = raw.trim();
-  const dateOnly = DATE_ONLY_RE.exec(value);
-  if (dateOnly) {
-    const year = Number(dateOnly[1]);
-    const month = Number(dateOnly[2]);
-    const day = Number(dateOnly[3]);
-    const candidate = new Date(
-      bound === "since"
-        ? Date.UTC(year, month - 1, day, 0, 0, 0, 0)
-        : Date.UTC(year, month - 1, day, 23, 59, 59, 999),
+  const m = DATE_ONLY_RE.exec(value);
+  if (m) {
+    const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+    const date = new Date(
+      bound === "since" ? Date.UTC(y, mo - 1, d, 0, 0, 0, 0) : Date.UTC(y, mo - 1, d, 23, 59, 59, 999),
     );
-    if (
-      candidate.getUTCFullYear() !== year ||
-      candidate.getUTCMonth() !== month - 1 ||
-      candidate.getUTCDate() !== day
-    ) {
+    if (date.getUTCFullYear() !== y || date.getUTCMonth() !== mo - 1 || date.getUTCDate() !== d) {
       return { ok: false, message: `Invalid ${bound} date: "${raw}"` };
     }
-    return { ok: true, date: candidate };
+    return { ok: true, date };
   }
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/i.test(value)) {
+  if (!ISO_DATETIME_RE.test(value)) {
     return {
       ok: false,
       message: `Invalid ${bound} timestamp "${raw}". Use ISO-8601 UTC (e.g. "2026-12-01" or "2026-12-01T12:00:00Z").`,
     };
   }
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) {
-    return { ok: false, message: `Invalid ${bound} timestamp: "${raw}"` };
-  }
-  return { ok: true, date: parsed };
-}
-
-function safeTruncate(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  return `${text.slice(0, Math.max(0, maxChars - 1))}…`;
-}
-
-function stringifyCompact(value: unknown, maxChars: number): string {
-  if (typeof value === "string") return safeTruncate(value, maxChars);
-  try {
-    return safeTruncate(JSON.stringify(value) ?? "", maxChars);
-  } catch {
-    return "[unserializable]";
-  }
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? { ok: false, message: `Invalid ${bound} timestamp: "${raw}"` }
+    : { ok: true, date };
 }
 
 /**
- * Extract compact readable text from `messages.parts_json`.
- * When `full` is `false` (default), bulky tool inputs/outputs are replaced with
- * short placeholders so searches and reads never leak raw multi-KB payloads.
+ * Extract readable text from `messages.parts_json`.
+ * When `full` is `false`, bulky tool payloads and reasoning are omitted/masked.
  */
 export function extractMessageText(
   partsJson: unknown,
   options: { full?: boolean; maxChars?: number } = {},
 ): string {
   const full = options.full === true;
-  const maxChars =
-    options.maxChars ?? (full ? CONV_READ_FULL_MAX_CHARS : CONV_READ_COMPACT_MAX_CHARS);
-  if (typeof partsJson === "string") {
-    return safeTruncate(partsJson, maxChars);
-  }
-  if (!Array.isArray(partsJson)) {
-    return "";
-  }
+  const maxChars = options.maxChars ?? (full ? CONV_READ_FULL_MAX_CHARS : CONV_READ_COMPACT_MAX_CHARS);
+  if (typeof partsJson === "string") return truncate(partsJson, maxChars);
+  if (!Array.isArray(partsJson)) return "";
+
   const chunks: string[] = [];
   for (const part of partsJson) {
     if (typeof part === "string") {
@@ -190,101 +197,73 @@ export function extractMessageText(
     if (!part || typeof part !== "object") continue;
     const rec = part as Record<string, unknown>;
     const type = typeof rec.type === "string" ? rec.type : "";
-    if (type === "text" && typeof rec.text === "string") {
-      if (rec.text.trim()) chunks.push(rec.text);
-      continue;
-    }
-    if (type === "reasoning" && typeof rec.text === "string") {
-      if (full && rec.text.trim()) {
-        chunks.push(`[reasoning] ${rec.text}`);
-      }
-      continue;
-    }
-    if (type === "tool-call") {
+    if (type === "text" && typeof rec.text === "string" && rec.text.trim()) {
+      chunks.push(rec.text);
+    } else if (type === "reasoning" && full && typeof rec.text === "string" && rec.text.trim()) {
+      chunks.push(`[reasoning] ${rec.text}`);
+    } else if (type === "tool-call" || type === "tool-result") {
       const name = typeof rec.toolName === "string" ? rec.toolName : "tool";
-      if (full) {
-        const inputVal = rec.input !== undefined ? rec.input : rec.args;
-        chunks.push(`[tool_call: ${name} ${stringifyCompact(inputVal, 1000)}]`);
-      } else {
-        chunks.push(`[tool_call: ${name}]`);
-      }
-      continue;
-    }
-    if (type === "tool-result") {
-      const name = typeof rec.toolName === "string" ? rec.toolName : "tool";
-      if (full) {
-        const outputVal = rec.output !== undefined ? rec.output : rec.result;
-        chunks.push(`[tool_result: ${name} ${stringifyCompact(outputVal, 2000)}]`);
-      } else {
-        chunks.push(`[tool_result: ${name}]`);
-      }
-      continue;
-    }
-    if (type === "file" || type === "image") {
+      const isCall = type === "tool-call";
+      const tag = isCall ? "tool_call" : "tool_result";
+      const payload = isCall ? (rec.input ?? rec.args) : (rec.output ?? rec.result);
+      chunks.push(full ? `[${tag}: ${name} ${stringifyCompact(payload, isCall ? 1000 : 2000)}]` : `[${tag}: ${name}]`);
+    } else if (type === "file" || type === "image") {
       const label =
-        typeof rec.filename === "string"
-          ? rec.filename
-          : typeof rec.mediaType === "string"
-            ? rec.mediaType
-            : type;
+        typeof rec.filename === "string" ? rec.filename : typeof rec.mediaType === "string" ? rec.mediaType : type;
       chunks.push(`[${type}: ${label}]`);
     }
   }
-  return safeTruncate(chunks.join("\n").trim(), maxChars);
+  return truncate(chunks.join("\n").trim(), maxChars);
 }
 
-/**
- * Produce a compact single-line excerpt centered around the first matching query term.
- */
+/** Produce a single-line excerpt centered around the first matching query term. */
 export function buildMatchExcerpt(
   text: string,
   query?: string,
   maxChars = CONV_EXCERPT_MAX_CHARS,
 ): string {
   const flat = text.replace(/\s+/g, " ").trim();
-  if (!flat) return "";
-  if (flat.length <= maxChars) return flat;
+  if (!flat || flat.length <= maxChars) return flat;
 
-  const terms = query ? tokenizeSearchTerms(query) : [];
   const lower = flat.toLowerCase();
   let matchIndex = -1;
-  for (const term of terms) {
+  for (const term of query ? tokenizeSearchTerms(query) : []) {
     const idx = lower.indexOf(term.toLowerCase());
-    if (idx !== -1 && (matchIndex === -1 || idx < matchIndex)) {
-      matchIndex = idx;
-    }
+    if (idx !== -1 && (matchIndex === -1 || idx < matchIndex)) matchIndex = idx;
   }
-  if (matchIndex === -1) {
-    return `${flat.slice(0, maxChars - 1)}…`;
-  }
-  const half = Math.floor(maxChars / 2);
-  let start = Math.max(0, matchIndex - half);
-  let end = start + maxChars;
-  if (end > flat.length) {
-    end = flat.length;
-    start = Math.max(0, end - maxChars);
-  }
-  const prefix = start > 0 ? "…" : "";
-  const suffix = end < flat.length ? "…" : "";
-  const body = flat.slice(start, end).trim();
-  return `${prefix}${body}${suffix}`;
+  if (matchIndex === -1) return `${flat.slice(0, maxChars - 1)}…`;
+
+  const startRaw = Math.max(0, matchIndex - Math.floor(maxChars / 2));
+  const end = Math.min(flat.length, startRaw + maxChars);
+  const start = Math.max(0, end - maxChars);
+  return `${start > 0 ? "…" : ""}${flat.slice(start, end).trim()}${end < flat.length ? "…" : ""}`;
 }
 
-export function clampConversationOffset(raw?: number): number {
-  if (typeof raw !== "number" || !Number.isFinite(raw)) return 0;
-  return Math.min(MAX_OFFSET, Math.max(0, Math.trunc(raw)));
-}
+export const clampConversationOffset = (raw?: number): number => clampInt(raw, 0, 0, MAX_OFFSET);
 
-export function clampSearchLimit(raw: number | undefined, isListMode: boolean): number {
-  const def = isListMode ? CONV_LIST_DEFAULT_LIMIT : CONV_SEARCH_DEFAULT_LIMIT;
-  const max = isListMode ? CONV_LIST_MAX_LIMIT : CONV_SEARCH_MAX_LIMIT;
-  if (typeof raw !== "number" || !Number.isFinite(raw)) return def;
-  return Math.min(max, Math.max(1, Math.trunc(raw)));
-}
+export const clampSearchLimit = (raw: number | undefined, isListMode: boolean): number =>
+  clampInt(
+    raw,
+    isListMode ? CONV_LIST_DEFAULT_LIMIT : CONV_SEARCH_DEFAULT_LIMIT,
+    1,
+    isListMode ? CONV_LIST_MAX_LIMIT : CONV_SEARCH_MAX_LIMIT,
+  );
 
-export function clampReadLimit(raw?: number): number {
-  if (typeof raw !== "number" || !Number.isFinite(raw)) return CONV_READ_DEFAULT_LIMIT;
-  return Math.min(CONV_READ_MAX_LIMIT, Math.max(1, Math.trunc(raw)));
+export const clampReadLimit = (raw?: number): number =>
+  clampInt(raw, CONV_READ_DEFAULT_LIMIT, 1, CONV_READ_MAX_LIMIT);
+
+function fetchMessageSlice(
+  database: Database,
+  conversationId: string,
+  direction: "before" | "after" | "latest",
+  limit: number,
+  anchorSeq?: number,
+): Promise<RawReadMessage[]> {
+  const conds: SQL[] = [eq(messages.conversationId, conversationId), isNull(messages.supersededBySeq)];
+  if (direction === "before" && anchorSeq !== undefined) conds.push(lt(messages.seq, anchorSeq));
+  if (direction === "after" && anchorSeq !== undefined) conds.push(gt(messages.seq, anchorSeq));
+  const order = direction === "after" ? asc(messages.seq) : desc(messages.seq);
+  return database.select(READ_MSG_COLUMNS).from(messages).where(and(...conds)).orderBy(order).limit(limit + 1);
 }
 
 /**
@@ -296,23 +275,18 @@ export async function searchConversations(
   database: Database = db,
 ) {
   if (input.isGroupChannel) {
-    return fail(
-      "group_history_forbidden",
-      "Personal conversation history cannot be searched or listed in group chats.",
-    );
+    return fail("group_history_forbidden", "Personal conversation history cannot be searched or listed in group chats.");
   }
 
   let sinceDate: Date | undefined;
   let untilDate: Date | undefined;
-  if (input.since) {
-    const parsed = parseUtcDateBound(input.since, "since");
+  for (const bound of ["since", "until"] as const) {
+    const raw = input[bound];
+    if (!raw) continue;
+    const parsed = parseUtcDateBound(raw, bound);
     if (!parsed.ok) return fail("validation_error", parsed.message);
-    sinceDate = parsed.date;
-  }
-  if (input.until) {
-    const parsed = parseUtcDateBound(input.until, "until");
-    if (!parsed.ok) return fail("validation_error", parsed.message);
-    untilDate = parsed.date;
+    if (bound === "since") sinceDate = parsed.date;
+    else untilDate = parsed.date;
   }
   if (sinceDate && untilDate && sinceDate.getTime() > untilDate.getTime()) {
     return fail("validation_error", "`since` must be earlier than or equal to `until`.");
@@ -323,39 +297,25 @@ export async function searchConversations(
   const includeSubagents = input.include_subagents ?? !isListMode;
   const limit = clampSearchLimit(input.limit, isListMode);
   const offset = clampConversationOffset(input.offset);
-  const targetConversationId = input.conversation_id?.trim() || undefined;
+  const targetId = input.conversation_id?.trim() || undefined;
 
-  if (targetConversationId) {
+  if (targetId) {
     const [owned] = await database
       .select({ id: conversations.id })
       .from(conversations)
-      .where(
-        and(
-          eq(conversations.id, targetConversationId),
-          eq(conversations.ownerUserId, input.userId),
-        ),
-      )
+      .where(and(eq(conversations.id, targetId), eq(conversations.ownerUserId, input.userId)))
       .limit(1);
-    if (!owned) {
-      return fail("not_found", "Conversation not found");
-    }
+    if (!owned) return fail("not_found", "Conversation not found");
   }
 
-  if (isListMode) {
-    const whereConds = [eq(conversations.ownerUserId, input.userId)];
-    if (targetConversationId) {
-      whereConds.push(eq(conversations.id, targetConversationId));
-    }
-    if (!includeSubagents) {
-      whereConds.push(ne(conversations.kind, "subagent"));
-    }
-    if (sinceDate) {
-      whereConds.push(gte(conversations.updatedAt, sinceDate));
-    }
-    if (untilDate) {
-      whereConds.push(lte(conversations.updatedAt, untilDate));
-    }
+  const dateCol = isListMode ? conversations.updatedAt : messages.createdAt;
+  const whereConds: SQL[] = [eq(conversations.ownerUserId, input.userId)];
+  if (targetId) whereConds.push(eq(conversations.id, targetId));
+  if (!includeSubagents) whereConds.push(ne(conversations.kind, "subagent"));
+  if (sinceDate) whereConds.push(gte(dateCol, sinceDate));
+  if (untilDate) whereConds.push(lte(dateCol, untilDate));
 
+  if (isListMode) {
     const rows = await database
       .select({
         id: conversations.id,
@@ -372,29 +332,15 @@ export async function searchConversations(
       .limit(limit + 1)
       .offset(offset);
 
-    const hasMore = rows.length > limit;
-    const sliced = hasMore ? rows.slice(0, limit) : rows;
+    const { hasMore, items: sliced } = slicePage(rows, limit);
     const countMap = new Map<string, number>();
     if (sliced.length > 0) {
       const counts = await database
-        .select({
-          conversationId: messages.conversationId,
-          total: count(),
-        })
+        .select({ conversationId: messages.conversationId, total: count() })
         .from(messages)
-        .where(
-          and(
-            inArray(
-              messages.conversationId,
-              sliced.map((r) => r.id),
-            ),
-            isNull(messages.supersededBySeq),
-          ),
-        )
+        .where(and(inArray(messages.conversationId, sliced.map((r) => r.id)), isNull(messages.supersededBySeq)))
         .groupBy(messages.conversationId);
-      for (const row of counts) {
-        countMap.set(row.conversationId, Number(row.total));
-      }
+      for (const row of counts) countMap.set(row.conversationId, Number(row.total));
     }
 
     const items: ConversationListItem[] = sliced.map((r) => ({
@@ -407,35 +353,11 @@ export async function searchConversations(
       createdAt: r.createdAt.toISOString(),
       updatedAt: r.updatedAt.toISOString(),
     }));
-
-    return {
-      ok: true as const,
-      mode: "list" as const,
-      count: items.length,
-      offset,
-      limit,
-      hasMore,
-      conversations: items,
-    };
+    return { ok: true as const, mode: "list" as const, count: items.length, offset, limit, hasMore, conversations: items };
   }
 
   const terms = tokenizeSearchTerms(trimmedQuery);
-  const whereConds = [
-    eq(conversations.ownerUserId, input.userId),
-    isNull(messages.supersededBySeq),
-  ];
-  if (targetConversationId) {
-    whereConds.push(eq(conversations.id, targetConversationId));
-  }
-  if (!includeSubagents) {
-    whereConds.push(ne(conversations.kind, "subagent"));
-  }
-  if (sinceDate) {
-    whereConds.push(gte(messages.createdAt, sinceDate));
-  }
-  if (untilDate) {
-    whereConds.push(lte(messages.createdAt, untilDate));
-  }
+  whereConds.push(isNull(messages.supersededBySeq));
   for (const term of terms) {
     const pattern = `%${escapeLikePattern(term)}%`;
     whereConds.push(
@@ -464,18 +386,11 @@ export async function searchConversations(
     .limit(limit + 1)
     .offset(offset);
 
-  const hasMore = rows.length > limit;
-  const sliced = hasMore ? rows.slice(0, limit) : rows;
+  const { hasMore, items: sliced } = slicePage(rows, limit);
   const matches: ConversationSearchMatch[] = sliced.map((r) => {
-    const compact = extractMessageText(r.partsJson, {
-      full: false,
-      maxChars: 1200,
-    });
-    const loweredCompact = compact.toLowerCase();
-    const matchedInCompact = terms.some((t) => loweredCompact.includes(t.toLowerCase()));
-    const excerpt = matchedInCompact
-      ? buildMatchExcerpt(compact, trimmedQuery, CONV_EXCERPT_MAX_CHARS)
-      : buildMatchExcerpt(compact || (r.conversationTitle ?? ""), undefined, CONV_EXCERPT_MAX_CHARS);
+    const compact = extractMessageText(r.partsJson, { full: false, maxChars: 1200 });
+    const lower = compact.toLowerCase();
+    const matched = terms.some((t) => lower.includes(t.toLowerCase()));
     return {
       conversationId: r.conversationId,
       conversationTitle: r.conversationTitle,
@@ -484,20 +399,12 @@ export async function searchConversations(
       seq: r.seq,
       role: r.role,
       createdAt: r.createdAt.toISOString(),
-      excerpt,
+      excerpt: matched
+        ? buildMatchExcerpt(compact, trimmedQuery)
+        : buildMatchExcerpt(compact || (r.conversationTitle ?? "")),
     };
   });
-
-  return {
-    ok: true as const,
-    mode: "search" as const,
-    query: trimmedQuery,
-    count: matches.length,
-    offset,
-    limit,
-    hasMore,
-    matches,
-  };
+  return { ok: true as const, mode: "search" as const, query: trimmedQuery, count: matches.length, offset, limit, hasMore, matches };
 }
 
 /**
@@ -509,16 +416,12 @@ export async function readConversation(
   database: Database = db,
 ) {
   if (input.isGroupChannel) {
-    return fail(
-      "group_history_forbidden",
-      "Personal conversation history cannot be read in group chats.",
-    );
+    return fail("group_history_forbidden", "Personal conversation history cannot be read in group chats.");
   }
 
   const conversationId = input.conversation_id.trim();
-  if (!conversationId) {
-    return fail("validation_error", "conversation_id is required");
-  }
+  if (!conversationId) return fail("validation_error", "conversation_id is required");
+
   const [conv] = await database
     .select({
       id: conversations.id,
@@ -529,186 +432,63 @@ export async function readConversation(
       updatedAt: conversations.updatedAt,
     })
     .from(conversations)
-    .where(
-      and(
-        eq(conversations.id, conversationId),
-        eq(conversations.ownerUserId, input.userId),
-      ),
-    )
+    .where(and(eq(conversations.id, conversationId), eq(conversations.ownerUserId, input.userId)))
     .limit(1);
-  if (!conv) {
-    return fail("not_found", "Conversation not found");
-  }
+  if (!conv) return fail("not_found", "Conversation not found");
 
   const direction = input.direction ?? "around";
   const limit = clampReadLimit(input.limit);
   const full = input.full === true;
   const anchorId = input.message_id?.trim() || undefined;
 
-  let selectedRows: Array<{
-    id: string;
-    seq: number;
-    role: string;
-    partsJson: unknown;
-    isCompactedSummary: boolean;
-    createdAt: Date;
-  }> = [];
+  let selectedRows: RawReadMessage[];
   let hasBefore = false;
   let hasAfter = false;
 
   if (!anchorId) {
-    const rows = await database
-      .select({
-        id: messages.id,
-        seq: messages.seq,
-        role: messages.role,
-        partsJson: messages.partsJson,
-        isCompactedSummary: messages.isCompactedSummary,
-        createdAt: messages.createdAt,
-      })
-      .from(messages)
-      .where(
-        and(
-          eq(messages.conversationId, conv.id),
-          isNull(messages.supersededBySeq),
-        ),
-      )
-      .orderBy(desc(messages.seq))
-      .limit(limit + 1);
-    hasBefore = rows.length > limit;
-    selectedRows = (hasBefore ? rows.slice(0, limit) : rows).reverse();
+    const page = slicePage(await fetchMessageSlice(database, conv.id, "latest", limit), limit);
+    hasBefore = page.hasMore;
+    selectedRows = page.items.reverse();
   } else {
     const [anchor] = await database
-      .select({
-        id: messages.id,
-        seq: messages.seq,
-        role: messages.role,
-        partsJson: messages.partsJson,
-        isCompactedSummary: messages.isCompactedSummary,
-        createdAt: messages.createdAt,
-      })
+      .select(READ_MSG_COLUMNS)
       .from(messages)
-      .where(
-        and(
-          eq(messages.id, anchorId),
-          eq(messages.conversationId, conv.id),
-        ),
-      )
+      .where(and(eq(messages.id, anchorId), eq(messages.conversationId, conv.id)))
       .limit(1);
-    if (!anchor) {
-      return fail("message_not_found", "Anchor message not found in this conversation");
-    }
+    if (!anchor) return fail("message_not_found", "Anchor message not found in this conversation");
 
     if (direction === "before") {
-      const rows = await database
-        .select({
-          id: messages.id,
-          seq: messages.seq,
-          role: messages.role,
-          partsJson: messages.partsJson,
-          isCompactedSummary: messages.isCompactedSummary,
-          createdAt: messages.createdAt,
-        })
-        .from(messages)
-        .where(
-          and(
-            eq(messages.conversationId, conv.id),
-            isNull(messages.supersededBySeq),
-            lt(messages.seq, anchor.seq),
-          ),
-        )
-        .orderBy(desc(messages.seq))
-        .limit(limit + 1);
-      hasBefore = rows.length > limit;
+      const page = slicePage(await fetchMessageSlice(database, conv.id, "before", limit, anchor.seq), limit);
+      hasBefore = page.hasMore;
       hasAfter = true;
-      selectedRows = (hasBefore ? rows.slice(0, limit) : rows).reverse();
+      selectedRows = page.items.reverse();
     } else if (direction === "after") {
-      const rows = await database
-        .select({
-          id: messages.id,
-          seq: messages.seq,
-          role: messages.role,
-          partsJson: messages.partsJson,
-          isCompactedSummary: messages.isCompactedSummary,
-          createdAt: messages.createdAt,
-        })
-        .from(messages)
-        .where(
-          and(
-            eq(messages.conversationId, conv.id),
-            isNull(messages.supersededBySeq),
-            gt(messages.seq, anchor.seq),
-          ),
-        )
-        .orderBy(asc(messages.seq))
-        .limit(limit + 1);
+      const page = slicePage(await fetchMessageSlice(database, conv.id, "after", limit, anchor.seq), limit);
       hasBefore = true;
-      hasAfter = rows.length > limit;
-      selectedRows = hasAfter ? rows.slice(0, limit) : rows;
+      hasAfter = page.hasMore;
+      selectedRows = page.items;
     } else {
       const beforeCount = Math.floor((limit - 1) / 2);
       const afterCount = limit - 1 - beforeCount;
-      const beforeRows =
-        beforeCount > 0
-          ? await database
-              .select({
-                id: messages.id,
-                seq: messages.seq,
-                role: messages.role,
-                partsJson: messages.partsJson,
-                isCompactedSummary: messages.isCompactedSummary,
-                createdAt: messages.createdAt,
-              })
-              .from(messages)
-              .where(
-                and(
-                  eq(messages.conversationId, conv.id),
-                  isNull(messages.supersededBySeq),
-                  lt(messages.seq, anchor.seq),
-                ),
-              )
-              .orderBy(desc(messages.seq))
-              .limit(beforeCount + 1)
-          : [];
-      const afterRows =
-        afterCount > 0
-          ? await database
-              .select({
-                id: messages.id,
-                seq: messages.seq,
-                role: messages.role,
-                partsJson: messages.partsJson,
-                isCompactedSummary: messages.isCompactedSummary,
-                createdAt: messages.createdAt,
-              })
-              .from(messages)
-              .where(
-                and(
-                  eq(messages.conversationId, conv.id),
-                  isNull(messages.supersededBySeq),
-                  gt(messages.seq, anchor.seq),
-                ),
-              )
-              .orderBy(asc(messages.seq))
-              .limit(afterCount + 1)
-          : [];
-      hasBefore = beforeRows.length > beforeCount;
-      hasAfter = afterRows.length > afterCount;
-      const keptBefore = (hasBefore ? beforeRows.slice(0, beforeCount) : beforeRows).reverse();
-      const keptAfter = hasAfter ? afterRows.slice(0, afterCount) : afterRows;
-      selectedRows = [...keptBefore, anchor, ...keptAfter];
+      const [beforeRows, afterRows] = await Promise.all([
+        beforeCount > 0 ? fetchMessageSlice(database, conv.id, "before", beforeCount, anchor.seq) : [],
+        afterCount > 0 ? fetchMessageSlice(database, conv.id, "after", afterCount, anchor.seq) : [],
+      ]);
+      const beforePage = slicePage(beforeRows, beforeCount);
+      const afterPage = slicePage(afterRows, afterCount);
+      hasBefore = beforePage.hasMore;
+      hasAfter = afterPage.hasMore;
+      selectedRows = [...beforePage.items.reverse(), anchor, ...afterPage.items];
     }
   }
 
+  const maxChars = full ? CONV_READ_FULL_MAX_CHARS : CONV_READ_COMPACT_MAX_CHARS;
   const formatted: ConversationReadMessage[] = selectedRows.map((row) => ({
     id: row.id,
     seq: row.seq,
     role: row.role,
     createdAt: row.createdAt.toISOString(),
-    text: extractMessageText(row.partsJson, {
-      full,
-      maxChars: full ? CONV_READ_FULL_MAX_CHARS : CONV_READ_COMPACT_MAX_CHARS,
-    }),
+    text: extractMessageText(row.partsJson, { full, maxChars }),
     ...(row.isCompactedSummary ? { isCompactedSummary: true } : {}),
   }));
 
