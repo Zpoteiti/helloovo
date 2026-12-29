@@ -396,7 +396,7 @@ async function attachDynamicTrailingContext(input: {
       workspaceStorage,
       defaultWs.storagePrefix,
       { ensureBuiltins: true },
-    ).catch(() => []);
+    ).catch((err) => { console.warn(`[runtime] failed to list workspace skills user=${input.userId}`, err); return []; });
     const availableSkills = filterSkillsForPrompt({
       skills: workspaceSkills,
       hasCobrowser,
@@ -452,9 +452,9 @@ async function executeRun(runId: string): Promise<void> {
       .update(agentRuns)
       .set({ leaseExpiresAt: new Date(Date.now() + LEASE_DURATION_MS), updatedAt: new Date() })
       .where(and(eq(agentRuns.id, runId), eq(agentRuns.leaseOwner, REPLICA_ID)))
-      .catch(() => undefined);
+      .catch((err) => console.warn(`[runtime] lease renew failed run=${runId}`, err));
     if (renewFreeSlot) {
-      void renewFreeSlot().catch(() => undefined);
+      void renewFreeSlot().catch((err) => console.warn(`[runtime] free slot renew failed run=${runId}`, err));
     }
   }, LEASE_HEARTBEAT_MS);
   leaseTimer.unref?.();
@@ -490,7 +490,7 @@ async function executeRun(runId: string): Promise<void> {
     // Free the per-user free-model slot before flipping DB status to terminal
     // or emitting SSE `done` so immediate follow-ups never race the lock.
     if (releaseFreeSlot) {
-      await releaseFreeSlot().catch(() => undefined);
+      await releaseFreeSlot().catch((err) => console.warn(`[runtime] free slot release failed run=${runId}`, err));
     }
     await db
       .update(agentRuns)
@@ -504,7 +504,7 @@ async function executeRun(runId: string): Promise<void> {
         updatedAt: new Date(),
       })
       .where(eq(agentRuns.id, runId))
-      .catch(() => undefined);
+      .catch((err) => console.warn(`[runtime] failed to persist terminal run status run=${runId} status=${status}`, err));
     if (error) {
       emit(runId, { type: "error", code: error.code, message: error.message });
     }
@@ -571,7 +571,7 @@ async function executeRun(runId: string): Promise<void> {
       conversation.kind === "automation" && conversation.title === "Dream";
     const memoryDocs = isGroupChannel
       ? null
-      : await getMemoryDocuments(run.userId).catch(() => null);
+      : await getMemoryDocuments(run.userId).catch((err) => { console.warn(`[runtime] failed to load memory documents user=${run.userId}`, err); return null; });
     const modelRef = resolveModelRef({
       requested: run.modelJson,
       conversation,
@@ -1111,7 +1111,7 @@ async function executeRun(runId: string): Promise<void> {
         });
         if (notifyAfterSeconds !== null) {
           const timer = setTimeout(() => {
-            void checkDueBackgroundTaskNotifications({ taskId }).catch(() => 0);
+            void checkDueBackgroundTaskNotifications({ taskId }).catch((err) => { console.warn(`[tasks] notify check failed task=${taskId}`, err); return 0; });
           }, notifyAfterSeconds * 1000);
           timer.unref?.();
           setBackgroundTaskNotifyTimer(taskId, timer);
@@ -1129,7 +1129,8 @@ async function executeRun(runId: string): Promise<void> {
             try {
               await workspaceStorage.write(`${workspacePrefix}/${logRelPath}`, summaryText, "text/plain");
               savedLogPath = workspaceLogPath;
-            } catch {
+            } catch (err) {
+              console.warn(`[tasks] failed to persist bg exec log task=${taskId}`, err);
               savedLogPath = null;
             }
           }
@@ -1147,7 +1148,7 @@ async function executeRun(runId: string): Promise<void> {
                 updatedAt: new Date(),
               })
               .where(and(eq(backgroundTasks.id, taskId), eq(backgroundTasks.status, "running")))
-              .catch(() => undefined);
+              .catch((err) => console.warn(`[tasks] failed to mark cancelled task=${taskId}`, err));
             return;
           }
           let finalSummary = summaryText;
@@ -1207,7 +1208,7 @@ async function executeRun(runId: string): Promise<void> {
           try {
             if (isCloud) {
               const sbx = await ctx.getSandbox();
-              await sbx.renew(Math.ceil(timeoutMs / 1000) + 120).catch(() => undefined);
+              await sbx.renew(Math.ceil(timeoutMs / 1000) + 120).catch((err) => console.warn(`[tasks] sandbox renew failed task=${taskId}`, err));
               let onAbort: (() => void) | undefined;
               const abortPromise = new Promise<never>((_, reject) => {
                 onAbort = () =>
@@ -1233,7 +1234,7 @@ async function executeRun(runId: string): Promise<void> {
               } finally {
                 if (onAbort) taskAbort.signal.removeEventListener("abort", onAbort);
               }
-              await ctx.afterSandboxExec?.().catch(() => undefined);
+              await ctx.afterSandboxExec?.().catch((err) => console.warn(`[tasks] post-exec sandbox sync failed task=${taskId}`, err));
               const combined = [
                 `exit_code: ${res.exitCode}`,
                 res.stdout ? `stdout:\n${res.stdout}` : "",
@@ -1270,7 +1271,7 @@ async function executeRun(runId: string): Promise<void> {
               .update(backgroundTasks)
               .set({ remoteJobId: jobId, updatedAt: new Date() })
               .where(eq(backgroundTasks.id, taskId))
-              .catch(() => undefined);
+              .catch((err) => console.warn(`[tasks] failed to record remoteJobId task=${taskId}`, err));
             let outOffset = 0;
             let errOffset = 0;
             const deadline = Date.now() + timeoutMs + 30_000;
@@ -1561,7 +1562,7 @@ async function executeRun(runId: string): Promise<void> {
                 ),
               )
               .returning()
-              .catch(() => []);
+              .catch((err) => { console.warn(`[tasks] failed to claim background notices conv=${run.conversationId}`, err); return []; });
         const fresh: BackgroundTaskNotice[] = [];
         for (const notice of memNotices) {
           const wakeupKey = `${notice.taskId}:${notice.noticeKind ?? "completed"}`;
@@ -1600,11 +1601,11 @@ async function executeRun(runId: string): Promise<void> {
               partsJson: buildBackgroundTaskNoticeParts(fresh),
               userId: run.userId,
             },
-          ]).catch(() => undefined);
+          ]).catch((err) => console.warn(`[runtime] failed to persist wakeup notice divider conv=${run.conversationId}`, err));
         }
         const steeredRows = await claimPendingMessages(run.conversationId, {
           steerOnly: true,
-        }).catch(() => []);
+        }).catch((err) => { console.warn(`[runtime] failed to claim steered messages conv=${run.conversationId}`, err); return []; });
         const steeredModelMessages: ModelMessage[] = [];
         if (steeredRows.length > 0) {
           const itemsToPersist: Array<{
@@ -1665,7 +1666,7 @@ async function executeRun(runId: string): Promise<void> {
           projectedStepTokens >= effectiveContextWindow * 0.8
         ) {
           if (!autoCompactedInRun && projectedStepTokens >= effectiveContextWindow * 0.85) {
-            await persistChain.catch(() => undefined);
+            await persistChain.catch((err) => console.warn(`[runtime] persistChain failed before compaction run=${runId}`, err));
             try {
               const compacted = await compactConversation(run.conversationId, run.userId, {
                 languageModel,
@@ -1842,7 +1843,7 @@ async function executeRun(runId: string): Promise<void> {
           console.warn(
             `[runtime] context overflow detected conversation=${run.conversationId}; compacting and retrying once`,
           );
-          await persistChain.catch(() => undefined);
+          await persistChain.catch((err) => console.warn(`[runtime] persistChain failed before overflow compaction run=${runId}`, err));
           let didCompact = false;
           if (!autoCompactedInRun) {
             try {
@@ -1953,11 +1954,11 @@ async function executeRun(runId: string): Promise<void> {
     }
   } finally {
     if (releaseFreeSlot) {
-      await releaseFreeSlot().catch(() => undefined);
+      await releaseFreeSlot().catch((err) => console.warn(`[runtime] free slot release failed run=${runId}`, err));
     }
     if (!isShutdownAbort(abort.signal)) {
-      await drainPendingAndContinue(run.conversationId).catch(() => undefined);
-      await triggerBackgroundWakeupRun(run.conversationId).catch(() => undefined);
+      await drainPendingAndContinue(run.conversationId).catch((err) => console.warn(`[runtime] drain pending failed conv=${run.conversationId}`, err));
+      await triggerBackgroundWakeupRun(run.conversationId).catch((err) => console.warn(`[runtime] background wakeup failed conv=${run.conversationId}`, err));
     }
   }
 }
@@ -1974,7 +1975,7 @@ async function enqueueRun(
   setImmediate(() => {
     runWithDetachedOtelContext(() => {
       const runPromise = executeRun(runId)
-        .catch(() => undefined)
+        .catch((err) => console.error(`[runtime] executeRun failed run=${runId}`, err))
         .finally(() => {
           inFlightRunPromises.delete(runId);
         });
@@ -2447,7 +2448,7 @@ export async function releaseOwnedRunLeases(): Promise<number> {
       ),
     )
     .returning({ id: agentRuns.id, userId: agentRuns.userId })
-    .catch(() => []);
+    .catch((err) => { console.warn("[runtime] failed to release owned run leases", err); return []; });
   await Promise.allSettled(
     updated.map((row) => releaseSystemFreeRunSlotByRunId(row.userId, row.id)),
   );

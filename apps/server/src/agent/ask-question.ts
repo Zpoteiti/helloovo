@@ -136,7 +136,7 @@ class AskQuestionManager {
     if (client) {
       await client
         .set(pendingQuestionKey(record.questionId), rawJson, "EX", ttlSeconds)
-        .catch(() => undefined);
+        .catch((err) => console.warn(`[ask-question] failed to persist pending question id=${record.questionId}`, err));
       await client
         .set(
           conversationPendingQuestionKey(record.conversationId),
@@ -144,7 +144,7 @@ class AskQuestionManager {
           "EX",
           ttlSeconds,
         )
-        .catch(() => undefined);
+        .catch((err) => console.warn(`[ask-question] failed to persist conv question mapping conv=${record.conversationId}`, err));
     }
 
     return new Promise((resolve) => {

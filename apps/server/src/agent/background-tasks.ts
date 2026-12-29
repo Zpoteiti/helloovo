@@ -155,7 +155,7 @@ export function initBackgroundTasksCluster(): void {
 
   unregisterTaskHeartbeat = registerHeartbeatCallback(async () => {
     await Promise.all([...activeTasks.keys()].map((id) => mirrorTaskAliveToRedis(id)));
-    await checkDueBackgroundTaskNotifications().catch(() => 0);
+    await checkDueBackgroundTaskNotifications().catch((err) => { console.warn("[tasks] due notification check failed", err); return 0; });
   });
 
   unsubscribeKillTask = subscribeJson(REDIS_CHANNELS.CTRL_KILL_TASK, (payload) => {
@@ -896,7 +896,7 @@ export async function killBackgroundTask(
       enqueueRunWakeup(updated.parentRunId, notice);
     } else {
       const { triggerBackgroundWakeupRun } = await import("./runtime.js");
-      await triggerBackgroundWakeupRun(updated.conversationId).catch(() => undefined);
+      await triggerBackgroundWakeupRun(updated.conversationId).catch((err) => console.warn(`[tasks] cancel wakeup run failed conv=${updated.conversationId}`, err));
     }
   }
   return {
@@ -916,7 +916,7 @@ export async function reapStaleBackgroundTasks(
   options: { startup?: boolean; maxAgeMs?: number } = {},
 ): Promise<number> {
   if (!options.startup) {
-    await checkDueBackgroundTaskNotifications().catch(() => 0);
+    await checkDueBackgroundTaskNotifications().catch((err) => { console.warn("[tasks] due notification check failed", err); return 0; });
   }
   const now = new Date();
   const staleBefore = new Date(now.getTime() - (options.maxAgeMs ?? 60_000));

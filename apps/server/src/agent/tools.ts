@@ -856,11 +856,11 @@ async function afterCloudFileWrite(
   relPath: string,
   content: string,
 ): Promise<void> {
-  await invalidateWorkspaceArchive(target.storagePrefix).catch(() => undefined);
+  await invalidateWorkspaceArchive(target.storagePrefix).catch((err) => console.warn("[tools] archive invalidate failed", err));
   if (target.isDefault && shouldInvalidateSkillsForPath(relPath)) {
     await invalidateSkillsIndex(ctx.userId, ctx.storage, target.storagePrefix);
   }
-  await ctx.onCloudFileWrite?.(relPath, content, target.storagePrefix).catch(() => undefined);
+  await ctx.onCloudFileWrite?.(relPath, content, target.storagePrefix).catch((err) => console.warn(`[tools] mirror cloud write failed path=${relPath}`, err));
 }
 
 export function createFrozenTools(ctx: ToolContext): ToolSet {
@@ -1646,7 +1646,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           sandbox = await acquireAndRenew();
         } catch (err) {
           if (ctx.invalidateSandbox && isSandboxGone(err)) {
-            await ctx.invalidateSandbox().catch(() => undefined);
+            await ctx.invalidateSandbox().catch((e) => console.warn("[tools] sandbox invalidate failed", e));
             sandbox = await acquireAndRenew();
           } else {
             throw err;
@@ -1659,7 +1659,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
               workingDirectory: workDir,
               timeoutSeconds,
             });
-            await ctx.afterSandboxExec?.().catch(() => undefined);
+            await ctx.afterSandboxExec?.().catch((err) => console.warn("[tools] post-exec sandbox sync failed", err));
             const workdirErr = classifyExecWorkdirError(result, cwd);
             if (workdirErr) {
               return { ...result, ok: false, error: workdirErr };
@@ -1670,7 +1670,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
             return await runDirectExec(sandbox);
           } catch (error) {
             if (ctx.invalidateSandbox && isSandboxGone(error)) {
-              await ctx.invalidateSandbox().catch(() => undefined);
+              await ctx.invalidateSandbox().catch((e) => console.warn("[tools] sandbox invalidate failed", e));
               const fresh = await acquireAndRenew();
               return await runDirectExec(fresh);
             }
@@ -1718,13 +1718,13 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         };
         let outcome = await raceExec(execPromise);
         if (outcome.state === "err" && ctx.invalidateSandbox && isSandboxGone(outcome.error)) {
-          await ctx.invalidateSandbox().catch(() => undefined);
+          await ctx.invalidateSandbox().catch((e) => console.warn("[tools] sandbox invalidate failed", e));
           sandbox = await acquireAndRenew();
           execPromise = startExec(sandbox);
           outcome = await raceExec(execPromise);
         }
         if (outcome.state === "ok") {
-          await ctx.afterSandboxExec?.().catch(() => undefined);
+          await ctx.afterSandboxExec?.().catch((err) => console.warn("[tools] post-exec sandbox sync failed", err));
           const workdirErr = classifyExecWorkdirError(outcome.result, cwd);
           if (workdirErr) {
             return { ...outcome.result, ok: false, error: workdirErr };
@@ -1754,7 +1754,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         if (!adoptedRes.ok) {
           // Concurrency cap reached: keep awaiting the already-running command.
           const result = await execPromise;
-          await ctx.afterSandboxExec?.().catch(() => undefined);
+          await ctx.afterSandboxExec?.().catch((err) => console.warn("[tools] post-exec sandbox sync failed", err));
           const workdirErr = classifyExecWorkdirError(result, cwd);
           if (workdirErr) {
             return { ...result, ok: false, error: workdirErr };

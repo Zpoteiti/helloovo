@@ -213,10 +213,10 @@ export async function executeFileTransfer(
     }
     if (mode === "move") {
       for (const file of plan.files) {
-        await ctx.storage.delete(file.key).catch(() => undefined);
+        await ctx.storage.delete(file.key).catch((err) => console.warn(`[file-transfer] move delete failed key=${file.key}`, err));
       }
     }
-    await invalidateWorkspaceArchive(ctx.workspacePrefix).catch(() => undefined);
+    await invalidateWorkspaceArchive(ctx.workspacePrefix).catch((err) => console.warn("[file-transfer] archive invalidate failed", err));
     if (shouldInvalidateSkillsForPath(srcRel) || shouldInvalidateSkillsForPath(dstRel)) {
       await invalidateSkillsIndex(ctx.userId, ctx.storage, ctx.workspacePrefix);
     }
@@ -257,9 +257,9 @@ export async function executeFileTransfer(
     const res = assertDeviceResultOk(raw, "Batch pull transfer failed");
     if (mode === "move") {
       for (const file of plan.files) {
-        await ctx.storage.delete(file.key).catch(() => undefined);
+        await ctx.storage.delete(file.key).catch((err) => console.warn(`[file-transfer] move delete failed key=${file.key}`, err));
       }
-      await invalidateWorkspaceArchive(ctx.workspacePrefix).catch(() => undefined);
+      await invalidateWorkspaceArchive(ctx.workspacePrefix).catch((err) => console.warn("[file-transfer] archive invalidate failed", err));
       if (shouldInvalidateSkillsForPath(srcRel)) {
         await invalidateSkillsIndex(ctx.userId, ctx.storage, ctx.workspacePrefix);
       }

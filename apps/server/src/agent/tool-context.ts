@@ -158,7 +158,7 @@ export function createSharedToolCallbacks(
           typeof result === "object" &&
           (result as { ok?: unknown }).ok === true
         ) {
-          await opts.onWorkspacesChanged().catch(() => undefined);
+          await opts.onWorkspacesChanged().catch((err) => console.warn("[tool-context] workspace refresh failed", err));
         }
         return result;
       }

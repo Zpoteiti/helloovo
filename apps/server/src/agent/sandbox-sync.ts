@@ -851,7 +851,7 @@ export class SandboxSyncSession {
           truncated = true;
           continue;
         }
-        const bytes = await this.storage.read(item.key).catch(() => null);
+        const bytes = await this.storage.read(item.key).catch((err) => { console.warn(`[sandbox-sync] fallback read failed key=${item.key}`, err); return null; });
         if (!bytes) continue;
         if (bytes.byteLength > maxFileBytes || totalBytesRef.value + bytes.byteLength > maxTotalBytes) {
           summary.skippedFiles += 1;
@@ -906,7 +906,7 @@ export class SandboxSyncSession {
     summary: SyncSummary,
   ): Promise<boolean> {
     const manifest = this.parseValidArchiveManifest(
-      await this.storage.read(pointer.manifestKey).catch(() => null),
+      await this.storage.read(pointer.manifestKey).catch((err) => { console.warn(`[sandbox-sync] manifest read failed key=${pointer.manifestKey}`, err); return null; }),
       pointer.gen,
     );
     if (!manifest) return false;
@@ -1106,7 +1106,7 @@ export class SandboxSyncSession {
         const pointer = await getWorkspaceArchivePointer(plan.storagePrefix);
         if (pointer && pointer.gen === currentGen) {
           const manifest = this.parseValidArchiveManifest(
-            await this.storage.read(pointer.manifestKey).catch(() => null),
+            await this.storage.read(pointer.manifestKey).catch((err) => { console.warn(`[sandbox-sync] manifest read failed key=${pointer.manifestKey}`, err); return null; }),
             currentGen,
           );
           if (manifest && (await this.downloadArchiveDirect(pointer.archiveKey, plan.mountPath, summary)) === "ok") {
@@ -1147,7 +1147,7 @@ export class SandboxSyncSession {
       // Cold path (no usable baseline tarball): list individual objects and sync them.
       const objects = await this.storage
         .list(plan.storagePrefix, { limit: SANDBOX_MAX_FILES_PER_WORKSPACE * 2 })
-        .catch(() => []);
+        .catch((err) => { console.warn(`[sandbox-sync] list failed prefix=${plan.storagePrefix}`, err); return []; });
       const picked = this.selectPullCandidates(objects, plan, totalBytesRef, maxTotalBytes, summary);
       let truncated = picked.truncated;
       let directPullSucceeded = false;
@@ -1365,7 +1365,7 @@ export class SandboxSyncSession {
         if (plan.ownerUserId && candidates.length > 0) {
           ownerUsedBytes = await getUserWorkspaceUsage(plan.ownerUserId, this.storage)
             .then((u) => u.usedBytes)
-            .catch(() => 0);
+            .catch((err) => { console.warn(`[sandbox-sync] quota usage lookup failed user=${plan.ownerUserId}`, err); return 0; });
         }
 
         const markSkillChange = (relPath: string) => {
@@ -1559,8 +1559,8 @@ export class SandboxSyncSession {
               summary.deletedFiles += 1;
               hasChanges = true;
               markSkillChange(relPath);
-            } catch {
-              // best effort
+            } catch (err) {
+              console.warn(`[sandbox-sync] push delete failed key=${storageKey}`, err);
             }
           }
         }

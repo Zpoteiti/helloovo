@@ -92,7 +92,7 @@ export async function hydrateModelMessages(
           textCount += 1;
           continue;
         }
-        const bytes = await options.storage.read(p.storageKey).catch(() => null);
+        const bytes = await options.storage.read(p.storageKey).catch((err) => { console.warn(`[message-mapping] image read failed key=${p.storageKey}`, err); return null; });
         if (!bytes || bytes.byteLength > maxBytes) {
           content.push({
             type: "text",

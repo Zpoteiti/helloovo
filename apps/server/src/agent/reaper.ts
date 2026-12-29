@@ -126,8 +126,8 @@ export async function reapStaleRuns(): Promise<number> {
       }
       unregisterActiveRun(run.id);
     }
-    await releaseWarmSandboxLockByRunId(run.id).catch(() => 0);
-    await releaseSystemFreeRunSlotByRunId(run.userId, run.id).catch(() => undefined);
+    await releaseWarmSandboxLockByRunId(run.id).catch((err) => { console.warn(`[reaper] warm lock release failed run=${run.id}`, err); return 0; });
+    await releaseSystemFreeRunSlotByRunId(run.userId, run.id).catch((err) => console.warn(`[reaper] free slot release failed run=${run.id}`, err));
     const approvals = await listPendingApprovalsForConversation(run.conversationId);
     const relevant = approvals.filter((approval) => approval.runId === run.id);
     if (relevant.length > 0) {
@@ -144,13 +144,13 @@ export async function reapStaleRuns(): Promise<number> {
         approvalManager.resolve(approval.id, { approved: false, reason: "run_interrupted" });
       }
     }
-    const messages = await listMessages(run.conversationId).catch(() => []);
+    const messages = await listMessages(run.conversationId).catch((err) => { console.warn(`[reaper] listMessages failed conv=${run.conversationId}`, err); return []; });
     const dangling = collectDanglingToolCalls(messages);
     const approvalCallIds = new Set(relevant.map((approval) => approval.toolCallId));
     const canAutoResume =
       isRestartResumeEligible(run) &&
       countRestartResumesSinceLastUser(messages) < MAX_RESTART_RESUME_ATTEMPTS &&
-      !(await findActiveRun(run.conversationId).catch(() => null));
+      !(await findActiveRun(run.conversationId).catch((err) => { console.warn(`[reaper] findActiveRun failed conv=${run.conversationId}`, err); return null; }));
     const parts: unknown[] = [
       ...relevant.map((approval) => ({
         type: "tool-result",
@@ -219,12 +219,12 @@ export async function reapStaleRuns(): Promise<number> {
       });
     }
   }
-  await reapStaleBackgroundTasks().catch(() => 0);
+  await reapStaleBackgroundTasks().catch((err) => { console.warn("[reaper] reap background tasks failed", err); return 0; });
   await reapStaleVoiceCalls({
     onConversationReleased: async (convId) => {
       const { triggerBackgroundWakeupRun } = await import("./runtime.js");
-      await triggerBackgroundWakeupRun(convId).catch(() => undefined);
+      await triggerBackgroundWakeupRun(convId).catch((err) => console.warn(`[reaper] voice wakeup failed conv=${convId}`, err));
     },
-  }).catch(() => 0);
+  }).catch((err) => { console.warn("[reaper] reap voice calls failed", err); return 0; });
   return reapedCount;
 }
