@@ -21,6 +21,10 @@ import {
   replaceResourceSharesInTx,
   validateResourceShareTargets,
 } from "../security/access.js";
+import {
+  resolveOrgPeerTransferTarget,
+  transferResourceSharesOwnerInTx,
+} from "../security/ownership-transfer.js";
 import { getServerFingerprint } from "../security/server-identity.js";
 import {
   callDeviceTool,
@@ -29,6 +33,7 @@ import {
   refreshDeviceLocalMcpTools,
   unwrapMcpJsonResult,
   updateLiveDeviceName,
+  updateLiveDeviceOwner,
 } from "../mcp/device-gateway.js";
 import { registerDeviceOAuthRelayState } from "../mcp/oauth.js";
 import { ApiHttpError, parseJsonBody, requireUser } from "./helpers.js";
@@ -47,6 +52,51 @@ const patchDeviceSchema = z.object({
   name: z.string().min(1).max(100).optional(),
   sharedShares: z.array(sharedShareSchema).optional(),
 });
+
+const transferDeviceSchema = z
+  .object({
+    targetUserId: z.string().trim().min(1),
+    name: z.string().min(1).max(100).optional(),
+  })
+  .strict();
+
+function normalizeDeviceNameOrThrow(rawName: string): string {
+  const trimmedName = rawName.trim();
+  if (!trimmedName) {
+    throw new ApiHttpError(422, ErrorCodes.VALIDATION_ERROR, "Device name cannot be empty");
+  }
+  if (isReservedCloudTarget(trimmedName)) {
+    throw new ApiHttpError(
+      422,
+      ErrorCodes.RESERVED_DEVICE_NAME,
+      "Device name is reserved (server, cloud, sandbox)",
+    );
+  }
+  return trimmedName;
+}
+
+async function assertNoActiveDeviceNameConflict(
+  ownerUserId: string,
+  excludeDeviceId: string,
+  name: string,
+  message: string,
+): Promise<void> {
+  const [conflict] = await db
+    .select({ id: devices.id })
+    .from(devices)
+    .where(
+      and(
+        eq(devices.ownerUserId, ownerUserId),
+        ne(devices.id, excludeDeviceId),
+        isNull(devices.revokedAt),
+        sql`lower(${devices.name}) = ${name.toLowerCase()}`,
+      ),
+    )
+    .limit(1);
+  if (conflict) {
+    throw new ApiHttpError(409, ErrorCodes.CONFLICT, message);
+  }
+}
 
 function sanitizeDevice(
   row: typeof devices.$inferSelect,
@@ -143,52 +193,13 @@ deviceRoutes.patch("/api/devices/:id", async (c) => {
   }
   const updates: Record<string, unknown> = { updatedAt: new Date() };
   if (body.name !== undefined) {
-    const trimmedName = body.name.trim();
-    if (!trimmedName) {
-      return c.json(
-        {
-          error: {
-            code: ErrorCodes.VALIDATION_ERROR,
-            message: "Device name cannot be empty",
-          },
-        },
-        422,
-      );
-    }
-    if (isReservedCloudTarget(trimmedName)) {
-      return c.json(
-        {
-          error: {
-            code: ErrorCodes.RESERVED_DEVICE_NAME,
-            message: "Device name is reserved (server, cloud, sandbox)",
-          },
-        },
-        422,
-      );
-    }
-    const [conflict] = await db
-      .select({ id: devices.id })
-      .from(devices)
-      .where(
-        and(
-          eq(devices.ownerUserId, user.id),
-          ne(devices.id, id),
-          isNull(devices.revokedAt),
-          sql`lower(${devices.name}) = ${trimmedName.toLowerCase()}`,
-        ),
-      )
-      .limit(1);
-    if (conflict) {
-      return c.json(
-        {
-          error: {
-            code: ErrorCodes.CONFLICT,
-            message: `You already have a device named "${trimmedName}"`,
-          },
-        },
-        409,
-      );
-    }
+    const trimmedName = normalizeDeviceNameOrThrow(body.name);
+    await assertNoActiveDeviceNameConflict(
+      user.id,
+      id,
+      trimmedName,
+      `You already have a device named "${trimmedName}"`,
+    );
     updates.name = trimmedName;
   }
   let validatedShares: Array<{ targetType: "user" | "org" | "org_group"; targetId: string; role?: "viewer" | "editor" | "operator" | "admin" }> | undefined;
@@ -243,6 +254,76 @@ deviceRoutes.patch("/api/devices/:id", async (c) => {
     sanitizeDevice(updated!, {
       ownerName: formatOwnerLabel(user.name, user.email),
       isShared: false,
+    }),
+  );
+});
+
+deviceRoutes.post("/api/devices/:id/transfer", async (c) => {
+  const user = await requireUser(c);
+  const id = c.req.param("id");
+  const body = await parseJsonBody(c, transferDeviceSchema);
+  if (body.targetUserId === user.id) {
+    throw new ApiHttpError(
+      400,
+      ErrorCodes.VALIDATION_ERROR,
+      "Cannot transfer ownership to yourself",
+    );
+  }
+  const [device] = await db
+    .select()
+    .from(devices)
+    .where(and(eq(devices.id, id), eq(devices.ownerUserId, user.id), isNull(devices.revokedAt)))
+    .limit(1);
+  if (!device) {
+    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Device not found");
+  }
+  const target = await resolveOrgPeerTransferTarget(user.id, body.targetUserId);
+  const finalName =
+    body.name !== undefined ? normalizeDeviceNameOrThrow(body.name) : device.name;
+  await assertNoActiveDeviceNameConflict(
+    target.id,
+    id,
+    finalName,
+    `Recipient already has an active device named "${finalName}"`,
+  );
+
+  let updated: typeof devices.$inferSelect | undefined;
+  try {
+    updated = await db.transaction(async (tx) => {
+      const [row] = await tx
+        .update(devices)
+        .set({
+          ownerUserId: target.id,
+          name: finalName,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(eq(devices.id, id), eq(devices.ownerUserId, user.id), isNull(devices.revokedAt)),
+        )
+        .returning();
+      if (!row) return undefined;
+      await transferResourceSharesOwnerInTx(tx, "device", id, target.id);
+      return row;
+    });
+  } catch (error) {
+    if (isUniqueViolation(error)) {
+      throw new ApiHttpError(
+        409,
+        ErrorCodes.CONFLICT,
+        `Recipient already has an active device named "${finalName}"`,
+      );
+    }
+    throw error;
+  }
+  if (!updated) {
+    throw new ApiHttpError(409, ErrorCodes.CONFLICT, "Device was already transferred or revoked");
+  }
+  const targetOwnerName = formatOwnerLabel(target.name, target.email);
+  updateLiveDeviceOwner(id, target.id, targetOwnerName, finalName);
+  return c.json(
+    sanitizeDevice(updated, {
+      ownerName: targetOwnerName,
+      isShared: updated.ownerUserId !== user.id,
     }),
   );
 });
