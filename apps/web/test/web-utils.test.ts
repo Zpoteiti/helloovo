@@ -528,10 +528,12 @@ describe("ChatMessageView dividers", () => {
     const execNoticeHtml = renderDivider("exec (server) · completed — exit_code: 0 stdout: ok");
     expect(execNoticeHtml).toContain('data-ovo-notice="1"');
     expect(execNoticeHtml).not.toContain('data-ovo-divider="1"');
+    expect(execNoticeHtml).not.toMatch(/\bmy-\d+/);
 
     const multilineHtml = renderDivider("Commands:\n/new\n/compact");
     expect(multilineHtml).toContain('data-ovo-notice="1"');
     expect(multilineHtml).not.toContain('data-ovo-divider="1"');
+    expect(multilineHtml).not.toMatch(/\bmy-\d+/);
   });
 });
 
