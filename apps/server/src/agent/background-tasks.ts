@@ -9,6 +9,7 @@ import {
   subscribeJson,
 } from "../infra/redis.js";
 import { hasActiveRunHandle } from "./active-runs.js";
+import { SANDBOX_DEFAULT_MOUNT_PATH } from "./sandbox-sync.js";
 import type { PermissionMode, TriggerSource } from "@helloovo/shared";
 
 export const MAX_BACKGROUND_TASKS_PER_CONVERSATION = 4;
@@ -38,7 +39,7 @@ export function backgroundExecLogRelPath(taskId: string): string {
 }
 
 export function backgroundExecWorkspaceLogPath(taskId: string): string {
-  return `/workspace/${backgroundExecLogRelPath(taskId)}`;
+  return `${SANDBOX_DEFAULT_MOUNT_PATH}/${backgroundExecLogRelPath(taskId)}`;
 }
 
 /**

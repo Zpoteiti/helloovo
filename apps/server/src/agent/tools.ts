@@ -45,7 +45,13 @@ import {
   type TriggerSource,
 } from "@helloovo/shared";
 import { permissionEngine, type PolicyRule, type SavedApproval } from "../security/permission-engine.js";
-import type { SandboxExecResult } from "./sandbox.js";
+import {
+  createLiveOutputTail,
+  type SandboxExecResult,
+  type SandboxInstance,
+  type SandboxProvider,
+} from "./sandbox.js";
+import { SANDBOX_DEFAULT_MOUNT_PATH } from "./sandbox-sync.js";
 import type { WorkspaceStorage } from "../storage/index.js";
 
 export const EXEC_AUTO_BACKGROUND_MS = 30_000;
@@ -79,7 +85,6 @@ import {
   tryGrepViaWarmSandbox,
 } from "./search-helpers.js";
 import { fetchWebPage, searxngSearch, type SearchResult } from "./search.js";
-import type { SandboxInstance, SandboxProvider } from "./sandbox.js";
 import type { RunEventInput } from "./event-bus.js";
 import {
   appendToMemory,
@@ -271,6 +276,7 @@ export interface ToolContext {
     adopted?: {
       promise: Promise<SandboxExecResult>;
       abort: AbortController;
+      getOutput?: () => string;
     };
   }) => Promise<{
     ok: boolean;
@@ -400,7 +406,7 @@ export async function offloadToolResult(
   const safeId = toolCallId.replace(/[^A-Za-z0-9_-]/g, "_");
   const key = `${ctx.workspacePrefix}/.offload/${safeId}.txt`;
   await ctx.storage.write(key, serialized, "text/plain");
-  const savedPath = `/workspace/.offload/${safeId}.txt`;
+  const savedPath = `${SANDBOX_DEFAULT_MOUNT_PATH}/.offload/${safeId}.txt`;
   return {
     offloaded: true,
     path: savedPath,
@@ -1567,7 +1573,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const execTool = frozenTool(
     ctx,
     "exec",
-    "Run a shell command in the cloud sandbox (cwd defaults to /workspace) or on a paired device (pass ovo_target_device). Cloud commands still running after 30s auto-background and wake you when finished. For known long commands/builds/crawls (or on paired devices), set background=true immediately. Do NOT sleep/poll or use '&'/'nohup' — continue other work or end your turn and wait for automatic wakeup. Use 'python3 -u' for unbuffered logs.",
+    `Run a shell command in the cloud sandbox (cwd defaults to ${SANDBOX_DEFAULT_MOUNT_PATH}) or on a paired device (pass ovo_target_device). Cloud commands still running after 30s auto-background and wake you when finished. For known long commands/builds/crawls (or on paired devices), set background=true immediately. Do NOT sleep/poll or use '&'/'nohup' — continue other work or end your turn and wait for automatic wakeup. Use 'python3 -u' for unbuffered logs.`,
     {
       type: "object",
       properties: {
@@ -1646,10 +1652,11 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
             throw err;
           }
         }
+        const workDir = cwd ?? SANDBOX_DEFAULT_MOUNT_PATH;
         if (!ctx.runBackgroundExec) {
           const runDirectExec = async (sbx: SandboxInstance) => {
             const result = await sbx.exec(command, {
-              workingDirectory: cwd ?? "/workspaces/default",
+              workingDirectory: workDir,
               timeoutSeconds,
             });
             await ctx.afterSandboxExec?.().catch(() => undefined);
@@ -1675,12 +1682,17 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           }
         }
         const taskAbort = new AbortController();
-        const startExec = (sbx: SandboxInstance) =>
-          sbx.exec(command, {
-            workingDirectory: cwd ?? "/workspaces/default",
+        let liveOutput = createLiveOutputTail();
+        const startExec = (sbx: SandboxInstance) => {
+          liveOutput = createLiveOutputTail();
+          return sbx.exec(command, {
+            workingDirectory: workDir,
             timeoutSeconds,
             signal: taskAbort.signal,
+            onStdout: liveOutput.appendStdout,
+            onStderr: liveOutput.appendStderr,
           });
+        };
         let execPromise = startExec(sandbox);
         const waitMs = Math.max(0, ctx.autoBackgroundMs ?? EXEC_AUTO_BACKGROUND_MS);
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1736,6 +1748,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           adopted: {
             promise: execPromise,
             abort: taskAbort,
+            getOutput: liveOutput.joined,
           },
         });
         if (!adoptedRes.ok) {
