@@ -37,7 +37,11 @@ import {
   executeFrozenTool,
   type ToolContext,
 } from "./tools.js";
-import { createSharedToolCallbacks } from "./tool-context.js";
+import {
+  createSharedToolCallbacks,
+  isUnattendedTrigger,
+  mapSavedApprovalRows,
+} from "./tool-context.js";
 import { startApprovalResumeRun } from "./runtime.js";
 
 function isFrozenToolName(name: string): boolean {
@@ -223,10 +227,7 @@ async function executeApprovedTool(
     conversationId: approval.conversationId,
     userId: run.userId,
     permissionMode: run.permissionMode,
-    unattended:
-      run.triggerSource !== "web" &&
-      run.triggerSource !== "im" &&
-      run.triggerSource !== "approval_resume",
+    unattended: isUnattendedTrigger(run.triggerSource),
     triggerSource: run.triggerSource,
     workspaceId: defaultWs.id,
     workspacePrefix,
@@ -243,11 +244,7 @@ async function executeApprovedTool(
       reason: "approval_resume_requires_new_approval",
     }),
     preApprovedToolCallIds: new Set([approval.toolCallId]),
-    savedApprovals: savedApprovalRows.map((row) => ({
-      toolPattern: row.toolPattern,
-      commandPattern: row.commandPattern ?? undefined,
-      targetDevice: row.targetDevice,
-    })),
+    savedApprovals: mapSavedApprovalRows(savedApprovalRows),
     callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
     mcpSearchTools: async (query, targetDevice) => {
       const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
