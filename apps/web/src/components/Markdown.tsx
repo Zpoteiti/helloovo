@@ -19,7 +19,7 @@ export function Markdown({ content }: { content: string }) {
             );
           },
           table: ({ node: _node, children, ...props }) => (
-            <div className="overflow-x-auto">
+            <div className="ovo-table-scroll">
               <table {...props}>{children}</table>
             </div>
           ),

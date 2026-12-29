@@ -117,6 +117,9 @@ select {
 
 /* Assistant reading typography */
 .prose-ovo {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
   font-family: var(--font-serif);
   font-size: 1rem;
   line-height: 1.75;
@@ -147,6 +150,7 @@ select {
   color: var(--color-accent);
   text-decoration: underline;
   text-underline-offset: 3px;
+  overflow-wrap: anywhere;
 }
 .prose-ovo strong {
   font-weight: 600;
@@ -158,11 +162,13 @@ select {
   border: 1px solid var(--color-border);
   border-radius: 5px;
   padding: 0.1em 0.35em;
+  overflow-wrap: anywhere;
 }
 .prose-ovo pre {
   font-family: var(--font-mono);
   font-size: 0.82rem;
   line-height: 1.6;
+  max-width: 100%;
   background: #0b0d11;
   color: #e6e8ee;
   border: 1px solid var(--color-border);
@@ -178,6 +184,7 @@ html[data-theme="light"] .prose-ovo pre {
   border: 0;
   padding: 0;
   font-size: inherit;
+  overflow-wrap: normal;
 }
 .prose-ovo ul,
 .prose-ovo ol {
@@ -208,10 +215,15 @@ html[data-theme="light"] .prose-ovo pre {
 .prose-ovo ol ol {
   margin-top: 0.3em;
 }
-.prose-ovo table {
-  display: block;
-  width: 100%;
+.ovo-table-scroll {
+  max-width: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.prose-ovo table {
+  display: table;
+  width: max-content;
+  min-width: 100%;
   border-collapse: collapse;
   font-size: 0.9rem;
 }
@@ -232,8 +244,20 @@ html[data-theme="light"] .prose-ovo pre {
 }
 @media (max-width: 639px) {
   .prose-ovo {
-    font-size: 1rem;
-    line-height: 1.72;
+    font-size: 0.9375rem;
+    line-height: 1.68;
+  }
+  .prose-ovo h1 {
+    font-size: 1.25rem;
+  }
+  .prose-ovo h2 {
+    font-size: 1.125rem;
+  }
+  .prose-ovo h3 {
+    font-size: 1.02rem;
+  }
+  .prose-ovo pre {
+    font-size: 0.78rem;
   }
   .prose-ovo code {
     font-size: 0.82em;
