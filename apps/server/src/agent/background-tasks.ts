@@ -132,9 +132,23 @@ function taskAliveKey(taskId: string): string {
   return `ovo:task:${taskId}:alive`;
 }
 
+export function taskTailKey(taskId: string): string {
+  return `ovo:task:${taskId}:tail`;
+}
+
 async function mirrorTaskAliveToRedis(taskId: string): Promise<void> {
   try {
-    await getRedisClient().set(taskAliveKey(taskId), String(Date.now()), "EX", TASK_ALIVE_TTL_SECONDS);
+    const client = getRedisClient();
+    await client.set(taskAliveKey(taskId), String(Date.now()), "EX", TASK_ALIVE_TTL_SECONDS);
+    const tail = getActiveBackgroundTaskLogTail(taskId);
+    if (tail) {
+      await client.set(
+        taskTailKey(taskId),
+        extractUtf8Tail(tail, 2000),
+        "EX",
+        TASK_ALIVE_TTL_SECONDS,
+      );
+    }
   } catch {
     // Best-effort heartbeat; next tick retries.
   }
@@ -142,7 +156,7 @@ async function mirrorTaskAliveToRedis(taskId: string): Promise<void> {
 
 async function removeTaskAliveFromRedis(taskId: string): Promise<void> {
   try {
-    await getRedisClient().del(taskAliveKey(taskId));
+    await getRedisClient().del(taskAliveKey(taskId), taskTailKey(taskId));
   } catch {
     // Best-effort cleanup; TTL expires orphaned keys.
   }
@@ -228,6 +242,17 @@ export function getActiveBackgroundTaskLogTail(taskId: string): string | null {
   try {
     const tail = handle.getLogTail();
     return typeof tail === "string" && tail.length > 0 ? tail : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getActiveBackgroundTaskLogTailAsync(taskId: string): Promise<string | null> {
+  const local = getActiveBackgroundTaskLogTail(taskId);
+  if (local) return local;
+  try {
+    const remote = await getRedisClient().get(taskTailKey(taskId));
+    return typeof remote === "string" && remote.length > 0 ? remote : null;
   } catch {
     return null;
   }
@@ -774,7 +799,7 @@ export async function checkDueBackgroundTaskNotifications(
       0,
       Math.round((now.getTime() - row.startedAt.getTime()) / 1000),
     );
-    const liveTail = getActiveBackgroundTaskLogTail(row.id);
+    const liveTail = await getActiveBackgroundTaskLogTailAsync(row.id);
     const rawTail = liveTail ?? row.resultSummary ?? "";
     const logTail = rawTail ? extractUtf8Tail(rawTail, BG_EXEC_LOG_TAIL_BYTES) : "";
     const notice: BackgroundTaskNotice = {
