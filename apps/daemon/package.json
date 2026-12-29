@@ -20,6 +20,7 @@
   "scripts": {
     "dev": "tsx src/cli.ts",
     "build": "tsc -p tsconfig.json",
+    "build:bundle": "esbuild src/cli.ts --bundle --platform=node --target=node24 --format=esm --outfile=dist-bundle/ovo.mjs --banner:js='import { createRequire as __ovoCreateRequire } from \"node:module\"; const require = __ovoCreateRequire(import.meta.url);' && node -e \"const fs=require('node:fs'),c=require('node:crypto'),p='dist-bundle/ovo.mjs';fs.writeFileSync(p+'.sha256',c.createHash('sha256').update(fs.readFileSync(p)).digest('hex')+'\\n');\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   },
