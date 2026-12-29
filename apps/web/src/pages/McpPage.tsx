@@ -210,7 +210,7 @@ export function McpPage() {
     return (
       <div
         key={skill.id ?? skill.name}
-        className="flex flex-col rounded-xl border border-border bg-surface p-4 transition-colors hover:border-border-strong"
+        className="flex min-w-0 flex-col rounded-xl border border-border bg-surface p-3.5 transition-colors hover:border-border-strong sm:p-4"
       >
         <div className="flex items-start justify-between gap-2">
           <span className="flex h-9 w-9 items-center justify-center rounded-lg border border-accent/20 bg-accent/10 text-accent">
@@ -288,14 +288,14 @@ export function McpPage() {
 
   return (
     <div className="h-full overflow-y-auto">
-      <div className="mx-auto w-full max-w-5xl space-y-6 px-4 py-6 sm:px-6">
+      <div className="mx-auto w-full max-w-5xl space-y-5 px-3 py-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:space-y-6 sm:px-6 sm:py-6 sm:pb-6 [@media(max-height:500px)]:pb-4">
         <PageHeader title={t("mcp.title")} subtitle={t("mcp.subtitle")} />
 
-        <Card className="overflow-hidden">
+        <Card className="min-w-0 overflow-hidden">
           <button
             type="button"
             onClick={() => setServerMcpOpen((prev) => !prev)}
-            className="flex w-full cursor-pointer items-center justify-between gap-3 px-5 py-4 text-left transition-colors hover:bg-surface2/40"
+            className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3.5 text-left transition-colors hover:bg-surface2/40 sm:px-5 sm:py-4"
             aria-expanded={serverMcpOpen}
           >
             <div className="min-w-0">
@@ -312,17 +312,17 @@ export function McpPage() {
             />
           </button>
           {serverMcpOpen ? (
-            <div className="border-t border-border/70 p-5">
+            <div className="border-t border-border/70 p-3.5 sm:p-5">
               <McpServerSection scope="personal" orgId={null} />
             </div>
           ) : null}
         </Card>
 
-        <Card className="overflow-hidden">
+        <Card className="min-w-0 overflow-hidden">
           <button
             type="button"
             onClick={() => setClientMcpOpen((prev) => !prev)}
-            className="flex w-full cursor-pointer items-center justify-between gap-3 px-5 py-4 text-left transition-colors hover:bg-surface2/40"
+            className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3.5 text-left transition-colors hover:bg-surface2/40 sm:px-5 sm:py-4"
             aria-expanded={clientMcpOpen}
           >
             <div className="min-w-0">
@@ -343,7 +343,7 @@ export function McpPage() {
             />
           </button>
           {clientMcpOpen ? (
-            <div className="border-t border-border/70 p-5">
+            <div className="border-t border-border/70 p-3.5 sm:p-5">
               <DeviceMcpAccordion />
             </div>
           ) : null}

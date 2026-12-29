@@ -8,6 +8,8 @@ import {
   ChevronRight,
   Folder,
   FolderPlus,
+  LayoutGrid,
+  List,
   Lock,
   Plus,
   RefreshCw,
@@ -20,6 +22,7 @@ import {
 } from "lucide-react";
 import { api, errorText } from "../lib/api";
 import { useAuth } from "../lib/auth";
+import { formatBytes } from "../lib/format";
 import { useClickOutside } from "../lib/hooks";
 import { useI18n } from "../lib/i18n";
 import type { FileEntry } from "../lib/types";
@@ -72,6 +75,7 @@ export function WorkspacePage() {
   const [filter, setFilter] = useState("");
   const [sort, setSort] = useState<WorkspaceSortState>(DEFAULT_WORKSPACE_SORT);
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<"list" | "grid">("list");
   const [selectedFile, setSelectedFile] = useState<FileEntry | null>(null);
   const [miniOpen, setMiniOpen] = useState(false);
   const [fabOpen, setFabOpen] = useState(false);
@@ -146,6 +150,14 @@ export function WorkspacePage() {
   const entries = useMemo(
     () => sortWorkspaceEntries(filesQuery.data ?? [], filter, sort),
     [filesQuery.data, filter, sort],
+  );
+  const totalVisibleFileBytes = useMemo(
+    () =>
+      entries.reduce(
+        (sum, entry) => (entry.type === "folder" ? sum : sum + (entry.size ?? 0)),
+        0,
+      ),
+    [entries],
   );
 
   const parts = path.split("/").filter(Boolean);
@@ -335,10 +347,10 @@ export function WorkspacePage() {
           onDrop={handleDrop}
         >
           {/* Mobile Drive-style search pill + AI trigger + workspace switcher */}
-          <div className="space-y-2.5 border-b border-border bg-bg px-3 pt-3 pb-2.5 md:hidden">
+          <div className="space-y-2 border-b border-border bg-bg px-3 pt-2.5 pb-2 md:hidden">
             <div className="flex items-center gap-2">
               <div className="relative min-w-0 flex-1">
-                <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-faint" />
+                <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-faint" />
                 <input
                   type="search"
                   value={filter}
@@ -346,14 +358,14 @@ export function WorkspacePage() {
                   placeholder={t("workspace.filterPlaceholder")}
                   aria-label={t("workspace.filterPlaceholder")}
                   disabled={!workspace}
-                  className="h-11 w-full rounded-full border border-border bg-surface2 pr-9 pl-10 text-base text-text placeholder:text-faint focus:border-accent/60 focus:ring-2 focus:ring-accent/15 focus:outline-none disabled:opacity-50"
+                  className="h-10 w-full rounded-full border border-border bg-surface2 pr-9 pl-9 text-base text-text placeholder:text-faint focus:border-accent/60 focus:ring-2 focus:ring-accent/15 focus:outline-none disabled:opacity-50"
                 />
                 {filter ? (
                   <button
                     type="button"
                     onClick={() => setFilter("")}
                     aria-label={t("workspace.clearFilter")}
-                    className="absolute top-1/2 right-2 flex h-7 w-7 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full text-faint hover:bg-surface3 hover:text-text"
+                    className="absolute top-1/2 right-1.5 flex h-7 w-7 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full text-faint hover:bg-surface3 hover:text-text"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -365,9 +377,9 @@ export function WorkspacePage() {
                 disabled={!workspace}
                 title={t("workspace.askOvo")}
                 aria-label={t("workspace.askOvo")}
-                className="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full border border-accent/25 bg-accent/12 text-accent transition-colors hover:bg-accent/20 focus-visible:ring-2 focus-visible:ring-accent/40 focus-visible:outline-none disabled:opacity-45"
+                className="flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full border border-accent/25 bg-accent/12 text-accent transition-colors hover:bg-accent/20 focus-visible:ring-2 focus-visible:ring-accent/40 focus-visible:outline-none disabled:opacity-45"
               >
-                <Sparkles className="h-5 w-5" />
+                <Sparkles className="h-4.5 w-4.5" />
               </button>
             </div>
 
@@ -376,6 +388,7 @@ export function WorkspacePage() {
                 <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5">
                   {workspaces.map((item) => {
                     const active = item.id === workspaceId;
+                    const shared = isSharedWorkspace(item, currentUserId);
                     return (
                       <button
                         key={item.id}
@@ -392,9 +405,23 @@ export function WorkspacePage() {
                           <Lock className="h-3 w-3 shrink-0" />
                         ) : null}
                         <span>{formatWorkspaceShortLabel(item, wsLabels)}</span>
+                        {shared ? (
+                          <span className="rounded bg-surface2 px-1 py-0.5 text-[10px] leading-none text-faint">
+                            {t("workspace.shared")}
+                          </span>
+                        ) : null}
                       </button>
                     );
                   })}
+                  <button
+                    type="button"
+                    onClick={() => setNewWsOpen(true)}
+                    title={t("workspace.newWorkspace")}
+                    aria-label={t("workspace.newWorkspace")}
+                    className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full border border-border bg-surface text-muted transition-colors hover:border-border-strong hover:text-text"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
                 </div>
                 {workspace && !workspace.isDefault && !readOnly ? (
                   <div className="flex shrink-0 items-center gap-0.5">
@@ -586,8 +613,8 @@ export function WorkspacePage() {
               {t("workspace.uploadHint")}
             </span>
 
-            {/* Mobile sort menu + refresh button */}
-            <div className="flex shrink-0 items-center gap-1 md:hidden">
+            {/* Mobile sort menu + list/grid toggle + refresh */}
+            <div className="flex shrink-0 items-center gap-0.5 md:hidden">
               <div ref={sortMenuRef} className="relative">
                 <button
                   type="button"
@@ -639,6 +666,20 @@ export function WorkspacePage() {
               </div>
               <button
                 type="button"
+                onClick={() => setViewMode((prev) => (prev === "list" ? "grid" : "list"))}
+                title={viewMode === "list" ? t("workspace.viewGrid") : t("workspace.viewList")}
+                aria-label={viewMode === "list" ? t("workspace.viewGrid") : t("workspace.viewList")}
+                aria-pressed={viewMode === "grid"}
+                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-muted transition-colors hover:bg-surface2 hover:text-text"
+              >
+                {viewMode === "list" ? (
+                  <LayoutGrid className="h-3.5 w-3.5" />
+                ) : (
+                  <List className="h-3.5 w-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
                 onClick={refreshFiles}
                 disabled={!workspaceId}
                 title={t("workspace.refreshFiles")}
@@ -661,7 +702,7 @@ export function WorkspacePage() {
             </div>
           ) : null}
 
-          <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2 pb-24 md:px-4 md:py-3 md:pb-3">
+          <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2 pb-[calc(8.75rem+env(safe-area-inset-bottom))] md:px-4 md:py-3 md:pb-3 [@media(max-height:500px)]:pb-20">
             {workspacesQuery.isLoading ? (
               <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted">
                 <Spinner className="h-4 w-4" />
@@ -693,25 +734,36 @@ export function WorkspacePage() {
                 description={t("workspace.emptyHint")}
               />
             ) : (
-              <WorkspaceFileList
-                workspaceId={workspaceId}
-                entries={entries}
-                selectedPath={selectedFile?.path}
-                onOpenFolder={openFolder}
-                onSelectFile={(entry) => {
-                  setSelectedFile(entry);
-                  setConfirmPath(null);
-                }}
-                onAskOvo={handleAskAboutFile}
-                onRequestDelete={(entry) => setDeleteTarget(entry)}
-                readOnly={readOnly}
-                confirmPath={confirmPath}
-                setConfirmPath={setConfirmPath}
-                onDelete={(entry) => void deleteEntry(entry)}
-                busyPath={busyPath}
-                sort={sort}
-                onToggleSort={handleToggleSort}
-              />
+              <>
+                <WorkspaceFileList
+                  workspaceId={workspaceId}
+                  entries={entries}
+                  selectedPath={selectedFile?.path}
+                  onOpenFolder={openFolder}
+                  onSelectFile={(entry) => {
+                    setSelectedFile(entry);
+                    setConfirmPath(null);
+                  }}
+                  onAskOvo={handleAskAboutFile}
+                  onRequestDelete={(entry) => setDeleteTarget(entry)}
+                  readOnly={readOnly}
+                  confirmPath={confirmPath}
+                  setConfirmPath={setConfirmPath}
+                  onDelete={(entry) => void deleteEntry(entry)}
+                  busyPath={busyPath}
+                  sort={sort}
+                  onToggleSort={handleToggleSort}
+                  viewMode={viewMode}
+                />
+                <div className="mt-3 flex items-center justify-between border-t border-border/60 px-2.5 pt-2.5 text-[11px] text-faint md:hidden">
+                  <span>{t("workspace.itemsSummary", { count: entries.length })}</span>
+                  {totalVisibleFileBytes > 0 ? (
+                    <span className="font-mono tabular-nums">
+                      {formatBytes(totalVisibleFileBytes)}
+                    </span>
+                  ) : null}
+                </div>
+              </>
             )}
           </div>
 
@@ -750,7 +802,7 @@ export function WorkspacePage() {
         {/* Mobile Google Drive-style floating "+" action button */}
         <div
           ref={fabRef}
-          className="fixed right-4 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-30 flex flex-col items-end gap-2 md:hidden"
+          className="fixed right-4 bottom-[calc(4.75rem+env(safe-area-inset-bottom))] z-30 flex flex-col items-end gap-2 sm:bottom-6 md:hidden [@media(max-height:500px)]:bottom-4"
         >
           {fabOpen ? (
             <div
