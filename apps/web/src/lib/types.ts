@@ -344,6 +344,7 @@ export interface Device {
   isShared?: boolean;
   lastSeenAt?: string | null;
   createdAt?: string | null;
+  revokedAt?: string | null;
   appVersion?: string | null;
 }
 
@@ -362,6 +363,8 @@ export interface PairingCodeResponse {
 export interface Workspace {
   id: string;
   name: string;
+  ownerUserId?: string | null;
+  ownerName?: string | null;
   orgId?: string | null;
   orgName?: string | null;
   role?: string | null;

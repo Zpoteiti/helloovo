@@ -126,7 +126,13 @@ describe("self-config deferred toolset", () => {
     ]) {
       expect(isSelfConfigTool(removed)).toBe(false);
     }
-    // Verify workspace read tools are auto-allowed.
+    const wsCreate = searchSelfConfigTools("ovo_workspace_create").find(
+      (t) => t.name === "ovo_workspace_create",
+    );
+    expect(
+      Object.keys((wsCreate?.inputSchema as { properties?: Record<string, unknown> })?.properties ?? {}),
+    ).toEqual(["name"]);
+    // Verify workspace read tools are auto-allowed and ovo_workspace_create omits orgId.
     for (const readTool of ["ovo_workspace_list", "ovo_workspace_shares_list"]) {
       expect(isSelfConfigTool(readTool)).toBe(true);
       expect(engine.evaluate({ mode: "plan", toolName: readTool }).verdict).toBe("allow");

@@ -37,7 +37,7 @@ export function ResourceShareDialog({
   resourceName: string;
   onSaved?: () => void;
 }) {
-  const { lang } = useI18n();
+  const { t, lang } = useI18n();
   const queryClient = useQueryClient();
   const zh = lang === "zh";
   const roles = ROLE_OPTIONS_BY_TYPE[resourceType];
@@ -177,6 +177,11 @@ export function ResourceShareDialog({
       }
     >
       <div className="space-y-4">
+        {resourceType === "workspace" ? (
+          <p className="text-xs leading-relaxed text-muted">
+            {t("workspace.shareQuotaNote")}
+          </p>
+        ) : null}
         {error ? <InlineAlert tone="error">{error}</InlineAlert> : null}
 
         <div className="grid gap-2 rounded-xl border border-border bg-surface2/40 p-3 sm:grid-cols-[100px_1fr_110px_auto] sm:items-end">

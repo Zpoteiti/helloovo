@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import { db } from "../db/index.js";
-import { members, resourceShares, workspaces, type Workspace } from "../db/schema.js";
+import { resourceShares, workspaces, type Workspace } from "../db/schema.js";
 import {
   AccessDeniedError,
   ResourceNotFoundError,
@@ -40,28 +40,18 @@ export async function listEnrichedWorkspaces(userId: string): Promise<EnrichedWo
   }));
 }
 
-/** Create a personal or org workspace (caller must belong to `orgId` if provided). */
+/** Create a personal workspace owned by `userId` (share with orgs/groups/users via `resource_shares`). */
 export async function createWorkspace(
   userId: string,
-  input: { name: string; orgId?: string },
+  input: { name: string },
 ): Promise<Workspace> {
-  if (input.orgId) {
-    const [member] = await db
-      .select({ id: members.id })
-      .from(members)
-      .where(and(eq(members.userId, userId), eq(members.organizationId, input.orgId)))
-      .limit(1);
-    if (!member) {
-      throw new AccessDeniedError("Not a member of that organization");
-    }
-  }
   const id = crypto.randomUUID();
   const [created] = await db
     .insert(workspaces)
     .values({
       id,
-      ownerUserId: input.orgId ? null : userId,
-      orgId: input.orgId ?? null,
+      ownerUserId: userId,
+      orgId: null,
       name: input.name,
       storagePrefix: `workspaces/${id}`,
     })

@@ -183,6 +183,13 @@ type DeviceRpcCommand =
       action: "updateLiveDeviceName";
       deviceId: string;
       name: string;
+    }
+  | {
+      action: "updateLiveDeviceOwner";
+      deviceId: string;
+      ownerUserId: string;
+      ownerName: string;
+      name?: string;
     };
 
 const DEVICES_REDIS_HASH = "ovo:devices";
@@ -406,6 +413,44 @@ export function updateLiveDeviceName(deviceId: string, name: string): void {
   const rpc = rpcIfRemote(deviceId, { action: "updateLiveDeviceName", deviceId, name });
   if (remote && rpc) {
     remote.name = name;
+    void rpc.catch(() => undefined);
+  }
+}
+
+function updateLocalLiveDeviceOwner(
+  deviceId: string,
+  ownerUserId: string,
+  ownerName: string,
+  name?: string,
+): boolean {
+  const conn = connections.get(deviceId);
+  if (!conn) return false;
+  conn.userId = ownerUserId;
+  conn.ownerName = ownerName;
+  if (name !== undefined) conn.name = name;
+  void syncDeviceToRedis(conn);
+  return true;
+}
+
+export function updateLiveDeviceOwner(
+  deviceId: string,
+  newOwnerUserId: string,
+  newOwnerName: string,
+  newName?: string,
+): void {
+  if (updateLocalLiveDeviceOwner(deviceId, newOwnerUserId, newOwnerName, newName)) return;
+  const remote = remoteDevices.get(deviceId);
+  const rpc = rpcIfRemote(deviceId, {
+    action: "updateLiveDeviceOwner",
+    deviceId,
+    ownerUserId: newOwnerUserId,
+    ownerName: newOwnerName,
+    ...(newName !== undefined ? { name: newName } : {}),
+  });
+  if (remote && rpc) {
+    remote.userId = newOwnerUserId;
+    remote.ownerName = newOwnerName;
+    if (newName !== undefined) remote.name = newName;
     void rpc.catch(() => undefined);
   }
 }
@@ -814,6 +859,15 @@ export function initDeviceGatewayCluster(): void {
           };
         case "updateLiveDeviceName":
           return { updated: updateLocalLiveDeviceName(cmd.deviceId, cmd.name) };
+        case "updateLiveDeviceOwner":
+          return {
+            updated: updateLocalLiveDeviceOwner(
+              cmd.deviceId,
+              cmd.ownerUserId,
+              cmd.ownerName,
+              cmd.name,
+            ),
+          };
       }
     },
   );
