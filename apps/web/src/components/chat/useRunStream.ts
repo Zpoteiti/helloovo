@@ -4,29 +4,22 @@ import type {
   AskQuestionPrompt,
   AskQuestionRequestedEvent,
   AskQuestionResolvedEvent,
-  MessageError,
   PendingApproval,
   PendingQuestion,
   RunStreamEvent,
-  ToolCallRecord,
 } from "../../lib/types";
+import {
+  applyLiveRunEvent,
+  createInitialLiveRun,
+  type LiveRunState,
+} from "./messageSegments";
 
 type IncomingRunEvent =
   | RunStreamEvent
   | AskQuestionRequestedEvent
   | AskQuestionResolvedEvent;
 
-export interface LiveRun {
-  runId: string;
-  content: string;
-  thinking: string;
-  toolCalls: ToolCallRecord[];
-  error: MessageError | null;
-  failed: boolean;
-  status: string;
-  startedAt: string;
-  thinkingActive: boolean;
-}
+export type LiveRun = LiveRunState;
 
 interface RunStreamOptions {
   onApprovalRequired?: (approval: PendingApproval) => void;
@@ -92,82 +85,15 @@ export function useRunStream(options: RunStreamOptions) {
       const incoming = event as IncomingRunEvent;
       switch (incoming.type) {
         case "step_start":
-          updateLive((prev) => ({ ...prev, thinkingActive: true }));
-          break;
         case "reasoning_delta":
-          updateLive((prev) => ({
-            ...prev,
-            thinking: prev.thinking + incoming.text,
-            thinkingActive: true,
-          }));
-          break;
         case "text_delta":
-          updateLive((prev) => ({
-            ...prev,
-            content: prev.content + incoming.text,
-            thinkingActive: false,
-          }));
-          break;
         case "tool_call":
-          updateLive((prev) => ({
-            ...prev,
-            thinkingActive: false,
-            toolCalls: [
-              ...prev.toolCalls.filter((item) => item.toolCallId !== incoming.toolCallId),
-              {
-                toolCallId: incoming.toolCallId,
-                toolName: incoming.toolName,
-                targetDevice: incoming.targetDevice,
-                args: incoming.args,
-                status: "running",
-              },
-            ],
-          }));
-          break;
         case "tool_result":
-          updateLive((prev) => {
-            const exists = prev.toolCalls.some((item) => item.toolCallId === incoming.toolCallId);
-            const updated: ToolCallRecord = {
-              toolCallId: incoming.toolCallId,
-              toolName: incoming.toolName,
-              ok: incoming.ok,
-              durationMs: incoming.durationMs,
-              summary: incoming.summary,
-              status: incoming.ok ? "ok" : "error",
-              ...(incoming.images && incoming.images.length > 0 ? { images: incoming.images } : {}),
-            };
-            return {
-              ...prev,
-              toolCalls: exists
-                ? prev.toolCalls.map((item) =>
-                    item.toolCallId === incoming.toolCallId ? { ...item, ...updated } : item,
-                  )
-                : [...prev.toolCalls, updated],
-            };
-          });
+        case "error":
+          updateLive((prev) => applyLiveRunEvent(prev, incoming));
           break;
-        case "approval_required": {
-          updateLive((prev) => {
-            const exists = prev.toolCalls.some((item) => item.toolCallId === incoming.toolCallId);
-            const updated: ToolCallRecord = {
-              toolCallId: incoming.toolCallId,
-              toolName: incoming.toolName,
-              targetDevice: incoming.targetDevice,
-              args: incoming.argsSummary,
-              status: "pending_approval",
-            };
-            return {
-              ...prev,
-              thinkingActive: false,
-              toolCalls: exists
-                ? prev.toolCalls.map((item) =>
-                    item.toolCallId === incoming.toolCallId
-                      ? { ...item, status: "pending_approval", toolName: incoming.toolName }
-                      : item,
-                  )
-                : [...prev.toolCalls, updated],
-            };
-          });
+        case "approval_required":
+          updateLive((prev) => applyLiveRunEvent(prev, incoming));
           optionsRef.current.onApprovalRequired?.({
             id: incoming.approvalId,
             toolCallId: incoming.toolCallId,
@@ -180,45 +106,16 @@ export function useRunStream(options: RunStreamOptions) {
             createdAt: new Date().toISOString(),
           });
           break;
-        }
         case "approval_resolved":
           optionsRef.current.onApprovalResolved?.(incoming.approvalId);
-          updateLive((prev) => ({
-            ...prev,
-            toolCalls: prev.toolCalls.map((item) =>
-              item.status === "pending_approval"
-                ? { ...item, status: incoming.status === "approved" ? "running" : "error" }
-                : item,
-            ),
-          }));
+          updateLive((prev) => applyLiveRunEvent(prev, incoming));
           break;
-        case "ask_question_requested": {
+        case "ask_question_requested":
           questionMetaRef.current.set(incoming.questionId, {
             toolCallId: incoming.toolCallId,
             questions: incoming.questions,
           });
-          updateLive((prev) => {
-            const exists = prev.toolCalls.some(
-              (item) => item.toolCallId === incoming.toolCallId,
-            );
-            const updated: ToolCallRecord = {
-              toolCallId: incoming.toolCallId,
-              toolName: "ask_question",
-              args: { questions: incoming.questions },
-              status: "pending_approval",
-            };
-            return {
-              ...prev,
-              thinkingActive: false,
-              toolCalls: exists
-                ? prev.toolCalls.map((item) =>
-                    item.toolCallId === incoming.toolCallId
-                      ? { ...item, status: "pending_approval", toolName: "ask_question" }
-                      : item,
-                  )
-                : [...prev.toolCalls, updated],
-            };
-          });
+          updateLive((prev) => applyLiveRunEvent(prev, incoming));
           optionsRef.current.onAskQuestionRequested?.({
             questionId: incoming.questionId,
             conversationId: incoming.conversationId,
@@ -228,31 +125,10 @@ export function useRunStream(options: RunStreamOptions) {
             expiresAt: incoming.expiresAt,
           });
           break;
-        }
         case "ask_question_resolved": {
           const meta = questionMetaRef.current.get(incoming.questionId);
           optionsRef.current.onAskQuestionResolved?.(incoming);
-          if (meta) {
-            updateLive((prev) => ({
-              ...prev,
-              toolCalls: prev.toolCalls.map((item) =>
-                item.toolCallId === meta.toolCallId
-                  ? {
-                      ...item,
-                      ok: incoming.status === "answered",
-                      status: incoming.status === "answered" ? "ok" : "error",
-                      askQuestion: {
-                        questionId: incoming.questionId,
-                        status: incoming.status,
-                        questions: meta.questions,
-                        ...(incoming.answers ? { answers: incoming.answers } : {}),
-                        ...(incoming.reason !== undefined ? { reason: incoming.reason } : {}),
-                      },
-                    }
-                  : item,
-              ),
-            }));
-          }
+          updateLive((prev) => applyLiveRunEvent(prev, incoming, meta));
           break;
         }
         case "usage":
@@ -261,20 +137,8 @@ export function useRunStream(options: RunStreamOptions) {
             limit: incoming.contextLimit ?? null,
           });
           break;
-        case "error":
-          updateLive((prev) => ({
-            ...prev,
-            error: { code: incoming.code, message: incoming.message },
-            failed: true,
-            thinkingActive: false,
-          }));
-          break;
         case "done": {
-          updateLive((prev) => ({
-            ...prev,
-            status: incoming.status,
-            thinkingActive: false,
-          }));
+          updateLive((prev) => applyLiveRunEvent(prev, incoming));
           setStreaming(false);
           const finalLive = liveRef.current;
           if (finalLive) optionsRef.current.onDone?.(incoming.runId, incoming.status, finalLive);
@@ -294,17 +158,7 @@ export function useRunStream(options: RunStreamOptions) {
       const controller = new AbortController();
       abortRef.current = controller;
       seqRef.current = afterSeq;
-      const initial: LiveRun = {
-        runId,
-        content: "",
-        thinking: "",
-        toolCalls: [],
-        error: null,
-        failed: false,
-        status: "running",
-        startedAt: new Date().toISOString(),
-        thinkingActive: true,
-      };
+      const initial = createInitialLiveRun(runId);
       liveRef.current = initial;
       setLiveState(initial);
       setStreaming(true);

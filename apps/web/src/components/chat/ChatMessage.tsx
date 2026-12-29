@@ -1,12 +1,11 @@
 import { AlertCircle, CreditCard, ExternalLink, FileText, Phone } from "lucide-react";
 import { formatBytes, formatTime } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
-import type { ChatAttachment, MessageError, ToolCallRecord } from "../../lib/types";
+import type { ChatAttachment, MessageError } from "../../lib/types";
 import { Markdown } from "../Markdown";
-import { WorkTraceCard } from "../WorkTraceCard";
 import { OvOLogo } from "../Logo";
 import { AskQuestionSummaryCard } from "./AskQuestionCard";
-import { ThinkingBlock } from "./ThinkingBlock";
+import { WorkSegmentGroup, type MessageSegment } from "./WorkSegmentGroup";
 import { cn } from "../ui";
 
 function isPdfAttachment(att: ChatAttachment): boolean {
@@ -86,8 +85,7 @@ export interface ChatMessageViewProps {
   role: string;
   userName: string;
   content: string;
-  thinking?: string;
-  toolCalls?: ToolCallRecord[];
+  segments?: MessageSegment[];
   attachments?: ChatAttachment[];
   error?: MessageError | string | null;
   failed?: boolean;
@@ -102,8 +100,7 @@ export function ChatMessageView({
   role,
   userName,
   content,
-  thinking,
-  toolCalls,
+  segments,
   attachments,
   error,
   failed,
@@ -233,21 +230,22 @@ export function ChatMessageView({
 
   const errorObj = errorInfo(error);
   const hasError = Boolean(errorObj.code || errorObj.message) || Boolean(failed);
-  const askQuestionCalls = (toolCalls ?? []).filter(
-    (call) => call.toolName === "ask_question" && Boolean(call.askQuestion),
+  const renderedSegments: MessageSegment[] =
+    segments && segments.length > 0
+      ? segments
+      : content
+        ? [{ kind: "text", key: "text-fallback", content }]
+        : [];
+  const lastTextIdx = renderedSegments.reduce(
+    (acc, seg, idx) => (seg.kind === "text" ? idx : acc),
+    -1,
   );
-  const visibleToolCalls = (toolCalls ?? []).filter((call) => {
-    if (call.toolName === "todowrite") {
-      return call.ok === false || call.status === "error";
-    }
-    if (call.toolName === "ask_question") {
-      return !call.askQuestion && call.status === "error";
-    }
-    return true;
-  });
-  const showTrace = visibleToolCalls.length > 0;
-  const toolImages = (toolCalls ?? []).flatMap((call) => call.images ?? []);
-  const showEmptyStreaming = streaming && !content && !thinking && !showTrace;
+  const lastWorkIdx = renderedSegments.reduce(
+    (acc, seg, idx) => (seg.kind === "work" ? idx : acc),
+    -1,
+  );
+  const trailingWorkIsActive = Boolean(streaming && lastWorkIdx > lastTextIdx);
+  const showEmptyStreaming = streaming && renderedSegments.length === 0;
 
   return (
     <div className="flex gap-2 sm:gap-3">
@@ -278,37 +276,59 @@ export function ChatMessageView({
           ) : null}
         </div>
 
-        {thinking ? <ThinkingBlock content={thinking} active={thinkingActive} /> : null}
-
-        {showTrace ? (
-          <WorkTraceCard items={visibleToolCalls} failed={failed || hasError} running={streaming} />
-        ) : null}
-
-        {askQuestionCalls.map((call) => (
-          <AskQuestionSummaryCard
-            key={call.toolCallId}
-            summary={call.askQuestion!}
-          />
-        ))}
-
-        {toolImages.length > 0 ? (
-          <div className="mb-3 flex flex-wrap gap-2.5">
-            {toolImages.map((img, idx) => (
-              <a
-                key={`${img.url}-${idx}`}
-                href={img.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="group block max-w-full overflow-hidden rounded-xl border border-border bg-surface transition-colors hover:border-accent/60"
-              >
-                <img
-                  src={img.url}
-                  alt={img.name || "Screenshot"}
-                  loading="lazy"
-                  className="max-h-96 w-auto max-w-full object-contain"
-                />
-              </a>
-            ))}
+        {renderedSegments.length > 0 ? (
+          <div className="space-y-3">
+            {renderedSegments.map((seg, idx) => {
+              if (seg.kind === "work") {
+                const isActiveWork = trailingWorkIsActive && idx === lastWorkIdx;
+                return (
+                  <WorkSegmentGroup
+                    key={seg.key}
+                    steps={seg.steps}
+                    running={isActiveWork}
+                    thinkingActive={isActiveWork && Boolean(thinkingActive)}
+                  />
+                );
+              }
+              if (seg.kind === "ask_question") {
+                return (
+                  <AskQuestionSummaryCard
+                    key={seg.key}
+                    summary={seg.call.askQuestion!}
+                  />
+                );
+              }
+              if (seg.kind === "images") {
+                return (
+                  <div key={seg.key} className="flex flex-wrap gap-2.5">
+                    {seg.images.map((img, imgIdx) => (
+                      <a
+                        key={`${img.url}-${imgIdx}`}
+                        href={img.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="group block max-w-full overflow-hidden rounded-xl border border-border bg-surface transition-colors hover:border-accent/60"
+                      >
+                        <img
+                          src={img.url}
+                          alt={img.name || "Screenshot"}
+                          loading="lazy"
+                          className="max-h-96 w-auto max-w-full object-contain"
+                        />
+                      </a>
+                    ))}
+                  </div>
+                );
+              }
+              const isStreamingText = Boolean(
+                streaming && !trailingWorkIsActive && idx === lastTextIdx,
+              );
+              return (
+                <div key={seg.key} className={isStreamingText ? "stream-caret" : undefined}>
+                  <Markdown content={seg.content} />
+                </div>
+              );
+            })}
           </div>
         ) : null}
 
@@ -326,12 +346,6 @@ export function ChatMessageView({
               />
             </span>
             <span className="text-xs text-muted">{t("chat.thinking")}</span>
-          </div>
-        ) : null}
-
-        {content ? (
-          <div className={streaming ? "stream-caret" : undefined}>
-            <Markdown content={content} />
           </div>
         ) : null}
 

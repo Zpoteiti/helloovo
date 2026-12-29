@@ -316,6 +316,32 @@ details > summary::-webkit-details-marker {
   display: none;
 }
 
+/* 3-level chronological work disclosure (native <details> + progressive-enhancement animation) */
+details.ovo-disclosure > summary .ovo-chev {
+  display: inline-flex;
+  transform: rotate(0deg);
+}
+details.ovo-disclosure[open] > summary .ovo-chev {
+  transform: rotate(90deg);
+}
+details.ovo-disclosure::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+details.ovo-disclosure:not([open])::details-content {
+  block-size: 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  details.ovo-disclosure > summary .ovo-chev {
+    transition: transform 160ms ease-out;
+  }
+  details.ovo-disclosure::details-content {
+    transition: block-size 220ms ease-out, content-visibility 220ms ease-out;
+    transition-behavior: allow-discrete;
+  }
+}
+
 /* Mobile slide-out navigation drawer (scroll-snap + scroll-driven backdrop) */
 .ovo-drawer {
   --drawer-width: min(280px, 82dvw, calc(100dvw - 32px));
