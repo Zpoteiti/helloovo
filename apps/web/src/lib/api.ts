@@ -492,7 +492,7 @@ export const api = {
 
   // Workspaces
   getWorkspaces: () => getList<Workspace>("/api/workspaces", ["workspaces"]),
-  createWorkspace: (input: { name: string; orgId?: string | null }) =>
+  createWorkspace: (input: { name: string }) =>
     request<Workspace>("/api/workspaces", { method: "POST", body: input }),
   deleteWorkspace: (id: string) =>
     request<{ ok: boolean }>(`/api/workspaces/${encodeURIComponent(id)}`, {

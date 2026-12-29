@@ -162,7 +162,7 @@ export interface ToolContext {
   mountedWorkspaces?: Array<{
     workspaceId: string;
     name: string;
-    ownerUserId?: string;
+    ownerUserId: string;
     storagePrefix: string;
     mountPath: string;
     writable: boolean;
@@ -533,7 +533,7 @@ function resolveCloudWorkspaceTarget(
         storagePrefix: ws.storagePrefix,
         mountPath: ws.mountPath,
         writable: ws.writable,
-        ownerUserId: ws.ownerUserId ?? ctx.userId,
+        ownerUserId: ws.ownerUserId,
         isDefault: ws.isDefault,
         relPath,
         displayPath: ws.isDefault ? relPath : (relPath ? `${ws.mountPath}/${relPath}` : ws.mountPath),
@@ -553,7 +553,7 @@ function resolveCloudWorkspaceTarget(
       storagePrefix: def.storagePrefix,
       mountPath: def.mountPath,
       writable: def.writable,
-      ownerUserId: def.ownerUserId ?? ctx.userId,
+      ownerUserId: def.ownerUserId,
       isDefault: true,
       relPath,
       displayPath: relPath,
@@ -1264,7 +1264,13 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         overwrite: Boolean(args.overwrite),
       };
       if (ctx.fileTransfer) return ctx.fileTransfer(transferInput);
-      return executeFileTransfer(ctx, transferInput);
+      const workspaceOwnerUserId = ctx.mountedWorkspaces?.find(
+        (item) => item.storagePrefix === ctx.workspacePrefix,
+      )?.ownerUserId;
+      return executeFileTransfer(
+        { ...ctx, ownerUserId: workspaceOwnerUserId ?? ctx.userId },
+        transferInput,
+      );
     },
   );
 

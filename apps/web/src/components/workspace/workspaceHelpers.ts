@@ -74,6 +74,17 @@ export function sortWorkspaceEntries(
   });
 }
 
+export function isSharedWorkspace(
+  workspace: Workspace,
+  currentUserId?: string | null,
+): boolean {
+  if (workspace.isDefault) return false;
+  if (currentUserId && workspace.ownerUserId) {
+    return workspace.ownerUserId !== currentUserId;
+  }
+  return Boolean(workspace.orgId);
+}
+
 export function formatWorkspaceLabel(
   workspace: Workspace,
   labels: {
@@ -82,12 +93,13 @@ export function formatWorkspaceLabel(
     shared: string;
     personal: string;
   },
+  currentUserId?: string | null,
 ): string {
   if (workspace.isDefault) {
     return `${labels.defaultLabel} · ${labels.privateLabel}`;
   }
-  if (workspace.orgId) {
-    return `${workspace.orgName || labels.shared} · ${workspace.name}`;
+  if (isSharedWorkspace(workspace, currentUserId)) {
+    return `${workspace.ownerName || workspace.orgName || labels.shared} · ${workspace.name}`;
   }
   return `${labels.personal} · ${workspace.name}`;
 }

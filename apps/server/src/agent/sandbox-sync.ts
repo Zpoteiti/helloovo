@@ -55,7 +55,7 @@ export const SANDBOX_DEFAULT_MOUNT_PATH = "/workspaces/default";
 export interface SandboxMountPlan {
   workspaceId: string;
   name: string;
-  ownerUserId?: string;
+  ownerUserId: string;
   ownerName?: string;
   orgName?: string;
   storagePrefix: string;
@@ -96,12 +96,12 @@ export function resolveSandboxMountPlans(
     let mountPath = SANDBOX_DEFAULT_MOUNT_PATH;
     if (!ws.isDefault) {
       const baseSlug = slugifyWorkspaceName(ws.name);
-      const ownerOrOrgSlug = slugifyWorkspaceName(ws.orgName ?? ws.ownerName ?? "");
-      const hasLabel = Boolean((ws.orgName ?? ws.ownerName ?? "").trim());
+      const ownerLabel = (ws.ownerName ?? ws.orgName ?? "").trim();
+      const ownerSlug = slugifyWorkspaceName(ownerLabel);
       const shortId = `${baseSlug}-${ws.id.slice(0, 6).toLowerCase()}`;
       let slug = baseSlug;
       if (baseSlug === "default" || (slugCounts.get(baseSlug) ?? 0) > 1) {
-        slug = hasLabel ? `${baseSlug}-${ownerOrOrgSlug}` : shortId;
+        slug = ownerLabel ? `${baseSlug}-${ownerSlug}` : shortId;
       }
       mountPath = `${SANDBOX_WORKSPACES_ROOT}/${slug}`;
       if (usedPaths.has(mountPath)) {
@@ -115,7 +115,7 @@ export function resolveSandboxMountPlans(
     return {
       workspaceId: ws.id,
       name: ws.name,
-      ownerUserId: ws.ownerUserId ?? undefined,
+      ownerUserId: ws.ownerUserId,
       ownerName: ws.ownerName ?? undefined,
       orgName: ws.orgName ?? undefined,
       storagePrefix: ws.storagePrefix,
@@ -1362,7 +1362,7 @@ export class SandboxSyncSession {
           candidates.push(record);
         }
 
-        if (plan.ownerUserId && candidates.length > 0) {
+        if (candidates.length > 0) {
           ownerUsedBytes = await getUserWorkspaceUsage(plan.ownerUserId, this.storage)
             .then((u) => u.usedBytes)
             .catch((err) => { console.warn(`[sandbox-sync] quota usage lookup failed user=${plan.ownerUserId}`, err); return 0; });
@@ -1429,17 +1429,15 @@ export class SandboxSyncSession {
                 continue;
               }
               const existingSize = conflictCheck.existingSize;
-              if (plan.ownerUserId) {
-                const delta = size - existingSize;
-                if (ownerUsedBytes + delta > config.workspaceQuotaBytes) {
-                  releaseAndSkip(
-                    `${plan.mountPath}/${relPath}: skipped (workspace storage quota exceeded)`,
-                  );
-                  continue;
-                }
-                ownerReservedDelta = delta;
-                ownerUsedBytes += ownerReservedDelta;
+              const delta = size - existingSize;
+              if (ownerUsedBytes + delta > config.workspaceQuotaBytes) {
+                releaseAndSkip(
+                  `${plan.mountPath}/${relPath}: skipped (workspace storage quota exceeded)`,
+                );
+                continue;
               }
+              ownerReservedDelta = delta;
+              ownerUsedBytes += ownerReservedDelta;
 
               let uploadedBytes = size;
               let uploadedDirect = false;
@@ -1483,18 +1481,16 @@ export class SandboxSyncSession {
                   );
                   continue;
                 }
-                if (plan.ownerUserId) {
-                  const newDelta = bytes.byteLength - existingSize;
-                  const deltaAdjust = newDelta - ownerReservedDelta;
-                  if (ownerUsedBytes + deltaAdjust > config.workspaceQuotaBytes) {
-                    releaseAndSkip(
-                      `${plan.mountPath}/${relPath}: skipped (workspace storage quota exceeded)`,
-                    );
-                    continue;
-                  }
-                  ownerUsedBytes += deltaAdjust;
-                  ownerReservedDelta = newDelta;
+                const newDelta = bytes.byteLength - existingSize;
+                const deltaAdjust = newDelta - ownerReservedDelta;
+                if (ownerUsedBytes + deltaAdjust > config.workspaceQuotaBytes) {
+                  releaseAndSkip(
+                    `${plan.mountPath}/${relPath}: skipped (workspace storage quota exceeded)`,
+                  );
+                  continue;
                 }
+                ownerUsedBytes += deltaAdjust;
+                ownerReservedDelta = newDelta;
                 reservedBytes += totalAdjust;
                 totalReserved = bytes.byteLength;
                 await this.storage.write(storageKey, bytes);
