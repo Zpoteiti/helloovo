@@ -215,4 +215,26 @@ describe("compaction", () => {
     expect(generateTextMock).not.toHaveBeenCalled();
     expect(appendMessageMock).not.toHaveBeenCalled();
   });
+
+  it("injects user guidance instruction into the LLM compaction system prompt", async () => {
+    listMessagesMock.mockResolvedValueOnce([
+      msgRow(1, "user", [{ type: "text", text: "Keep the IBKR account rules" }]),
+      msgRow(2, "assistant", [{ type: "text", text: "Noted" }]),
+    ]);
+    generateTextMock.mockResolvedValueOnce({ text: "- IBKR rules preserved" });
+    appendMessageMock.mockResolvedValueOnce({
+      ...msgRow(3, "assistant", []),
+      isCompactedSummary: true,
+    });
+
+    await compactConversation("c1", "u1", {
+      languageModel: {} as never,
+      source: "manual",
+      instruction: "保留所有风控参数",
+    });
+
+    expect(generateTextMock).toHaveBeenCalledTimes(1);
+    const callArg = generateTextMock.mock.calls[0]![0] as { system: string };
+    expect(callArg.system).toContain("保留所有风控参数");
+  });
 });

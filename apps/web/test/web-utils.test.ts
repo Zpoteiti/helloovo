@@ -4,6 +4,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { ApiError, errorText, normalizeMessagesWithToolResults } from "../src/lib/api-core";
 import { Markdown } from "../src/components/Markdown";
 import { detectClientPlatform, formatDuration } from "../src/lib/format";
+import {
+  composeMessageWithSkills,
+  findActiveSlashToken,
+  removeSlashToken,
+  unpackChipToText,
+} from "../src/components/chat/slashTokens";
 import { approvalArgsOf } from "../src/components/chat/ApprovalCard";
 import {
   applyLiveRunEvent,
@@ -1276,5 +1282,33 @@ describe("detectClientPlatform", () => {
         "Win32",
       ),
     ).toBe("win32");
+  });
+});
+
+describe("slashTokens", () => {
+  it("triggers at start or after whitespace, never when glued to text or URLs", () => {
+    expect(findActiveSlashToken("/compact")).toEqual({ start: 0, end: 8, query: "compact" });
+    expect(findActiveSlashToken("你好啊 /comp")).toEqual({ start: 4, end: 9, query: "comp" });
+    expect(findActiveSlashToken("你好啊 /")).toEqual({ start: 4, end: 5, query: "" });
+    expect(findActiveSlashToken("你好啊/compact")).toBeNull();
+    expect(findActiveSlashToken("https://example.com/compact")).toBeNull();
+    expect(findActiveSlashToken("/workspaces/default")).toBeNull();
+    expect(findActiveSlashToken("你好 /compact 后文", 11)).toEqual({
+      start: 3,
+      end: 11,
+      query: "compact",
+    });
+  });
+
+  it("removes matched token cleanly, unpacks chips minus trailing char, and composes skills", () => {
+    const token = findActiveSlashToken("你好啊 /compact 后文", 12)!;
+    expect(removeSlashToken("你好啊 /compact 后文", token)).toEqual({
+      text: "你好啊 后文",
+      caret: 3,
+    });
+    expect(unpackChipToText("/compact", "")).toEqual({ text: "/compac", caret: 7 });
+    expect(unpackChipToText("/new", "第一句话")).toEqual({ text: "/ne 第一句话", caret: 3 });
+    expect(composeMessageWithSkills(["/ibkr"], "查持仓")).toBe("/ibkr 查持仓");
+    expect(composeMessageWithSkills([], "  hello  ")).toBe("hello");
   });
 });

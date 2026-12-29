@@ -40,6 +40,7 @@ import {
 } from "../memory/service.js";
 import { defaultWorkspacePrefix } from "../workspaces/default.js";
 import { ApiHttpError, parseJsonBody, requireUser } from "./helpers.js";
+import { resyncDreamForUserTimezone } from "../scheduler/boss.js";
 
 export const meRoutes = new Hono();
 
@@ -355,6 +356,11 @@ meRoutes.patch("/api/me", async (c) => {
       target: userPreferences.userId,
       set: update,
     });
+  if (body.timezone) {
+    await resyncDreamForUserTimezone(user.id, body.timezone).catch((err) => {
+      console.warn(`[me] dream timezone resync failed user=${user.id}`, err);
+    });
+  }
   const [prefs] = await db
     .select()
     .from(userPreferences)
