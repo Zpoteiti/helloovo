@@ -19,66 +19,20 @@ import {
   withTraceModelAliasContext,
 } from "../src/observability/langfuse.js";
 import { llmSafeFetch, safeFetch } from "../src/lib/safe-fetch.js";
-import type { SandboxInstance } from "../src/agent/sandbox.js";
-import type { WorkspaceStorage } from "../src/storage/index.js";
+import { createFakeStorage } from "./helpers/memory-storage.js";
+import { createFakeSandbox } from "./helpers/fake-sandbox.js";
 
 function makeFakeStorage(initial: Record<string, string> = {}) {
-  const map = new Map<string, Buffer>(
-    Object.entries(initial).map(([k, v]) => [k, Buffer.from(v, "utf8")]),
-  );
-  const storage: WorkspaceStorage = {
-    async list(prefix: string) {
-      return Array.from(map.entries())
-        .filter(([k]) => k.startsWith(prefix))
-        .map(([key, buf]) => ({ key, size: buf.byteLength, lastModified: new Date() }));
-    },
-    async read(key: string) {
-      return map.get(key) ?? null;
-    },
-    async write(key: string, data: string | Buffer) {
-      map.set(key, typeof data === "string" ? Buffer.from(data, "utf8") : data);
-    },
-    async delete(key: string) {
-      map.delete(key);
-    },
-    async deletePrefix(prefix: string) {
-      let count = 0;
-      for (const k of Array.from(map.keys())) {
-        if (k.startsWith(prefix)) {
-          map.delete(k);
-          count += 1;
-        }
-      }
-      return count;
-    },
-  } as unknown as WorkspaceStorage;
+  const { storage, store: map } = createFakeStorage({
+    initial,
+    normalizePrefixSlash: false,
+    includeLastModified: true,
+  });
   return { storage, map };
 }
 
 function makeFakeSandbox() {
-  const writes: Array<{ path: string; content: string }> = [];
-  const sandbox: SandboxInstance = {
-    id: "sb-1",
-    async exec() {
-      return { exitCode: 0, stdout: "", stderr: "" };
-    },
-    async readFile() {
-      return Buffer.alloc(0);
-    },
-    async writeFile(p, data) {
-      writes.push({
-        path: p,
-        content: typeof data === "string" ? data : Buffer.from(data).toString("utf8"),
-      });
-    },
-    async listFiles() {
-      return [];
-    },
-    async renew() {},
-    async kill() {},
-    async close() {},
-  };
-  return { sandbox, writes };
+  return createFakeSandbox({ id: "sb-1", scanMode: "none" });
 }
 
 describe("workspace path normalization for cloud write/edit and sandbox mirror", () => {

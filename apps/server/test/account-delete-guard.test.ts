@@ -39,28 +39,16 @@ vi.mock("../src/storage/index.js", () => ({
 
 vi.mock("../src/db/index.js", async () => {
   const schema = await import("../src/db/schema.js");
+  const { createSimpleSelectDb } = await import("./helpers/mock-db.js");
   const rowsFor = (table: unknown) => {
     if (table === schema.users) return [state.user];
-    if (table === schema.members) return [];
     if (table === schema.devices) return state.devices;
     if (table === schema.workspaces) return state.workspaces;
     return [];
   };
   return {
     db: {
-      select: () => ({
-        from: (table: unknown) => {
-          const chain = {
-            innerJoin: () => chain,
-            where: () => chain,
-            groupBy: async () => [],
-            limit: async (n: number) => rowsFor(table).slice(0, n),
-            then: (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
-              Promise.resolve(rowsFor(table)).then(resolve, reject),
-          };
-          return chain;
-        },
-      }),
+      ...createSimpleSelectDb(rowsFor),
       delete: (table: unknown) => ({
         where: async () => {
           if (table === schema.users) state.deletedUsers += 1;

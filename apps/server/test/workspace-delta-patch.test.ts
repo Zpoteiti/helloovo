@@ -1,10 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getRedisClient } from "../src/infra/redis.js";
 import {
   SandboxSyncSession,
-  resolveSandboxMountPlans,
   type SyncStorage,
 } from "../src/agent/sandbox-sync.js";
 import {
@@ -15,112 +13,42 @@ import {
   manifestKeyForGen,
   setWorkspaceArchivePointer,
 } from "../src/agent/workspace-archive-cache.js";
-import type { SandboxInstance } from "../src/agent/sandbox.js";
-
-function sha(input: string | Buffer): string {
-  return createHash("sha256").update(input).digest("hex");
-}
+import { createFakeStorage, sha256Hex as sha } from "./helpers/memory-storage.js";
+import {
+  createFakeSandbox,
+  installArchiveLuaSupport,
+  makeTestMountPlan,
+} from "./helpers/fake-sandbox.js";
 
 function installCasArchiveLuaSupport(): void {
-  const client = getRedisClient();
-  const origEval = client.eval.bind(client);
-  client.eval = async (script: string, numkeys: number, ...args: (string | number)[]) => {
-    if (script.includes("local snapshotGen = tonumber")) {
-      const genKey = String(args[0]);
-      const archKey = String(args[1]);
-      const snapshotGen = Number.parseInt(String(args[2]), 10);
-      const payload = String(args[3]);
-      const cur = Number.parseInt((await client.get(genKey)) ?? "0", 10);
-      if (snapshotGen > cur) return [0, null];
-      const existingRaw = await client.get(archKey);
-      if (existingRaw) {
-        const parsed = JSON.parse(existingRaw) as { gen?: number };
-        if (typeof parsed.gen === "number" && parsed.gen >= snapshotGen) return [0, null];
-      }
-      await client.set(archKey, payload);
-      return [1, existingRaw];
-    }
-    if (script.includes("local cur = tonumber")) {
-      const genKey = String(args[0]);
-      const archKey = String(args[1]);
-      const expected = Number.parseInt(String(args[2]), 10);
-      const payload = String(args[3]);
-      const cur = Number.parseInt((await client.get(genKey)) ?? "0", 10);
-      if (cur !== expected) return [0, null];
-      const prev = await client.get(archKey);
-      await client.set(archKey, payload);
-      return [1, prev];
-    }
-    return origEval(script, numkeys, ...args);
-  };
+  installArchiveLuaSupport();
 }
 
 function makePlan(storagePrefix: string) {
-  return resolveSandboxMountPlans([
-    {
-      id: "ws-delta",
-      name: "Default",
-      storagePrefix,
-      ownerUserId: "u1",
-      role: "admin",
-      writable: true,
-      isDefault: true,
-    },
-  ])[0]!;
+  return makeTestMountPlan({ id: "ws-delta", storagePrefix });
 }
 
 type TestObject = { body: Buffer; etag: string };
 
 function makeDeltaEnv(prefix: string, initial: Record<string, TestObject>) {
-  const store = new Map<string, TestObject>(Object.entries(initial));
-  const listCalls: string[] = [];
-  const del = vi.fn(async (key: string) => {
-    store.delete(key);
-  });
-  const write = vi.fn(async (key: string, data: string | Buffer | Uint8Array) => {
-    const buf = typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data);
-    store.set(key, { body: buf, etag: `etag-${sha(buf).slice(0, 12)}` });
-  });
-  const presignGet = vi.fn(
-    async (key: string) =>
-      `https://r2.example.invalid/${encodeURIComponent(key)}?X-Amz-Signature=secret-get-sig`,
-  );
-  const presignPut = vi.fn(
-    async (key: string) =>
-      `https://r2.example.invalid/${encodeURIComponent(key)}?X-Amz-Signature=secret-put-sig`,
-  );
-  const storage: SyncStorage = {
-    async list(p) {
-      listCalls.push(p);
-      const normalized = p.endsWith("/") ? p : `${p}/`;
-      return [...store.entries()]
-        .filter(([k]) => k.startsWith(normalized))
-        .map(([key, obj]) => ({
-          key,
-          size: obj.body.byteLength,
-          etag: obj.etag,
-        }));
-    },
-    async read(key) {
-      return store.get(key)?.body ?? null;
-    },
-    write,
-    delete: del,
-    async head(key) {
-      const obj = store.get(key);
-      if (!obj) return null;
-      return { size: obj.body.byteLength, etag: obj.etag };
-    },
-    presignGet,
-    presignPut,
-  };
-
-  const execCalls: string[] = [];
-  const sandbox: SandboxInstance = {
+  const { store, etags, listCalls, del, write, presignGet, presignPut, storage } =
+    createFakeStorage({
+      initial: Object.fromEntries(Object.entries(initial).map(([k, v]) => [k, v.body])),
+      presign: true,
+      trackEtags: true,
+      includeEtagInList: true,
+      fixedEtag: (_k, buf) => `etag-${sha(buf).slice(0, 12)}`,
+      presignGetUrl: (key) =>
+        `https://r2.example.invalid/${encodeURIComponent(key)}?X-Amz-Signature=secret-get-sig`,
+      presignPutUrl: (key) =>
+        `https://r2.example.invalid/${encodeURIComponent(key)}?X-Amz-Signature=secret-put-sig`,
+    });
+  for (const [k, v] of Object.entries(initial)) etags.set(k, v.etag);
+  const { commands: execCalls, sandbox } = createFakeSandbox({
     id: "sbx-delta-1",
     provider: "opensandbox",
-    exec: vi.fn(async (cmd: string) => {
-      execCalls.push(cmd);
+    scanMode: "none",
+    extraExec(cmd) {
       if (cmd.includes("sha256sum -z -- ")) {
         const prefixWithSlash = `${prefix}/`;
         const quoted = cmd.split("sha256sum -z -- ")[1] ?? "";
@@ -129,8 +57,8 @@ function makeDeltaEnv(prefix: string, initial: Record<string, TestObject>) {
         );
         const stdout = matches
           .map((relPath) => {
-            const obj = store.get(`${prefixWithSlash}${relPath}`);
-            return obj ? `${sha(obj.body)}  ${relPath}\0` : "";
+            const buf = store.get(`${prefixWithSlash}${relPath}`);
+            return buf ? `${sha(buf)}  ${relPath}\0` : "";
           })
           .join("");
         return { exitCode: 0, stdout, stderr: "" };
@@ -139,21 +67,20 @@ function makeDeltaEnv(prefix: string, initial: Record<string, TestObject>) {
         const prefixWithSlash = `${prefix}/`;
         const entries = [...store.entries()].filter(([k]) => k.startsWith(prefixWithSlash));
         const hashes = entries
-          .map(([k, v]) => `${sha(v.body)}  ./${k.slice(prefixWithSlash.length)}\0`)
+          .map(([k, v]) => `${sha(v)}  ./${k.slice(prefixWithSlash.length)}\0`)
           .join("");
         const sizes = entries
-          .map(([k, v]) => `${v.body.byteLength}\0./${k.slice(prefixWithSlash.length)}\0`)
+          .map(([k, v]) => `${v.byteLength}\0./${k.slice(prefixWithSlash.length)}\0`)
           .join("");
         return { exitCode: 0, stdout: `${hashes}\0__OVO_SIZES__\0${sizes}`, stderr: "" };
       }
-      return { exitCode: 0, stdout: "", stderr: "" };
-    }),
-    writeFile: vi.fn(async () => undefined),
-    readFile: vi.fn(async () => Buffer.alloc(0)),
-    kill: vi.fn(async () => undefined),
-  };
+      return undefined;
+    },
+  });
+  sandbox.writeFile = vi.fn(async () => undefined);
+  sandbox.readFile = vi.fn(async () => Buffer.alloc(0));
 
-  return { store, listCalls, del, write, presignGet, presignPut, storage, execCalls, sandbox };
+  return { store, etags, listCalls, del, write, presignGet, presignPut, storage: storage as SyncStorage, execCalls, sandbox };
 }
 
 async function seedBaselineArchive(
@@ -169,11 +96,10 @@ async function seedBaselineArchive(
     const buf = Buffer.from(info.content, "utf8");
     manifestFiles[relPath] = { hash: sha(buf), size: buf.byteLength, etag: info.etag };
   }
-  env.store.set(archKey, { body: Buffer.from("fake-tarball"), etag: "etag-arch" });
-  env.store.set(manKey, {
-    body: Buffer.from(JSON.stringify({ gen, files: manifestFiles }), "utf8"),
-    etag: "etag-man",
-  });
+  env.store.set(archKey, Buffer.from("fake-tarball"));
+  env.etags.set(archKey, "etag-arch");
+  env.store.set(manKey, Buffer.from(JSON.stringify({ gen, files: manifestFiles }), "utf8"));
+  env.etags.set(manKey, "etag-man");
   await setWorkspaceArchivePointer(prefix, { gen, archiveKey: archKey, manifestKey: manKey }, gen);
   return { archKey, manKey };
 }
@@ -410,7 +336,8 @@ describe("workspace base tarball + ETag delta patch", () => {
 
     // Case 2: concurrent gen bump during compaction discards stale gen 2 repack and keeps gen 1 baseline.
     liveObjects[`${prefix}/a.txt`] = { body: Buffer.from("a-updated"), etag: "ea-2" };
-    env.store.set(`${prefix}/a.txt`, liveObjects[`${prefix}/a.txt`]!);
+    env.store.set(`${prefix}/a.txt`, liveObjects[`${prefix}/a.txt`]!.body);
+    env.etags.set(`${prefix}/a.txt`, liveObjects[`${prefix}/a.txt`]!.etag);
     await invalidateWorkspaceArchive(prefix); // gen = 2
 
     const origExec = env.sandbox.exec.bind(env.sandbox);

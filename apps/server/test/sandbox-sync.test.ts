@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   SandboxSyncSession,
@@ -6,97 +5,19 @@ import {
   resolveSandboxMountPlans,
 } from "../src/agent/sandbox-sync.js";
 import type { AccessibleWorkspaceInfo } from "../src/security/access.js";
-import type { SandboxInstance } from "../src/agent/sandbox.js";
-import type { WorkspaceStorage } from "../src/storage/index.js";
-
-function sha(text: string): string {
-  return createHash("sha256").update(text).digest("hex");
-}
+import { createFakeStorage, sha256Hex as sha } from "./helpers/memory-storage.js";
+import { createFakeSandbox } from "./helpers/fake-sandbox.js";
 
 function makeFakeStorage(initial: Record<string, string>) {
-  const store = new Map<string, Buffer>(
-    Object.entries(initial).map(([k, v]) => [k, Buffer.from(v, "utf8")]),
-  );
-  const storage: Pick<WorkspaceStorage, "list" | "read" | "write" | "delete"> = {
-    async list(prefix) {
-      const p = prefix.endsWith("/") ? prefix : `${prefix}/`;
-      return [...store.entries()]
-        .filter(([k]) => k.startsWith(p))
-        .map(([key, buf]) => ({ key, size: buf.byteLength }));
-    },
-    async read(key) {
-      return store.get(key) ?? null;
-    },
-    async write(key, data) {
-      store.set(key, typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data));
-    },
-    async delete(key) {
-      store.delete(key);
-    },
-  };
-  return { store, storage };
+  return createFakeStorage({ initial });
 }
 
 function makeFakeSandbox() {
-  const fs = new Map<string, Buffer>();
-  const commands: string[] = [];
-  let scanOverride: ((cmd: string) => string | null) | null = null;
-  const sandbox: SandboxInstance = {
+  return createFakeSandbox({
     id: "sbx-sync-1",
-    async exec(cmd) {
-      commands.push(cmd);
-      if (scanOverride) {
-        const out = scanOverride(cmd);
-        if (out !== null) return { exitCode: 0, stdout: out, stderr: "" };
-      }
-      if (cmd.startsWith("python3 -c ")) {
-        return { exitCode: 127, stdout: "", stderr: "python3 not found" };
-      }
-      if (cmd.startsWith("[ ! -L ")) {
-        const m = cmd.match(/^\[ ! -L '([^']+)' \]/);
-        const abs = m?.[1];
-        const buf = abs ? fs.get(abs) : undefined;
-        if (!buf) return { exitCode: 1, stdout: "", stderr: "missing" };
-        return { exitCode: 0, stdout: String(buf.byteLength), stderr: "" };
-      }
-      const cdMatch = cmd.match(/^if \[ -d '([^']+)' \]/);
-      if (cdMatch) {
-        const mount = cdMatch[1]!;
-        const prefix = `${mount}/`;
-        const parts: string[] = [];
-        for (const [abs, buf] of fs.entries()) {
-          if (!abs.startsWith(prefix)) continue;
-          const rel = abs.slice(prefix.length);
-          if (rel.includes("node_modules/") || rel.startsWith(".offload/")) continue;
-          parts.push(sha(buf.toString("utf8")), String(buf.byteLength), rel);
-        }
-        return { exitCode: 0, stdout: parts.length ? `${parts.join("\0")}\0` : "", stderr: "" };
-      }
-      return { exitCode: 0, stdout: "", stderr: "" };
-    },
-    async readFile(p) {
-      const buf = fs.get(p);
-      if (!buf) throw new Error(`missing ${p}`);
-      return buf;
-    },
-    async writeFile(p, data) {
-      fs.set(p, typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data));
-    },
-    async listFiles() {
-      return [];
-    },
-    async renew() {},
-    async kill() {},
-    async close() {},
-  };
-  return {
-    fs,
-    commands,
-    sandbox,
-    setScanOverride(fn: (cmd: string) => string | null) {
-      scanOverride = fn;
-    },
-  };
+    scanMode: "legacy",
+    skipNoiseDirs: true,
+  });
 }
 
 describe("sandbox workspace sync", () => {

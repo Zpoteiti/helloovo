@@ -61,15 +61,10 @@ vi.mock("../src/routes/helpers.js", async (importOriginal) => {
   };
 });
 
-vi.mock("../src/db/index.js", () => ({
-  db: {
-    select: () => ({
-      from: () => ({
-        where: async () => mockState.accounts,
-      }),
-    }),
-  },
-}));
+vi.mock("../src/db/index.js", async () => {
+  const { createSimpleSelectDb } = await import("./helpers/mock-db.js");
+  return { db: createSimpleSelectDb(() => mockState.accounts) };
+});
 
 import { config } from "../src/config.js";
 import { ApiHttpError } from "../src/routes/helpers.js";
