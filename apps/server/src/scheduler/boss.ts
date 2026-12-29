@@ -1,7 +1,9 @@
+import { and, eq, isNotNull, or } from "drizzle-orm";
 import { PgBoss } from "pg-boss";
-import type { HeartbeatInterval } from "@helloovo/shared";
+import { DreamConfigSchema, HeartbeatConfigSchema, type HeartbeatInterval } from "@helloovo/shared";
 import { config } from "../config.js";
-import { pool } from "../db/index.js";
+import { db, pool } from "../db/index.js";
+import { automationJobs, userPreferences } from "../db/schema.js";
 import {
   runCronTask,
   runDreamTask,
@@ -30,6 +32,67 @@ const HEARTBEAT_CRON: Record<Exclude<HeartbeatInterval, "off">, string> = {
   "2h": "0 */2 * * *",
   "6h": "0 */6 * * *",
 };
+
+// pg-boss rejects ":" in schedule keys (only [a-zA-Z0-9_.-/] allowed).
+export function heartbeatScheduleKey(userId: string): string {
+  return `heartbeat-${userId}`;
+}
+
+export function dreamScheduleKey(userId: string): string {
+  return `dream-${userId}`;
+}
+
+export function cronScheduleKey(jobId: string): string {
+  return `cron-${jobId}`;
+}
+
+async function resyncSchedules(): Promise<void> {
+  const prefs = await db
+    .select({
+      userId: userPreferences.userId,
+      timezone: userPreferences.timezone,
+      heartbeatJson: userPreferences.heartbeatJson,
+      dreamJson: userPreferences.dreamJson,
+    })
+    .from(userPreferences)
+    .where(or(isNotNull(userPreferences.heartbeatJson), isNotNull(userPreferences.dreamJson)));
+
+  for (const pref of prefs) {
+    const hbParsed = HeartbeatConfigSchema.safeParse(pref.heartbeatJson);
+    if (hbParsed.success && hbParsed.data.interval !== "off") {
+      await syncHeartbeatSchedule(pref.userId, hbParsed.data.interval).catch((err) => {
+        console.warn(`[scheduler] resync heartbeat failed user=${pref.userId}`, err);
+      });
+    }
+    const dreamParsed = DreamConfigSchema.safeParse(pref.dreamJson);
+    if (dreamParsed.success && dreamParsed.data.enabled) {
+      await syncDreamSchedule(pref.userId, {
+        ...dreamParsed.data,
+        timezone: pref.timezone ?? "UTC",
+      }).catch((err) => {
+        console.warn(`[scheduler] resync dream failed user=${pref.userId}`, err);
+      });
+    }
+  }
+
+  const crons = await db
+    .select({
+      id: automationJobs.id,
+      cronExpression: automationJobs.cronExpression,
+      timezone: automationJobs.timezone,
+    })
+    .from(automationJobs)
+    .where(and(eq(automationJobs.kind, "cron"), eq(automationJobs.enabled, true)));
+
+  for (const cron of crons) {
+    if (!cron.cronExpression) continue;
+    await syncCronSchedule({
+      jobId: cron.id,
+      cronExpression: cron.cronExpression,
+      timezone: cron.timezone,
+    });
+  }
+}
 
 async function ensureQueues(instance: PgBoss): Promise<void> {
   for (const name of [
@@ -113,6 +176,9 @@ export async function startScheduler(): Promise<{ started: boolean; reason?: str
 
       await instance.schedule(QUEUE_REAPER, "* * * * *");
       boss = instance;
+      await resyncSchedules().catch((err) => {
+        console.warn("[scheduler] startup resync failed", err);
+      });
       return { started: true };
     } catch (error) {
       return {
@@ -143,9 +209,11 @@ export async function syncHeartbeatSchedule(
 ): Promise<void> {
   const instance = boss;
   if (!instance) return;
-  const key = `heartbeat:${userId}`;
+  const key = heartbeatScheduleKey(userId);
   if (interval === "off") {
-    await instance.unschedule(QUEUE_HEARTBEAT, key).catch(() => undefined);
+    await instance.unschedule(QUEUE_HEARTBEAT, key).catch((err) => {
+      console.warn(`[scheduler] unschedule heartbeat failed key=${key}`, err);
+    });
     return;
   }
   await instance.schedule(
@@ -162,14 +230,18 @@ export async function syncDreamSchedule(
 ): Promise<void> {
   const instance = boss;
   if (!instance) return;
-  const key = `dream:${userId}`;
+  const key = dreamScheduleKey(userId);
   if (!input.enabled) {
-    await instance.unschedule(QUEUE_DREAM, key).catch(() => undefined);
+    await instance.unschedule(QUEUE_DREAM, key).catch((err) => {
+      console.warn(`[scheduler] unschedule dream failed key=${key}`, err);
+    });
     return;
   }
   const [hourRaw, minuteRaw] = input.timeOfDay.split(":");
-  const hour = Math.min(23, Math.max(0, Number(hourRaw ?? 3)));
-  const minute = Math.min(59, Math.max(0, Number(minuteRaw ?? 0)));
+  const parsedHour = Number(hourRaw ?? 3);
+  const parsedMinute = Number(minuteRaw ?? 0);
+  const hour = Number.isFinite(parsedHour) ? Math.min(23, Math.max(0, parsedHour)) : 3;
+  const minute = Number.isFinite(parsedMinute) ? Math.min(59, Math.max(0, parsedMinute)) : 0;
   await instance.schedule(
     QUEUE_DREAM,
     `${minute} ${hour} * * *`,
@@ -185,15 +257,17 @@ export async function syncCronSchedule(input: {
 }): Promise<boolean> {
   const instance = boss;
   if (!instance) return false;
+  const key = cronScheduleKey(input.jobId);
   try {
     await instance.schedule(
       QUEUE_CRON,
       input.cronExpression,
       { jobId: input.jobId },
-      { key: `cron:${input.jobId}`, tz: input.timezone ?? "UTC" },
+      { key, tz: input.timezone ?? "UTC" },
     );
     return true;
-  } catch {
+  } catch (err) {
+    console.warn(`[scheduler] schedule cron failed key=${key} expr=${input.cronExpression}`, err);
     return false;
   }
 }
@@ -201,7 +275,10 @@ export async function syncCronSchedule(input: {
 export async function unscheduleCron(jobId: string): Promise<void> {
   const instance = boss;
   if (!instance) return;
-  await instance.unschedule(QUEUE_CRON, `cron:${jobId}`).catch(() => undefined);
+  const key = cronScheduleKey(jobId);
+  await instance.unschedule(QUEUE_CRON, key).catch((err) => {
+    console.warn(`[scheduler] unschedule cron failed key=${key}`, err);
+  });
 }
 
 export async function enqueueWebhookRun(

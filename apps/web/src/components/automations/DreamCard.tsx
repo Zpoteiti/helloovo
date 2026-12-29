@@ -89,7 +89,7 @@ export function DreamCard({ config }: { config?: DreamConfig | null }) {
               value={model}
               onChange={setModel}
               allowClear
-              placement="top"
+              placement="bottom"
               align="right"
               showCapabilityFilter={false}
               buttonClassName={!enabled ? "pointer-events-none" : undefined}
