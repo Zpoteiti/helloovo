@@ -37,7 +37,7 @@ import {
   buildWebhookUpdatePatch,
   decorateCronJobsForModel,
 } from "../scheduler/automation-helpers.js";
-import { ApiHttpError, parseJsonBody, requireUser } from "./helpers.js";
+import { ApiHttpError, parseJsonBody, requireUser, throwServiceError } from "./helpers.js";
 
 export const automationRoutes = new Hono();
 
@@ -169,16 +169,6 @@ automationRoutes.put("/api/automations/dream", async (c) => {
   return c.json({ ok: true, dream: body });
 });
 
-function throwCronServiceError(err: { status: 400 | 403 | 404; code: string; message: string }): never {
-  const errorCode =
-    err.code === "not_found"
-      ? ErrorCodes.NOT_FOUND
-      : err.code === "forbidden"
-        ? ErrorCodes.FORBIDDEN
-        : ErrorCodes.VALIDATION_ERROR;
-  throw new ApiHttpError(err.status, errorCode, err.message);
-}
-
 automationRoutes.post("/api/automations/crons", async (c) => {
   const user = await requireUser(c);
   const body = await parseJsonBody(c, cronCreateSchema);
@@ -193,29 +183,27 @@ automationRoutes.post("/api/automations/crons", async (c) => {
     cancelOnTaskId: body.cancelOnTaskId,
     allowUnrestricted: true,
   });
-  if (!res.ok) throwCronServiceError(res);
+  if (!res.ok) throwServiceError(res);
   return c.json(res.cron, 201);
 });
 
 automationRoutes.patch("/api/automations/crons/:id", async (c) => {
   const user = await requireUser(c);
-  const id = c.req.param("id");
   const body = await parseJsonBody(c, cronPatchSchema);
   const res = await updateCronJob({
     userId: user.id,
-    jobId: id,
+    jobId: c.req.param("id"),
     rawPatch: body as Record<string, unknown>,
     allowUnrestricted: true,
   });
-  if (!res.ok) throwCronServiceError(res);
+  if (!res.ok) throwServiceError(res);
   return c.json(res.cron);
 });
 
 automationRoutes.delete("/api/automations/crons/:id", async (c) => {
   const user = await requireUser(c);
-  const id = c.req.param("id");
-  const res = await deleteCronJob(user.id, id);
-  if (!res.ok) throwCronServiceError(res);
+  const res = await deleteCronJob(user.id, c.req.param("id"));
+  if (!res.ok) throwServiceError(res);
   return c.json({ ok: true });
 });
 

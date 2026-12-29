@@ -1,64 +1,25 @@
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import type { ModelCapability, ModelEndpointConfig, ProviderKind } from "@helloovo/shared";
 import { db } from "../db/index.js";
-import { members, modelEndpoints, providerCredentials } from "../db/schema.js";
+import { modelEndpoints, providerCredentials } from "../db/schema.js";
 import { encryptAtRest } from "../lib/crypto.js";
+import { checkOwnerOrOrgAdmin, serviceFail, type ServiceFailure } from "../security/access.js";
 import { findCatalogEntry } from "./catalog.js";
 import { serializeReasoningLevelsJson } from "./connection-test.js";
 import { isGlobalProviderCredential } from "./system-free.js";
-
-export type ServiceError = {
-  ok: false;
-  status: 400 | 403 | 404;
-  code: "validation_error" | "forbidden" | "not_found";
-  message: string;
-};
 
 export async function findManageableProviderCredential(
   userId: string,
   id: string,
   forbiddenMessage?: string,
-): Promise<{ ok: true; credential: typeof providerCredentials.$inferSelect } | ServiceError> {
-  const [row] = await db
-    .select()
-    .from(providerCredentials)
-    .where(eq(providerCredentials.id, id))
-    .limit(1);
-  if (!row) {
-    return { ok: false, status: 404, code: "not_found", message: "Credential not found" };
-  }
+): Promise<{ ok: true; credential: typeof providerCredentials.$inferSelect } | ServiceFailure> {
+  const [row] = await db.select().from(providerCredentials).where(eq(providerCredentials.id, id)).limit(1);
+  if (!row) return serviceFail(404, "Credential not found");
   if (isGlobalProviderCredential(row)) {
-    return {
-      ok: false,
-      status: 403,
-      code: "forbidden",
-      message: "Global provider credentials are read-only and managed by server configuration.",
-    };
+    return serviceFail(403, "Global provider credentials are read-only and managed by server configuration.");
   }
-  if (row.userId !== userId) {
-    if (!row.orgId) {
-      return {
-        ok: false,
-        status: 403,
-        code: "forbidden",
-        message: forbiddenMessage ?? "Forbidden",
-      };
-    }
-    const [member] = await db
-      .select({ role: members.role })
-      .from(members)
-      .where(and(eq(members.userId, userId), eq(members.organizationId, row.orgId)))
-      .limit(1);
-    if (!member || !["owner", "admin"].includes(member.role)) {
-      return {
-        ok: false,
-        status: 403,
-        code: "forbidden",
-        message: forbiddenMessage ?? "Organization admin required",
-      };
-    }
-  }
-  return { ok: true, credential: row };
+  const denied = await checkOwnerOrOrgAdmin(userId, row.userId, row.orgId, forbiddenMessage);
+  return denied ?? { ok: true, credential: row };
 }
 
 export async function upsertNormalizedEndpoints(
@@ -70,13 +31,10 @@ export async function upsertNormalizedEndpoints(
   for (const ep of endpoints) {
     const catalog = isCustom ? undefined : findCatalogEntry(ep.modelId);
     const reasoningLevelsJson = serializeReasoningLevelsJson(ep.reasoningLevels);
-    const supportsVision =
-      ep.supportsVision ?? (isCustom ? false : (catalog?.supportsVision ?? false));
-    const contextWindow =
-      ep.contextWindow ?? (isCustom ? null : (catalog?.contextWindow ?? null));
+    const supportsVision = ep.supportsVision ?? (isCustom ? false : (catalog?.supportsVision ?? false));
+    const contextWindow = ep.contextWindow ?? (isCustom ? null : (catalog?.contextWindow ?? null));
     const supportsReasoning = Boolean(
-      (ep.reasoningLevels && ep.reasoningLevels.length > 0) ||
-        (!isCustom && catalog?.supportsReasoning),
+      (ep.reasoningLevels && ep.reasoningLevels.length > 0) || (!isCustom && catalog?.supportsReasoning),
     );
     await db
       .insert(modelEndpoints)
@@ -97,14 +55,7 @@ export async function upsertNormalizedEndpoints(
       })
       .onConflictDoUpdate({
         target: [modelEndpoints.credentialId, modelEndpoints.modelId],
-        set: {
-          capability,
-          contextWindow,
-          supportsVision,
-          supportsReasoning,
-          reasoningLevelsJson,
-          updatedAt: new Date(),
-        },
+        set: { capability, contextWindow, supportsVision, supportsReasoning, reasoningLevelsJson, updatedAt: new Date() },
       });
   }
 }
@@ -122,7 +73,6 @@ export async function createProviderCredential(input: {
   isCustom?: boolean;
   supportsVision?: boolean;
   createdByUserId?: string | null;
-  /** "all" syncs normalizedEndpoints or modelIds rows; "wildcard_only" inserts only `*` when supportsVision is set. */
   endpointMode?: "all" | "wildcard_only";
 }): Promise<typeof providerCredentials.$inferSelect> {
   const [created] = await db
@@ -140,33 +90,21 @@ export async function createProviderCredential(input: {
     })
     .returning();
 
-  const endpointMode = input.endpointMode ?? "all";
-  if (endpointMode === "wildcard_only") {
-    if (created && input.supportsVision !== undefined) {
+  if (input.endpointMode === "wildcard_only") {
+    if (input.supportsVision !== undefined) {
       await db.insert(modelEndpoints).values({
-        credentialId: created.id,
+        credentialId: created!.id,
         modelId: "*",
         capability: input.capability,
         supportsVision: input.supportsVision,
       });
     }
   } else if (input.normalizedEndpoints !== undefined) {
-    await upsertNormalizedEndpoints(
-      created!.id,
-      input.capability,
-      Boolean(input.isCustom),
-      input.normalizedEndpoints,
-    );
+    await upsertNormalizedEndpoints(created!.id, input.capability, Boolean(input.isCustom), input.normalizedEndpoints);
   } else {
-    const targets =
-      input.modelIds.length > 0
-        ? input.modelIds
-        : input.supportsVision !== undefined
-          ? ["*"]
-          : [];
+    const targets = input.modelIds.length > 0 ? input.modelIds : input.supportsVision !== undefined ? ["*"] : [];
     for (const modelId of targets) {
-      const catalog =
-        input.isCustom || modelId === "*" ? undefined : findCatalogEntry(modelId);
+      const catalog = input.isCustom || modelId === "*" ? undefined : findCatalogEntry(modelId);
       await db
         .insert(modelEndpoints)
         .values({
@@ -187,7 +125,6 @@ export async function createProviderCredential(input: {
         .onConflictDoNothing();
     }
   }
-
   return created!;
 }
 
@@ -195,7 +132,7 @@ export async function deleteProviderCredential(
   userId: string,
   id: string,
   forbiddenMessage?: string,
-): Promise<{ ok: true; deletedId: string } | ServiceError> {
+): Promise<{ ok: true; deletedId: string } | ServiceFailure> {
   const found = await findManageableProviderCredential(userId, id, forbiddenMessage);
   if (!found.ok) return found;
   await db.delete(providerCredentials).where(eq(providerCredentials.id, found.credential.id));

@@ -13,7 +13,7 @@ import {
   routeMcpOAuthCallback,
   startMcpOAuth,
 } from "../mcp/oauth.js";
-import { ApiHttpError, parseJsonBody, requireUser } from "./helpers.js";
+import { ApiHttpError, parseJsonBody, requireUser, throwServiceError } from "./helpers.js";
 import {
   getOrgRole,
   listSharedResourceIds,
@@ -205,14 +205,7 @@ mcpRoutes.get("/api/mcp/oauth/callback", async (c) => {
 
 mcpRoutes.delete("/api/mcp/servers/:id", async (c) => {
   const user = await requireUser(c);
-  const id = c.req.param("id");
-  const res = await deleteCloudMcpServer(user.id, id);
-  if (!res.ok) {
-    throw new ApiHttpError(
-      res.status,
-      res.code === "not_found" ? ErrorCodes.NOT_FOUND : ErrorCodes.FORBIDDEN,
-      res.message,
-    );
-  }
+  const res = await deleteCloudMcpServer(user.id, c.req.param("id"));
+  if (!res.ok) throwServiceError(res);
   return c.json({ ok: true });
 });

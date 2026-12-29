@@ -47,7 +47,7 @@ import {
   parseReasoningLevelsJson,
   testModelConnection,
 } from "../models/connection-test.js";
-import { ApiHttpError, parseJsonBody, parseQueryInt, requireUser } from "./helpers.js";
+import { ApiHttpError, parseJsonBody, parseQueryInt, requireUser, throwServiceError } from "./helpers.js";
 
 export const modelRoutes = new Hono();
 
@@ -449,21 +449,11 @@ modelRoutes.post("/api/models/credentials", async (c) => {
   );
 });
 
-function throwCredentialServiceError(err: { status: 400 | 403 | 404; code: string; message: string }): never {
-  const errorCode =
-    err.code === "not_found"
-      ? ErrorCodes.NOT_FOUND
-      : err.code === "forbidden"
-        ? ErrorCodes.FORBIDDEN
-        : ErrorCodes.VALIDATION_ERROR;
-  throw new ApiHttpError(err.status, errorCode, err.message);
-}
-
 modelRoutes.patch("/api/models/credentials/:id", async (c) => {
   const user = await requireUser(c);
   const id = c.req.param("id");
   const found = await findManageableProviderCredential(user.id, id);
-  if (!found.ok) throwCredentialServiceError(found);
+  if (!found.ok) throwServiceError(found);
   const existing = found.credential;
   const body = await parseJsonBody(c, UpdateProviderCredentialSchema);
   if (body.baseUrl) {
@@ -540,7 +530,7 @@ modelRoutes.delete("/api/models/credentials/:id", async (c) => {
   const user = await requireUser(c);
   const id = c.req.param("id");
   const res = await deleteProviderCredential(user.id, id);
-  if (!res.ok) throwCredentialServiceError(res);
+  if (!res.ok) throwServiceError(res);
   return c.json({ ok: true });
 });
 

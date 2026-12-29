@@ -19,7 +19,7 @@ import {
   listResourceSharesDetailed,
 } from "../security/access.js";
 import { applyResourceShares } from "../workspaces/service.js";
-import { ApiHttpError, parseJsonBody, requireUser } from "./helpers.js";
+import { ApiHttpError, parseJsonBody, requireUser, throwServiceError } from "./helpers.js";
 
 export const shareRoutes = new Hono();
 
@@ -123,18 +123,6 @@ shareRoutes.put("/api/shares/:resourceType/:resourceId", async (c) => {
     resourceId,
     shares: body.shares,
   });
-  if (!res.ok) {
-    if (res.status === 400) {
-      return c.json(
-        { error: { code: ErrorCodes.VALIDATION_ERROR, message: res.message } },
-        400,
-      );
-    }
-    throw new ApiHttpError(
-      res.status,
-      res.code === "not_found" ? ErrorCodes.NOT_FOUND : ErrorCodes.FORBIDDEN,
-      res.message,
-    );
-  }
+  if (!res.ok) throwServiceError(res);
   return c.json({ ok: true, shares: res.shares });
 });

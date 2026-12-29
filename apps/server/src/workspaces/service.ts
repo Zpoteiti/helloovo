@@ -10,8 +10,10 @@ import {
   listAccessibleWorkspacesForUser,
   listResourceSharesDetailed,
   replaceResourceSharesInTx,
+  serviceFail,
   validateResourceShareTargets,
   type AccessibleWorkspaceInfo,
+  type ServiceFailure,
 } from "../security/access.js";
 import { workspaceStorage, type WorkspaceStorage } from "../storage/index.js";
 import { resolveSandboxMountPlans } from "../agent/sandbox-sync.js";
@@ -135,75 +137,33 @@ export async function applyResourceShares(input: {
   actorUserId: string;
   resourceType: ResourceType;
   resourceId: string;
-  shares: ReadonlyArray<{
-    targetType: ShareTargetType;
-    targetId: string;
-    role?: ResourceRole;
-  }>;
+  shares: ReadonlyArray<{ targetType: ShareTargetType; targetId: string; role?: ResourceRole }>;
   requireWorkspaceRow?: boolean;
-}): Promise<
-  | {
-      ok: true;
-      shares: Awaited<ReturnType<typeof listResourceSharesDetailed>>;
-    }
-  | {
-      ok: false;
-      status: 400 | 403 | 404;
-      code: "validation_error" | "forbidden" | "not_found";
-      message: string;
-    }
-> {
-  const allowed = await canManageResourceShares(
-    input.actorUserId,
-    input.resourceType,
-    input.resourceId,
-  );
-  if (!allowed.ok) {
-    return {
-      ok: false,
-      status: allowed.status,
-      code: allowed.status === 404 ? "not_found" : "forbidden",
-      message: allowed.message,
-    };
-  }
+}): Promise<{ ok: true; shares: Awaited<ReturnType<typeof listResourceSharesDetailed>> } | ServiceFailure> {
+  const allowed = await canManageResourceShares(input.actorUserId, input.resourceType, input.resourceId);
+  if (!allowed.ok) return serviceFail(allowed.status, allowed.message);
   if (input.resourceType === "workspace") {
-    const [ws] = await db
-      .select()
-      .from(workspaces)
-      .where(eq(workspaces.id, input.resourceId))
-      .limit(1);
-    if (!ws && input.requireWorkspaceRow) {
-      return { ok: false, status: 404, code: "not_found", message: "Workspace not found" };
-    }
-    if (ws && isDefaultWorkspace(ws)) {
-      return {
-        ok: false,
-        status: 400,
-        code: "validation_error",
-        message: "Default personal workspace cannot be shared",
-      };
-    }
+    const [ws] = await db.select().from(workspaces).where(eq(workspaces.id, input.resourceId)).limit(1);
+    if (!ws && input.requireWorkspaceRow) return serviceFail(404, "Workspace not found");
+    if (ws && isDefaultWorkspace(ws)) return serviceFail(400, "Default personal workspace cannot be shared");
   }
   const validation = await validateResourceShareTargets(input.actorUserId, [...input.shares]);
-  if (!validation.ok) {
-    return { ok: false, status: 403, code: "forbidden", message: validation.message };
-  }
+  if (!validation.ok) return serviceFail(403, validation.message);
   const defaultRole = input.resourceType === "device" ? "operator" : "viewer";
-  await db.transaction(async (tx) => {
-    await replaceResourceSharesInTx(tx, {
+  await db.transaction((tx) =>
+    replaceResourceSharesInTx(tx, {
       actorUserId: input.actorUserId,
       ownerUserId: allowed.ownerUserId,
       resourceType: input.resourceType,
       resourceId: input.resourceId,
       shares: validation.deduped,
       defaultRole,
-    });
-  });
+    }),
+  );
   if (input.resourceType === "workspace") {
     await evictSandboxesForWorkspace(input.resourceId, {
       excludeUserIds: allowed.ownerUserId ? new Set([allowed.ownerUserId]) : undefined,
     });
   }
-  const shares = await listResourceSharesDetailed(input.resourceType, input.resourceId);
-  return { ok: true, shares };
+  return { ok: true, shares: await listResourceSharesDetailed(input.resourceType, input.resourceId) };
 }
