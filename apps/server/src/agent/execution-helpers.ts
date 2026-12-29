@@ -28,7 +28,11 @@ import {
   unregisterActiveSandbox,
   type WarmSandboxRecord,
 } from "./sandbox-registry.js";
-import { SandboxSyncSession, resolveSandboxMountPlans } from "./sandbox-sync.js";
+import {
+  SANDBOX_DEFAULT_MOUNT_PATH,
+  SandboxSyncSession,
+  resolveSandboxMountPlans,
+} from "./sandbox-sync.js";
 import { serializeToolOutputForPersistence } from "./tool-output-persistence.js";
 
 export function resolveVisionSupport(input: {
@@ -534,6 +538,9 @@ export function createManagedSandbox(input: {
                 if (!locked) {
                   // Another active run holds this conversation's warm sandbox;
                   // run ephemerally without disturbing its Redis mapping.
+                  console.info(
+                    `${logPrefix} warm sandbox ${existing.sandboxId} busy; running ephemerally`,
+                  );
                   warmForThisRun = false;
                 } else {
                   hasWarmLock = true;
@@ -572,7 +579,7 @@ export function createManagedSandbox(input: {
             }
             instance = await input.sandboxProvider.create({
               workspaceId: input.workspaceId,
-              env: { OVO_WORKSPACE: "/workspaces/default" },
+              env: { OVO_WORKSPACE: SANDBOX_DEFAULT_MOUNT_PATH },
               ...(warmForThisRun ? { timeoutSeconds: targetTimeoutSeconds } : {}),
               skipLocalLimit: useGlobalCap,
             });

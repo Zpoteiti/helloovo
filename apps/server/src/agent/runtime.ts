@@ -107,8 +107,9 @@ import {
   filterSkillsForPrompt,
   listWorkspaceSkills,
 } from "../skills/registry.js";
-import { createSandboxProvider } from "./sandbox.js";
+import { createLiveOutputTail, createSandboxProvider } from "./sandbox.js";
 import {
+  SANDBOX_DEFAULT_MOUNT_PATH,
   resolveSandboxMountPlans,
   type SandboxMountPlan,
 } from "./sandbox-sync.js";
@@ -192,7 +193,21 @@ export interface RunBackgroundExecInput {
   adopted?: {
     promise: Promise<SandboxExecResult>;
     abort: AbortController;
+    getOutput?: () => string;
   };
+}
+
+export function isWarmSandboxEligibleRun(
+  triggerSource: TriggerSource,
+  conversationKind: string,
+): boolean {
+  return (
+    triggerSource === "web" ||
+    triggerSource === "im" ||
+    triggerSource === "approval_resume" ||
+    (triggerSource === "heartbeat" &&
+      (conversationKind === "main" || conversationKind === "side_quest"))
+  );
 }
 
 export interface RunBackgroundExecResult {
@@ -448,14 +463,10 @@ async function executeRun(runId: string): Promise<void> {
   const sandboxProvider = createSandboxProvider();
   const defaultWs = await getOrCreateDefaultWorkspace(run.userId);
   const workspacePrefix = defaultWs.storagePrefix;
-  const isInteractiveRun =
-    run.triggerSource === "web" ||
-    run.triggerSource === "im" ||
-    run.triggerSource === "approval_resume";
   const managedSandbox = createManagedSandbox({
     userId: run.userId,
     conversationId: run.conversationId,
-    warm: isInteractiveRun,
+    warm: isWarmSandboxEligibleRun(run.triggerSource, conversation.kind),
     workspaceId: defaultWs.id,
     workspacePrefix,
     storage: workspaceStorage,
@@ -1086,8 +1097,7 @@ async function executeRun(runId: string): Promise<void> {
         }
         const taskAbort = execInput.adopted?.abort ?? new AbortController();
         const timeoutMs = Math.min(BACKGROUND_EXEC_TIMEOUT_MS, execInput.timeoutSeconds * 1000);
-        let liveStdout = "";
-        let liveStderr = "";
+        const liveOutput = createLiveOutputTail(REMOTE_EXEC_BUFFER_MAX_CHARS);
         registerBackgroundTask({
           taskId,
           conversationId: run.conversationId,
@@ -1095,7 +1105,7 @@ async function executeRun(runId: string): Promise<void> {
           userId: run.userId,
           abort: taskAbort,
           getLogTail: () => {
-            const joined = [liveStdout, liveStderr].filter(Boolean).join("\n");
+            const joined = execInput.adopted?.getOutput?.() || liveOutput.joined();
             return joined ? extractUtf8Tail(joined, BG_EXEC_LOG_TAIL_BYTES) : "";
           },
         });
@@ -1114,16 +1124,16 @@ async function executeRun(runId: string): Promise<void> {
           errorMessage: string | null,
         ) => {
           unregisterBackgroundTask(taskId);
-          if (finalStatus === "cancelled") {
-            let savedLogPath: string | null = null;
-            if (summaryText.length > 0) {
-              try {
-                await workspaceStorage.write(`${workspacePrefix}/${logRelPath}`, summaryText, "text/plain");
-                savedLogPath = workspaceLogPath;
-              } catch {
-                savedLogPath = null;
-              }
+          let savedLogPath: string | null = null;
+          if (summaryText.length > 0) {
+            try {
+              await workspaceStorage.write(`${workspacePrefix}/${logRelPath}`, summaryText, "text/plain");
+              savedLogPath = workspaceLogPath;
+            } catch {
+              savedLogPath = null;
             }
+          }
+          if (finalStatus === "cancelled") {
             await db
               .update(backgroundTasks)
               .set({
@@ -1139,15 +1149,6 @@ async function executeRun(runId: string): Promise<void> {
               .where(and(eq(backgroundTasks.id, taskId), eq(backgroundTasks.status, "running")))
               .catch(() => undefined);
             return;
-          }
-          let savedLogPath: string | null = null;
-          if (summaryText.length > 0) {
-            try {
-              await workspaceStorage.write(`${workspacePrefix}/${logRelPath}`, summaryText, "text/plain");
-              savedLogPath = workspaceLogPath;
-            } catch {
-              savedLogPath = null;
-            }
           }
           let finalSummary = summaryText;
           if (Buffer.byteLength(summaryText, "utf8") > BG_EXEC_LOG_PREVIEW_BYTES) {
@@ -1220,9 +1221,11 @@ async function executeRun(runId: string): Promise<void> {
               const execCall = execInput.adopted
                 ? execInput.adopted.promise
                 : sbx.exec(execInput.command, {
-                    workingDirectory: execInput.cwd ?? "/workspace",
+                    workingDirectory: execInput.cwd ?? SANDBOX_DEFAULT_MOUNT_PATH,
                     timeoutSeconds: Math.ceil(timeoutMs / 1000),
                     signal: taskAbort.signal,
+                    onStdout: liveOutput.appendStdout,
+                    onStderr: liveOutput.appendStderr,
                   });
               let res;
               try {
@@ -1286,7 +1289,7 @@ async function executeRun(runId: string): Promise<void> {
                 await sharedCallbacks
                   .callDeviceBuiltin!(target, "exec_kill", { jobId })
                   .catch(() => undefined);
-                await finishExec("failed", `${liveStdout}\n${liveStderr}`, "timeout", "Background exec timed out");
+                await finishExec("failed", liveOutput.joined(), "timeout", "Background exec timed out");
                 return;
               }
               await new Promise((r) => setTimeout(r, delayMs));
@@ -1310,7 +1313,7 @@ async function executeRun(runId: string): Promise<void> {
                 const msg = pollErr instanceof Error ? pollErr.message : String(pollErr);
                 await finishExec(
                   "failed",
-                  `${liveStdout}\n${liveStderr}`.trim(),
+                  liveOutput.joined().trim(),
                   "poll_failed",
                   `Failed polling remote exec after ${consecutivePollErrors} attempts: ${msg}`,
                 );
@@ -1323,22 +1326,16 @@ async function executeRun(runId: string): Promise<void> {
                 stderr?: string;
                 offsets?: { stdout?: number; stderr?: number };
               };
-              if (poll.stdout) liveStdout += poll.stdout;
-              if (poll.stderr) liveStderr += poll.stderr;
+              if (poll.stdout) liveOutput.appendStdout(poll.stdout);
+              if (poll.stderr) liveOutput.appendStderr(poll.stderr);
               if (typeof poll.offsets?.stdout === "number") outOffset = poll.offsets.stdout;
               if (typeof poll.offsets?.stderr === "number") errOffset = poll.offsets.stderr;
-              if (liveStdout.length > REMOTE_EXEC_BUFFER_MAX_CHARS) {
-                liveStdout = liveStdout.slice(-REMOTE_EXEC_BUFFER_MAX_CHARS);
-              }
-              if (liveStderr.length > REMOTE_EXEC_BUFFER_MAX_CHARS) {
-                liveStderr = liveStderr.slice(-REMOTE_EXEC_BUFFER_MAX_CHARS);
-              }
               if (poll.status === "exited") {
                 const code = typeof poll.exitCode === "number" ? poll.exitCode : 0;
                 const combined = [
                   `exit_code: ${code}`,
-                  liveStdout ? `stdout:\n${liveStdout}` : "",
-                  liveStderr ? `stderr:\n${liveStderr}` : "",
+                  liveOutput.stdout ? `stdout:\n${liveOutput.stdout}` : "",
+                  liveOutput.stderr ? `stderr:\n${liveOutput.stderr}` : "",
                 ]
                   .filter(Boolean)
                   .join("\n\n");

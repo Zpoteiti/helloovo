@@ -230,7 +230,7 @@ describe("message normalizer", () => {
     expect(userContent.some((part) => part.type === "file" && part.mediaType === "image/png")).toBe(true);
   });
 
-  it("degrades images to /workspace/attachments note on non-VLM models", () => {
+  it("degrades images to /workspaces/default/attachments note on non-VLM models", () => {
     const messages: ModelMessage[] = [
       {
         role: "user",

@@ -1,28 +1,26 @@
 import { Hono, type Context } from "hono";
-import { and, eq, inArray, or } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { ErrorCodes, detectImageMime, isBinaryBuffer } from "@helloovo/shared";
 import { db } from "../db/index.js";
-import { members, resourceShares, workspaces } from "../db/schema.js";
+import { workspaces } from "../db/schema.js";
 import {
   assertResourceAccess,
   listAccessibleWorkspacesForUser,
-  loadAccessContext,
 } from "../security/access.js";
 import { sanitizeStorageKey, workspaceStorage } from "../storage/index.js";
+import { isDefaultWorkspace } from "../workspaces/default.js";
 import {
-  getOrCreateDefaultWorkspace,
-  isDefaultWorkspace,
-} from "../workspaces/default.js";
+  createWorkspace,
+  deleteWorkspace,
+  listEnrichedWorkspaces,
+} from "../workspaces/service.js";
 import {
   invalidateSkillsIndex,
   shouldInvalidateSkillsForPath,
 } from "../skills/registry.js";
 import { evictSandboxesForWorkspace } from "../agent/sandbox-registry.js";
-import {
-  deleteWorkspaceArchiveCache,
-  invalidateWorkspaceArchive,
-} from "../agent/workspace-archive-cache.js";
+import { invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
 import { assertWorkspaceQuota } from "../storage/quota.js";
 import { ApiHttpError, handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
 
@@ -107,86 +105,7 @@ async function readBoundedBody(request: Request, maxBytes: number): Promise<Buff
   return Buffer.concat(chunks);
 }
 
-function workspacePrefix(row: typeof workspaces.$inferSelect): string {
-  return row.storagePrefix;
-}
-
-workspaceRoutes.get("/api/workspaces", async (c) => {
-  const user = await requireUser(c);
-  await getOrCreateDefaultWorkspace(user.id);
-  const ctx = await loadAccessContext(user.id);
-  const targetConditions = [
-    and(eq(resourceShares.targetType, "user"), eq(resourceShares.targetId, user.id)),
-  ];
-  if (ctx.orgIds.length > 0) {
-    targetConditions.push(
-      and(eq(resourceShares.targetType, "org"), inArray(resourceShares.targetId, ctx.orgIds)),
-    );
-  }
-  if (ctx.groupIds.length > 0) {
-    targetConditions.push(
-      and(eq(resourceShares.targetType, "org_group"), inArray(resourceShares.targetId, ctx.groupIds)),
-    );
-  }
-  const shares = await db
-    .select({ resourceId: resourceShares.resourceId })
-    .from(resourceShares)
-    .where(and(eq(resourceShares.resourceType, "workspace"), or(...targetConditions)));
-  const sharedIds = shares.map((row) => row.resourceId);
-  const conditions = [eq(workspaces.ownerUserId, user.id)];
-  if (ctx.orgIds.length > 0) conditions.push(inArray(workspaces.orgId, ctx.orgIds));
-  if (sharedIds.length > 0) conditions.push(inArray(workspaces.id, sharedIds));
-  const rows = await db
-    .select()
-    .from(workspaces)
-    .where(conditions.length === 1 ? conditions[0] : or(...conditions));
-  const enriched = rows
-    .map((row) => {
-      const isDefault = isDefaultWorkspace(row);
-      return {
-        ...row,
-        isDefault,
-        shareable: !isDefault,
-      };
-    })
-    .sort((a, b) => {
-      if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
-      return a.createdAt.getTime() - b.createdAt.getTime();
-    });
-  return c.json({ workspaces: enriched });
-});
-
-workspaceRoutes.post("/api/workspaces", async (c) => {
-  const user = await requireUser(c);
-  const body = await parseJsonBody(c, createWorkspaceSchema);
-  if (body.orgId) {
-    const [member] = await db
-      .select({ id: members.id })
-      .from(members)
-      .where(and(eq(members.userId, user.id), eq(members.organizationId, body.orgId)))
-      .limit(1);
-    if (!member) {
-      throw new ApiHttpError(403, ErrorCodes.FORBIDDEN, "Not a member of that organization");
-    }
-  }
-  const id = crypto.randomUUID();
-  const [created] = await db
-    .insert(workspaces)
-    .values({
-      id,
-      ownerUserId: body.orgId ? null : user.id,
-      orgId: body.orgId ?? null,
-      name: body.name,
-      storagePrefix: `workspaces/${id}`,
-    })
-    .returning();
-  return c.json(created, 201);
-});
-
-workspaceRoutes.get("/api/workspaces/:id/files", async (c) => {
-  const user = await requireUser(c);
-  const id = c.req.param("id");
-  await assertResourceAccess(user.id, "workspace", id, "viewer");
+async function loadWorkspaceOrThrow(id: string) {
   const [workspace] = await db
     .select()
     .from(workspaces)
@@ -195,13 +114,35 @@ workspaceRoutes.get("/api/workspaces/:id/files", async (c) => {
   if (!workspace) {
     throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Workspace not found");
   }
-  const subPath = (c.req.query("path") ?? "").replace(/^\/+|\/+$/g, "");
+  return workspace;
+}
+
+workspaceRoutes.get("/api/workspaces", async (c) => {
+  const user = await requireUser(c);
+  return c.json({ workspaces: await listEnrichedWorkspaces(user.id) });
+});
+
+workspaceRoutes.post("/api/workspaces", async (c) => {
+  const user = await requireUser(c);
+  const body = await parseJsonBody(c, createWorkspaceSchema);
+  return c.json(await createWorkspace(user.id, body), 201);
+});
+
+workspaceRoutes.get("/api/workspaces/:id/files", async (c) => {
+  const user = await requireUser(c);
+  const id = c.req.param("id");
+  await assertResourceAccess(user.id, "workspace", id, "viewer");
+  const workspace = await loadWorkspaceOrThrow(id);
+  const rawPath = (c.req.query("path") ?? "").trim();
+  const subPath = rawPath
+    ? resolveWorkspacePresignKey(workspace.storagePrefix, rawPath).relativePath.replace(/\/+$/, "")
+    : "";
   const query = c.req.query("q")?.trim().toLowerCase() || undefined;
   const prefix = subPath
-    ? `${workspacePrefix(workspace)}/${subPath}`
-    : workspacePrefix(workspace);
+    ? `${workspace.storagePrefix}/${subPath}`
+    : workspace.storagePrefix;
   const objects = await workspaceStorage.list(prefix, { query, limit: 500 });
-  const rootPrefix = `${workspacePrefix(workspace)}/`;
+  const rootPrefix = `${workspace.storagePrefix}/`;
   const folderPrefix = subPath ? `${subPath}/` : "";
   const entryMap = new Map<
     string,
@@ -264,11 +205,7 @@ const SAFE_INLINE_MIME: Record<string, string> = {
   pdf: "application/pdf",
 };
 
-function sendWorkspaceRawBody(
-  c: Context,
-  relPath: string,
-  data: Uint8Array,
-) {
+function sendWorkspaceRawBody(c: Context, relPath: string, data: Uint8Array) {
   const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
   const forceDownload = c.req.query("download") === "1";
   const inlineMime = SAFE_INLINE_MIME[ext];
@@ -298,55 +235,44 @@ workspaceRoutes.get("/api/attachments/raw", async (c) => {
   if (!data) {
     throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "File not found");
   }
-  const relPath = key.slice(matched.storagePrefix.length + 1);
-  return sendWorkspaceRawBody(c, relPath, data);
+  return sendWorkspaceRawBody(c, key.slice(matched.storagePrefix.length + 1), data);
 });
 
 workspaceRoutes.get("/api/workspaces/:id/files/raw", async (c) => {
   const user = await requireUser(c);
   const id = c.req.param("id");
   await assertResourceAccess(user.id, "workspace", id, "viewer");
-  const [workspace] = await db
-    .select()
-    .from(workspaces)
-    .where(eq(workspaces.id, id))
-    .limit(1);
-  const relPath = (c.req.query("path") ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
-  if (!workspace || !relPath || relPath.includes("..") || relPath.includes("\0")) {
-    throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, "Invalid path");
-  }
-  const key = `${workspace.storagePrefix}/${relPath}`;
+  const workspace = await loadWorkspaceOrThrow(id);
+  const { key, relativePath } = resolveWorkspacePresignKey(
+    workspace.storagePrefix,
+    c.req.query("path") ?? "",
+  );
   const data = await workspaceStorage.read(key);
   if (!data) {
     throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "File not found");
   }
-  return sendWorkspaceRawBody(c, relPath, data);
+  return sendWorkspaceRawBody(c, relativePath, data);
 });
 
 workspaceRoutes.get("/api/workspaces/:id/files/content", async (c) => {
   const user = await requireUser(c);
   const id = c.req.param("id");
   await assertResourceAccess(user.id, "workspace", id, "viewer");
-  const [workspace] = await db
-    .select()
-    .from(workspaces)
-    .where(eq(workspaces.id, id))
-    .limit(1);
-  const relPath = (c.req.query("path") ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
-  if (!workspace || !relPath || relPath.includes("..") || relPath.includes("\0")) {
-    throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, "path is required");
-  }
-  const key = `${workspace.storagePrefix}/${relPath}`;
+  const workspace = await loadWorkspaceOrThrow(id);
+  const { key, relativePath } = resolveWorkspacePresignKey(
+    workspace.storagePrefix,
+    c.req.query("path") ?? "",
+  );
   const data = await workspaceStorage.read(key);
   if (!data) {
     throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "File not found");
   }
-  const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
-  const imageMime = detectImageMime(relPath, data);
+  const ext = relativePath.split(".").pop()?.toLowerCase() ?? "";
+  const imageMime = detectImageMime(relativePath, data);
   const knownBinaryMime = BINARY_MIME_BY_EXT[ext];
   if (imageMime || knownBinaryMime || isBinaryBuffer(data)) {
     return c.json({
-      path: relPath,
+      path: relativePath,
       size: data.byteLength,
       mimeType: imageMime ?? knownBinaryMime ?? "application/octet-stream",
       binary: true,
@@ -354,7 +280,7 @@ workspaceRoutes.get("/api/workspaces/:id/files/content", async (c) => {
     });
   }
   return c.json({
-    path: relPath,
+    path: relativePath,
     size: data.byteLength,
     content: data.toString("utf8"),
   });
@@ -376,14 +302,7 @@ workspaceRoutes.post("/api/workspaces/:id/files/presign", async (c) => {
       403,
     );
   }
-  const [workspace] = await db
-    .select()
-    .from(workspaces)
-    .where(eq(workspaces.id, id))
-    .limit(1);
-  if (!workspace) {
-    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Workspace not found");
-  }
+  const workspace = await loadWorkspaceOrThrow(id);
   const { key, relativePath } = resolveWorkspacePresignKey(workspace.storagePrefix, body.path);
   if (typeof workspaceStorage.presignGet !== "function") {
     return c.json(
@@ -413,18 +332,13 @@ workspaceRoutes.put("/api/workspaces/:id/files/content", async (c) => {
   const user = await requireUser(c);
   const id = c.req.param("id");
   await assertResourceAccess(user.id, "workspace", id, "editor");
-  const [workspace] = await db
-    .select()
-    .from(workspaces)
-    .where(eq(workspaces.id, id))
-    .limit(1);
-  const relPath = (c.req.query("path") ?? "").replace(/^\/+/, "");
-  if (!workspace || !relPath) {
-    throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, "path is required");
-  }
+  const workspace = await loadWorkspaceOrThrow(id);
+  const { key, relativePath } = resolveWorkspacePresignKey(
+    workspace.storagePrefix,
+    c.req.query("path") ?? "",
+  );
   const contentType = c.req.header("content-type") ?? "application/octet-stream";
   const buffer = await readBoundedBody(c.req.raw, MAX_UPLOAD_BYTES);
-  const key = `${workspace.storagePrefix}/${relPath}`;
   if (workspace.ownerUserId) {
     await assertWorkspaceQuota({
       ownerUserId: workspace.ownerUserId,
@@ -435,51 +349,16 @@ workspaceRoutes.put("/api/workspaces/:id/files/content", async (c) => {
   }
   await workspaceStorage.write(key, buffer, contentType);
   await invalidateWorkspaceArchive(workspace.storagePrefix).catch(() => undefined);
-  if (isDefaultWorkspace(workspace) && shouldInvalidateSkillsForPath(relPath)) {
+  if (isDefaultWorkspace(workspace) && shouldInvalidateSkillsForPath(relativePath)) {
     await invalidateSkillsIndex(user.id, workspaceStorage, workspace.storagePrefix);
   }
   await evictSandboxesForWorkspace(id);
-  return c.json({ ok: true, path: relPath, storageKey: key, size: buffer.byteLength });
+  return c.json({ ok: true, path: relativePath, storageKey: key, size: buffer.byteLength });
 });
 
 workspaceRoutes.delete("/api/workspaces/:id", async (c) => {
   const user = await requireUser(c);
-  const id = c.req.param("id");
-  await assertResourceAccess(user.id, "workspace", id, "admin");
-  const [workspace] = await db
-    .select()
-    .from(workspaces)
-    .where(eq(workspaces.id, id))
-    .limit(1);
-  if (!workspace) {
-    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Workspace not found");
-  }
-  if (isDefaultWorkspace(workspace)) {
-    return c.json(
-      { error: { code: ErrorCodes.FORBIDDEN, message: "The Default workspace cannot be deleted" } },
-      403,
-    );
-  }
-  // Remove all objects under this workspace prefix best-effort before deleting DB record.
-  for (;;) {
-    const objects = await workspaceStorage.list(workspace.storagePrefix, { limit: 1000 });
-    if (objects.length === 0) break;
-    for (const obj of objects) {
-      await workspaceStorage.delete(obj.key).catch(() => undefined);
-    }
-    if (objects.length < 1000) break;
-  }
-  await deleteWorkspaceArchiveCache(workspace.storagePrefix, workspaceStorage).catch(() => undefined);
-  await db
-    .delete(resourceShares)
-    .where(
-      and(
-        eq(resourceShares.resourceType, "workspace"),
-        eq(resourceShares.resourceId, id),
-      ),
-    );
-  await db.delete(workspaces).where(eq(workspaces.id, id));
-  await evictSandboxesForWorkspace(id);
+  await deleteWorkspace(user.id, c.req.param("id"));
   return c.json({ ok: true });
 });
 
@@ -487,18 +366,14 @@ workspaceRoutes.delete("/api/workspaces/:id/files", async (c) => {
   const user = await requireUser(c);
   const id = c.req.param("id");
   await assertResourceAccess(user.id, "workspace", id, "editor");
-  const [workspace] = await db
-    .select()
-    .from(workspaces)
-    .where(eq(workspaces.id, id))
-    .limit(1);
-  const relPath = (c.req.query("path") ?? "").replace(/^\/+/, "");
-  if (!workspace || !relPath) {
-    throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, "path is required");
-  }
-  await workspaceStorage.delete(`${workspace.storagePrefix}/${relPath}`);
+  const workspace = await loadWorkspaceOrThrow(id);
+  const { key, relativePath } = resolveWorkspacePresignKey(
+    workspace.storagePrefix,
+    c.req.query("path") ?? "",
+  );
+  await workspaceStorage.delete(key);
   await invalidateWorkspaceArchive(workspace.storagePrefix).catch(() => undefined);
-  if (isDefaultWorkspace(workspace) && shouldInvalidateSkillsForPath(relPath)) {
+  if (isDefaultWorkspace(workspace) && shouldInvalidateSkillsForPath(relativePath)) {
     await invalidateSkillsIndex(user.id, workspaceStorage, workspace.storagePrefix);
   }
   await evictSandboxesForWorkspace(id);

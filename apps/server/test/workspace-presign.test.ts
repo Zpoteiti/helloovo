@@ -222,3 +222,47 @@ describe("POST /api/workspaces/:id/files/presign", () => {
     expect(body.error.code).toBe("presign_not_supported");
   });
 });
+
+describe("workspace route traversal guards & purgeStoragePrefix", () => {
+  it("rejects traversal paths consistently across list, raw, content, PUT, and DELETE routes", async () => {
+    for (const [method, url] of [
+      ["GET", "/api/workspaces/ws-1/files?path=../ws-2"],
+      ["GET", "/api/workspaces/ws-1/files/raw?path=..\\ws-2\\secret.txt"],
+      ["GET", "/api/workspaces/ws-1/files/content?path=../ws-2/secret.txt"],
+      ["PUT", "/api/workspaces/ws-1/files/content?path=../ws-2/evil.txt"],
+      ["DELETE", "/api/workspaces/ws-1/files?path=../ws-2/secret.txt"],
+    ] as const) {
+      const res = await app.request(url, {
+        method,
+        ...(method === "PUT" ? { body: "x" } : {}),
+      });
+      expect(res.status, `${method} ${url}`).toBe(400);
+    }
+  });
+
+  it("stops looping on a 1,000-object page when deletes persistently fail", async () => {
+    const { purgeStoragePrefix } = await import("../src/workspaces/service.js");
+    const keys = new Set(Array.from({ length: 1000 }, (_, i) => `workspaces/ws-1/f-${i}.txt`));
+    let listCalls = 0;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const fakeStorage = {
+      list: vi.fn(async () => {
+        listCalls += 1;
+        return [...keys].slice(0, 1000).map((key) => ({
+          key,
+          size: 1,
+          lastModified: new Date(),
+        }));
+      }),
+      delete: vi.fn(async (key: string) => {
+        if (key === "workspaces/ws-1/f-0.txt") throw new Error("boom");
+        keys.delete(key);
+      }),
+    };
+    const result = await purgeStoragePrefix("workspaces/ws-1", fakeStorage as never);
+    expect(result).toEqual({ deleted: 999, failed: 1 });
+    expect(listCalls).toBe(2);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    warnSpy.mockRestore();
+  });
+});
