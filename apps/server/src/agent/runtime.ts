@@ -629,7 +629,10 @@ async function executeRun(runId: string): Promise<void> {
       })
       .from(savedApprovals)
       .where(eq(savedApprovals.userId, run.userId));
-    const initialMessageRows = await listMessages(run.conversationId);
+    let activeTopicStartSeq = conversation.topicStartSeq ?? 0;
+    const initialMessageRows = await listMessages(run.conversationId, {
+      minSeq: activeTopicStartSeq,
+    });
     const hydratedHistory = await hydrateModelMessages(initialMessageRows, {
       storage: workspaceStorage,
       supportsVision,
@@ -656,7 +659,9 @@ async function executeRun(runId: string): Promise<void> {
     let lastStepInputTokens = 0;
     let autoCompactedInRun = false;
     const reloadHistoryWithContext = async () => {
-      const reloaded = await hydrateModelMessages(await listMessages(run.conversationId), {
+      const reloaded = await hydrateModelMessages(
+        await listMessages(run.conversationId, { minSeq: activeTopicStartSeq }),
+        {
         storage: workspaceStorage,
         supportsVision,
         canReadKey: (key) =>
@@ -685,10 +690,13 @@ async function executeRun(runId: string): Promise<void> {
       sandboxWorkspaces: sandboxProvider.enabled && sandboxPlans.length > 0 ? sandboxPlans : undefined,
     });
     if (effectiveContextWindow && effectiveContextWindow > 0) {
-      let latestSummaryAt = 0;
+      let latestBoundaryAt = 0;
       for (const row of initialMessageRows) {
-        if (row.supersededBySeq === null && row.isCompactedSummary) {
-          latestSummaryAt = Math.max(latestSummaryAt, row.createdAt.getTime());
+        if (
+          (row.supersededBySeq === null && row.isCompactedSummary) ||
+          (activeTopicStartSeq > 0 && row.seq === activeTopicStartSeq)
+        ) {
+          latestBoundaryAt = Math.max(latestBoundaryAt, row.createdAt.getTime());
         }
       }
       const [lastUsage] = await db
@@ -705,7 +713,7 @@ async function executeRun(runId: string): Promise<void> {
         lastUsage &&
         lastUsage.modelId === modelId &&
         lastUsage.inputTokens > 0 &&
-        lastUsage.createdAt.getTime() >= latestSummaryAt;
+        lastUsage.createdAt.getTime() >= latestBoundaryAt;
       const projectedInputTokens = hasFreshPriorUsage
         ? lastUsage.inputTokens + estimateLatestUserTurnTokens(hydratedHistory)
         : estimateMessagesTokens(hydratedHistory);
@@ -719,6 +727,9 @@ async function executeRun(runId: string): Promise<void> {
           });
           if (compacted.compacted) {
             autoCompactedInRun = true;
+            if (typeof compacted.summarySeq === "number") {
+              activeTopicStartSeq = Math.max(activeTopicStartSeq, compacted.summarySeq);
+            }
             history = await reloadHistoryWithContext();
             console.log(
               `[runtime] pre-flight auto-compacted conversation=${run.conversationId} projected=${projectedInputTokens} limit=${effectiveContextWindow} summarized=${compacted.summarizedCount ?? 0} kept=${compacted.keptCount ?? 0} llm=${Boolean(compacted.usedLlm)}`,
@@ -1599,6 +1610,9 @@ async function executeRun(runId: string): Promise<void> {
               if (compacted.compacted) {
                 autoCompactedInRun = true;
                 lastStepInputTokens = 0;
+                if (typeof compacted.summarySeq === "number") {
+                  activeTopicStartSeq = Math.max(activeTopicStartSeq, compacted.summarySeq);
+                }
                 combinedMessages = await reloadHistoryWithContext();
                 console.log(
                   `[runtime] auto-compacted conversation=${run.conversationId} summarized=${compacted.summarizedCount ?? 0} kept=${compacted.keptCount ?? 0} llm=${Boolean(compacted.usedLlm)}`,
@@ -1776,7 +1790,12 @@ async function executeRun(runId: string): Promise<void> {
                 abortSignal: abort.signal,
               });
               didCompact = compacted.compacted;
-              if (didCompact) autoCompactedInRun = true;
+              if (didCompact) {
+                autoCompactedInRun = true;
+                if (typeof compacted.summarySeq === "number") {
+                  activeTopicStartSeq = Math.max(activeTopicStartSeq, compacted.summarySeq);
+                }
+              }
             } catch (err) {
               console.warn("[runtime] overflow retry compaction failed", err);
             }
@@ -1947,7 +1966,9 @@ export async function triggerBackgroundProgressWakeup(
   if (await hasActiveVoiceCallAsync(conversationId)) return;
   const conversation = await findConversationById(conversationId);
   if (!conversation) return;
-  const recentMessages = await listMessages(conversationId);
+  const recentMessages = await listMessages(conversationId, {
+    minSeq: conversation.topicStartSeq,
+  });
   if (countWakeupDepth(recentMessages) >= MAX_BACKGROUND_WAKEUP_DEPTH) {
     console.warn(
       `[tasks] wakeup chain depth limit (${MAX_BACKGROUND_WAKEUP_DEPTH}) reached for conversation ${conversationId}; skipping progress wakeup run`,
@@ -2005,7 +2026,9 @@ export async function triggerBackgroundWakeupRun(conversationId: string): Promis
   if (claimed.length === 0) return;
   const conversation = await findConversationById(conversationId);
   if (!conversation) return;
-  const recentMessages = await listMessages(conversationId);
+  const recentMessages = await listMessages(conversationId, {
+    minSeq: conversation.topicStartSeq,
+  });
   if (countWakeupDepth(recentMessages) >= MAX_BACKGROUND_WAKEUP_DEPTH) {
     console.warn(
       `[tasks] wakeup chain depth limit (${MAX_BACKGROUND_WAKEUP_DEPTH}) reached for conversation ${conversationId}; skipping automatic wakeup run`,

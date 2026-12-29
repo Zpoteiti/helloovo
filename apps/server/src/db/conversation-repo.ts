@@ -133,7 +133,7 @@ export async function appendMessage(
 
 export async function listMessages(
   conversationId: string,
-  opts: { afterSeq?: number; limit?: number } = {},
+  opts: { afterSeq?: number; minSeq?: number; limit?: number } = {},
   database: Database = db,
 ): Promise<MessageRow[]> {
   const rows = await database
@@ -141,9 +141,13 @@ export async function listMessages(
     .from(messages)
     .where(eq(messages.conversationId, conversationId))
     .orderBy(asc(messages.seq));
-  const filtered = opts.afterSeq
-    ? rows.filter((row) => row.seq > opts.afterSeq!)
-    : rows;
+  let filtered = rows;
+  if (opts.minSeq !== undefined && opts.minSeq > 0) {
+    filtered = filtered.filter((row) => row.seq >= opts.minSeq!);
+  }
+  if (opts.afterSeq !== undefined) {
+    filtered = filtered.filter((row) => row.seq > opts.afterSeq!);
+  }
   return opts.limit ? filtered.slice(0, opts.limit) : filtered;
 }
 

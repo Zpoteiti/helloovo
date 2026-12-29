@@ -190,4 +190,29 @@ describe("compaction", () => {
     });
     expect(appendMessageMock).toHaveBeenCalledTimes(1);
   });
+
+  it("passes conversation.topicStartSeq as minSeq and skips plain topic dividers", async () => {
+    findConversationByIdMock.mockResolvedValueOnce({
+      id: "c1",
+      ownerUserId: "u1",
+      lastUsedModelJson: null,
+      topicStartSeq: 695,
+    });
+    listMessagesMock.mockResolvedValueOnce([
+      {
+        ...msgRow(695, "user", [{ type: "text", text: "New topic" }]),
+        role: "system_divider",
+      },
+    ]);
+
+    const res = await compactConversation("c1", "u1", {
+      languageModel: {} as never,
+      source: "manual",
+    });
+
+    expect(listMessagesMock).toHaveBeenCalledWith("c1", { minSeq: 695 });
+    expect(res).toEqual({ compacted: false });
+    expect(generateTextMock).not.toHaveBeenCalled();
+    expect(appendMessageMock).not.toHaveBeenCalled();
+  });
 });

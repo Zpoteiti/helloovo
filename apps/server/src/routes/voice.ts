@@ -270,7 +270,9 @@ voiceRoutes.post("/api/voice/calls", async (c) => {
   const memoryDocs = isGroupChannel
     ? null
     : await getMemoryDocuments(user.id).catch(() => null);
-  const recentMessages = await listMessages(conversation.id);
+  const recentMessages = await listMessages(conversation.id, {
+    minSeq: conversation.topicStartSeq,
+  });
   const runningTasks = await db
     .select()
     .from(backgroundTasks)

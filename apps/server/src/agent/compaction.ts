@@ -102,7 +102,23 @@ function rowsToSplittableMessages(rows: readonly MessageRow[]): {
     let msg: ModelMessage;
     if (row.isCompactedSummary) {
       msg = createSummaryMessage(extractTextOnly(parts) || "(previous summary)");
-    } else if (row.role === "user" || row.role === "system_divider") {
+    } else if (row.role === "system_divider") {
+      // Skip plain topic dividers (e.g. "New topic") so they never appear as user messages in summaries.
+      const noticeText = parts
+        .filter(
+          (p): p is { type: string; text?: string } =>
+            !!p &&
+            typeof p === "object" &&
+            ((p as { type?: string }).type === "background-task-notice" ||
+              (p as { type?: string }).type === "restart-resume-notice") &&
+            typeof (p as { text?: unknown }).text === "string",
+        )
+        .map((p) => p.text ?? "")
+        .filter(Boolean)
+        .join("\n\n");
+      if (!noticeText) continue;
+      msg = { role: "user", content: noticeText };
+    } else if (row.role === "user") {
       const text = extractTextOnly(parts) || "(empty message)";
       msg = { role: "user", content: text };
     } else if (row.role === "assistant") {
@@ -308,7 +324,9 @@ export async function compactConversation(
   if (!conversation || conversation.ownerUserId !== userId) {
     throw Object.assign(new Error("Conversation not found"), { code: "not_found" });
   }
-  const all = await listMessages(conversationId);
+  const all = await listMessages(conversationId, {
+    minSeq: conversation.topicStartSeq,
+  });
   const active = all.filter((message) => message.supersededBySeq === null);
   if (active.length === 0) return { compacted: false };
 
@@ -316,6 +334,7 @@ export async function compactConversation(
   const keepRecentExchanges = options.keepRecentExchanges ?? (source === "auto" ? 8 : 0);
 
   const { messages: splittable, rowByMessage } = rowsToSplittableMessages(active);
+  if (splittable.length === 0) return { compacted: false };
   let olderRows: MessageRow[];
   let olderMessages: ModelMessage[];
   let recentRows: MessageRow[];
