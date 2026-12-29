@@ -64,6 +64,7 @@ jobs:
           > - **Linux**: `chmod +x helloovo-Linux-x64.AppImage && ./helloovo-Linux-x64.AppImage` (or `sudo dpkg -i helloovo-Linux-x64.deb`).
 
           - Linux: AppImage + deb (x64)
+          - Linux headless daemon: `ovo-daemon.mjs` (+ `ovo-daemon.mjs.sha256`)
           - Windows: NSIS installer (x64)
           - macOS: DMG (arm64 + x64)
           - Checksums: `SHA256SUMS.txt`
@@ -162,9 +163,56 @@ jobs:
           fi
           gh release upload "$TAG" "${files[@]}" --clobber -R "$GITHUB_REPOSITORY"
 
+  build-daemon:
+    name: Bundle headless daemon
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build shared packages
+        run: npm run build:packages
+
+      - name: Bundle headless daemon and generate checksum
+        run: |
+          mkdir -p dist-bundle
+          npx esbuild apps/daemon/src/cli.ts \
+            --bundle \
+            --platform=node \
+            --target=node24 \
+            --format=esm \
+            --outfile=dist-bundle/ovo-daemon.mjs \
+            --banner:js='import { createRequire as __ovoCreateRequire } from "node:module"; const require = __ovoCreateRequire(import.meta.url);'
+          (cd dist-bundle && sha256sum ovo-daemon.mjs > ovo-daemon.mjs.sha256)
+
+      - name: Upload daemon bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: helloovo-daemon
+          path: |
+            dist-bundle/ovo-daemon.mjs
+            dist-bundle/ovo-daemon.mjs.sha256
+          if-no-files-found: error
+
+      - name: Upload daemon bundle to GitHub Release
+        if: needs.meta.outputs.upload_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          gh release upload "$TAG" dist-bundle/ovo-daemon.mjs dist-bundle/ovo-daemon.mjs.sha256 --clobber -R "$GITHUB_REPOSITORY"
+
   checksums:
     name: Publish SHA256SUMS.txt
-    needs: [meta, build-desktop]
+    needs: [meta, build-desktop, build-daemon]
     if: needs.meta.outputs.upload_release == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -180,6 +228,6 @@ jobs:
           TAG: ${{ needs.meta.outputs.tag }}
         run: |
           cd artifacts
-          sha256sum *.AppImage *.deb *.exe *.dmg > SHA256SUMS.txt
+          sha256sum *.AppImage *.deb *.exe *.dmg ovo-daemon.mjs > SHA256SUMS.txt
           cat SHA256SUMS.txt
           gh release upload "$TAG" SHA256SUMS.txt --clobber -R "$GITHUB_REPOSITORY"
