@@ -630,15 +630,32 @@ export function ChatPage() {
     setNotice(t("chat.runCancelled"));
   };
 
-  const handleCommand = async (command: string) => {
+  const handleCommand = async (
+    command: string,
+    payload?: { text: string; attachments: Attachment[] },
+  ) => {
     if (!conversationId) return;
     setSendError(null);
+    const followUpText = payload?.text?.trim() ?? "";
+    const followUpAttachments = payload?.attachments ?? [];
     if (command === "/btw") {
       try {
         const res = await api.createSideQuest({ parentConversationId: conversationId });
         const newId = res.id ?? res.conversationId;
         void queryClient.invalidateQueries({ queryKey: ["conversations"] });
-        if (newId) navigate(`/c/${newId}`);
+        if (newId) {
+          if (followUpText || followUpAttachments.length > 0) {
+            await api.sendMessage(newId, {
+              content: followUpText,
+              attachments: followUpAttachments,
+              ...(model ? { model } : {}),
+              permissionMode,
+              steer: false,
+              interrupt: false,
+            });
+          }
+          navigate(`/c/${newId}`);
+        }
       } catch (error) {
         setSendError(errorText(error, t("common.error")));
       }
@@ -646,9 +663,12 @@ export function ChatPage() {
     }
     if (!COMMANDS.includes(command as (typeof COMMANDS)[number])) return;
     try {
+      const instruction = command === "/compact" && followUpText ? followUpText : undefined;
       const res = await api.sendCommand(
         conversationId,
         command as (typeof COMMANDS)[number],
+        undefined,
+        instruction,
       );
       if (command === "/help") {
         setNotice(
@@ -664,6 +684,9 @@ export function ChatPage() {
         setOptimistic([]);
       }
       await refreshMessages();
+      if (command === "/new" && (followUpText || followUpAttachments.length > 0)) {
+        await handleSend(followUpText, followUpAttachments, model, permissionMode);
+      }
     } catch (error) {
       setSendError(errorText(error, t("common.error")));
     }
@@ -864,7 +887,7 @@ export function ChatPage() {
         onPermissionModeChange={handlePermissionChange}
         contextUsed={usage.used ?? undefined}
         contextLimit={usage.limit}
-        onCommand={(command) => void handleCommand(command)}
+        onCommand={(command, payload) => void handleCommand(command, payload)}
         skills={skills}
         onAttach={handleAttach}
         initialText={composerInitial}

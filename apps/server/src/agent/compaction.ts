@@ -256,10 +256,15 @@ async function buildSummaryText(input: {
   olderRows: readonly MessageRow[];
   olderMessages: readonly ModelMessage[];
   model: LanguageModel | null;
+  instruction?: string;
   abortSignal?: AbortSignal;
 }): Promise<{ text: string; usedLlm: boolean }> {
   const latestTodos = extractLatestTodosFromMessages(input.olderRows);
   const todoBlock = formatRemainingTodosForCompaction(latestTodos);
+  const guidance = input.instruction?.trim();
+  const systemPrompt = guidance
+    ? `${COMPACTION_SYSTEM_PROMPT}\n\nFocus / preservation instructions from the user:\n${guidance}`
+    : COMPACTION_SYSTEM_PROMPT;
 
   if (input.model) {
     const transcript = formatMessagesForSummarizer(input.olderMessages);
@@ -271,7 +276,7 @@ async function buildSummaryText(input: {
       try {
         const result = await generateText({
           model: input.model,
-          system: COMPACTION_SYSTEM_PROMPT,
+          system: systemPrompt,
           prompt: transcript,
           maxOutputTokens: COMPACTION_MAX_OUTPUT_TOKENS,
           abortSignal: signal,
@@ -297,6 +302,7 @@ export interface CompactConversationOptions {
   languageModel?: LanguageModel | null;
   keepRecentExchanges?: number;
   source?: "manual" | "auto";
+  instruction?: string;
   abortSignal?: AbortSignal;
 }
 
@@ -372,6 +378,7 @@ export async function compactConversation(
     olderRows,
     olderMessages,
     model,
+    instruction: options.instruction,
     abortSignal: options.abortSignal,
   });
 

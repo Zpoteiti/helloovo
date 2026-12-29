@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { MoonStar } from "lucide-react";
 import { api, errorText } from "../../lib/api";
+import { useAuth } from "../../lib/auth";
 import { useI18n } from "../../lib/i18n";
 import type { DreamConfig, ModelRef } from "../../lib/types";
 import { ModelPicker } from "../ModelPicker";
@@ -9,7 +10,9 @@ import { Button, Card, Field, InlineAlert, Input, Spinner, Switch, cn } from "..
 
 export function DreamCard({ config }: { config?: DreamConfig | null }) {
   const { t } = useI18n();
+  const { me } = useAuth();
   const queryClient = useQueryClient();
+  const userTimezone = me?.timezone || "UTC";
   const [enabled, setEnabled] = useState(false);
   const [timeOfDay, setTimeOfDay] = useState("03:00");
   const [model, setModel] = useState<ModelRef | null>(null);
@@ -71,7 +74,7 @@ export function DreamCard({ config }: { config?: DreamConfig | null }) {
             !enabled && "pointer-events-none opacity-50",
           )}
         >
-          <Field label={t("automations.dreamTime")}>
+          <Field label={`${t("automations.dreamTime")} · ${userTimezone}`}>
             <Input
               type="time"
               value={timeOfDay}

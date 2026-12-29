@@ -60,6 +60,7 @@ import {
   searchConversations,
 } from "./conversation-search.js";
 import {
+  resyncDreamForUserTimezone,
   syncDreamSchedule,
   syncHeartbeatSchedule,
 } from "../scheduler/boss.js";
@@ -403,6 +404,11 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
           language: body.language ?? "en",
         })
         .onConflictDoUpdate({ target: userPreferences.userId, set: update });
+      if (body.timezone) {
+        await resyncDreamForUserTimezone(userId, body.timezone).catch((err) => {
+          console.warn(`[self-tools] dream timezone resync failed user=${userId}`, err);
+        });
+      }
       return { ok: true, updated: body };
     },
   }),

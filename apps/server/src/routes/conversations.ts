@@ -70,6 +70,7 @@ const patchPendingMessageSchema = z
 const commandSchema = z.object({
   command: z.enum(["/new", "/compact", "/undo", "/help"]),
   args: z.string().optional(),
+  instruction: z.string().trim().max(2_000).optional(),
 });
 
 const onboardingSchema = z.discriminatedUnion("action", [
@@ -415,7 +416,10 @@ conversationRoutes.post("/api/conversations/:id/commands", async (c) => {
         },
         "compact_conversation",
         { "helloovo.compact.source": "manual" },
-        () => compactConversation(id, user.id),
+        () =>
+          compactConversation(id, user.id, {
+            ...(body.instruction ? { instruction: body.instruction } : {}),
+          }),
       );
       return c.json({ ok: true, command: body.command, ...result });
     }
