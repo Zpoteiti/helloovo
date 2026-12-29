@@ -74,10 +74,14 @@ export function isCustomProviderCredential(
  */
 export function resolveReasoningTiersForModel(
   modelId: string,
-  credential: Pick<ProviderCredential, "provider" | "baseUrl" | "endpoints"> | null | undefined,
+  credential:
+    | Pick<ProviderCredential, "provider" | "baseUrl" | "endpoints" | "capability">
+    | null
+    | undefined,
   catalog: readonly CatalogEntry[],
 ): ReasoningTier[] {
   const isCustom = isCustomProviderCredential(credential);
+  const isVoice = credential?.capability === "voice_realtime";
   const endpoint = credential?.endpoints?.find(
     (item) => item.modelId.toLowerCase() === modelId.toLowerCase(),
   );
@@ -102,13 +106,13 @@ export function resolveReasoningTiersForModel(
     );
   });
   if (!matched) {
-    return ["provider-default", "low", "medium", "high"];
+    return isVoice ? ["provider-default"] : ["provider-default", "low", "medium", "high"];
   }
   if (matched.supportsReasoning === false) return [];
   if (matched.reasoningLevels && matched.reasoningLevels.length > 0) {
     return matched.reasoningLevels;
   }
-  return ["provider-default", "low", "medium", "high"];
+  return isVoice ? ["provider-default"] : ["provider-default", "low", "medium", "high"];
 }
 
 export const PERMISSION_MODES: readonly PermissionMode[] = [

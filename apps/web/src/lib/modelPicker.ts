@@ -2,7 +2,7 @@ import {
   findProviderPresetForCredential,
   stripLitellmProviderPrefix,
 } from "@helloovo/shared";
-import type { CatalogEntry, ProviderCredential } from "./types";
+import type { CatalogEntry, ProviderCredential, VoiceModelOption } from "./types";
 
 export const FAV_KEY = "ovo:fav-models";
 
@@ -138,4 +138,125 @@ export function mergeCatalogModels(
     return 1;
   };
   return options.sort((a, b) => rank(a.modelId) - rank(b.modelId) || a.modelId.localeCompare(b.modelId));
+}
+
+export function buildVoiceModelSources(
+  models: readonly VoiceModelOption[],
+  labels: { personal: string; shared: string },
+): Source[] {
+  const buckets = new Map<string, { name: string; creds: Map<string, ProviderCredential> }>();
+
+  const ensureBucket = (id: string, name: string) => {
+    let bucket = buckets.get(id);
+    if (!bucket) {
+      bucket = { name, creds: new Map() };
+      buckets.set(id, bucket);
+    }
+    return bucket;
+  };
+
+  for (const item of models) {
+    const sourceId =
+      item.scope === "personal"
+        ? "personal"
+        : item.scope === "org" && item.orgId
+          ? item.orgId
+          : "shared";
+    const sourceName =
+      item.scope === "personal"
+        ? labels.personal
+        : item.orgName || labels.shared;
+    const bucket = ensureBucket(sourceId, sourceName);
+    const existing = bucket.creds.get(item.credentialId);
+    if (existing) {
+      if (!existing.modelIds?.includes(item.modelId)) {
+        existing.modelIds = [...(existing.modelIds ?? []), item.modelId];
+      }
+    } else {
+      bucket.creds.set(item.credentialId, {
+        id: item.credentialId,
+        label: item.label,
+        orgId: item.orgId,
+        orgName: item.orgName,
+        provider: item.provider,
+        capability: "voice_realtime",
+        modelIds: [item.modelId],
+        isShared: item.scope === "shared",
+      });
+    }
+  }
+
+  const orderedIds = Array.from(buckets.keys()).sort((a, b) => {
+    if (a === "personal") return -1;
+    if (b === "personal") return 1;
+    if (a === "shared") return 1;
+    if (b === "shared") return -1;
+    return (buckets.get(a)?.name ?? a).localeCompare(buckets.get(b)?.name ?? b);
+  });
+
+  return orderedIds
+    .map((id) => {
+      const bucket = buckets.get(id)!;
+      return {
+        id,
+        name: bucket.name,
+        credentials: Array.from(bucket.creds.values()),
+      };
+    })
+    .filter((source) => source.credentials.length > 0);
+}
+
+export interface PopoverRect {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+}
+
+export function computeDesktopPopoverStyle(input: {
+  trigger: PopoverRect;
+  desiredWidth: number;
+  placement: "top" | "bottom";
+  align: "left" | "right";
+  viewportWidth: number;
+  viewportHeight: number;
+  margin?: number;
+  gap?: number;
+}): {
+  width: number;
+  left: number;
+  top?: number;
+  bottom?: number;
+  maxHeight: number;
+} {
+  const margin = input.margin ?? 12;
+  const gap = input.gap ?? 8;
+  const width = Math.max(240, Math.min(input.desiredWidth, input.viewportWidth - margin * 2));
+  const preferredLeft =
+    input.align === "right" ? input.trigger.right - width : input.trigger.left;
+  const maxLeft = Math.max(margin, input.viewportWidth - width - margin);
+  const left = Math.min(Math.max(margin, preferredLeft), maxLeft);
+
+  const spaceBelow = input.viewportHeight - input.trigger.bottom - gap - margin;
+  const spaceAbove = input.trigger.top - gap - margin;
+  const preferTop = input.placement === "top";
+  const openUp =
+    preferTop
+      ? spaceAbove >= 220 || spaceAbove >= spaceBelow
+      : spaceBelow < 220 && spaceAbove > spaceBelow;
+
+  if (openUp) {
+    return {
+      width,
+      left,
+      bottom: Math.max(margin, input.viewportHeight - input.trigger.top + gap),
+      maxHeight: Math.max(180, Math.min(460, spaceAbove)),
+    };
+  }
+  return {
+    width,
+    left,
+    top: Math.max(margin, input.trigger.bottom + gap),
+    maxHeight: Math.max(180, Math.min(460, spaceBelow)),
+  };
 }
