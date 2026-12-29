@@ -113,8 +113,9 @@ async function walkDirSafe(
 export async function fileManifest(
   roots: string | string[],
   targetPath: string,
+  opts?: { restrict?: boolean },
 ): Promise<FileManifestResult> {
-  const abs = await resolveSafePath(roots, targetPath);
+  const abs = await resolveSafePath(roots, targetPath, opts);
   const info = await lstat(abs);
   if (info.isSymbolicLink()) {
     throw codedError("symlink_rejected", `Symlinks are not allowed in file_transfer: ${targetPath}`);
@@ -166,6 +167,7 @@ export async function filePullBatch(
     items: PullBatchItem[];
     fetchFn?: typeof fetch;
   },
+  opts?: { restrict?: boolean },
 ): Promise<{ transferredFiles: number; transferredBytes: number }> {
   if (input.items.length > TRANSFER_MAX_FILES) {
     throw codedError("too_many_files", `Transfer exceeds ${TRANSFER_MAX_FILES} files limit`);
@@ -178,7 +180,7 @@ export async function filePullBatch(
   await runConcurrent(input.items, TRANSFER_CONCURRENCY, async (item) => {
     const rel = normalizeRelPath(item.relPath);
     const targetRel = input.kind === "file" ? input.dstPath : path.join(input.dstPath, rel);
-    const absTarget = await resolveSafePath(roots, targetRel);
+    const absTarget = await resolveSafePath(roots, targetRel, opts);
     const res = await doFetch(transferUrl(input.serverUrl, item.ticket), {
       method: "GET",
       headers: { Authorization: `Bearer ${input.deviceToken}` },
@@ -214,6 +216,7 @@ export async function filePushBatch(
     items: PushBatchItem[];
     fetchFn?: typeof fetch;
   },
+  opts?: { restrict?: boolean },
 ): Promise<{ transferredFiles: number; transferredBytes: number }> {
   if (input.items.length > TRANSFER_MAX_FILES) {
     throw codedError("too_many_files", `Transfer exceeds ${TRANSFER_MAX_FILES} files limit`);
@@ -225,7 +228,7 @@ export async function filePushBatch(
   await runConcurrent(input.items, TRANSFER_CONCURRENCY, async (item) => {
     const rel = normalizeRelPath(item.relPath);
     const sourceRel = input.kind === "file" ? input.srcPath : path.join(input.srcPath, rel);
-    const absSource = await resolveSafePath(roots, sourceRel);
+    const absSource = await resolveSafePath(roots, sourceRel, opts);
     const info = await lstat(absSource);
     if (info.isSymbolicLink() || !info.isFile()) {
       throw codedError("symlink_rejected", `Only regular files may be transferred: ${rel}`);

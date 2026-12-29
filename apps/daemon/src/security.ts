@@ -195,11 +195,18 @@ function isInside(root: string, candidate: string): boolean {
 }
 
 /**
- * Resolve `target` (absolute, or relative to the first allowed root) and verify that
- * its real path stays inside one of the allowed workspace roots. This blocks both
- * `..` traversal and symlink escapes (including dangling symlinks).
+ * Resolve `target` (absolute, or relative to the first allowed root) and, when
+ * `opts.restrict` is true (default), verify that its real path stays inside one
+ * of the allowed workspace roots (blocking `..` traversal and symlink escapes).
+ * When `opts.restrict` is false, null bytes and non-directory traversal are still
+ * rejected and symlinks are resolved, while absolute paths follow OS permissions.
  */
-export async function resolveSafePath(root: string | string[], target: string): Promise<string> {
+export async function resolveSafePath(
+  root: string | string[],
+  target: string,
+  opts: { restrict?: boolean } = {},
+): Promise<string> {
+  const restrict = opts.restrict ?? true;
   if (target.includes("\0")) throw codedError("path_escape", "Path contains a null byte");
   const roots = (Array.isArray(root) ? root : [root]).map((r) => path.resolve(r));
   if (roots.length === 0) throw codedError("path_escape", "No workspace roots configured");
@@ -207,6 +214,7 @@ export async function resolveSafePath(root: string | string[], target: string): 
   const base = realRoots[0]!;
   const abs = path.isAbsolute(target) ? path.resolve(target) : path.resolve(base, target);
   if (
+    restrict &&
     path.isAbsolute(target) &&
     !roots.some((r) => isInside(r, abs)) &&
     !realRoots.some((r) => isInside(r, abs))
@@ -242,7 +250,7 @@ export async function resolveSafePath(root: string | string[], target: string): 
     break;
   }
 
-  if (!realRoots.some((r) => isInside(r, current))) {
+  if (restrict && !realRoots.some((r) => isInside(r, current))) {
     throw codedError("path_escape", `Path escapes workspace root: ${target}`);
   }
   return current;

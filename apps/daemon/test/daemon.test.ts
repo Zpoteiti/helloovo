@@ -1,11 +1,11 @@
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { defaultConfig, loadConfig, saveConfig } from "../src/config";
+import { defaultConfig, loadConfig, resolvePairRoots, saveConfig } from "../src/config";
 import { JobManager, runCommand } from "../src/exec";
-import { editFileTool, grepTool, readFileTool } from "../src/fs-tools";
+import { editFileTool, globTool, grepTool, readFileTool } from "../src/fs-tools";
 import { buildSanitizedEnv, resolveSafePath, validateDeviceName, verifyServerHandshake } from "../src/security";
 
 describe("buildSanitizedEnv", () => {
@@ -72,6 +72,28 @@ describe("resolveSafePath", () => {
     await expect(resolveSafePath(root, "escape-dir/secret.txt")).rejects.toMatchObject({ code: "path_escape" });
     await expect(resolveSafePath(root, "dangling.txt")).rejects.toMatchObject({ code: "path_escape" });
     expect(await resolveSafePath(root, "inside-link.txt")).toBe(path.join(root, "ok.txt"));
+  });
+
+  it("allows absolute and symlink paths outside root when restrict is false while keeping relative base and null-byte checks", async () => {
+    const outsideFile = path.join(outside, "secret.txt");
+    expect(await resolveSafePath(root, outsideFile, { restrict: false })).toBe(outsideFile);
+    expect(await resolveSafePath(root, "escape-file.txt", { restrict: false })).toBe(outsideFile);
+    expect(await resolveSafePath(root, "ok.txt", { restrict: false })).toBe(path.join(root, "ok.txt"));
+    expect(await resolveSafePath(root, "new-dir/new-file.txt", { restrict: false })).toBe(
+      path.join(root, "new-dir", "new-file.txt"),
+    );
+    await expect(resolveSafePath(root, `${outsideFile}\0`, { restrict: false })).rejects.toMatchObject({
+      code: "path_escape",
+    });
+    expect(await readFileTool(root, { path: outsideFile }, { restrict: false })).toMatchObject({
+      format: "text",
+      content: expect.stringContaining("secret"),
+    });
+    // Default glob/grep path still anchors at root (not `/`).
+    const globbed = await globTool(root, { pattern: "*.txt" }, { restrict: false });
+    expect(globbed).toContain("ok.txt");
+    expect(globbed).toContain("escape-file.txt");
+    expect(globbed).not.toContain(outsideFile);
   });
 
   it("blocks ReDoS patterns, oversized edits, and binary/oversized single-file grep", async () => {
@@ -215,7 +237,24 @@ describe("config", () => {
       const info = await stat(configPath);
       expect(info.mode & 0o777).toBe(0o600);
       expect(await loadConfig(configPath)).toEqual(config);
+      expect(config.restrictToWorkspaceRoots).toBe(false);
       expect(JSON.parse(await readFile(configPath, "utf8")).serverFingerprint).toBeNull();
+
+      // Legacy config omitting restrictToWorkspaceRoots defaults to false.
+      const legacy = { ...config } as Record<string, unknown>;
+      delete legacy.restrictToWorkspaceRoots;
+      await writeFile(configPath, JSON.stringify(legacy));
+      expect((await loadConfig(configPath)).restrictToWorkspaceRoots).toBe(false);
+
+      // Explicit --root enables whitelist restriction; omitting --root defaults to homedir() unrestricted.
+      expect(resolvePairRoots(undefined)).toEqual({
+        workspaceRoots: [homedir()],
+        restrictToWorkspaceRoots: false,
+      });
+      expect(resolvePairRoots(["./sub"])).toEqual({
+        workspaceRoots: [path.resolve("./sub")],
+        restrictToWorkspaceRoots: true,
+      });
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
