@@ -278,22 +278,22 @@ export class WeChatILinkClient {
     };
   }
 
-  async getUpdates(input: {
+  private async postIlinkJson(input: {
+    path: string;
+    label: string;
     botToken: string;
-    cursor: string;
+    body: Record<string, unknown>;
     baseUrl?: string | null;
+    timeoutMs: number;
     signal?: AbortSignal;
-  }): Promise<ILinkUpdatesResult> {
+  }): Promise<Record<string, unknown>> {
     const response = await this.transport({
-      url: `${this.base(input.baseUrl)}/ilink/bot/getupdates`,
+      url: `${this.base(input.baseUrl)}${input.path}`,
       method: "POST",
       headers: buildIlinkHeaders(input.botToken),
-      body: {
-        get_updates_buf: input.cursor,
-        base_info: { channel_version: "1.0.0" },
-      },
+      body: input.body,
       signal: input.signal,
-      timeoutMs: 45_000,
+      timeoutMs: input.timeoutMs,
     });
     if (response.status === 401 || response.status === 403) {
       throw new ILinkAuthExpiredError(
@@ -301,7 +301,7 @@ export class WeChatILinkClient {
       );
     }
     if (response.status < 200 || response.status >= 300) {
-      throw new ILinkRequestError(`getupdates failed (${response.status})`);
+      throw new ILinkRequestError(`${input.label} failed (${response.status})`);
     }
     const data = asRecord(response.json);
     const errcode = data.errcode ?? data.ret;
@@ -312,9 +312,30 @@ export class WeChatILinkClient {
         );
       }
       throw new ILinkRequestError(
-        asString(data.errmsg) || `getupdates error (${errcode})`,
+        asString(data.errmsg) || `${input.label} error (${errcode})`,
       );
     }
+    return data;
+  }
+
+  async getUpdates(input: {
+    botToken: string;
+    cursor: string;
+    baseUrl?: string | null;
+    signal?: AbortSignal;
+  }): Promise<ILinkUpdatesResult> {
+    const data = await this.postIlinkJson({
+      path: "/ilink/bot/getupdates",
+      label: "getupdates",
+      botToken: input.botToken,
+      body: {
+        get_updates_buf: input.cursor,
+        base_info: { channel_version: "1.0.0" },
+      },
+      baseUrl: input.baseUrl,
+      signal: input.signal,
+      timeoutMs: 45_000,
+    });
     return parseIlinkUpdatesResponse(data, input.cursor);
   }
 
@@ -327,36 +348,32 @@ export class WeChatILinkClient {
     baseUrl?: string | null;
   }): Promise<string> {
     const payload = buildIlinkSendPayload(input);
-    const response = await this.transport({
-      url: `${this.base(input.baseUrl)}/ilink/bot/sendmessage`,
-      method: "POST",
-      headers: buildIlinkHeaders(input.botToken),
+    await this.postIlinkJson({
+      path: "/ilink/bot/sendmessage",
+      label: "sendmessage",
+      botToken: input.botToken,
       body: payload,
+      baseUrl: input.baseUrl,
       timeoutMs: 20_000,
     });
-    if (response.status === 401 || response.status === 403) {
-      throw new ILinkAuthExpiredError(
-        `WeChat iLink unauthorized (${response.status})`,
-      );
-    }
-    if (response.status < 200 || response.status >= 300) {
-      throw new ILinkRequestError(`sendmessage failed (${response.status})`);
-    }
-    const data = asRecord(response.json);
-    const errcode = data.errcode ?? data.ret;
-    if (typeof errcode === "number" && errcode !== 0) {
-      if (errcode === -14 || errcode === 401 || errcode === 403) {
-        throw new ILinkAuthExpiredError(
-          asString(data.errmsg) || `WeChat iLink session expired (${errcode})`,
-        );
-      }
-      throw new ILinkRequestError(
-        asString(data.errmsg) || `sendmessage error (${errcode})`,
-      );
-    }
     const msg = asRecord(payload.msg);
     return asString(msg.client_id);
   }
+}
+
+function ilinkMessageToEvent(item: ILinkInboundMessage): ChannelInboundEvent {
+  return {
+    kind: "wechat_ilink",
+    externalChatId: item.fromUserId,
+    isGroup: false,
+    externalUserId: item.fromUserId,
+    displayName: item.fromUserId,
+    text: item.text,
+    mentionedBot: true,
+    platformMessageId: item.messageId,
+    attachments: item.attachments,
+    raw: { contextToken: item.contextToken ?? "" },
+  };
 }
 
 export class WeChatILinkAdapter implements ChannelAdapter {
@@ -372,19 +389,7 @@ export class WeChatILinkAdapter implements ChannelAdapter {
     _credentials: Record<string, unknown> = {},
   ): ChannelInboundEvent | null {
     const item = parseIlinkInboundMessage(payload);
-    if (!item) return null;
-    return {
-      kind: "wechat_ilink",
-      externalChatId: item.fromUserId,
-      isGroup: false,
-      externalUserId: item.fromUserId,
-      displayName: item.fromUserId,
-      text: item.text,
-      mentionedBot: true,
-      platformMessageId: item.messageId,
-      attachments: item.attachments,
-      raw: { contextToken: item.contextToken ?? "" },
-    };
+    return item ? ilinkMessageToEvent(item) : null;
   }
 
   async send(
@@ -466,19 +471,7 @@ export class WeChatILinkAdapter implements ChannelAdapter {
       }
 
       for (const message of result.messages) {
-        const event: ChannelInboundEvent = {
-          kind: "wechat_ilink",
-          externalChatId: message.fromUserId,
-          isGroup: false,
-          externalUserId: message.fromUserId,
-          displayName: message.fromUserId,
-          text: message.text,
-          mentionedBot: true,
-          platformMessageId: message.messageId,
-          attachments: message.attachments,
-          raw: { contextToken: message.contextToken ?? "" },
-        };
-        await ctx.onEvent(event);
+        await ctx.onEvent(ilinkMessageToEvent(message));
       }
 
       if (result.messages.length === 0 && !cursorChanged) {

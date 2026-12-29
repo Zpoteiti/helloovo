@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router";
+import { useNavigate } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
@@ -15,6 +15,7 @@ import { useAuth } from "../lib/auth";
 import { getBrowserTimezone } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { mergeCatalogModels } from "../lib/modelPicker";
+import { useOpenRouterOAuthStatus } from "../lib/openRouterOAuth";
 import type { ProviderCredential } from "../lib/types";
 import { OvOLogo } from "../components/Logo";
 import { ModelProviderPanel } from "../components/ModelProviderPanel";
@@ -23,22 +24,25 @@ import { Button, Card, Field, InlineAlert, Input, Spinner, cn } from "../compone
 export function SetupPage() {
   const { t } = useI18n();
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
   const queryClient = useQueryClient();
   const { me, refetch } = useAuth();
 
-  const oauthStatus = searchParams.get("openrouter");
-  const oauthCredentialId = searchParams.get("credentialId");
+  const {
+    status: oauthStatus,
+    credentialId: oauthCredentialId,
+    isConnected: oauthConnected,
+    isError: oauthError,
+  } = useOpenRouterOAuthStatus();
 
   const [step, setStep] = useState<1 | 2>(() => (oauthStatus ? 2 : 1));
   const [inviteCode, setInviteCode] = useState("");
   const [joining, setJoining] = useState(false);
   const [error, setError] = useState<string | null>(() =>
-    oauthStatus === "error" ? t("settings.openrouterFailed") : null,
+    oauthError ? t("settings.openrouterFailed") : null,
   );
   const [joinedName, setJoinedName] = useState<string | null>(null);
   const [selectedCredentialId, setSelectedCredentialId] = useState<string | null>(() =>
-    oauthStatus === "connected" && oauthCredentialId ? oauthCredentialId : null,
+    oauthConnected && oauthCredentialId ? oauthCredentialId : null,
   );
   const [modelQuery, setModelQuery] = useState("");
   const [savingModel, setSavingModel] = useState<string | null>(null);

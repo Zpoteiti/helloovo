@@ -1,11 +1,10 @@
-import { useEffect } from "react";
-import { useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Cpu, Globe, Sparkles } from "lucide-react";
 import { api } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { useI18n } from "../../lib/i18n";
 import { CAPABILITIES, providerLabel } from "../../lib/models";
+import { useOpenRouterOAuthStatus } from "../../lib/openRouterOAuth";
 import type { ModelRef } from "../../lib/types";
 import { ModelPicker } from "../ModelPicker";
 import { ModelProviderPanel } from "../ModelProviderPanel";
@@ -14,20 +13,14 @@ import { InlineAlert, Spinner } from "../ui";
 export function SettingsModels() {
   const { t } = useI18n();
   const { me, setMe } = useAuth();
-  const [searchParams] = useSearchParams();
-  const openrouterStatus = searchParams.get("openrouter");
+  const { isConnected: openrouterConnected, isError: openrouterError } =
+    useOpenRouterOAuthStatus();
   const queryClient = useQueryClient();
   const credentialsQuery = useQuery({
     queryKey: ["credentials"],
     queryFn: api.getCredentials,
     retry: false,
   });
-  useEffect(() => {
-    if (openrouterStatus === "connected") {
-      void queryClient.invalidateQueries({ queryKey: ["credentials"] });
-      void queryClient.invalidateQueries({ queryKey: ["catalog", "chat"] });
-    }
-  }, [openrouterStatus, queryClient]);
   const personal = credentialsQuery.data?.personal ?? [];
   const globalCreds = credentialsQuery.data?.global ?? [];
 
@@ -51,9 +44,9 @@ export function SettingsModels() {
     <div className="space-y-4">
       <p className="text-xs leading-relaxed text-muted">{t("settings.modelsDesc")}</p>
 
-      {openrouterStatus === "connected" ? (
+      {openrouterConnected ? (
         <InlineAlert tone="success">{t("settings.openrouterConnected")}</InlineAlert>
-      ) : openrouterStatus === "error" ? (
+      ) : openrouterError ? (
         <InlineAlert tone="error">{t("settings.openrouterFailed")}</InlineAlert>
       ) : null}
 

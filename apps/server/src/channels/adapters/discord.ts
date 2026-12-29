@@ -13,8 +13,10 @@ import {
   asArray,
   asRecord,
   asString,
-  defaultHttpTransport,
-  sleepAbortable,
+  bestEffortRequest,
+  buildUrlAttachment,
+  runChannelWebSocket,
+  sendChannelPost,
 } from "./transport.js";
 
 function mapDiscordAttachments(message: Record<string, unknown>): InboundAttachment[] {
@@ -23,13 +25,13 @@ function mapDiscordAttachments(message: Record<string, unknown>): InboundAttachm
     const att = asRecord(raw);
     const url = asString(att.url);
     if (!url) continue;
-    const contentType = asString(att.content_type) || "application/octet-stream";
-    out.push({
-      kind: contentType.startsWith("image/") ? "image" : "file",
-      url,
-      filename: asString(att.filename) || "attachment",
-      contentType,
-    });
+    out.push(
+      buildUrlAttachment(
+        url,
+        asString(att.filename) || "attachment",
+        asString(att.content_type) || "application/octet-stream",
+      ),
+    );
   }
   return out;
 }
@@ -184,33 +186,29 @@ export class DiscordAdapter implements ChannelAdapter {
   ): Promise<ChannelSendResult> {
     const token = getString(credentials, "bot_token");
     if (!token) return { ok: false, error: "discord_bot_token_missing" };
-    const transport = options.transport ?? defaultHttpTransport;
-    try {
-      const response = await transport({
+    return sendChannelPost({
+      request: {
         url: `https://discord.com/api/v10/channels/${encodeURIComponent(outbound.chatId)}/messages`,
-        method: "POST",
         headers: { Authorization: `Bot ${token}` },
         body: this.buildSendMessagePayload(outbound),
-        timeoutMs: 15_000,
-      });
-      if (response.status >= 200 && response.status < 300) {
+      },
+      options,
+      fallbackError: "discord_send_failed",
+      parseResult: (response) => {
+        if (response.status >= 200 && response.status < 300) {
+          return {
+            ok: true,
+            status: response.status,
+            messageId: asString(asRecord(response.json).id) || undefined,
+          };
+        }
         return {
-          ok: true,
+          ok: false,
           status: response.status,
-          messageId: asString(asRecord(response.json).id) || undefined,
+          error: `discord_http_${response.status}`,
         };
-      }
-      return {
-        ok: false,
-        status: response.status,
-        error: `discord_http_${response.status}`,
-      };
-    } catch (error) {
-      return {
-        ok: false,
-        error: error instanceof Error ? error.name : "discord_send_failed",
-      };
-    }
+      },
+    });
   }
 
   async sendTyping(
@@ -220,17 +218,14 @@ export class DiscordAdapter implements ChannelAdapter {
   ): Promise<void> {
     const token = getString(credentials, "bot_token");
     if (!token || !chatId) return;
-    const transport = options.transport ?? defaultHttpTransport;
-    try {
-      await transport({
+    await bestEffortRequest(
+      {
         url: `https://discord.com/api/v10/channels/${encodeURIComponent(chatId)}/typing`,
         method: "POST",
         headers: { Authorization: `Bot ${token}` },
-        timeoutMs: 5_000,
-      });
-    } catch {
-      // Best-effort typing indicator.
-    }
+      },
+      options,
+    );
   }
 
   async sendAck(
@@ -240,15 +235,15 @@ export class DiscordAdapter implements ChannelAdapter {
   ): Promise<void> {
     const token = getString(credentials, "bot_token");
     if (!token || !event.platformMessageId) return;
-    const transport = options.transport ?? defaultHttpTransport;
-    try {
-      await transport({
+    const ok = await bestEffortRequest(
+      {
         url: `https://discord.com/api/v10/channels/${encodeURIComponent(event.externalChatId)}/messages/${encodeURIComponent(event.platformMessageId)}/reactions/${encodeURIComponent("👀")}/@me`,
         method: "PUT",
         headers: { Authorization: `Bot ${token}` },
-        timeoutMs: 5_000,
-      });
-    } catch {
+      },
+      options,
+    );
+    if (!ok) {
       await this.sendTyping(credentials, event.externalChatId, options);
     }
   }
@@ -256,33 +251,18 @@ export class DiscordAdapter implements ChannelAdapter {
   async start(ctx: AdapterStartContext): Promise<void> {
     const token = getString(ctx.credentials, "bot_token");
     if (!token) return;
-    const url = "wss://gateway.discord.gg/?v=10&encoding=json";
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      let heartbeat: ReturnType<typeof setInterval> | null = null;
-      let sequence: number | null = null;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        if (heartbeat) clearInterval(heartbeat);
-        ctx.signal.removeEventListener("abort", onAbort);
-        resolve();
-      };
-      const ws = new WebSocket(url);
-      const onAbort = () => {
-        try {
-          ws.close();
-        } catch {
-          // ignore
+    let heartbeat: ReturnType<typeof setInterval> | null = null;
+    let sequence: number | null = null;
+    await runChannelWebSocket({
+      url: "wss://gateway.discord.gg/?v=10&encoding=json",
+      signal: ctx.signal,
+      onCleanup: () => {
+        if (heartbeat) {
+          clearInterval(heartbeat);
+          heartbeat = null;
         }
-        finish();
-      };
-      if (ctx.signal.aborted) {
-        onAbort();
-        return;
-      }
-      ctx.signal.addEventListener("abort", onAbort, { once: true });
-      ws.on("message", (raw) => {
+      },
+      onMessage: (raw, ws, closeAndFinish) => {
         let payload: Record<string, unknown>;
         try {
           payload = asRecord(JSON.parse(raw.toString()));
@@ -329,25 +309,10 @@ export class DiscordAdapter implements ChannelAdapter {
             if (event) void Promise.resolve(ctx.onEvent(event)).catch(() => undefined);
           }
         } else if (op === 7 || op === 9) {
-          try {
-            ws.close();
-          } catch {
-            // ignore
-          }
-          finish();
+          closeAndFinish();
         }
-      });
-      ws.on("close", finish);
-      ws.on("error", () => {
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-        finish();
-      });
+      },
     });
-    await sleepAbortable(1_000, ctx.signal);
   }
 }
 
