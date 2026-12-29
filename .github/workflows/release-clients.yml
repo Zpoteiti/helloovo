@@ -61,9 +61,9 @@ jobs:
           > - **Windows (SmartScreen warning)**: Click **More info** → **Run anyway**.
           > - **macOS (Gatekeeper warning)**: Drag `helloovo.app` to Applications, then either right-click → **Open**, or run:
           >   `xattr -dr com.apple.quarantine /Applications/helloovo.app`
-          > - **Linux**: `chmod +x helloovo-Linux-x64.AppImage && ./helloovo-Linux-x64.AppImage` (or `sudo dpkg -i helloovo-Linux-x64.deb`).
+          > - **Linux**: `sudo dpkg -i helloovo-Linux-x64.deb`, `sudo dnf install ./helloovo-Linux-x64.rpm`, or `chmod +x helloovo-Linux-x64.AppImage && ./helloovo-Linux-x64.AppImage`.
 
-          - Linux: AppImage + deb (x64)
+          - Linux: .deb / .rpm / .AppImage (x64)
           - Linux headless daemon: `ovo-daemon.mjs` (+ `ovo-daemon.mjs.sha256`)
           - Windows: NSIS installer (x64)
           - macOS: DMG (arm64 + x64)
@@ -91,6 +91,7 @@ jobs:
             artifact_paths: |
               apps/desktop/dist-pkg/*.AppImage
               apps/desktop/dist-pkg/*.deb
+              apps/desktop/dist-pkg/*.rpm
           - os: windows-latest
             platform: windows
             artifact_name: helloovo-desktop-windows
@@ -130,7 +131,7 @@ jobs:
 
       - name: Install Linux packaging helper
         if: matrix.platform == 'linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libarchive-tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libarchive-tools rpm
 
       - name: Package desktop (unsigned)
         run: npm run package --workspace @helloovo/desktop -- --publish never
@@ -154,7 +155,7 @@ jobs:
           files=()
           for f in apps/desktop/dist-pkg/*; do
             case "$f" in
-              *.AppImage|*.deb|*.exe|*.dmg) files+=("$f") ;;
+              *.AppImage|*.deb|*.rpm|*.exe|*.dmg) files+=("$f") ;;
             esac
           done
           if [ ${#files[@]} -eq 0 ]; then
@@ -228,6 +229,6 @@ jobs:
           TAG: ${{ needs.meta.outputs.tag }}
         run: |
           cd artifacts
-          sha256sum *.AppImage *.deb *.exe *.dmg ovo-daemon.mjs > SHA256SUMS.txt
+          sha256sum *.AppImage *.deb *.rpm *.exe *.dmg ovo-daemon.mjs > SHA256SUMS.txt
           cat SHA256SUMS.txt
           gh release upload "$TAG" SHA256SUMS.txt --clobber -R "$GITHUB_REPOSITORY"

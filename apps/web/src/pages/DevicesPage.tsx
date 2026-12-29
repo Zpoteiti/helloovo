@@ -16,7 +16,11 @@ import {
   Terminal,
 } from "lucide-react";
 import { api, errorText } from "../lib/api";
-import { detectPlatform } from "../lib/format";
+import {
+  detectClientArch,
+  detectClientPlatform,
+  type ClientArch,
+} from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import type { PairingCodeResponse } from "../lib/types";
 import {
@@ -30,18 +34,11 @@ import {
   cn,
 } from "../components/ui";
 import { DeviceList } from "../components/devices/DeviceList";
-
-const RELEASES_URL = "https://github.com/Zpoteiti/helloovo/releases/latest";
-const DESKTOP_DOWNLOAD_ASSETS = {
-  win32: "helloovo-Windows-x64-setup.exe",
-  linux: "helloovo-Linux-x64.AppImage",
-  darwin: "helloovo-macOS-arm64.dmg",
-} as const;
-
-function desktopDownloadUrl(os: keyof typeof DESKTOP_DOWNLOAD_ASSETS): string {
-  const asset = DESKTOP_DOWNLOAD_ASSETS[os];
-  return asset ? `${RELEASES_URL}/download/${asset}` : RELEASES_URL;
-}
+import {
+  DesktopDownloadModal,
+  RELEASES_URL,
+  type DesktopOs,
+} from "../components/devices/DesktopDownloadModal";
 
 function formatCountdown(ms: number): string {
   const totalSeconds = Math.max(0, Math.floor(ms / 1000));
@@ -73,6 +70,9 @@ export function DevicesPage() {
   const [generating, setGenerating] = useState(false);
   const [pairError, setPairError] = useState<string | null>(null);
   const [connectTab, setConnectTab] = useState<"cli" | "desktop">("cli");
+  const [downloadModalOpen, setDownloadModalOpen] = useState(false);
+  const [downloadModalOs, setDownloadModalOs] = useState<DesktopOs | null>(null);
+  const [detectedArch, setDetectedArch] = useState<ClientArch | null>(null);
   const [now, setNow] = useState(() => Date.now());
 
   const generateCode = useCallback(async () => {
@@ -94,6 +94,16 @@ export function DevicesPage() {
     return () => window.clearInterval(timer);
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    void detectClientArch().then((arch) => {
+      if (active) setDetectedArch(arch);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const rawServerUrl =
     devicesQuery.data?.serverUrl ||
     (typeof window !== "undefined" ? window.location.origin : "https://app.helloovo.com");
@@ -111,44 +121,50 @@ export function DevicesPage() {
   const manualVerifyCommand = "sha256sum -c ovo-daemon.mjs.sha256";
   const manualPairCommand = `node ovo-daemon.mjs pair --server ${serverUrl} --code ${manualPairingCode} --name "$(hostname)"`;
   const manualStartCommand = "node ovo-daemon.mjs start";
-  const detected = detectPlatform();
+  const detected = detectClientPlatform();
+  const isMobileClient = detected === "mobile";
   const detectedLabel =
     detected === "win32"
       ? t("devices.windows")
       : detected === "darwin"
         ? t("devices.macos")
-        : t("devices.linux");
+        : detected === "linux"
+          ? t("devices.linux")
+          : t("devices.choosePlatform");
+
+  const openDownloadPicker = (os: DesktopOs | null) => {
+    setDownloadModalOs(os);
+    setDownloadModalOpen(true);
+  };
 
   const desktopArtifacts: Array<{
-    os: "win32" | "darwin" | "linux";
+    os: DesktopOs;
     label: string;
     files: string;
-    url: string;
     icon: ReactNode;
   }> = [
     {
       os: "win32",
       label: t("devices.windows"),
       files: t("devices.exe"),
-      url: desktopDownloadUrl("win32"),
       icon: <Monitor className="h-4 w-4" />,
     },
     {
       os: "linux",
       label: t("devices.linux"),
-      files: `${t("devices.appImage")} / ${t("devices.deb")}`,
-      url: desktopDownloadUrl("linux"),
+      files: `${t("devices.deb")} / ${t("devices.rpm")} / ${t("devices.appImage")}`,
       icon: <Terminal className="h-4 w-4" />,
     },
     {
       os: "darwin",
       label: t("devices.macos"),
       files: t("devices.dmg"),
-      url: desktopDownloadUrl("darwin"),
       icon: <Apple className="h-4 w-4" />,
     },
   ];
-  const detectedArtifact = desktopArtifacts.find((item) => item.os === detected);
+  const detectedArtifact = isMobileClient
+    ? undefined
+    : desktopArtifacts.find((item) => item.os === detected);
 
   const scrollToConnect = () => {
     document
@@ -442,38 +458,44 @@ export function DevicesPage() {
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex min-w-0 items-center gap-2.5">
                   <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border bg-surface text-accent">
-                    {detectedArtifact?.icon}
+                    {detectedArtifact?.icon ?? <Download className="h-4 w-4" />}
                   </span>
                   <div className="min-w-0">
-                    <p className="text-[11px] text-faint">{t("devices.detectedFor")}</p>
+                    <p className="text-[11px] text-faint">
+                      {isMobileClient ? t("devices.desktopTitle") : t("devices.detectedFor")}
+                    </p>
                     <p className="truncate text-sm font-semibold text-text">
-                      {detectedLabel}{" "}
-                      <span className="font-normal text-muted">· {detectedArtifact?.files}</span>
+                      {detectedLabel}
+                      {detectedArtifact ? (
+                        <span className="font-normal text-muted">
+                          {" "}
+                          · {detectedArtifact.files}
+                        </span>
+                      ) : null}
                     </p>
                   </div>
                 </div>
-                <a
-                  href={detectedArtifact?.url ?? RELEASES_URL}
-                  target="_blank"
-                  rel="noreferrer noopener"
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => openDownloadPicker(isMobileClient ? null : detected)}
                 >
-                  <Button variant="primary" size="sm">
-                    <Download className="h-3.5 w-3.5" />
-                    {t("devices.downloadFor", { os: detectedLabel })}
-                  </Button>
-                </a>
+                  <Download className="h-3.5 w-3.5" />
+                  {isMobileClient
+                    ? t("devices.downloadChoose")
+                    : t("devices.downloadFor", { os: detectedLabel })}
+                </Button>
               </div>
             </div>
 
             <div className="mt-3 space-y-1.5">
               {desktopArtifacts.map((artifact) => (
-                <a
+                <button
                   key={artifact.os}
-                  href={artifact.url}
-                  target="_blank"
-                  rel="noreferrer noopener"
+                  type="button"
+                  onClick={() => openDownloadPicker(artifact.os)}
                   className={cn(
-                    "flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors",
+                    "flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs transition-colors",
                     artifact.os === detected
                       ? "border-accent/25 bg-accent/[0.04] text-text"
                       : "border-border bg-surface2/30 text-muted hover:border-border-strong hover:text-text",
@@ -491,10 +513,10 @@ export function DevicesPage() {
                         {t("devices.detectedFor")}
                       </Badge>
                     ) : (
-                      <ExternalLink className="h-3.5 w-3.5" />
+                      <ChevronRight className="h-3.5 w-3.5" />
                     )}
                   </span>
-                </a>
+                </button>
               ))}
             </div>
 
@@ -551,6 +573,14 @@ export function DevicesPage() {
         </section>
         </div>
       </div>
+      <DesktopDownloadModal
+        open={downloadModalOpen}
+        onClose={() => setDownloadModalOpen(false)}
+        initialOs={downloadModalOs}
+        detectedOs={detected}
+        detectedArch={detectedArch}
+        installCommand={installCommand}
+      />
     </div>
   );
 }

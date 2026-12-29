@@ -58,13 +58,16 @@ mac:
   category: public.app-category.productivity
   artifactName: helloovo-macOS-${arch}.${ext}
 
-# --- Linux: AppImage + deb (x64) --------------------------------------------
+# --- Linux: AppImage + deb + rpm (x64) --------------------------------------
 linux:
   target:
     - target: AppImage
       arch:
         - x64
     - target: deb
+      arch:
+        - x64
+    - target: rpm
       arch:
         - x64
   icon: assets/icons
@@ -79,4 +82,7 @@ appImage:
   artifactName: helloovo-Linux-x64.${ext}
 
 deb:
+  artifactName: helloovo-Linux-x64.${ext}
+
+rpm:
   artifactName: helloovo-Linux-x64.${ext}
