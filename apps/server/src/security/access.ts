@@ -419,6 +419,35 @@ export async function requireOrgAdminRole(
   return role === "owner" || role === "admin";
 }
 
+export type ServiceFailure = {
+  ok: false;
+  status: 400 | 403 | 404;
+  code: "validation_error" | "forbidden" | "not_found";
+  message: string;
+};
+
+export function serviceFail(
+  status: ServiceFailure["status"],
+  message: string,
+): ServiceFailure {
+  const code = status === 404 ? "not_found" : status === 403 ? "forbidden" : "validation_error";
+  return { ok: false, status, code, message };
+}
+
+export async function checkOwnerOrOrgAdmin(
+  userId: string,
+  ownerUserId: string | null,
+  orgId: string | null,
+  forbiddenMessage?: string,
+): Promise<ServiceFailure | null> {
+  if (ownerUserId === userId) return null;
+  if (!orgId) return serviceFail(403, forbiddenMessage ?? "Forbidden");
+  if (!(await requireOrgAdminRole(userId, orgId))) {
+    return serviceFail(403, forbiddenMessage ?? "Organization admin required");
+  }
+  return null;
+}
+
 /**
  * Ownership/membership/share check for a model credential row.
  * Org-scoped credentials (`orgId != null`) always require active membership;
