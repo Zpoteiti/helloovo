@@ -16,7 +16,7 @@ RUN npm ci
 
 FROM deps AS build
 COPY . .
-RUN npm run build:packages && npm run build --workspace @helloovo/daemon --workspace @helloovo/server --workspace @helloovo/web
+RUN npm run build:packages && npm run build --workspace @helloovo/daemon --workspace @helloovo/server --workspace @helloovo/web && npm run build:bundle --workspace @helloovo/daemon
 
 FROM node:24-slim AS runtime
 WORKDIR /app
@@ -28,6 +28,7 @@ COPY --from=build /app/packages ./packages
 COPY --from=build /app/apps/server/package.json ./apps/server/
 COPY --from=build /app/apps/server/dist ./apps/server/dist
 COPY --from=build /app/apps/server/drizzle ./apps/server/drizzle
+COPY --from=build /app/apps/daemon/dist-bundle ./apps/daemon/dist-bundle
 COPY --from=build /app/apps/web/dist ./apps/web/dist
 COPY --from=build /app/scripts/backup-pg-to-r2.mjs ./scripts/backup-pg-to-r2.mjs
 RUN mkdir -p /data/storage && chown -R node:node /data/storage /app
