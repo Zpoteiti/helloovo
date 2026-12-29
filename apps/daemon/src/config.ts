@@ -12,6 +12,8 @@ export interface DeviceConfig {
   /** Ed25519 TOFU pin (SHA-256 hex of the server's raw public key). */
   serverFingerprint: string | null;
   workspaceRoots: string[];
+  /** When true, restrict file tools strictly to `workspaceRoots`; defaults to false (follow OS user permissions). */
+  restrictToWorkspaceRoots?: boolean;
   localMcpConfigPath: string;
 }
 
@@ -39,6 +41,7 @@ export function defaultConfig(): DeviceConfig {
     deviceName: hostname() || "helloovo-device",
     serverFingerprint: null,
     workspaceRoots: [process.cwd()],
+    restrictToWorkspaceRoots: false,
     localMcpConfigPath: defaultLocalMcpConfigPath(),
   };
 }
@@ -50,8 +53,25 @@ const DeviceConfigSchema = z.object({
   deviceName: z.string().min(1).default(hostname() || "helloovo-device"),
   serverFingerprint: z.string().nullable().default(null),
   workspaceRoots: z.array(z.string().min(1)).default([process.cwd()]),
+  restrictToWorkspaceRoots: z.boolean().default(false),
   localMcpConfigPath: z.string().min(1).default(defaultLocalMcpConfigPath()),
 });
+
+export function resolvePairRoots(rootArgs?: string[]): {
+  workspaceRoots: string[];
+  restrictToWorkspaceRoots: boolean;
+} {
+  if (rootArgs && rootArgs.length > 0) {
+    return {
+      workspaceRoots: rootArgs.map((r) => path.resolve(r)),
+      restrictToWorkspaceRoots: true,
+    };
+  }
+  return {
+    workspaceRoots: [homedir()],
+    restrictToWorkspaceRoots: false,
+  };
+}
 
 export async function loadConfig(configPath = defaultConfigPath()): Promise<DeviceConfig> {
   let raw: string;

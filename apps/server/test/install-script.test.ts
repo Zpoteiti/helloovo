@@ -95,6 +95,9 @@ describe("headless daemon installer endpoints", () => {
     expect(script).toContain("/install/ovo.mjs");
     expect(script).toContain("/install/ovo.mjs.sha256");
     expect(script).toContain("~/.helloovo/mcp.json");
+    expect(script).not.toContain("Authorized workspace root(s)");
+    expect(script).toContain("Default directory: ${HOME} (file tools follow user OS permissions)");
+    expect(script).toContain("Restricted roots: ${FINAL_ROOTS_DISPLAY}");
 
     const syntax = spawnSync("bash", ["-n"], {
       input: script,
@@ -183,6 +186,7 @@ describe("headless daemon installer endpoints", () => {
       expect(firstRun.status, firstRun.stderr).toBe(0);
       expect(firstRun.stderr).toContain("helloovo daemon install complete");
       expect(firstRun.stderr).toContain("Device:     (not paired yet)");
+      expect(firstRun.stderr).toContain("Default directory:");
       expect(firstRun.stderr).toContain("ovo pair --server");
 
       const launcher = path.join(fakeHome, ".local/bin/ovo");

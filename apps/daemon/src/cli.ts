@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 import { hostname } from "node:os";
-import path from "node:path";
 import { parseArgs } from "node:util";
 import { DaemonClient, pairDevice } from "./client.js";
-import { defaultConfigPath, deleteConfig, loadConfig } from "./config.js";
+import { defaultConfigPath, deleteConfig, loadConfig, resolvePairRoots } from "./config.js";
 
 const USAGE = `Usage:
   ovo pair --server <url> --code <code> [--name <name>] [--root <dir>]
@@ -37,12 +36,13 @@ async function main(): Promise<void> {
       process.exitCode = 1;
       return;
     }
-    const roots = values.root?.length ? values.root.map((r) => path.resolve(r)) : [process.cwd()];
+    const { workspaceRoots, restrictToWorkspaceRoots } = resolvePairRoots(values.root);
     const config = await pairDevice({
       serverUrl: values.server,
       code: values.code,
       deviceName: values.name ?? hostname(),
-      workspaceRoots: roots,
+      workspaceRoots,
+      restrictToWorkspaceRoots,
       configPath,
     });
     console.log(`Paired as "${config.deviceName}" (${config.deviceId}) with ${config.serverUrl}`);
@@ -79,6 +79,7 @@ async function main(): Promise<void> {
           deviceName: config.deviceName,
           serverFingerprint: config.serverFingerprint,
           workspaceRoots: config.workspaceRoots,
+          restrictToWorkspaceRoots: Boolean(config.restrictToWorkspaceRoots),
           localMcpConfigPath: config.localMcpConfigPath,
           configPath,
         },
