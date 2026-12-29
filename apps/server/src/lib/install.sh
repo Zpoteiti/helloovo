@@ -388,12 +388,27 @@ glibc_lt_228() {
   return 1
 }
 
+extract_apk_archive() {
+  local archive="$1"
+  local dest="$2"
+  shift 2
+  # Alpine APKINDEX.tar.gz and .apk files are concatenated gzip+tar streams;
+  # GNU tar -xzf stops at the first EOF block unless fed through gzip -dc | tar -xif -.
+  if command -v gzip >/dev/null 2>&1; then
+    gzip -dc "$archive" | tar -xif - -C "$dest" "$@"
+  elif command -v zcat >/dev/null 2>&1; then
+    zcat "$archive" | tar -xif - -C "$dest" "$@"
+  else
+    die "gzip (or zcat) is required to unpack Alpine .apk runtime libraries."
+  fi
+}
+
 install_alpine_musl_libs() {
   local tmp_dir="$1"
   local apk_base="https://dl-cdn.alpinelinux.org/alpine/v3.21/main/aarch64"
   info "Downloading Alpine v3.21 runtime libraries (musl, libgcc, libstdc++)..."
   download_file "${apk_base}/APKINDEX.tar.gz" "${tmp_dir}/APKINDEX.tar.gz"
-  tar -xzf "${tmp_dir}/APKINDEX.tar.gz" -C "${tmp_dir}" APKINDEX
+  extract_apk_archive "${tmp_dir}/APKINDEX.tar.gz" "${tmp_dir}" APKINDEX
   mkdir -p "${RT_DIR}/lib"
   local pkg ver apk_file
   for pkg in musl libgcc libstdc++; do
@@ -405,7 +420,7 @@ install_alpine_musl_libs() {
     [ -n "$ver" ] || die "Failed to locate Alpine v3.21 package '${pkg}' in APKINDEX."
     apk_file="${pkg}-${ver}.apk"
     download_file "${apk_base}/${apk_file}" "${tmp_dir}/${apk_file}"
-    tar -xzf "${tmp_dir}/${apk_file}" -C "${RT_DIR}/lib" 2>/dev/null || tar -xzf "${tmp_dir}/${apk_file}" -C "${RT_DIR}/lib"
+    extract_apk_archive "${tmp_dir}/${apk_file}" "${RT_DIR}/lib"
   done
   rm -f "${RT_DIR}/lib/.PKGINFO" "${RT_DIR}/lib/.SIGN."* 2>/dev/null || true
   if [ ! -e "${RT_DIR}/lib/lib/ld-musl-aarch64.so.1" ]; then

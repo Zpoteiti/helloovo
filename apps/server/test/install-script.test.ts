@@ -282,4 +282,38 @@ describe("headless daemon installer endpoints", () => {
     );
     expect(badShaRes.status).toBe(404);
   });
+
+  it("extracts concatenated multi-stream Alpine .apk archives via gzip -dc | tar -xif -", async () => {
+    const work = await makeTempDir();
+    const script = renderInstallScript("https://helloovo.example.com");
+    expect(script).toContain('gzip -dc "$archive" | tar -xif - -C "$dest" "$@"');
+
+    const match = script.match(/extract_apk_archive\(\) \{[\s\S]*?\n\}/);
+    expect(match).not.toBeNull();
+    const res = spawnSync(
+      "bash",
+      [
+        "-euo",
+        "pipefail",
+        "-c",
+        `
+die() { echo "$*" >&2; exit 1; }
+${match![0]}
+mkdir -p "$1/s1" "$1/s2/lib" "$1/out"
+printf 'pkgname = musl\\n' > "$1/s1/.PKGINFO"
+printf 'ld-musl-stub\\n' > "$1/s2/lib/ld-musl-aarch64.so.1"
+tar -czf "$1/s1.tgz" -C "$1/s1" .PKGINFO
+tar -czf "$1/s2.tgz" -C "$1/s2" lib/ld-musl-aarch64.so.1
+cat "$1/s1.tgz" "$1/s2.tgz" > "$1/musl.apk"
+extract_apk_archive "$1/musl.apk" "$1/out"
+test -f "$1/out/.PKGINFO"
+test -f "$1/out/lib/ld-musl-aarch64.so.1"
+`,
+        "_",
+        work,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(res.status, res.stderr).toBe(0);
+  });
 });
