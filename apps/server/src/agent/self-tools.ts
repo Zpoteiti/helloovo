@@ -68,7 +68,6 @@ import {
   parseCronExpression,
 } from "../scheduler/automation-helpers.js";
 import {
-  assertResourceAccess,
   canAccessModelCredential,
   canManageResourceShares,
   getOrgRole,
@@ -80,16 +79,14 @@ import {
   validateResourceShareTargets,
 } from "../security/access.js";
 import { isGlobalProviderCredential } from "../models/system-free.js";
-import { workspaceStorage } from "../storage/index.js";
-import {
-  deleteWorkspaceArchiveCache,
-} from "../agent/workspace-archive-cache.js";
 import { evictSandboxesForWorkspace } from "./sandbox-registry.js";
 import { resolveSandboxMountPlans } from "./sandbox-sync.js";
+import { isDefaultWorkspace } from "../workspaces/default.js";
 import {
-  getOrCreateDefaultWorkspace,
-  isDefaultWorkspace,
-} from "../workspaces/default.js";
+  createWorkspace,
+  deleteWorkspace,
+  listEnrichedWorkspaces,
+} from "../workspaces/service.js";
 import {
   ResourceRoleSchema,
   ShareTargetTypeSchema,
@@ -939,30 +936,10 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
     description:
       "List all accessible personal, organization, and shared cloud workspaces along with their actual sandbox mount path (/workspaces/default or /workspaces/<slug>), role, writable flag, and isDefault.",
     schema: EMPTY_SCHEMA,
-    run: async ({ userId }) => {
-      await getOrCreateDefaultWorkspace(userId);
-      const accessible = await listAccessibleWorkspacesForUser(userId);
-      const plans = resolveSandboxMountPlans(accessible);
-      return {
-        ok: true,
-        workspaces: plans.map((plan) => {
-          const meta = accessible.find((w) => w.id === plan.workspaceId);
-          return {
-            id: plan.workspaceId,
-            name: plan.name,
-            mountPath: plan.mountPath,
-            orgId: meta?.orgId ?? null,
-            orgName: plan.orgName ?? null,
-            ownerUserId: plan.ownerUserId ?? null,
-            ownerName: plan.ownerName ?? null,
-            role: meta?.role ?? "viewer",
-            writable: plan.writable,
-            isDefault: plan.isDefault,
-            shareable: !plan.isDefault,
-          };
-        }),
-      };
-    },
+    run: async ({ userId }) => ({
+      ok: true,
+      workspaces: await listEnrichedWorkspaces(userId),
+    }),
   }),
 
   defineSelfTool({
@@ -991,29 +968,9 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       })
       .strict(),
     run: async ({ userId }, body) => {
-      if (body.orgId) {
-        const [member] = await db
-          .select({ id: members.id })
-          .from(members)
-          .where(and(eq(members.userId, userId), eq(members.organizationId, body.orgId)))
-          .limit(1);
-        if (!member) {
-          return fail("forbidden", "Not a member of that organization");
-        }
-      }
-      const id = crypto.randomUUID();
-      const [created] = await db
-        .insert(workspaces)
-        .values({
-          id,
-          ownerUserId: body.orgId ? null : userId,
-          orgId: body.orgId ?? null,
-          name: body.name,
-          storagePrefix: `workspaces/${id}`,
-        })
-        .returning();
+      const created = await createWorkspace(userId, body);
       const accessible = await listAccessibleWorkspacesForUser(userId);
-      const plan = resolveSandboxMountPlans(accessible).find((p) => p.workspaceId === id);
+      const plan = resolveSandboxMountPlans(accessible).find((p) => p.workspaceId === created.id);
       return {
         ok: true,
         workspace: {
@@ -1125,40 +1082,10 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
     description:
       "Permanently delete a non-default workspace (requires admin role). Deletes all stored files, archive cache, and shares, and evicts active sandboxes mounting it.",
     schema: z.object({ workspaceId: z.string().min(1) }).strict(),
-    run: async ({ userId }, body) => {
-      await assertResourceAccess(userId, "workspace", body.workspaceId, "admin");
-      const [workspace] = await db
-        .select()
-        .from(workspaces)
-        .where(eq(workspaces.id, body.workspaceId))
-        .limit(1);
-      if (!workspace) return fail("not_found", "Workspace not found");
-      if (isDefaultWorkspace(workspace)) {
-        return fail("forbidden", "The Default workspace cannot be deleted");
-      }
-      for (;;) {
-        const objects = await workspaceStorage.list(workspace.storagePrefix, { limit: 1000 });
-        if (objects.length === 0) break;
-        for (const obj of objects) {
-          await workspaceStorage.delete(obj.key).catch(() => undefined);
-        }
-        if (objects.length < 1000) break;
-      }
-      await deleteWorkspaceArchiveCache(workspace.storagePrefix, workspaceStorage).catch(
-        () => undefined,
-      );
-      await db
-        .delete(resourceShares)
-        .where(
-          and(
-            eq(resourceShares.resourceType, "workspace"),
-            eq(resourceShares.resourceId, body.workspaceId),
-          ),
-        );
-      await db.delete(workspaces).where(eq(workspaces.id, body.workspaceId));
-      await evictSandboxesForWorkspace(body.workspaceId);
-      return { ok: true, deletedId: body.workspaceId };
-    },
+    run: async ({ userId }, body) => ({
+      ok: true,
+      ...(await deleteWorkspace(userId, body.workspaceId)),
+    }),
   }),
 
   defineSelfTool({

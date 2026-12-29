@@ -31,14 +31,14 @@ function installCasArchiveLuaSupport(): void {
       const snapshotGen = Number.parseInt(String(args[2]), 10);
       const payload = String(args[3]);
       const cur = Number.parseInt((await client.get(genKey)) ?? "0", 10);
-      if (snapshotGen > cur) return 0;
+      if (snapshotGen > cur) return [0, null];
       const existingRaw = await client.get(archKey);
       if (existingRaw) {
         const parsed = JSON.parse(existingRaw) as { gen?: number };
-        if (typeof parsed.gen === "number" && parsed.gen >= snapshotGen) return 0;
+        if (typeof parsed.gen === "number" && parsed.gen >= snapshotGen) return [0, null];
       }
       await client.set(archKey, payload);
-      return 1;
+      return [1, existingRaw];
     }
     if (script.includes("local cur = tonumber")) {
       const genKey = String(args[0]);
@@ -46,9 +46,10 @@ function installCasArchiveLuaSupport(): void {
       const expected = Number.parseInt(String(args[2]), 10);
       const payload = String(args[3]);
       const cur = Number.parseInt((await client.get(genKey)) ?? "0", 10);
-      if (cur !== expected) return 0;
+      if (cur !== expected) return [0, null];
+      const prev = await client.get(archKey);
       await client.set(archKey, payload);
-      return 1;
+      return [1, prev];
     }
     return origEval(script, numkeys, ...args);
   };

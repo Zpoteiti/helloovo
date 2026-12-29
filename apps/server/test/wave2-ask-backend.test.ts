@@ -45,6 +45,7 @@ import {
 import {
   askQuestionManager,
   cancelPendingQuestionsForConversation,
+  claimAndResolvePendingQuestion,
   initAskQuestionsCluster,
   lookupPendingQuestion,
   pendingQuestionKey,
@@ -495,6 +496,38 @@ describe("ask_question cluster store, HTTP routes & cross-replica progress pubsu
     abortCtrl.abort();
     expect(await abortWaiter).toMatchObject({ status: "cancelled", reason: "aborted" });
     expect(askQuestionRpcChannel("r1")).toBe("ovo:askq:cmd:r1");
+  });
+
+  it("fails closed when Redis eval fails to claim and fallback get throws", async () => {
+    const redis = new InMemoryRedis();
+    setRedisClientsForTests(redis, redis);
+    const record = {
+      questionId: "q-fail-closed",
+      runId: "run-fc",
+      conversationId: "conv-1",
+      toolCallId: "tc-fc",
+      userId: "user-owner",
+      questions: sampleQuestions,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      ownerReplicaId: REPLICA_ID,
+    };
+    const waiter = askQuestionManager.registerAndWait(record, 60_000);
+    await new Promise((r) => setTimeout(r, 10));
+
+    const evalSpy = vi.spyOn(redis, "eval").mockResolvedValueOnce(0);
+    const getSpy = vi.spyOn(redis, "get").mockRejectedValueOnce(new Error("redis timeout"));
+    const res = await claimAndResolvePendingQuestion(record, JSON.stringify(record), {
+      status: "answered",
+      answers: [["SQLite"], ["Typecheck"]],
+      resolvedByUserId: "user-owner",
+    });
+    expect(res).toEqual({ claimed: false, resolved: false });
+    expect(askQuestionManager.hasWaiter("q-fail-closed")).toBe(true);
+    expect(eventBus.getSince("run-fc", 0).events).toHaveLength(0);
+    evalSpy.mockRestore();
+    getSpy.mockRestore();
+    askQuestionManager.resolveLocal("q-fail-closed", { status: "cancelled", reason: "cleanup" });
+    await waiter;
   });
 
   it("publishes and delivers cross-replica background progress wakeups via CTRL_WAKE_PROGRESS", async () => {

@@ -1,6 +1,29 @@
 import { Sandbox, type Sandbox as OpenSandboxInstance } from "@alibaba-group/opensandbox";
 import type { AppConfig } from "../config.js";
 import { config } from "../config.js";
+import { SANDBOX_DEFAULT_MOUNT_PATH } from "./sandbox-sync.js";
+
+export function createLiveOutputTail(maxChars = 500_000) {
+  let stdout = "";
+  let stderr = "";
+  const append = (cur: string, chunk: string) =>
+    chunk ? (cur + chunk).slice(-maxChars) : cur;
+  return {
+    appendStdout: (chunk: string) => {
+      stdout = append(stdout, chunk);
+    },
+    appendStderr: (chunk: string) => {
+      stderr = append(stderr, chunk);
+    },
+    get stdout() {
+      return stdout;
+    },
+    get stderr() {
+      return stderr;
+    },
+    joined: () => [stdout, stderr].filter(Boolean).join("\n"),
+  };
+}
 
 export interface SandboxExecResult {
   exitCode: number;
@@ -25,6 +48,8 @@ export interface SandboxInstance {
       timeoutSeconds?: number;
       env?: Record<string, string>;
       signal?: AbortSignal;
+      onStdout?: (chunk: string) => void;
+      onStderr?: (chunk: string) => void;
     },
   ): Promise<SandboxExecResult>;
   readFile(path: string): Promise<Buffer>;
@@ -179,6 +204,8 @@ class OpenSandboxInstanceHandle implements SandboxInstance {
       timeoutSeconds?: number;
       env?: Record<string, string>;
       signal?: AbortSignal;
+      onStdout?: (chunk: string) => void;
+      onStderr?: (chunk: string) => void;
     } = {},
   ): Promise<SandboxExecResult> {
     let commandId: string | undefined;
@@ -189,21 +216,33 @@ class OpenSandboxInstanceHandle implements SandboxInstance {
     };
     opts.signal?.addEventListener("abort", interruptCommand, { once: true });
     try {
+      const handlers =
+        opts.signal || opts.onStdout || opts.onStderr
+          ? {
+              ...(opts.signal
+                ? {
+                    onInit: (init: { id: string }) => {
+                      commandId = init.id;
+                      if (opts.signal?.aborted) interruptCommand();
+                    },
+                  }
+                : {}),
+              ...(opts.onStdout
+                ? { onStdout: (msg: { text: string }) => opts.onStdout!(msg.text) }
+                : {}),
+              ...(opts.onStderr
+                ? { onStderr: (msg: { text: string }) => opts.onStderr!(msg.text) }
+                : {}),
+            }
+          : undefined;
       const execution = await this.sandbox.commands.run(
         command,
         {
-          workingDirectory: opts.workingDirectory ?? "/workspace",
+          workingDirectory: opts.workingDirectory ?? SANDBOX_DEFAULT_MOUNT_PATH,
           timeoutSeconds: opts.timeoutSeconds ?? 120,
           envs: opts.env,
         },
-        opts.signal
-          ? {
-              onInit: (init) => {
-                commandId = init.id;
-                if (opts.signal?.aborted) interruptCommand();
-              },
-            }
-          : undefined,
+        handlers,
         opts.signal,
       );
       const stdout = (execution.logs.stdout ?? []).map((line) => line.text).join("");

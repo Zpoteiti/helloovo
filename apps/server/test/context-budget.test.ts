@@ -67,7 +67,7 @@ describe("context-budget", () => {
     expect(Array.isArray(res.messages[0]!.content)).toBe(true);
     const oldParts = res.messages[0]!.content as Array<{ type: string; text?: string }>;
     expect(oldParts.every((p) => p.type === "text")).toBe(true);
-    expect(oldParts[1]!.text).toContain("/workspace/attachments/old.png");
+    expect(oldParts[1]!.text).toContain("/workspaces/default/attachments/old.png");
 
     const newParts = res.messages[2]!.content as Array<{ type: string }>;
     expect(newParts.some((p) => p.type === "file")).toBe(true);

@@ -14,27 +14,28 @@ const CAS_SET_ARCHIVE_LUA = `
 local cur = tonumber(redis.call("get", KEYS[1]) or "0")
 local expected = tonumber(ARGV[1])
 if cur ~= expected then
-  return 0
+  return {0, false}
 end
+local prev = redis.call("get", KEYS[2])
 redis.call("set", KEYS[2], ARGV[2])
-return 1
+return {1, prev}
 `;
 
 const CAS_SET_ARCHIVE_MONOTONIC_LUA = `
 local cur = tonumber(redis.call("get", KEYS[1]) or "0")
 local snapshotGen = tonumber(ARGV[1])
 if snapshotGen > cur then
-  return 0
+  return {0, false}
 end
 local existing = redis.call("get", KEYS[2])
 if existing then
   local ok, parsed = pcall(cjson.decode, existing)
   if ok and type(parsed) == "table" and type(parsed.gen) == "number" and parsed.gen >= snapshotGen then
-    return 0
+    return {0, false}
   end
 end
 redis.call("set", KEYS[2], ARGV[2])
-return 1
+return {1, existing}
 `;
 
 export function archiveIdForPrefix(storagePrefix: string): string {
@@ -48,10 +49,6 @@ export function archivePrefixForStorage(storagePrefix: string): string {
 
 export function archiveKeyForGen(storagePrefix: string, gen: number): string {
   return `${archivePrefixForStorage(storagePrefix)}/${gen}.tar.gz`;
-}
-
-export function manifestKeyForStorage(storagePrefix: string): string {
-  return `${archivePrefixForStorage(storagePrefix)}/manifest.json`;
 }
 
 export function manifestKeyForGen(storagePrefix: string, gen: number): string {
@@ -119,7 +116,6 @@ export async function setWorkspaceArchivePointer(
 ): Promise<boolean> {
   try {
     const client = getRedisClient();
-    const prev = storage ? await getWorkspaceArchivePointer(storagePrefix) : null;
     const script =
       options?.mode === "monotonic" ? CAS_SET_ARCHIVE_MONOTONIC_LUA : CAS_SET_ARCHIVE_LUA;
     const res = await client.eval(
@@ -130,15 +126,22 @@ export async function setWorkspaceArchivePointer(
       String(expectedGen),
       JSON.stringify(pointer),
     );
-    const ok = Number(res) === 1;
-    if (ok && storage && prev) {
-      const toDelete: string[] = [];
-      if (prev.archiveKey && prev.archiveKey !== pointer.archiveKey) {
-        toDelete.push(prev.archiveKey);
+    const ok = Array.isArray(res) ? Number(res[0]) === 1 : Number(res) === 1;
+    const prevRaw = Array.isArray(res) && typeof res[1] === "string" ? res[1] : null;
+    if (ok && storage && prevRaw) {
+      let prev: Partial<WorkspaceArchivePointer> | null = null;
+      try {
+        prev = JSON.parse(prevRaw) as Partial<WorkspaceArchivePointer>;
+      } catch {
+        prev = null;
       }
-      if (prev.manifestKey && prev.manifestKey !== pointer.manifestKey) {
-        toDelete.push(prev.manifestKey);
-      }
+      const toDelete = [prev?.archiveKey, prev?.manifestKey].filter(
+        (k): k is string =>
+          typeof k === "string" &&
+          k.length > 0 &&
+          k !== pointer.archiveKey &&
+          k !== pointer.manifestKey,
+      );
       await Promise.all(toDelete.map((key) => storage.delete(key).catch(() => undefined)));
     }
     return ok;
