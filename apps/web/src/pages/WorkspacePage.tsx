@@ -3,6 +3,7 @@ import type { DragEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDown,
+  ArrowRightLeft,
   ArrowUp,
   ChevronRight,
   Folder,
@@ -50,6 +51,7 @@ import {
   type WorkspaceSortState,
 } from "../components/workspace/workspaceHelpers";
 import { ResourceShareDialog } from "../components/ResourceShareDialog";
+import { ResourceTransferDialog } from "../components/ResourceTransferDialog";
 
 const SORT_FIELD_ORDER: readonly WorkspaceSortField[] = ["name", "modified", "size"];
 
@@ -88,7 +90,9 @@ export function WorkspacePage() {
   const [deleteWsOpen, setDeleteWsOpen] = useState(false);
   const [deletingWs, setDeletingWs] = useState(false);
   const [shareWsOpen, setShareWsOpen] = useState(false);
+  const [transferWsOpen, setTransferWsOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const preserveNoticeRef = useRef(false);
   const fabRef = useClickOutside<HTMLDivElement>(() => setFabOpen(false), fabOpen);
   const sortMenuRef = useClickOutside<HTMLDivElement>(
     () => setSortMenuOpen(false),
@@ -107,6 +111,13 @@ export function WorkspacePage() {
 
   const workspace = workspaces.find((item) => item.id === workspaceId) ?? null;
   const readOnly = Boolean(workspace?.readOnly || workspace?.role === "viewer");
+  const canTransferWorkspace = Boolean(
+    workspace &&
+      !workspace.isDefault &&
+      !readOnly &&
+      !isSharedWorkspace(workspace, currentUserId) &&
+      (!workspace.ownerUserId || workspace.ownerUserId === currentUserId),
+  );
 
   useEffect(() => {
     setPath("");
@@ -117,7 +128,11 @@ export function WorkspacePage() {
     setFolderOpen(false);
     setFabOpen(false);
     setError(null);
-    setNotice(null);
+    if (preserveNoticeRef.current) {
+      preserveNoticeRef.current = false;
+    } else {
+      setNotice(null);
+    }
   }, [workspaceId]);
 
   const filesQuery = useQuery({
@@ -392,6 +407,17 @@ export function WorkspacePage() {
                     >
                       <Share2 className="h-4 w-4 text-muted" />
                     </Button>
+                    {canTransferWorkspace ? (
+                      <Button
+                        variant="ghost"
+                        size="iconSm"
+                        onClick={() => setTransferWsOpen(true)}
+                        title={t("transfer.action")}
+                        aria-label={t("transfer.action")}
+                      >
+                        <ArrowRightLeft className="h-4 w-4 text-muted" />
+                      </Button>
+                    ) : null}
                     <Button
                       variant="ghost"
                       size="iconSm"
@@ -448,6 +474,17 @@ export function WorkspacePage() {
                 >
                   <Share2 className="h-3.5 w-3.5 text-muted hover:text-text" />
                 </Button>
+                {canTransferWorkspace ? (
+                  <Button
+                    variant="ghost"
+                    size="iconSm"
+                    onClick={() => setTransferWsOpen(true)}
+                    title={t("transfer.action")}
+                    aria-label={t("transfer.action")}
+                  >
+                    <ArrowRightLeft className="h-3.5 w-3.5 text-muted hover:text-text" />
+                  </Button>
+                ) : null}
                 <Button
                   variant="ghost"
                   size="iconSm"
@@ -699,7 +736,7 @@ export function WorkspacePage() {
             onDelete={(entry) => void deleteEntry(entry)}
             onAskOvo={handleAskAboutFile}
             deleting={busyPath === selectedFile.path}
-            escapeDisabled={miniOpen || Boolean(deleteTarget) || folderOpen || newWsOpen || shareWsOpen || deleteWsOpen}
+            escapeDisabled={miniOpen || Boolean(deleteTarget) || folderOpen || newWsOpen || shareWsOpen || transferWsOpen || deleteWsOpen}
           />
         ) : null}
 
@@ -863,6 +900,19 @@ export function WorkspacePage() {
           resourceType="workspace"
           resourceId={workspace.id}
           resourceName={workspace.name}
+        />
+      ) : null}
+      {workspace && canTransferWorkspace ? (
+        <ResourceTransferDialog
+          open={transferWsOpen}
+          onClose={() => setTransferWsOpen(false)}
+          resourceType="workspace"
+          resourceId={workspace.id}
+          resourceName={workspace.name}
+          onTransferred={() => {
+            preserveNoticeRef.current = true;
+            setNotice(t("transfer.workspaceSuccess"));
+          }}
         />
       ) : null}
 

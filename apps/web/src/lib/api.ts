@@ -436,6 +436,11 @@ export const api = {
     request<PairingCodeResponse>("/api/devices/pairing-codes", { method: "POST", body: {} }),
   updateDevice: (id: string, patch: { name?: string; sharedShares?: unknown }) =>
     request<Device>(`/api/devices/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
+  transferDevice: (id: string, targetUserId: string, name?: string) =>
+    request<Device>(`/api/devices/${encodeURIComponent(id)}/transfer`, {
+      method: "POST",
+      body: name?.trim() ? { targetUserId, name: name.trim() } : { targetUserId },
+    }),
   deleteDevice: (id: string) =>
     request<{ ok: boolean }>(`/api/devices/${encodeURIComponent(id)}`, { method: "DELETE" }),
   getDeviceLocalMcp: (deviceId: string) =>
@@ -494,6 +499,11 @@ export const api = {
   getWorkspaces: () => getList<Workspace>("/api/workspaces", ["workspaces"]),
   createWorkspace: (input: { name: string }) =>
     request<Workspace>("/api/workspaces", { method: "POST", body: input }),
+  transferWorkspace: (id: string, targetUserId: string) =>
+    request<Workspace>(`/api/workspaces/${encodeURIComponent(id)}/transfer`, {
+      method: "POST",
+      body: { targetUserId },
+    }),
   deleteWorkspace: (id: string) =>
     request<{ ok: boolean }>(`/api/workspaces/${encodeURIComponent(id)}`, {
       method: "DELETE",

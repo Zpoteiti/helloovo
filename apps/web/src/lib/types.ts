@@ -344,6 +344,7 @@ export interface Device {
   isShared?: boolean;
   lastSeenAt?: string | null;
   createdAt?: string | null;
+  revokedAt?: string | null;
   appVersion?: string | null;
 }
 
