@@ -8,6 +8,7 @@ import { approvalArgsOf } from "../src/components/chat/ApprovalCard";
 import {
   applyLiveRunEvent,
   createInitialLiveRun,
+  mergeLiveSegmentsOntoPersisted,
 } from "../src/components/chat/messageSegments";
 import { extractToolPreview } from "../src/components/chat/WorkSegmentGroup";
 import { groupDisplayMessages } from "../src/components/chat/ChatThread";
@@ -922,5 +923,61 @@ describe("chronological 3-level message segments", () => {
       expect(state.segments[2].steps[0]!.thinking).toBe("");
       expect(state.segments[2].steps[0]!.toolCalls[0]!.toolCallId).toBe("c2");
     }
+  });
+
+  it("deduplicates prefix/suffix/extension overlaps when merging live segments onto partially persisted turns", () => {
+    const extendedText = mergeLiveSegmentsOntoPersisted(
+      [{ kind: "text", key: "t-p", content: "Let me check..." }],
+      [{ kind: "text", key: "t-l", content: "Let me check... Done!" }],
+    );
+    expect(extendedText).toEqual([
+      { kind: "text", key: "t-p", content: "Let me check... Done!" },
+    ]);
+
+    const subsetText = mergeLiveSegmentsOntoPersisted(
+      [{ kind: "text", key: "t-p", content: "Let me check... Done!" }],
+      [{ kind: "text", key: "t-l", content: "Done!" }],
+    );
+    expect(subsetText).toHaveLength(1);
+
+    const nonTrailingPrefix = mergeLiveSegmentsOntoPersisted(
+      [
+        { kind: "text", key: "t-1", content: "Checking files." },
+        {
+          kind: "work",
+          key: "w-1",
+          steps: [{ key: "s-1", thinking: "Inspecting app", toolCalls: [] }],
+        },
+      ],
+      [
+        {
+          kind: "work",
+          key: "w-live",
+          steps: [
+            {
+              key: "s-live",
+              thinking: "Inspecting app and tests",
+              toolCalls: [{ toolCallId: "tc-2", toolName: "exec", status: "ok" }],
+            },
+          ],
+        },
+        { kind: "text", key: "t-live", content: "Checking files. Finished!" },
+      ],
+    );
+    expect(nonTrailingPrefix).toHaveLength(3);
+    expect(nonTrailingPrefix[1]).toMatchObject({
+      kind: "work",
+      steps: [
+        {
+          key: "s-1",
+          thinking: "Inspecting app and tests",
+          toolCalls: [{ toolCallId: "tc-2", toolName: "exec", status: "ok" }],
+        },
+      ],
+    });
+    expect(nonTrailingPrefix[2]).toMatchObject({
+      kind: "text",
+      content: "Finished!",
+    });
   });
 });

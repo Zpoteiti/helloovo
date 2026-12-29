@@ -471,6 +471,22 @@ export function applyLiveRunEvent(
   }
 }
 
+function stripPersistedOverlap(raw: string, existing: readonly string[]): string {
+  const candidate = raw.trim();
+  if (!candidate) return "";
+  let bestPrefixLen = 0;
+  for (const prev of existing) {
+    if (!prev) continue;
+    if (prev === candidate || prev.startsWith(candidate) || prev.endsWith(candidate)) {
+      return "";
+    }
+    if (candidate.startsWith(prev) && prev.length > bestPrefixLen) {
+      bestPrefixLen = prev.length;
+    }
+  }
+  return bestPrefixLen > 0 ? candidate.slice(bestPrefixLen).trim() : raw;
+}
+
 export function mergeLiveSegmentsOntoPersisted(
   persistedSegments: MessageSegment[],
   liveSegments: MessageSegment[],
@@ -480,12 +496,13 @@ export function mergeLiveSegmentsOntoPersisted(
   const seenToolCallIds = new Set<string>();
   const seenAskIds = new Set<string>();
   const seenImageKeys = new Set<string>();
-  const existingTexts = new Set<string>();
-  const existingThinkings = new Set<string>();
+  const existingTexts: string[] = [];
+  const existingThinkings: string[] = [];
 
   for (const seg of out) {
     if (seg.kind === "text") {
-      existingTexts.add(seg.content.trim());
+      const trimmed = seg.content.trim();
+      if (trimmed) existingTexts.push(trimmed);
     } else if (seg.kind === "ask_question") {
       seenAskIds.add(seg.call.toolCallId);
     } else if (seg.kind === "images") {
@@ -493,7 +510,7 @@ export function mergeLiveSegmentsOntoPersisted(
     } else {
       for (const step of seg.steps) {
         const trimmed = step.thinking.trim();
-        if (trimmed) existingThinkings.add(trimmed);
+        if (trimmed) existingThinkings.push(trimmed);
         for (const call of step.toolCalls) {
           if (call.toolCallId) seenToolCallIds.add(call.toolCallId);
         }
@@ -503,10 +520,21 @@ export function mergeLiveSegmentsOntoPersisted(
 
   for (const seg of liveSegments) {
     if (seg.kind === "text") {
-      const trimmed = seg.content.trim();
-      if (!trimmed || existingTexts.has(trimmed)) continue;
-      out.push(seg);
-      existingTexts.add(trimmed);
+      const liveTrimmed = seg.content.trim();
+      if (!liveTrimmed) continue;
+      const prev = out[out.length - 1];
+      if (prev && prev.kind === "text") {
+        const prevTrimmed = prev.content.trim();
+        if (prevTrimmed && liveTrimmed.startsWith(prevTrimmed) && liveTrimmed.length > prevTrimmed.length) {
+          out[out.length - 1] = { ...prev, content: seg.content };
+          existingTexts.push(liveTrimmed);
+          continue;
+        }
+      }
+      const deduped = stripPersistedOverlap(seg.content, existingTexts);
+      if (!deduped.trim()) continue;
+      out.push(deduped === seg.content ? seg : { ...seg, content: deduped });
+      existingTexts.push(deduped.trim());
       continue;
     }
     if (seg.kind === "ask_question") {
@@ -530,13 +558,37 @@ export function mergeLiveSegmentsOntoPersisted(
         seenToolCallIds.add(call.toolCallId);
         return true;
       });
-      const trimmedThinking = step.thinking.trim();
-      const dedupedThinking =
-        trimmedThinking && !existingThinkings.has(trimmedThinking)
-          ? step.thinking
-          : "";
-      if (dedupedThinking) existingThinkings.add(trimmedThinking);
-      if (dedupedThinking || toolCalls.length > 0) {
+      const liveThinking = step.thinking.trim();
+      let dedupedThinking = "";
+      if (liveThinking) {
+        const prevOut = out[out.length - 1];
+        const prevStep =
+          prevOut && prevOut.kind === "work"
+            ? prevOut.steps[prevOut.steps.length - 1]
+            : undefined;
+        const prevThinking = prevStep?.thinking.trim() ?? "";
+        if (
+          prevOut &&
+          prevOut.kind === "work" &&
+          prevStep &&
+          prevThinking &&
+          liveThinking.startsWith(prevThinking) &&
+          liveThinking.length > prevThinking.length
+        ) {
+          const steps = [...prevOut.steps];
+          steps[steps.length - 1] = {
+            ...prevStep,
+            thinking: step.thinking,
+            toolCalls: mergeToolCallLists(prevStep.toolCalls, toolCalls),
+          };
+          out[out.length - 1] = { ...prevOut, steps };
+          existingThinkings.push(liveThinking);
+          continue;
+        }
+        dedupedThinking = stripPersistedOverlap(step.thinking, existingThinkings);
+      }
+      if (dedupedThinking.trim()) existingThinkings.push(dedupedThinking.trim());
+      if (dedupedThinking.trim() || toolCalls.length > 0) {
         filteredSteps.push({ ...step, thinking: dedupedThinking, toolCalls });
       }
     }
