@@ -79,8 +79,10 @@ export function createFakeStorage(opts: FakeStorageOptions = {}) {
   const etagOf = (key: string, buf: Buffer) =>
     opts.fixedEtag ? opts.fixedEtag(key, buf) : `etag-${sha256Hex(buf).slice(0, 8)}`;
   const etags = new Map<string, string>(
-    [...store.entries()].map(([k, buf]) => [k, etagOf(k, buf)]),
+    opts.trackEtags ? [...store.entries()].map(([k, buf]) => [k, etagOf(k, buf)]) : [],
   );
+  const currentEtag = (key: string, buf: Buffer) =>
+    opts.trackEtags ? (etags.get(key) ?? etagOf(key, buf)) : etagOf(key, buf);
   const listCalls: string[] = [];
   const writtenKeys: string[] = [];
   const deletedKeys: string[] = [];
@@ -103,7 +105,7 @@ export function createFakeStorage(opts: FakeStorageOptions = {}) {
     if (custom !== undefined) return custom;
     const buf = store.get(key);
     if (!buf) return null;
-    const etag = opts.trackEtags ? (etags.get(key) ?? etagOf(key, buf)) : etagOf(key, buf);
+    const etag = currentEtag(key, buf);
     return { size: buf.byteLength, etag };
   });
   const presignGet = vi.fn(
@@ -128,7 +130,7 @@ export function createFakeStorage(opts: FakeStorageOptions = {}) {
         .map(([key, buf]) => ({
           key,
           size: buf.byteLength,
-          ...(opts.includeEtagInList ? { etag: etags.get(key) ?? etagOf(key, buf) } : {}),
+          ...(opts.includeEtagInList ? { etag: currentEtag(key, buf) } : {}),
           ...(opts.includeLastModified ? { lastModified: new Date() } : {}),
         }));
     },
