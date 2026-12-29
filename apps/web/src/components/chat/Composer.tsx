@@ -329,7 +329,7 @@ export function Composer({
   const showStopButton = streaming && !hasDraft;
 
   return (
-    <div className="relative w-full">
+    <div className="relative w-full" data-ovo-composer="1">
       {attachError ? (
         <p className="mb-2 rounded-lg border border-danger/25 bg-danger/10 px-3 py-1.5 text-xs text-danger">
           {attachError}
@@ -469,18 +469,19 @@ export function Composer({
             className="min-w-0 shrink [&>button]:max-w-full"
           />
 
-          <div ref={permissionRef} className="relative">
+          <div ref={permissionRef} className="relative shrink-0">
             <button
               type="button"
               onClick={() => setPermissionOpen((prev) => !prev)}
               disabled={disabled}
               title={t("chat.permissionMode")}
-              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-surface2 px-2 text-xs text-muted transition-colors hover:border-border-strong hover:text-text disabled:cursor-not-allowed disabled:opacity-50"
+              aria-label={t("chat.permissionMode")}
+              className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-border bg-surface2 px-1.5 text-xs text-muted transition-colors hover:border-border-strong hover:text-text disabled:cursor-not-allowed disabled:opacity-50 sm:gap-1.5 sm:px-2"
             >
               <PermissionIcon className="h-3.5 w-3.5 shrink-0 text-accent" />
               <span className="hidden whitespace-nowrap sm:inline">{t(permission.titleKey)}</span>
               <ChevronDown
-                className={cn("h-3 w-3 text-faint transition-transform", permissionOpen && "rotate-180")}
+                className={cn("hidden h-3 w-3 text-faint transition-transform sm:inline", permissionOpen && "rotate-180")}
               />
             </button>
             {permissionOpen ? (
