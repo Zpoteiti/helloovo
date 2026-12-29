@@ -1,5 +1,5 @@
 import { Hono, type Context } from "hono";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { ErrorCodes, detectImageMime, isBinaryBuffer } from "@helloovo/shared";
 import { db } from "../db/index.js";
@@ -8,6 +8,10 @@ import {
   assertResourceAccess,
   listAccessibleWorkspacesForUser,
 } from "../security/access.js";
+import {
+  resolveOrgPeerTransferTarget,
+  transferResourceSharesOwnerInTx,
+} from "../security/ownership-transfer.js";
 import { sanitizeStorageKey, workspaceStorage } from "../storage/index.js";
 import { isDefaultWorkspace } from "../workspaces/default.js";
 import {
@@ -30,6 +34,12 @@ workspaceRoutes.onError((error, c) => handleRouteError(c, error));
 const createWorkspaceSchema = z
   .object({
     name: z.string().min(1).max(120),
+  })
+  .strict();
+
+const transferWorkspaceSchema = z
+  .object({
+    targetUserId: z.string().trim().min(1),
   })
   .strict();
 
@@ -359,6 +369,64 @@ workspaceRoutes.delete("/api/workspaces/:id", async (c) => {
   const user = await requireUser(c);
   await deleteWorkspace(user.id, c.req.param("id"));
   return c.json({ ok: true });
+});
+
+workspaceRoutes.post("/api/workspaces/:id/transfer", async (c) => {
+  const user = await requireUser(c);
+  const id = c.req.param("id");
+  const body = await parseJsonBody(c, transferWorkspaceSchema);
+  if (body.targetUserId === user.id) {
+    throw new ApiHttpError(
+      400,
+      ErrorCodes.VALIDATION_ERROR,
+      "Cannot transfer ownership to yourself",
+    );
+  }
+  const [workspace] = await db
+    .select()
+    .from(workspaces)
+    .where(and(eq(workspaces.id, id), eq(workspaces.ownerUserId, user.id)))
+    .limit(1);
+  if (!workspace) {
+    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Workspace not found");
+  }
+  if (isDefaultWorkspace(workspace)) {
+    throw new ApiHttpError(
+      403,
+      ErrorCodes.FORBIDDEN,
+      "The Default workspace cannot be transferred",
+    );
+  }
+  const target = await resolveOrgPeerTransferTarget(user.id, body.targetUserId);
+  const objects = await workspaceStorage.list(workspace.storagePrefix, {
+    limit: Number.MAX_SAFE_INTEGER,
+  });
+  const wsBytes = objects.reduce((sum, obj) => sum + obj.size, 0);
+  await assertWorkspaceQuota({
+    ownerUserId: target.id,
+    storage: workspaceStorage,
+    newBytes: wsBytes,
+  });
+  const updated = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(workspaces)
+      .set({ ownerUserId: target.id, updatedAt: new Date() })
+      .where(and(eq(workspaces.id, id), eq(workspaces.ownerUserId, user.id)))
+      .returning();
+    if (!row) return undefined;
+    await transferResourceSharesOwnerInTx(tx, "workspace", id, target.id);
+    return row;
+  });
+  if (!updated) {
+    throw new ApiHttpError(409, ErrorCodes.CONFLICT, "Workspace was already transferred");
+  }
+  await evictSandboxesForWorkspace(id);
+  return c.json({
+    ...updated,
+    ownerName: target.name || target.email,
+    isDefault: false,
+    shareable: true,
+  });
 });
 
 workspaceRoutes.delete("/api/workspaces/:id/files", async (c) => {
