@@ -24,6 +24,7 @@ import {
   shell,
   Tray,
 } from "electron";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import path from "node:path";
@@ -77,6 +78,7 @@ import {
   validateServerUrl,
 } from "./server-url";
 import {
+  buildCleanExternalEnv,
   createPkceRequest,
   validatePendingPkceCallback,
   type PendingDesktopAuth,
@@ -267,6 +269,22 @@ function isSafeExternalUrl(rawUrl: string): boolean {
 
 function openExternalSafely(rawUrl: string): void {
   if (!isSafeExternalUrl(rawUrl)) return;
+  if (process.platform === "linux") {
+    try {
+      const child = spawn("xdg-open", [rawUrl], {
+        detached: true,
+        stdio: "ignore",
+        env: buildCleanExternalEnv(process.env),
+      });
+      child.once("error", () => {
+        void shell.openExternal(rawUrl).catch(() => undefined);
+      });
+      child.unref();
+      return;
+    } catch {
+      // Fall through to Electron's shell.openExternal.
+    }
+  }
   void shell.openExternal(rawUrl).catch(() => undefined);
 }
 
@@ -1430,7 +1448,7 @@ function registerIpc(): void {
       return { ok: false, error: validation.error };
     }
     pendingDesktopAuth = createPkceRequest(validation.normalizedUrl);
-    await shell.openExternal(pendingDesktopAuth.authorizeUrl);
+    openExternalSafely(pendingDesktopAuth.authorizeUrl);
     return { ok: true };
   });
 

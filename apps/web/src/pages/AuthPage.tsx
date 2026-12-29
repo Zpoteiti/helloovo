@@ -14,6 +14,22 @@ import { Button, Field, InlineAlert, Input, Spinner } from "../components/ui";
 type AuthTab = "login" | "signup" | "verify" | "forgot";
 
 
+function getDesktopBridge(): {
+  startBrowserSignIn?: () => Promise<{ ok?: boolean; error?: string }>;
+  showServerAddressDialog?: () => Promise<unknown>;
+} | null {
+  if (typeof window === "undefined") return null;
+  const bridge = (
+    window as unknown as {
+      ovoDesktop?: {
+        startBrowserSignIn?: () => Promise<{ ok?: boolean; error?: string }>;
+        showServerAddressDialog?: () => Promise<unknown>;
+      };
+    }
+  ).ovoDesktop;
+  return bridge ?? null;
+}
+
 function safeNextPath(raw: string | null): string | null {
   if (!raw) return null;
   if (
@@ -74,14 +90,14 @@ export function AuthPage() {
   }, [oauthError, inviteRequired, t]);
 
   useEffect(() => {
-    if (!isLoading && me) {
+    if (!isLoading && me && !oauthError) {
       if (nextPath?.startsWith("/api/")) {
         window.location.assign(nextPath);
         return;
       }
       navigate(nextPath ?? (me.needsSetup ? "/setup" : "/"), { replace: true });
     }
-  }, [me, isLoading, navigate, nextPath]);
+  }, [me, isLoading, navigate, nextPath, oauthError]);
 
   const switchTab = (next: AuthTab) => {
     setTab(next);
@@ -219,7 +235,40 @@ export function AuthPage() {
     }
   };
 
+  const startDesktopBrowserSignIn = async () => {
+    const startBrowserSignIn = getDesktopBridge()?.startBrowserSignIn;
+    if (typeof startBrowserSignIn !== "function") return;
+    setError(null);
+    setNotice(
+      lang === "zh"
+        ? "已在默认浏览器中打开授权页面，请完成登录并点击授权后返回桌面端。"
+        : "Opened your default browser. Sign in and authorize there to return to helloovo Desktop.",
+    );
+    try {
+      const result = await startBrowserSignIn();
+      if (result && result.ok === false) {
+        setNotice(null);
+        setError(
+          result.error ||
+            (lang === "zh"
+              ? "无法打开浏览器授权页面，请重试。"
+              : "Could not open browser sign-in. Please try again."),
+        );
+      }
+    } catch (err) {
+      setNotice(null);
+      setError(errorText(err, t("common.error")));
+    }
+  };
+
   const handleOAuth = async (provider: string) => {
+    // Inside Electron, cross-origin OAuth redirects drop cookies across processes
+    // and can never return a session cookie to the desktop webview. Route through
+    // the PKCE browser sign-in flow (helloovo://auth) instead.
+    if (typeof getDesktopBridge()?.startBrowserSignIn === "function") {
+      await startDesktopBrowserSignIn();
+      return;
+    }
     setError(null);
     setBusy(`oauth-${provider}`);
     const callbackURL = nextPath
@@ -532,30 +581,13 @@ export function AuthPage() {
             ) : null}
 
             {tab === "login" &&
-            typeof window !== "undefined" &&
-            typeof (
-              window as unknown as {
-                ovoDesktop?: { startBrowserSignIn?: () => Promise<unknown> };
-              }
-            ).ovoDesktop?.startBrowserSignIn === "function" ? (
+            typeof getDesktopBridge()?.startBrowserSignIn === "function" ? (
               <Button
                 variant="secondary"
                 size="md"
                 className="w-full"
                 disabled={busy !== null}
-                onClick={() => {
-                  setError(null);
-                  setNotice(
-                    lang === "zh"
-                      ? "已在默认浏览器中打开授权页面，请完成登录后返回桌面端。"
-                      : "Opened your default browser. Approve sign-in there to return to helloovo Desktop.",
-                  );
-                  void (
-                    window as unknown as {
-                      ovoDesktop: { startBrowserSignIn: () => Promise<unknown> };
-                    }
-                  ).ovoDesktop.startBrowserSignIn();
-                }}
+                onClick={() => void startDesktopBrowserSignIn()}
               >
                 <ExternalLink className="h-4 w-4" />
                 {lang === "zh" ? "在浏览器中一键登录" : "Sign in with browser"}
@@ -573,20 +605,11 @@ export function AuthPage() {
 
         <AuthFooter tab={tab} onSwitch={(next) => switchTab(next)} />
       </div>
-      {typeof window !== "undefined" &&
-      typeof (
-        window as unknown as {
-          ovoDesktop?: { showServerAddressDialog?: () => Promise<unknown> };
-        }
-      ).ovoDesktop?.showServerAddressDialog === "function" ? (
+      {typeof getDesktopBridge()?.showServerAddressDialog === "function" ? (
         <button
           type="button"
           onClick={() => {
-            void (
-              window as unknown as {
-                ovoDesktop: { showServerAddressDialog: () => Promise<unknown> };
-              }
-            ).ovoDesktop.showServerAddressDialog();
+            void getDesktopBridge()?.showServerAddressDialog?.();
           }}
           className="fixed right-6 bottom-5 cursor-pointer text-sm font-medium text-muted underline decoration-border-strong underline-offset-4 transition-colors hover:text-accent hover:decoration-accent"
         >
