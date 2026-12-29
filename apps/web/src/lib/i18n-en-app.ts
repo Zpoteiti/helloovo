@@ -506,4 +506,13 @@ export const enApp = {
   "chat.queuedCancel": "Cancel",
   "chat.queuedSendWhileRunning": "Queue message (sends after current turn)",
   "chat.queuedAttachments": "{count} attachment(s)",
+  "devices.manualTitle": "Manual / Offline install",
+  "devices.manualStep1Title": "Download the daemon bundle",
+  "devices.manualStep1Body": "For LAN-only or air-gapped machines, ensure Node.js ≥ 24 is installed and download ovo-daemon.mjs (plus ovo-daemon.mjs.sha256) from GitHub Releases or directly from your server when reachable on your LAN.",
+  "devices.manualReleasesLink": "GitHub Releases",
+  "devices.manualStep2Title": "Verify checksum",
+  "devices.manualStep2Note": "Optional if copied directly from your own server. When downloading from {bundleUrl}, verify against {checksumUrl}.",
+  "devices.manualStep3Title": "Pair with this server",
+  "devices.manualStep4Title": "Start in the background",
+  "devices.manualStep4Note": "Keep it running with nohup or systemd --user. Local MCP config lives at ~/.helloovo/mcp.json.",
 } as const;
