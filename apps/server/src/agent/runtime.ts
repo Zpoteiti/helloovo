@@ -47,7 +47,11 @@ import {
   createFrozenTools,
   type ToolContext,
 } from "./tools.js";
-import { createSharedToolCallbacks } from "./tool-context.js";
+import {
+  createSharedToolCallbacks,
+  isUnattendedTrigger,
+  mapSavedApprovalRows,
+} from "./tool-context.js";
 import {
   BACKGROUND_EXEC_TIMEOUT_MS,
   BG_EXEC_LOG_PREVIEW_BYTES,
@@ -80,10 +84,9 @@ import {
 } from "./subagent-runner.js";
 import {
   buildStepMessageBatch,
-  computeStepUsageCost,
   createManagedSandbox,
-  extractStepReasoning,
-  recordStepUsageLedger,
+  prepareCompletedStep,
+  recordCompletedStepUsage,
   resolveChatModelCapabilities,
   resolvePdfSupport,
   resolveVisionSupport,
@@ -118,7 +121,6 @@ import { createLanguageModel } from "../models/registry.js";
 import {
   acquireSystemFreeRunSlot,
   isSystemFreeCredentialId,
-  recordSystemFreeTokenUsage,
   releaseSystemFreeRunSlotByRunId,
   renewSystemFreeRunSlot,
 } from "../models/system-free.js";
@@ -745,15 +747,41 @@ async function executeRun(runId: string): Promise<void> {
         sandboxPlans.splice(0, sandboxPlans.length, ...freshPlans);
       },
     });
+    const mappedSavedApprovals = mapSavedApprovalRows(savedApprovalRows);
+    const unattended = isUnattendedTrigger(run.triggerSource);
+    const subagentHandlerDeps = {
+      conversationId: run.conversationId,
+      userId: run.userId,
+      runId,
+      permissionMode: run.permissionMode,
+      unattended,
+      triggerSource: run.triggerSource,
+      workspaceId: defaultWs.id,
+      workspacePrefix,
+      mountedWorkspaces: sandboxPlans,
+      storage: workspaceStorage,
+      sandboxProvider,
+      savedApprovals: mappedSavedApprovals,
+      isGroupChannel,
+      userDefaultSubagentModel: preference?.subagentModelJson ?? null,
+      parent: {
+        credential,
+        modelId,
+        reasoning: effectiveReasoning,
+      },
+      parentAbortSignal: abort.signal,
+      getSandbox: managedSandbox.getSandbox,
+      onCloudFileWrite: managedSandbox.onCloudFileWrite,
+      afterSandboxExec: managedSandbox.afterSandboxExec,
+      callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
+      onBackgroundWakeup: (convId: string) => triggerBackgroundWakeupRun(convId),
+    };
     const ctx: ToolContext = {
       runId,
       conversationId: run.conversationId,
       userId: run.userId,
       permissionMode: run.permissionMode,
-      unattended:
-        run.triggerSource !== "web" &&
-        run.triggerSource !== "im" &&
-        run.triggerSource !== "approval_resume",
+      unattended,
       triggerSource: run.triggerSource,
       workspaceId: defaultWs.id,
       workspacePrefix,
@@ -764,11 +792,7 @@ async function executeRun(runId: string): Promise<void> {
       supportsPdf,
       isGroupChannel,
       isDreamRun,
-      savedApprovals: savedApprovalRows.map((row) => ({
-        toolPattern: row.toolPattern,
-        commandPattern: row.commandPattern ?? undefined,
-        targetDevice: row.targetDevice,
-      })),
+      savedApprovals: mappedSavedApprovals,
       getSandbox: managedSandbox.getSandbox,
       getWarmSandbox: managedSandbox.getWarmSandbox,
       invalidateSandbox: managedSandbox.invalidateSandbox,
@@ -1018,42 +1042,7 @@ async function executeRun(runId: string): Promise<void> {
       resolveMcpTool: sharedCallbacks.resolveMcpTool,
       mcpCallTool: sharedCallbacks.mcpCallTool,
       sendExternalMessage: sharedCallbacks.sendExternalMessage,
-      runSubagent: createRunSubagentHandler({
-        conversationId: run.conversationId,
-        userId: run.userId,
-        runId,
-        permissionMode: run.permissionMode,
-        unattended:
-          run.triggerSource !== "web" &&
-          run.triggerSource !== "im" &&
-          run.triggerSource !== "approval_resume",
-        triggerSource: run.triggerSource,
-        workspaceId: defaultWs.id,
-        workspacePrefix,
-        mountedWorkspaces: sandboxPlans,
-        storage: workspaceStorage,
-        sandboxProvider,
-        savedApprovals: savedApprovalRows.map((row) => ({
-          toolPattern: row.toolPattern,
-          commandPattern: row.commandPattern ?? undefined,
-          targetDevice: row.targetDevice,
-        })),
-        isGroupChannel,
-        userDefaultSubagentModel: preference?.subagentModelJson ?? null,
-        parent: {
-          credential,
-          modelId,
-          reasoning: effectiveReasoning,
-        },
-        parentAbortSignal: abort.signal,
-        getSandbox: () => ctx.getSandbox(),
-        onCloudFileWrite: (relPath, data, targetPrefix) =>
-          ctx.onCloudFileWrite ? ctx.onCloudFileWrite(relPath, data, targetPrefix) : Promise.resolve(),
-        afterSandboxExec: () =>
-          ctx.afterSandboxExec ? ctx.afterSandboxExec() : Promise.resolve(),
-        callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
-        onBackgroundWakeup: (convId) => triggerBackgroundWakeupRun(convId),
-      }),
+      runSubagent: createRunSubagentHandler(subagentHandlerDeps),
       runBackgroundExec: async (execInput: RunBackgroundExecInput): Promise<RunBackgroundExecResult> => {
         const target = execInput.targetDevice ?? "server";
         const isCloud = isReservedCloudTarget(execInput.targetDevice);
@@ -1384,42 +1373,7 @@ async function executeRun(runId: string): Promise<void> {
             : `Background exec launched on ${target}. Continue with other work; you will be automatically notified when it finishes. Full logs will be saved to ${workspaceLogPath} when complete. Use manage_task only to inspect output or kill it.`,
         };
       },
-      manageTasks: createManageTasksHandler({
-        conversationId: run.conversationId,
-        userId: run.userId,
-        runId,
-        permissionMode: run.permissionMode,
-        unattended:
-          run.triggerSource !== "web" &&
-          run.triggerSource !== "im" &&
-          run.triggerSource !== "approval_resume",
-        triggerSource: run.triggerSource,
-        workspaceId: defaultWs.id,
-        workspacePrefix,
-        mountedWorkspaces: sandboxPlans,
-        storage: workspaceStorage,
-        sandboxProvider,
-        savedApprovals: savedApprovalRows.map((row) => ({
-          toolPattern: row.toolPattern,
-          commandPattern: row.commandPattern ?? undefined,
-          targetDevice: row.targetDevice,
-        })),
-        isGroupChannel,
-        userDefaultSubagentModel: preference?.subagentModelJson ?? null,
-        parent: {
-          credential,
-          modelId,
-          reasoning: effectiveReasoning,
-        },
-        parentAbortSignal: abort.signal,
-        getSandbox: () => ctx.getSandbox(),
-        onCloudFileWrite: (relPath, data, targetPrefix) =>
-          ctx.onCloudFileWrite ? ctx.onCloudFileWrite(relPath, data, targetPrefix) : Promise.resolve(),
-        afterSandboxExec: () =>
-          ctx.afterSandboxExec ? ctx.afterSandboxExec() : Promise.resolve(),
-        callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
-        onBackgroundWakeup: (convId) => triggerBackgroundWakeupRun(convId),
-      }),
+      manageTasks: createManageTasksHandler(subagentHandlerDeps),
     };
 
     const tools = createFrozenTools(ctx);
@@ -1457,44 +1411,27 @@ async function executeRun(runId: string): Promise<void> {
       tools,
       stopWhen: stepCountIs(50),
       onStepFinish: async (step) => {
-        const usage = step.usage;
-        const inputTokens = usage.inputTokens ?? 0;
-        const outputTokens = usage.outputTokens ?? 0;
-        const cacheReadTokens = usage.inputTokenDetails?.cacheReadTokens ?? 0;
-        const cacheWriteTokens = usage.inputTokenDetails?.cacheWriteTokens ?? 0;
-        const reasoningTokens = usage.outputTokenDetails?.reasoningTokens ?? 0;
-        const costUsd = computeStepUsageCost({
+        const { metrics, batch } = prepareCompletedStep({
+          step,
           modelId,
           catalogEntry,
           pricingOverride: override,
-          inputTokens,
-          outputTokens,
-          cacheReadTokens,
-          cacheWriteTokens,
+          sourceProvider: credential.provider,
+          getToolImages: (callId) => toolImagesByCallId.get(callId),
+          userId: run.userId,
         });
         totalSteps += 1;
-        if (inputTokens > 0) lastStepInputTokens = inputTokens;
-        if (usingFreeModel) {
-          await recordSystemFreeTokenUsage(run.userId, inputTokens + outputTokens);
-        }
-        await recordStepUsageLedger({
+        if (metrics.inputTokens > 0) lastStepInputTokens = metrics.inputTokens;
+        await recordCompletedStepUsage({
           userId: run.userId,
           orgId: credential.orgId ?? null,
           conversationId: run.conversationId,
           runId,
           credentialId: credential.id,
-          stepNumber: step.stepNumber,
-          provider: step.model.provider,
-          modelId: step.model.modelId,
+          isFreeModel: usingFreeModel,
+          step,
           triggerSource: run.triggerSource,
-          metrics: {
-            inputTokens,
-            outputTokens,
-            cacheReadTokens,
-            cacheWriteTokens,
-            reasoningTokens,
-            costUsd,
-          },
+          metrics,
         });
         await db
           .update(agentRuns)
@@ -1502,49 +1439,17 @@ async function executeRun(runId: string): Promise<void> {
           .where(eq(agentRuns.id, runId));
         emit(runId, {
           type: "usage",
-          inputTokens,
-          outputTokens,
-          cacheReadTokens,
-          cacheWriteTokens,
-          costUsd,
+          inputTokens: metrics.inputTokens,
+          outputTokens: metrics.outputTokens,
+          cacheReadTokens: metrics.cacheReadTokens,
+          cacheWriteTokens: metrics.cacheWriteTokens,
+          costUsd: metrics.costUsd,
           contextLimit: contextWindow ?? catalogEntry?.contextWindow ?? null,
         });
         // Persist each completed step atomically so restarts/approvals never lose prior tool steps.
         if (step.text?.trim()) {
           lastAssistantText = step.text.trim();
         }
-        const batch = buildStepMessageBatch({
-          text: step.text,
-          reasoning: extractStepReasoning(
-            step as {
-              reasoning?: ReadonlyArray<{
-                type?: string;
-                text?: string;
-                providerMetadata?: unknown;
-              }>;
-              reasoningText?: string;
-            },
-          ),
-          sourceProvider: credential.provider,
-          toolCalls: (step.toolCalls ?? []).map(
-            (tc): PersistedStepToolCall => ({
-              toolCallId: tc.toolCallId,
-              toolName: tc.toolName,
-              input: tc.input,
-              providerMetadata: (tc as { providerMetadata?: Record<string, unknown> })
-                .providerMetadata,
-            }),
-          ),
-          toolResults: (step.toolResults ?? []).map(
-            (tr): PersistedStepToolResult => ({
-              toolCallId: tr.toolCallId,
-              toolName: tr.toolName,
-              output: tr.output,
-            }),
-          ),
-          getToolImages: (callId) => toolImagesByCallId.get(callId),
-          userId: run.userId,
-        });
         if (batch.length > 0) {
           await persistStepItems(batch);
           persistedSteps += 1;

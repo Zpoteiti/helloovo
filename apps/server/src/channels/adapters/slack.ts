@@ -13,8 +13,11 @@ import {
   asArray,
   asRecord,
   asString,
+  bestEffortRequest,
+  buildUrlAttachment,
   defaultHttpTransport,
-  sleepAbortable,
+  runChannelWebSocket,
+  sendChannelPost,
 } from "./transport.js";
 
 function slackFiles(message: Record<string, unknown>): InboundAttachment[] {
@@ -23,13 +26,13 @@ function slackFiles(message: Record<string, unknown>): InboundAttachment[] {
     const file = asRecord(raw);
     const url = asString(file.url_private_download) || asString(file.url_private);
     if (!url) continue;
-    const mimetype = asString(file.mimetype) || "application/octet-stream";
-    out.push({
-      kind: mimetype.startsWith("image/") ? "image" : "file",
-      url,
-      filename: asString(file.name) || "file",
-      contentType: mimetype,
-    });
+    out.push(
+      buildUrlAttachment(
+        url,
+        asString(file.name) || "file",
+        asString(file.mimetype) || "application/octet-stream",
+      ),
+    );
   }
   return out;
 }
@@ -201,34 +204,30 @@ export class SlackAdapter implements ChannelAdapter {
   ): Promise<ChannelSendResult> {
     const token = getString(credentials, "bot_token");
     if (!token) return { ok: false, error: "slack_bot_token_missing" };
-    const transport = options.transport ?? defaultHttpTransport;
-    try {
-      const response = await transport({
+    return sendChannelPost({
+      request: {
         url: "https://slack.com/api/chat.postMessage",
-        method: "POST",
         headers: { Authorization: `Bearer ${token}` },
         body: this.buildPostMessagePayload(outbound),
-        timeoutMs: 15_000,
-      });
-      const json = asRecord(response.json);
-      if (response.status >= 200 && response.status < 300 && json.ok === true) {
+      },
+      options,
+      fallbackError: "slack_send_failed",
+      parseResult: (response) => {
+        const json = asRecord(response.json);
+        if (response.status >= 200 && response.status < 300 && json.ok === true) {
+          return {
+            ok: true,
+            status: response.status,
+            messageId: asString(json.ts) || undefined,
+          };
+        }
         return {
-          ok: true,
+          ok: false,
           status: response.status,
-          messageId: asString(json.ts) || undefined,
+          error: asString(json.error) || `slack_http_${response.status}`,
         };
-      }
-      return {
-        ok: false,
-        status: response.status,
-        error: asString(json.error) || `slack_http_${response.status}`,
-      };
-    } catch (error) {
-      return {
-        ok: false,
-        error: error instanceof Error ? error.name : "slack_send_failed",
-      };
-    }
+      },
+    });
   }
 
   async sendAck(
@@ -238,9 +237,8 @@ export class SlackAdapter implements ChannelAdapter {
   ): Promise<void> {
     const token = getString(credentials, "bot_token");
     if (!token || !event.platformMessageId) return;
-    const transport = options.transport ?? defaultHttpTransport;
-    try {
-      await transport({
+    await bestEffortRequest(
+      {
         url: "https://slack.com/api/reactions.add",
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
@@ -249,11 +247,9 @@ export class SlackAdapter implements ChannelAdapter {
           timestamp: event.platformMessageId,
           name: "eyes",
         },
-        timeoutMs: 5_000,
-      });
-    } catch {
-      // Best-effort emoji ack.
-    }
+      },
+      options,
+    );
   }
 
   async start(ctx: AdapterStartContext): Promise<void> {
@@ -281,29 +277,10 @@ export class SlackAdapter implements ChannelAdapter {
       throw error;
     }
 
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        ctx.signal.removeEventListener("abort", onAbort);
-        resolve();
-      };
-      const ws = new WebSocket(wsUrl);
-      const onAbort = () => {
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-        finish();
-      };
-      if (ctx.signal.aborted) {
-        onAbort();
-        return;
-      }
-      ctx.signal.addEventListener("abort", onAbort, { once: true });
-      ws.on("message", (raw) => {
+    await runChannelWebSocket({
+      url: wsUrl,
+      signal: ctx.signal,
+      onMessage: (raw, ws, closeAndFinish) => {
         let envelope: Record<string, unknown>;
         try {
           envelope = asRecord(JSON.parse(raw.toString()));
@@ -316,12 +293,7 @@ export class SlackAdapter implements ChannelAdapter {
           ws.send(JSON.stringify({ envelope_id: envelopeId }));
         }
         if (type === "disconnect") {
-          try {
-            ws.close();
-          } catch {
-            // ignore
-          }
-          finish();
+          closeAndFinish();
           return;
         }
         if (type === "hello" || type === "pong") return;
@@ -333,18 +305,8 @@ export class SlackAdapter implements ChannelAdapter {
         }
         const event = this.parseInbound(envelope, ctx.credentials);
         if (event) void Promise.resolve(ctx.onEvent(event)).catch(() => undefined);
-      });
-      ws.on("close", finish);
-      ws.on("error", () => {
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-        finish();
-      });
+      },
     });
-    await sleepAbortable(1_000, ctx.signal);
   }
 }
 

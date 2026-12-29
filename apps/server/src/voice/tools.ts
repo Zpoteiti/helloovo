@@ -18,7 +18,10 @@ import {
   executeFrozenTool,
   type ToolContext,
 } from "../agent/tools.js";
-import { createSharedToolCallbacks } from "../agent/tool-context.js";
+import {
+  createSharedToolCallbacks,
+  mapSavedApprovalRows,
+} from "../agent/tool-context.js";
 import {
   createManageTasksHandler,
   createRunSubagentHandler,
@@ -198,6 +201,29 @@ export async function executeVoiceToolCall(input: {
         }
       : input.args;
 
+  const mappedSavedApprovals = mapSavedApprovalRows(savedApprovalRows);
+  const subagentHandlerDeps = {
+    conversationId: input.conversation.id,
+    userId: input.userId,
+    runId: null,
+    voiceCallId: input.voiceCallId,
+    permissionMode: effectivePermissionMode,
+    unattended: false,
+    triggerSource: "web" as const,
+    workspaceId: defaultWs.id,
+    workspacePrefix: defaultWs.storagePrefix,
+    storage: workspaceStorage,
+    sandboxProvider,
+    savedApprovals: mappedSavedApprovals,
+    isGroupChannel,
+    userDefaultSubagentModel: preference?.subagentModelJson ?? null,
+    fallbackModelRef,
+    parent: null,
+    callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
+    forceBackground: true,
+    onBackgroundWakeup: (convId: string) => triggerBackgroundWakeupRun(convId),
+  };
+
   const ctx: ToolContext = {
     runId: input.voiceCallId,
     conversationId: input.conversation.id,
@@ -209,11 +235,7 @@ export async function executeVoiceToolCall(input: {
     workspacePrefix: defaultWs.storagePrefix,
     storage: workspaceStorage,
     sandboxProvider,
-    savedApprovals: savedApprovalRows.map((row) => ({
-      toolPattern: row.toolPattern,
-      commandPattern: row.commandPattern ?? undefined,
-      targetDevice: row.targetDevice,
-    })),
+    savedApprovals: mappedSavedApprovals,
     isGroupChannel,
     getSandbox: async () => {
       throw new Error("Voice tools do not directly allocate a sandbox");
@@ -230,56 +252,8 @@ export async function executeVoiceToolCall(input: {
         "Voice call cannot prompt for human approval directly; ask the user to confirm in text chat.",
     }),
     callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
-    runSubagent: createRunSubagentHandler({
-      conversationId: input.conversation.id,
-      userId: input.userId,
-      runId: null,
-      voiceCallId: input.voiceCallId,
-      permissionMode: effectivePermissionMode,
-      unattended: false,
-      triggerSource: "web",
-      workspaceId: defaultWs.id,
-      workspacePrefix: defaultWs.storagePrefix,
-      storage: workspaceStorage,
-      sandboxProvider,
-      savedApprovals: savedApprovalRows.map((row) => ({
-        toolPattern: row.toolPattern,
-        commandPattern: row.commandPattern ?? undefined,
-        targetDevice: row.targetDevice,
-      })),
-      isGroupChannel,
-      userDefaultSubagentModel: preference?.subagentModelJson ?? null,
-      fallbackModelRef,
-      parent: null,
-      callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
-      forceBackground: true,
-      onBackgroundWakeup: (convId) => triggerBackgroundWakeupRun(convId),
-    }),
-    manageTasks: createManageTasksHandler({
-      conversationId: input.conversation.id,
-      userId: input.userId,
-      runId: null,
-      voiceCallId: input.voiceCallId,
-      permissionMode: effectivePermissionMode,
-      unattended: false,
-      triggerSource: "web",
-      workspaceId: defaultWs.id,
-      workspacePrefix: defaultWs.storagePrefix,
-      storage: workspaceStorage,
-      sandboxProvider,
-      savedApprovals: savedApprovalRows.map((row) => ({
-        toolPattern: row.toolPattern,
-        commandPattern: row.commandPattern ?? undefined,
-        targetDevice: row.targetDevice,
-      })),
-      isGroupChannel,
-      userDefaultSubagentModel: preference?.subagentModelJson ?? null,
-      fallbackModelRef,
-      parent: null,
-      callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
-      forceBackground: true,
-      onBackgroundWakeup: (convId) => triggerBackgroundWakeupRun(convId),
-    }),
+    runSubagent: createRunSubagentHandler(subagentHandlerDeps),
+    manageTasks: createManageTasksHandler(subagentHandlerDeps),
   };
 
   let result: unknown;

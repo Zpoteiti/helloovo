@@ -8,13 +8,14 @@ import type {
   ChannelSendResult,
   InboundAttachment,
 } from "../types.js";
-import { ChannelFatalError, getString } from "../types.js";
+import { getString } from "../types.js";
 import {
   asArray,
   asRecord,
   asString,
+  buildUrlAttachment,
   randomRequestId,
-  sleepAbortable,
+  runChannelWebSocket,
 } from "./transport.js";
 
 export const WECOM_WS_URL = "wss://openws.work.weixin.qq.com";
@@ -78,13 +79,13 @@ function extractWeComAttachments(body: Record<string, unknown>): InboundAttachme
     const att = asRecord(raw);
     const url = asString(att.url);
     if (!url) continue;
-    const contentType = asString(att.content_type) || "application/octet-stream";
-    out.push({
-      kind: contentType.startsWith("image/") ? "image" : "file",
-      url,
-      filename: asString(att.filename) || "attachment",
-      contentType,
-    });
+    out.push(
+      buildUrlAttachment(
+        url,
+        asString(att.filename) || "attachment",
+        asString(att.content_type) || "application/octet-stream",
+      ),
+    );
   }
   return out;
 }
@@ -171,32 +172,18 @@ export class WeComAdapter implements ChannelAdapter {
       getString(ctx.credentials, "secret") || getString(ctx.credentials, "bot_secret");
     if (!botId || !secret) return;
 
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      let pingTimer: ReturnType<typeof setInterval> | null = null;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        if (pingTimer) clearInterval(pingTimer);
-        this.sockets.delete(ctx.connectionId);
-        ctx.signal.removeEventListener("abort", onAbort);
-        resolve();
-      };
-      const ws = new WebSocket(WECOM_WS_URL);
-      const onAbort = () => {
-        try {
-          ws.close();
-        } catch {
-          // ignore
+    let pingTimer: ReturnType<typeof setInterval> | null = null;
+    await runChannelWebSocket({
+      url: WECOM_WS_URL,
+      signal: ctx.signal,
+      onCleanup: () => {
+        if (pingTimer) {
+          clearInterval(pingTimer);
+          pingTimer = null;
         }
-        finish();
-      };
-      if (ctx.signal.aborted) {
-        onAbort();
-        return;
-      }
-      ctx.signal.addEventListener("abort", onAbort, { once: true });
-      ws.on("open", () => {
+        this.sockets.delete(ctx.connectionId);
+      },
+      onOpen: (ws) => {
         this.sockets.set(ctx.connectionId, ws);
         ws.send(JSON.stringify(buildWeComSubscribeFrame(ctx.credentials)));
         pingTimer = setInterval(() => {
@@ -209,8 +196,8 @@ export class WeComAdapter implements ChannelAdapter {
           }
         }, 30_000);
         pingTimer.unref?.();
-      });
-      ws.on("message", (raw) => {
+      },
+      onMessage: (raw, _ws, closeAndFinish) => {
         let frame: Record<string, unknown>;
         try {
           frame = asRecord(JSON.parse(raw.toString()));
@@ -221,30 +208,15 @@ export class WeComAdapter implements ChannelAdapter {
         if (cmd === "aibot_subscribe") {
           const errcode = Number(asRecord(frame.body).errcode ?? 0);
           if (Number.isFinite(errcode) && errcode !== 0) {
-            try {
-              ws.close();
-            } catch {
-              // ignore
-            }
-            finish();
+            closeAndFinish();
           }
           return;
         }
         if (cmd === "pong" || cmd === "ping") return;
         const event = this.parseFrame(frame, ctx.credentials);
         if (event) void Promise.resolve(ctx.onEvent(event)).catch(() => undefined);
-      });
-      ws.on("close", finish);
-      ws.on("error", () => {
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-        finish();
-      });
+      },
     });
-    await sleepAbortable(1_000, ctx.signal);
   }
 }
 

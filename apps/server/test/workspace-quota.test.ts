@@ -1,19 +1,13 @@
-import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const dbState = vi.hoisted(() => ({
   ownedPrefixes: [] as Array<{ storagePrefix: string }>,
 }));
 
-vi.mock("../src/db/index.js", () => ({
-  db: {
-    select: () => ({
-      from: () => ({
-        where: async () => dbState.ownedPrefixes,
-      }),
-    }),
-  },
-}));
+vi.mock("../src/db/index.js", async () => {
+  const { createSimpleSelectDb } = await import("./helpers/mock-db.js");
+  return { db: createSimpleSelectDb(() => dbState.ownedPrefixes) };
+});
 
 import { config } from "../src/config.js";
 import {
@@ -25,83 +19,15 @@ import {
   resolveSandboxMountPlans,
 } from "../src/agent/sandbox-sync.js";
 import { executeFileTransfer } from "../src/agent/file-transfer.js";
-import type { SandboxInstance } from "../src/agent/sandbox.js";
-import type { WorkspaceStorage } from "../src/storage/index.js";
-
-function sha(text: string): string {
-  return createHash("sha256").update(text).digest("hex");
-}
+import { createFakeStorage, sha256Hex as sha } from "./helpers/memory-storage.js";
+import { createFakeSandbox } from "./helpers/fake-sandbox.js";
 
 function makeFakeStorage(initial: Record<string, string>) {
-  const store = new Map<string, Buffer>(
-    Object.entries(initial).map(([k, v]) => [k, Buffer.from(v, "utf8")]),
-  );
-  const write = vi.fn(async (key: string, data: string | Buffer | Uint8Array) => {
-    store.set(key, typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data));
-  });
-  const storage: Pick<WorkspaceStorage, "list" | "read" | "write" | "delete"> = {
-    async list(prefix) {
-      const p = prefix.endsWith("/") ? prefix : `${prefix}/`;
-      return [...store.entries()]
-        .filter(([k]) => k.startsWith(p))
-        .map(([key, buf]) => ({ key, size: buf.byteLength }));
-    },
-    async read(key) {
-      return store.get(key) ?? null;
-    },
-    write,
-    async delete(key) {
-      store.delete(key);
-    },
-  };
-  return { store, write, storage };
+  return createFakeStorage({ initial });
 }
 
 function makeFakeSandbox() {
-  const fs = new Map<string, Buffer>();
-  const sandbox: SandboxInstance = {
-    id: "sbx-quota-1",
-    async exec(cmd) {
-      if (cmd.startsWith("python3 -c ")) {
-        return { exitCode: 127, stdout: "", stderr: "python3 not found" };
-      }
-      if (cmd.startsWith("[ ! -L ")) {
-        const m = cmd.match(/^\[ ! -L '([^']+)' \]/);
-        const abs = m?.[1];
-        const buf = abs ? fs.get(abs) : undefined;
-        if (!buf) return { exitCode: 1, stdout: "", stderr: "missing" };
-        return { exitCode: 0, stdout: String(buf.byteLength), stderr: "" };
-      }
-      const cdMatch = cmd.match(/^if \[ -d '([^']+)' \]/);
-      if (cdMatch) {
-        const mount = cdMatch[1]!;
-        const prefix = `${mount}/`;
-        const parts: string[] = [];
-        for (const [abs, buf] of fs.entries()) {
-          if (!abs.startsWith(prefix)) continue;
-          const rel = abs.slice(prefix.length);
-          parts.push(sha(buf.toString("utf8")), String(buf.byteLength), rel);
-        }
-        return { exitCode: 0, stdout: parts.length ? `${parts.join("\0")}\0` : "", stderr: "" };
-      }
-      return { exitCode: 0, stdout: "", stderr: "" };
-    },
-    async readFile(p) {
-      const buf = fs.get(p);
-      if (!buf) throw new Error(`missing ${p}`);
-      return buf;
-    },
-    async writeFile(p, data) {
-      fs.set(p, typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data));
-    },
-    async listFiles() {
-      return [];
-    },
-    async renew() {},
-    async kill() {},
-    async close() {},
-  };
-  return { fs, sandbox };
+  return createFakeSandbox({ id: "sbx-quota-1", scanMode: "legacy" });
 }
 
 describe("workspace storage quota", () => {

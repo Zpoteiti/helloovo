@@ -21,30 +21,10 @@ import {
 } from "../src/channels/ingress.js";
 import { persistProactiveChannelMessage } from "../src/channels/outbound.js";
 import type { WorkspaceStorage } from "../src/storage/index.js";
+import { createFakeStorage } from "./helpers/memory-storage.js";
 
 function fakeStorage(): WorkspaceStorage {
-  const objects = new Map<string, Buffer>();
-  return {
-    kind: "local",
-    async list() {
-      return [];
-    },
-    async read(key) {
-      return objects.get(key) ?? null;
-    },
-    async write(key, data) {
-      objects.set(
-        key,
-        typeof data === "string" ? Buffer.from(data) : Buffer.from(data),
-      );
-    },
-    async delete(key) {
-      objects.delete(key);
-    },
-    async exists(key) {
-      return objects.has(key);
-    },
-  };
+  return createFakeStorage({ kind: "local" }).storage;
 }
 
 describe("channel ingress safety", () => {

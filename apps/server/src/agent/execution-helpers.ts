@@ -10,7 +10,7 @@ import { db } from "../db/index.js";
 import { modelEndpoints, providerCredentials, usageLedger } from "../db/schema.js";
 import { computeUsageCost, findCatalogEntry, resolveUsageRates } from "../models/catalog.js";
 import { parseReasoningLevelsJson } from "../models/connection-test.js";
-import { isSystemFreeCredentialId } from "../models/system-free.js";
+import { isSystemFreeCredentialId, recordSystemFreeTokenUsage } from "../models/system-free.js";
 import { listAccessibleWorkspacesForUser } from "../security/access.js";
 import { invalidateSkillsIndex, shouldInvalidateSkillsForPath } from "../skills/registry.js";
 import type { WorkspaceStorage } from "../storage/index.js";
@@ -385,6 +385,135 @@ export async function recordStepUsageLedger(input: {
     reasoningTokens: input.metrics.reasoningTokens,
     costUsd: isFree ? 0 : input.metrics.costUsd,
   });
+}
+
+export interface CompletedStepLike {
+  usage: {
+    inputTokens?: number;
+    outputTokens?: number;
+    inputTokenDetails?: { cacheReadTokens?: number; cacheWriteTokens?: number };
+    outputTokenDetails?: { reasoningTokens?: number };
+  };
+  stepNumber: number;
+  model: { provider: string; modelId: string };
+  text?: string;
+  reasoning?: ReadonlyArray<{ type?: string; text?: string; providerMetadata?: unknown }>;
+  reasoningText?: string;
+  toolCalls?: ReadonlyArray<{
+    toolCallId: string;
+    toolName: string;
+    input?: unknown;
+    providerMetadata?: unknown;
+  }>;
+  toolResults?: ReadonlyArray<{
+    toolCallId: string;
+    toolName: string;
+    output?: unknown;
+  }>;
+}
+
+/**
+ * Shared step-finish extraction: computes token/cost metrics and builds the
+ * atomic `assistant` + `tool` message batch for persistence.
+ */
+export function prepareCompletedStep(input: {
+  step: CompletedStepLike;
+  modelId: string;
+  catalogEntry: ReturnType<typeof findCatalogEntry>;
+  pricingOverride: Awaited<ReturnType<typeof fetchPricingOverride>>;
+  sourceProvider: ProviderKind;
+  getToolImages?: (toolCallId: string) => ToolResultImage[] | undefined;
+  userId?: string | null;
+}): { metrics: StepUsageMetrics; batch: StepMessageItem[] } {
+  const { usage } = input.step;
+  const inputTokens = usage.inputTokens ?? 0;
+  const outputTokens = usage.outputTokens ?? 0;
+  const cacheReadTokens = usage.inputTokenDetails?.cacheReadTokens ?? 0;
+  const cacheWriteTokens = usage.inputTokenDetails?.cacheWriteTokens ?? 0;
+  const reasoningTokens = usage.outputTokenDetails?.reasoningTokens ?? 0;
+  const costUsd = computeStepUsageCost({
+    modelId: input.modelId,
+    catalogEntry: input.catalogEntry,
+    pricingOverride: input.pricingOverride,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+  });
+  const batch = buildStepMessageBatch({
+    text: input.step.text,
+    reasoning: extractStepReasoning(input.step),
+    sourceProvider: input.sourceProvider,
+    toolCalls: (input.step.toolCalls ?? []).map(
+      (tc): PersistedStepToolCall => ({
+        toolCallId: tc.toolCallId,
+        toolName: tc.toolName,
+        input: tc.input,
+        providerMetadata:
+          tc.providerMetadata && typeof tc.providerMetadata === "object"
+            ? (tc.providerMetadata as Record<string, unknown>)
+            : undefined,
+      }),
+    ),
+    toolResults: (input.step.toolResults ?? []).map(
+      (tr): PersistedStepToolResult => ({
+        toolCallId: tr.toolCallId,
+        toolName: tr.toolName,
+        output: tr.output,
+      }),
+    ),
+    getToolImages: input.getToolImages,
+    userId: input.userId,
+  });
+  return {
+    metrics: {
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      reasoningTokens,
+      costUsd,
+    },
+    batch,
+  };
+}
+
+/** Records free-tier token quota (when applicable) and inserts the usage_ledger row. */
+export async function recordCompletedStepUsage(input: {
+  userId: string;
+  orgId: string | null;
+  conversationId: string;
+  runId: string | null;
+  credentialId: string;
+  isFreeModel: boolean;
+  step: Pick<CompletedStepLike, "stepNumber" | "model">;
+  triggerSource: string;
+  metrics: StepUsageMetrics;
+  onLedgerError?: (err: unknown) => void;
+}): Promise<void> {
+  if (input.isFreeModel) {
+    await recordSystemFreeTokenUsage(
+      input.userId,
+      input.metrics.inputTokens + input.metrics.outputTokens,
+    );
+  }
+  const ledgerPromise = recordStepUsageLedger({
+    userId: input.userId,
+    orgId: input.orgId,
+    conversationId: input.conversationId,
+    runId: input.runId,
+    credentialId: input.credentialId,
+    stepNumber: input.step.stepNumber,
+    provider: input.step.model.provider,
+    modelId: input.step.model.modelId,
+    triggerSource: input.triggerSource,
+    metrics: input.metrics,
+  });
+  if (input.onLedgerError) {
+    await ledgerPromise.catch(input.onLedgerError);
+  } else {
+    await ledgerPromise;
+  }
 }
 
 export function isSandboxNotFoundError(error: unknown): boolean {

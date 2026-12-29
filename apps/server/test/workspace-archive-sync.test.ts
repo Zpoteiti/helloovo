@@ -1,5 +1,4 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getRedisClient } from "../src/infra/redis.js";
 import {
@@ -24,79 +23,15 @@ import {
   registerWarmSandbox,
   releaseWarmSandboxLockByRunId,
 } from "../src/agent/sandbox-registry.js";
-import type { SandboxInstance } from "../src/agent/sandbox.js";
-
-function sha(input: string | Buffer): string {
-  return createHash("sha256").update(input).digest("hex");
-}
-
-function installArchiveRedisLuaSupport(): void {
-  const client = getRedisClient();
-  const origEval = client.eval.bind(client);
-  client.eval = async (script: string, numkeys: number, ...args: (string | number)[]) => {
-    if (script.includes('redis.call("incr", KEYS[1])')) {
-      const genKey = String(args[0]);
-      const archKey = String(args[1]);
-      const cur = Number.parseInt((await client.get(genKey)) ?? "0", 10);
-      const next = Number.isFinite(cur) ? cur + 1 : 1;
-      await client.set(genKey, String(next));
-      await client.del(archKey);
-      return next;
-    }
-    if (script.includes("local cur = tonumber")) {
-      const genKey = String(args[0]);
-      const archKey = String(args[1]);
-      const expected = Number.parseInt(String(args[2]), 10);
-      const payload = String(args[3]);
-      const cur = Number.parseInt((await client.get(genKey)) ?? "0", 10);
-      if (cur !== expected) return [0, null];
-      const prev = await client.get(archKey);
-      await client.set(archKey, payload);
-      return [1, prev];
-    }
-    return origEval(script, numkeys, ...args);
-  };
-}
+import { createFakeStorage, sha256Hex as sha } from "./helpers/memory-storage.js";
+import {
+  createFakeSandbox,
+  installArchiveLuaSupport,
+  makeTestMountPlan,
+} from "./helpers/fake-sandbox.js";
 
 function makeDirectStorage(initial: Record<string, string>) {
-  const store = new Map<string, Buffer>(
-    Object.entries(initial).map(([k, v]) => [k, Buffer.from(v, "utf8")]),
-  );
-  const etags = new Map<string, string>(
-    Object.entries(initial).map(([k, v]) => [k, `etag-${sha(v).slice(0, 8)}`]),
-  );
-  const read = vi.fn(async (key: string) => store.get(key) ?? null);
-  const write = vi.fn(async (key: string, data: string | Buffer | Uint8Array) => {
-    const buf = typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data);
-    store.set(key, buf);
-    etags.set(key, `etag-${sha(buf).slice(0, 8)}`);
-  });
-  const del = vi.fn(async (key: string) => {
-    store.delete(key);
-    etags.delete(key);
-  });
-  const presignGet = vi.fn(async (key: string) => `https://r2.example/${key}?sig=secret-get`);
-  const presignPut = vi.fn(async (key: string) => `https://r2.example/${key}?sig=secret-put`);
-  const head = vi.fn(async (key: string) => {
-    const buf = store.get(key);
-    if (!buf) return null;
-    return { size: buf.byteLength, etag: etags.get(key) };
-  });
-  const storage: SyncStorage = {
-    async list(prefix) {
-      const p = prefix.endsWith("/") ? prefix : `${prefix}/`;
-      return [...store.entries()]
-        .filter(([k]) => k.startsWith(p))
-        .map(([key, buf]) => ({ key, size: buf.byteLength }));
-    },
-    read,
-    write,
-    delete: del,
-    head,
-    presignGet,
-    presignPut,
-  };
-  return { store, etags, read, write, del, head, presignGet, presignPut, storage };
+  return createFakeStorage({ initial, presign: true, trackEtags: true });
 }
 
 function makeDirectSandbox(opts: {
@@ -104,87 +39,17 @@ function makeDirectSandbox(opts: {
   curlExitCode?: number;
   archiveFiles?: Record<string, string>;
 } = {}) {
-  const fs = new Map<string, Buffer>();
-  const commands: string[] = [];
-  const curlPresent = opts.curlPresent ?? true;
-
-  const sandbox: SandboxInstance = {
+  return createFakeSandbox({
     id: "sbx-direct-1",
-    async exec(cmd) {
-      commands.push(cmd);
-      if (cmd.includes("command -v curl")) {
-        return { exitCode: curlPresent ? 0 : 127, stdout: "", stderr: "" };
-      }
-      if (cmd.includes("readlink -f --")) {
-        return { exitCode: 0, stdout: "", stderr: "" };
-      }
-      if (cmd.startsWith("python3 -c ")) {
-        return { exitCode: 127, stdout: "", stderr: "" };
-      }
-      if (cmd.startsWith("[ ! -L ")) {
-        const m = cmd.match(/^\[ ! -L '([^']+)' \]/);
-        const buf = m?.[1] ? fs.get(m[1]) : undefined;
-        return buf
-          ? { exitCode: 0, stdout: String(buf.byteLength), stderr: "" }
-          : { exitCode: 1, stdout: "", stderr: "" };
-      }
-      if (cmd.includes("curl ") && opts.curlExitCode && opts.curlExitCode !== 0) {
-        return { exitCode: opts.curlExitCode, stdout: "", stderr: "network error" };
-      }
-      if (cmd.includes("create-dirs")) {
-        const outMatches = [...cmd.matchAll(/^output = "([^"]+)"$/gm)];
-        for (const match of outMatches) {
-          fs.set(match[1]!, Buffer.from("downloaded", "utf8"));
-        }
-        return { exitCode: 0, stdout: "", stderr: "" };
-      }
-      if (cmd.includes("tar -xzf") && opts.archiveFiles) {
-        const m = cmd.match(/-C '([^']+)'/);
-        const mount = m?.[1] ?? "/workspace";
-        for (const [rel, body] of Object.entries(opts.archiveFiles)) {
-          fs.set(`${mount}/${rel}`, Buffer.from(body, "utf8"));
-        }
-        return { exitCode: 0, stdout: "", stderr: "" };
-      }
-      if (cmd.includes("__OVO_SIZES__")) {
-        const m = cmd.match(/^if \[ -d '([^']+)' \]/);
-        const mount = m?.[1] ?? "/workspace";
-        const prefix = `${mount}/`;
-        const hashEntries: string[] = [];
-        const sizeEntries: string[] = [];
-        for (const [abs, buf] of fs.entries()) {
-          if (!abs.startsWith(prefix)) continue;
-          const rel = abs.slice(prefix.length);
-          if (rel.includes("node_modules/") || rel.startsWith(".offload/") || rel.startsWith(".sync-cache/")) continue;
-          hashEntries.push(`${sha(buf)}  ./${rel}`);
-          sizeEntries.push(String(buf.byteLength), `./${rel}`);
-        }
-        const out = `${hashEntries.join("\0")}\0__OVO_SIZES__\0${sizeEntries.join("\0")}\0`;
-        return { exitCode: 0, stdout: out, stderr: "" };
-      }
-      return { exitCode: 0, stdout: "", stderr: "" };
-    },
-    async readFile(p) {
-      const buf = fs.get(p);
-      if (!buf) throw new Error(`missing ${p}`);
-      return buf;
-    },
-    async writeFile(p, data) {
-      fs.set(p, typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data));
-    },
-    async listFiles() {
-      return [];
-    },
-    async renew() {},
-    async kill() {},
-    async close() {},
-  };
-  return { fs, commands, sandbox };
+    mountRoot: "/workspace",
+    skipNoiseDirs: true,
+    ...opts,
+  });
 }
 
 describe("per-workspace archive sync & presigned R2 transfer", () => {
   beforeEach(() => {
-    installArchiveRedisLuaSupport();
+    installArchiveLuaSupport({ monotonicCas: false });
   });
 
   it("uses updated limits and parses batched sha256sum+stat output", () => {
@@ -302,54 +167,33 @@ describe("per-workspace archive sync & presigned R2 transfer", () => {
     const bigSize = 30 * 1024 * 1024;
     const keyBig = `${prefix}/big.bin`;
     const keyErr = `${prefix}/err.txt`;
-    const store = new Map<string, Buffer>([
-      [keyErr, Buffer.from("v1-err", "utf8")],
-    ]);
-    const presignPut = vi.fn(async (key: string) => `https://r2.example/${key}?sig=put`);
     let headThrow = false;
+    const { store, presignPut, storage: baseStorage } = createFakeStorage({
+      initial: { [keyErr]: "v1-err" },
+      presign: true,
+      presignGetUrl: (key) => `https://r2.example/${key}?sig=get`,
+      presignPutUrl: (key) => `https://r2.example/${key}?sig=put`,
+      onHead: (key) => {
+        if (headThrow && key === keyErr) throw new Error("S3 503 SlowDown");
+        if (key === keyBig) return { size: bigSize, etag: "etag-big-v1" };
+        return undefined;
+      },
+    });
     const storage: SyncStorage = {
+      ...baseStorage,
       async list() {
         return [
           { key: keyBig, size: bigSize },
           { key: keyErr, size: 6 },
         ];
       },
-      async read(key) {
-        return store.get(key) ?? null;
-      },
-      async write(key, data) {
-        store.set(key, typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data));
-      },
-      async delete(key) {
-        store.delete(key);
-      },
-      async head(key) {
-        if (headThrow && key === keyErr) throw new Error("S3 503 SlowDown");
-        if (key === keyBig) return { size: bigSize, etag: "etag-big-v1" };
-        const buf = store.get(key);
-        return buf ? { size: buf.byteLength, etag: `etag-${sha(buf).slice(0, 8)}` } : null;
-      },
-      async presignGet(key) {
-        return `https://r2.example/${key}?sig=get`;
-      },
-      presignPut,
     };
 
     const { sandbox, fs } = makeDirectSandbox({ curlPresent: true });
     const session = new SandboxSyncSession(
       sandbox,
       storage,
-      resolveSandboxMountPlans([
-        {
-          id: "shared-head",
-          name: "Shared",
-          storagePrefix: prefix,
-          ownerUserId: "u-owner",
-          role: "editor",
-          writable: true,
-          isDefault: false,
-        },
-      ]),
+      [makeTestMountPlan({ id: "shared-head", name: "Shared", storagePrefix: prefix, ownerUserId: "u-owner", role: "editor", isDefault: false })],
     );
     await session.pullAll();
 

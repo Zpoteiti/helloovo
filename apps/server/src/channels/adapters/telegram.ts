@@ -12,7 +12,9 @@ import {
   asArray,
   asRecord,
   asString,
+  bestEffortRequest,
   defaultHttpTransport,
+  sendChannelPost,
   sleepAbortable,
 } from "./transport.js";
 
@@ -178,34 +180,30 @@ export class TelegramAdapter implements ChannelAdapter {
   ): Promise<ChannelSendResult> {
     const token = getString(credentials, "bot_token");
     if (!token) return { ok: false, error: "telegram_bot_token_missing" };
-    const transport = options.transport ?? defaultHttpTransport;
-    try {
-      const response = await transport({
+    return sendChannelPost({
+      request: {
         url: `https://api.telegram.org/bot${token}/sendMessage`,
-        method: "POST",
         body: this.buildSendMessagePayload(outbound),
-        timeoutMs: 15_000,
-      });
-      const json = asRecord(response.json);
-      if (response.status >= 200 && response.status < 300 && json.ok !== false) {
-        const result = asRecord(json.result);
+      },
+      options,
+      fallbackError: "telegram_send_failed",
+      parseResult: (response) => {
+        const json = asRecord(response.json);
+        if (response.status >= 200 && response.status < 300 && json.ok !== false) {
+          const result = asRecord(json.result);
+          return {
+            ok: true,
+            status: response.status,
+            messageId: asString(result.message_id) || undefined,
+          };
+        }
         return {
-          ok: true,
+          ok: false,
           status: response.status,
-          messageId: asString(result.message_id) || undefined,
+          error: asString(json.description) || `telegram_http_${response.status}`,
         };
-      }
-      return {
-        ok: false,
-        status: response.status,
-        error: asString(json.description) || `telegram_http_${response.status}`,
-      };
-    } catch (error) {
-      return {
-        ok: false,
-        error: error instanceof Error ? error.name : "telegram_send_failed",
-      };
-    }
+      },
+    });
   }
 
   async sendTyping(
@@ -215,17 +213,14 @@ export class TelegramAdapter implements ChannelAdapter {
   ): Promise<void> {
     const token = getString(credentials, "bot_token");
     if (!token || !chatId) return;
-    const transport = options.transport ?? defaultHttpTransport;
-    try {
-      await transport({
+    await bestEffortRequest(
+      {
         url: `https://api.telegram.org/bot${token}/sendChatAction`,
         method: "POST",
         body: { chat_id: chatId, action: "typing" },
-        timeoutMs: 5_000,
-      });
-    } catch {
-      // Best-effort typing indicator.
-    }
+      },
+      options,
+    );
   }
 
   async sendAck(
@@ -235,9 +230,8 @@ export class TelegramAdapter implements ChannelAdapter {
   ): Promise<void> {
     const token = getString(credentials, "bot_token");
     if (!token || !event.platformMessageId) return;
-    const transport = options.transport ?? defaultHttpTransport;
-    try {
-      await transport({
+    const ok = await bestEffortRequest(
+      {
         url: `https://api.telegram.org/bot${token}/setMessageReaction`,
         method: "POST",
         body: {
@@ -245,10 +239,10 @@ export class TelegramAdapter implements ChannelAdapter {
           message_id: Number(event.platformMessageId) || event.platformMessageId,
           reaction: [{ type: "emoji", emoji: "👀" }],
         },
-        timeoutMs: 5_000,
-      });
-    } catch {
-      // Best-effort emoji ack; typing indicator is the fallback.
+      },
+      options,
+    );
+    if (!ok) {
       await this.sendTyping(credentials, event.externalChatId, options);
     }
   }
@@ -261,17 +255,14 @@ export class TelegramAdapter implements ChannelAdapter {
   ): Promise<void> {
     const token = getString(credentials, "bot_token");
     if (!token || !callbackQueryId) return;
-    const transport = options.transport ?? defaultHttpTransport;
-    try {
-      await transport({
+    await bestEffortRequest(
+      {
         url: `https://api.telegram.org/bot${token}/answerCallbackQuery`,
         method: "POST",
         body: { callback_query_id: callbackQueryId, text: text.slice(0, 190) },
-        timeoutMs: 5_000,
-      });
-    } catch {
-      // Best-effort toast.
-    }
+      },
+      options,
+    );
   }
 
   async resolveFileUrl(

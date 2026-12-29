@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AccessibleWorkspaceInfo } from "../src/security/access.js";
-import type { SandboxInstance, SandboxProvider } from "../src/agent/sandbox.js";
 import type { WorkspaceStorage } from "../src/storage/index.js";
 
 const mockWorkspaces = vi.hoisted(() => ({
@@ -31,6 +30,12 @@ import {
 import { createManagedSandbox } from "../src/agent/execution-helpers.js";
 import { loadConfig } from "../src/config.js";
 import { OpenSandboxPoolProvider, createSandboxProvider } from "../src/agent/sandbox.js";
+import { createFakeStorage } from "./helpers/memory-storage.js";
+import { createFakeSandbox, createFakeSandboxProvider } from "./helpers/fake-sandbox.js";
+
+const makeFakeSandboxInstance = (id: string) => ({
+  instance: createFakeSandbox({ id, scanMode: "none" }).sandbox,
+});
 
 function makeRecord(overrides: Partial<WarmSandboxRecord> = {}): WarmSandboxRecord {
   const now = Date.now();
@@ -46,84 +51,15 @@ function makeRecord(overrides: Partial<WarmSandboxRecord> = {}): WarmSandboxReco
 }
 
 function makeFakeStorage(): WorkspaceStorage {
-  const store = new Map<string, Buffer>();
-  return {
-    async list() {
-      return [];
-    },
-    async read(key) {
-      return store.get(key) ?? null;
-    },
-    async write(key, data) {
-      store.set(key, typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data));
-    },
-    async delete(key) {
-      store.delete(key);
-    },
-    async exists(key) {
-      return store.has(key);
-    },
-    async presignGet(key) {
-      return `https://example.invalid/${key}`;
-    },
-    async presignPut(key) {
-      return `https://example.invalid/${key}`;
-    },
-  } as WorkspaceStorage;
-}
-
-interface FakeSandboxTracker {
-  id: string;
-  renew: ReturnType<typeof vi.fn>;
-  kill: ReturnType<typeof vi.fn>;
-  close: ReturnType<typeof vi.fn>;
-  instance: SandboxInstance;
-}
-
-function makeFakeSandboxInstance(id: string): FakeSandboxTracker {
-  const renew = vi.fn(async () => undefined);
-  const kill = vi.fn(async () => undefined);
-  const close = vi.fn(async () => undefined);
-  const instance: SandboxInstance = {
-    id,
-    exec: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" })),
-    readFile: vi.fn(async () => Buffer.alloc(0)),
-    writeFile: vi.fn(async () => undefined),
-    listFiles: vi.fn(async () => []),
-    renew,
-    kill,
-    close,
-  };
-  return { id, renew, kill, close, instance };
+  return createFakeStorage({
+    presign: true,
+    presignGetUrl: (key) => `https://example.invalid/${key}`,
+    presignPutUrl: (key) => `https://example.invalid/${key}`,
+  }).storage;
 }
 
 function makeFakeProvider(opts: { warmTtlSeconds?: number; maxActive?: number } = {}) {
-  let seq = 0;
-  const created: FakeSandboxTracker[] = [];
-  const connectedIds: string[] = [];
-  const byId = new Map<string, FakeSandboxTracker>();
-
-  const provider: SandboxProvider = {
-    enabled: true,
-    kind: "opensandbox",
-    warmTtlSeconds: opts.warmTtlSeconds ?? 900,
-    maxActive: opts.maxActive ?? 2,
-    create: vi.fn(async () => {
-      seq += 1;
-      const tracker = makeFakeSandboxInstance(`sbx-${seq}`);
-      created.push(tracker);
-      byId.set(tracker.id, tracker);
-      return tracker.instance;
-    }),
-    connect: vi.fn(async (sandboxId: string) => {
-      connectedIds.push(sandboxId);
-      const existing = byId.get(sandboxId);
-      if (!existing) throw new Error(`Sandbox not found: ${sandboxId}`);
-      return existing.instance;
-    }),
-  };
-
-  return { provider, created, connectedIds, byId };
+  return createFakeSandboxProvider(opts);
 }
 
 describe("warm sandbox registry and lifecycle", () => {

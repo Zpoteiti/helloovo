@@ -1,5 +1,4 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const heartbeatHandlers: Array<() => void | Promise<void>> = [];
@@ -35,41 +34,23 @@ import {
   renewOwnedWarmSandboxLocks,
 } from "../src/agent/sandbox-registry.js";
 import type { SandboxInstance } from "../src/agent/sandbox.js";
-
-function sha(input: string | Buffer): string {
-  return createHash("sha256").update(input).digest("hex");
-}
+import { createFakeStorage, sha256Hex as sha } from "./helpers/memory-storage.js";
+import { createFakeSandbox, makeTestMountPlan } from "./helpers/fake-sandbox.js";
 
 function makeDirectBatchStorage(fileCount: number) {
-  const entries = Array.from({ length: fileCount }, (_, idx) => {
+  const initial: Record<string, Buffer> = {};
+  for (let idx = 0; idx < fileCount; idx += 1) {
     const relPath = `docs/page-${String(idx).padStart(3, "0")}.md`;
-    const body = Buffer.from(`# Page ${idx}\n`, "utf8");
-    const key = `workspaces/ws-par/files/${relPath}`;
-    return { key, relPath, body, etag: `etag-${sha(body).slice(0, 8)}` };
-  });
-  const byKey = new Map(entries.map((e) => [e.key, e]));
-  const storage: SyncStorage = {
-    read: vi.fn(async (key: string) => byKey.get(key)?.body ?? null),
-    write: vi.fn(async () => undefined),
-    delete: vi.fn(async () => undefined),
-    head: vi.fn(async () => null),
-    list: vi.fn(async (prefix: string) => {
-      const p = prefix.endsWith("/") ? prefix : `${prefix}/`;
-      return entries
-        .filter((e) => e.key.startsWith(p))
-        .map((e) => ({
-          key: e.key,
-          size: e.body.byteLength,
-          etag: e.etag,
-        }));
-    }),
-    presignGet: vi.fn(
-      async (key: string) =>
-        `https://r2.example.invalid/${key}?X-Amz-Signature=super-secret-sig-${sha(key).slice(0, 8)}`,
-    ),
-    presignPut: vi.fn(async (key: string) => `https://r2.example.invalid/${key}?sig=put`),
-  };
-  return storage;
+    initial[`workspaces/ws-par/files/${relPath}`] = Buffer.from(`# Page ${idx}\n`, "utf8");
+  }
+  return createFakeStorage({
+    initial,
+    presign: true,
+    includeEtagInList: true,
+    presignGetUrl: (key) =>
+      `https://r2.example.invalid/${key}?X-Amz-Signature=super-secret-sig-${sha(key).slice(0, 8)}`,
+    presignPutUrl: (key) => `https://r2.example.invalid/${key}?sig=put`,
+  }).storage;
 }
 
 function installRenewLuaSupport() {
@@ -240,34 +221,22 @@ describe("sandbox-sync curl retry, per-file fallback, and ETag normalization", (
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     vi.spyOn(console, "info").mockImplementation(() => undefined);
     const prefix = "users/u-retry/workspace";
-    const store = new Map<string, Buffer>([[`${prefix}/a.txt`, Buffer.from("v1")]]);
-    const writeSpy = vi.fn(async (k: string, d: string | Buffer | Uint8Array) => {
-      store.set(k, typeof d === "string" ? Buffer.from(d) : Buffer.from(d));
+    const { write: writeSpy, read: readSpy, storage } = createFakeStorage({
+      initial: { [`${prefix}/a.txt`]: "v1" },
+      presign: true,
+      includeEtagInList: true,
+      fixedEtag: () => '"etag-a1"',
+      presignGetUrl: (k) => `https://r2.example/${k}?sig=get`,
+      presignPutUrl: (k) => `https://r2.example/${k}?sig=put`,
     });
-    const readSpy = vi.fn(async (k: string) => store.get(k) ?? null);
-    const storage: SyncStorage = {
-      list: async () => [{ key: `${prefix}/a.txt`, size: 2, etag: '"etag-a1"' }],
-      read: readSpy,
-      write: writeSpy,
-      delete: async (k) => {
-        store.delete(k);
-      },
-      head: async (k) => {
-        const b = store.get(k);
-        return b ? { size: b.byteLength, etag: '"etag-a1"' } : null;
-      },
-      presignGet: async (k) => `https://r2.example/${k}?sig=get`,
-      presignPut: async (k) => `https://r2.example/${k}?sig=put`,
-    };
 
     let uploadAttempts = 0;
     let downloadAttempts = 0;
     let localContent = "v1";
-    const sandbox: SandboxInstance = {
+    const { sandbox } = createFakeSandbox({
       id: "sbx-retry-1",
-      async exec(cmd) {
-        if (cmd.includes("command -v curl")) return { exitCode: 0, stdout: "", stderr: "" };
-        if (cmd.includes("readlink -f --")) return { exitCode: 0, stdout: "", stderr: "" };
+      scanMode: "none",
+      extraExec(cmd) {
         if (cmd.includes("curl --parallel")) {
           downloadAttempts += 1;
           return downloadAttempts === 1
@@ -288,27 +257,11 @@ describe("sandbox-sync curl retry, per-file fallback, and ETag normalization", (
             stderr: "",
           };
         }
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return undefined;
       },
-      readFile: async () => Buffer.from(localContent),
-      writeFile: async () => undefined,
-      listFiles: async () => [],
-      renew: async () => undefined,
-      kill: async () => undefined,
-      close: async () => undefined,
-    };
-
-    const [plan] = resolveSandboxMountPlans([
-      {
-        id: "ws-retry",
-        name: "Default",
-        storagePrefix: prefix,
-        ownerUserId: "u-retry",
-        role: "owner",
-        writable: true,
-        isDefault: true,
-      },
-    ]);
+    });
+    sandbox.readFile = async () => Buffer.from(localContent);
+    const plan = makeTestMountPlan({ id: "ws-retry", storagePrefix: prefix, ownerUserId: "u-retry", role: "owner" });
     const session = new SandboxSyncSession(sandbox, storage, [plan!]);
     const pulled = await session.pullAll();
     expect(downloadAttempts).toBe(2);
@@ -333,33 +286,18 @@ describe("sandbox-sync curl retry, per-file fallback, and ETag normalization", (
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     vi.spyOn(console, "info").mockImplementation(() => undefined);
     const prefix = "users/u-perfile/workspace";
-    const store = new Map<string, Buffer>();
-    const relayWrites: string[] = [];
-    const storage: SyncStorage = {
-      list: async () => [],
-      read: async (k) => store.get(k) ?? null,
-      write: async (k, d) => {
-        relayWrites.push(k);
-        store.set(k, typeof d === "string" ? Buffer.from(d) : Buffer.from(d));
-      },
-      delete: async (k) => {
-        store.delete(k);
-      },
-      head: async (k) => {
-        const b = store.get(k);
-        return b ? { size: b.byteLength, etag: '"e"' } : null;
-      },
-      presignGet: async (k) => `https://r2.example/${k}?sig=get`,
-      presignPut: async (k) => `https://r2.example/${k}?sig=put`,
-    };
+    const { writtenKeys: relayWrites, storage } = createFakeStorage({
+      presign: true,
+      fixedEtag: () => '"e"',
+      presignGetUrl: (k) => `https://r2.example/${k}?sig=get`,
+      presignPutUrl: (k) => `https://r2.example/${k}?sig=put`,
+    });
 
     let badCalls = 0;
-    const sandbox: SandboxInstance = {
+    const { sandbox } = createFakeSandbox({
       id: "sbx-perfile-1",
-      async exec(cmd) {
-        if (cmd.includes("command -v curl")) return { exitCode: 0, stdout: "", stderr: "" };
-        if (cmd.includes("readlink -f --")) return { exitCode: 0, stdout: "", stderr: "" };
-        if (cmd.startsWith("python3 -c ")) return { exitCode: 127, stdout: "", stderr: "" };
+      scanMode: "none",
+      extraExec(cmd) {
         if (cmd.startsWith("[ ! -L ")) return { exitCode: 0, stdout: "3", stderr: "" };
         if (cmd.includes("curl ") && cmd.includes("bad.txt")) {
           badCalls += 1;
@@ -381,27 +319,11 @@ describe("sandbox-sync curl retry, per-file fallback, and ETag normalization", (
             stderr: "",
           };
         }
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return undefined;
       },
-      readFile: async () => Buffer.from("bad"),
-      writeFile: async () => undefined,
-      listFiles: async () => [],
-      renew: async () => undefined,
-      kill: async () => undefined,
-      close: async () => undefined,
-    };
-
-    const [plan] = resolveSandboxMountPlans([
-      {
-        id: "ws-perfile",
-        name: "Default",
-        storagePrefix: prefix,
-        ownerUserId: "u-perfile",
-        role: "owner",
-        writable: true,
-        isDefault: true,
-      },
-    ]);
+    });
+    sandbox.readFile = async () => Buffer.from("bad");
+    const plan = makeTestMountPlan({ id: "ws-perfile", storagePrefix: prefix, ownerUserId: "u-perfile", role: "owner" });
     const session = new SandboxSyncSession(sandbox, storage, [plan!]);
     await session.pullAll();
     const pushed = await session.pushAll();
@@ -483,50 +405,30 @@ describe("sandbox-sync curl retry, per-file fallback, and ETag normalization", (
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     vi.spyOn(console, "info").mockImplementation(() => undefined);
     const prefix = "users/u-orphan/workspace";
-    const deleted: string[] = [];
-    const storage: SyncStorage = {
-      list: async () => [{ key: `${prefix}/a.txt`, size: 2, etag: "ea" }],
-      read: async () => Buffer.from("hi"),
-      write: async (key) => {
+    const { deletedKeys: deleted, storage } = createFakeStorage({
+      initial: { [`${prefix}/a.txt`]: "hi" },
+      presign: true,
+      includeEtagInList: true,
+      fixedEtag: () => "ea",
+      presignGetUrl: (k) => `https://r2.example/${k}?sig=get`,
+      presignPutUrl: (k) => `https://r2.example/${k}?sig=put`,
+      onWrite: (key) => {
         if (key.endsWith(".manifest.json")) throw new Error("R2 write boom");
       },
-      delete: async (key) => {
-        deleted.push(key);
-      },
-      head: async () => ({ size: 2, etag: "ea" }),
-      presignGet: async (k) => `https://r2.example/${k}?sig=get`,
-      presignPut: async (k) => `https://r2.example/${k}?sig=put`,
-    };
-    const sandbox: SandboxInstance = {
+    });
+    const { sandbox } = createFakeSandbox({
       id: "sbx-orphan-1",
-      async exec(cmd) {
-        if (cmd.includes("__OVO_SIZES__")) {
-          return {
-            exitCode: 0,
-            stdout: [`${sha("hi")}  ./a.txt`, "__OVO_SIZES__", "2", "./a.txt", ""].join("\0"),
-            stderr: "",
-          };
-        }
-        return { exitCode: 0, stdout: "", stderr: "" };
-      },
-      readFile: async () => Buffer.alloc(0),
-      writeFile: async () => undefined,
-      listFiles: async () => [],
-      renew: async () => undefined,
-      kill: async () => undefined,
-      close: async () => undefined,
-    };
-    const [plan] = resolveSandboxMountPlans([
-      {
-        id: "ws-orphan",
-        name: "Default",
-        storagePrefix: prefix,
-        ownerUserId: "u-orphan",
-        role: "owner",
-        writable: true,
-        isDefault: true,
-      },
-    ]);
+      scanMode: "none",
+      extraExec: (cmd) =>
+        cmd.includes("__OVO_SIZES__")
+          ? {
+              exitCode: 0,
+              stdout: [`${sha("hi")}  ./a.txt`, "__OVO_SIZES__", "2", "./a.txt", ""].join("\0"),
+              stderr: "",
+            }
+          : undefined,
+    });
+    const plan = makeTestMountPlan({ id: "ws-orphan", storagePrefix: prefix, ownerUserId: "u-orphan", role: "owner" });
     const session = new SandboxSyncSession(sandbox, storage, [plan!]);
     await session.pullAll();
     expect(deleted.some((k) => k.endsWith(".tar.gz"))).toBe(true);
