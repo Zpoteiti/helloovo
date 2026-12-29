@@ -8,7 +8,6 @@ import {
   FolderOpen,
   Globe,
   LogOut,
-  MessageSquare,
   Monitor,
   Moon,
   MoreHorizontal,
@@ -31,8 +30,7 @@ export function MobileBottomNav({ unreadAutomations = 0 }: { unreadAutomations?:
   const [moreOpen, setMoreOpen] = useState(false);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
 
-  const isChatActive = location.pathname === "/" || location.pathname.startsWith("/c/");
-  const isMoreRoute = ["/automations", "/mcp", "/organizations", "/usage", "/settings"].some(
+  const isMoreRoute = ["/mcp", "/organizations", "/usage", "/settings"].some(
     (prefix) => location.pathname === prefix || location.pathname.startsWith(`${prefix}/`),
   );
 
@@ -57,12 +55,6 @@ export function MobileBottomNav({ unreadAutomations = 0 }: { unreadAutomations?:
     );
 
   const moreItems = [
-    {
-      to: "/automations",
-      icon: Clock,
-      label: t("nav.automations"),
-      dot: unreadAutomations > 0,
-    },
     { to: "/mcp", icon: Plug, label: t("nav.mcp") },
     { to: "/organizations", icon: Building2, label: t("nav.organizations") },
     { to: "/usage", icon: BarChart3, label: t("nav.usage") },
@@ -76,12 +68,11 @@ export function MobileBottomNav({ unreadAutomations = 0 }: { unreadAutomations?:
         className="ovo-mobile-tabbar fixed inset-x-0 bottom-0 z-40 items-center justify-around gap-1 border-t border-border bg-surface/92 px-2 pt-1.5 backdrop-blur-xl"
       >
         <NavLink
-          to="/"
-          className={() => tabClass(isChatActive)}
-          aria-current={isChatActive ? "page" : undefined}
+          to="/devices"
+          className={({ isActive }) => tabClass(isActive)}
         >
-          <MessageSquare className="h-[19px] w-[19px]" />
-          <span className="truncate">{t("chat.capChat")}</span>
+          <Monitor className="h-[19px] w-[19px]" />
+          <span className="truncate">{t("nav.devices")}</span>
         </NavLink>
 
         <NavLink
@@ -93,11 +84,14 @@ export function MobileBottomNav({ unreadAutomations = 0 }: { unreadAutomations?:
         </NavLink>
 
         <NavLink
-          to="/devices"
+          to="/automations"
           className={({ isActive }) => tabClass(isActive)}
         >
-          <Monitor className="h-[19px] w-[19px]" />
-          <span className="truncate">{t("nav.devices")}</span>
+          <Clock className="h-[19px] w-[19px]" />
+          <span className="truncate">{t("nav.automations")}</span>
+          {unreadAutomations > 0 ? (
+            <span className="absolute top-2 right-[28%] h-1.5 w-1.5 rounded-full bg-emerald-400" />
+          ) : null}
         </NavLink>
 
         <button
@@ -113,9 +107,6 @@ export function MobileBottomNav({ unreadAutomations = 0 }: { unreadAutomations?:
               ? t("workspace.moreActions").slice(0, 2)
               : t("workspace.moreActions").split(" ")[0]}
           </span>
-          {unreadAutomations > 0 ? (
-            <span className="absolute top-2 right-[28%] h-1.5 w-1.5 rounded-full bg-emerald-400" />
-          ) : null}
         </button>
       </nav>
 
@@ -173,9 +164,6 @@ export function MobileBottomNav({ unreadAutomations = 0 }: { unreadAutomations?:
                         >
                           <Icon className="h-4 w-4 shrink-0 text-muted" />
                           <span className="min-w-0 flex-1 truncate">{item.label}</span>
-                          {item.dot ? (
-                            <span className="h-2 w-2 rounded-full bg-emerald-400" />
-                          ) : null}
                         </button>
                       );
                     })}

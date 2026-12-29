@@ -1,4 +1,5 @@
 import { Lock, Menu, MessageCircle } from "lucide-react";
+import { useNavigate } from "react-router";
 import { useI18n } from "../../lib/i18n";
 import type { Device } from "../../lib/types";
 import { useMobileMenu } from "../Layout";
@@ -52,6 +53,7 @@ export function ChatHeader({
   todoDrawerId?: string;
 }) {
   const { t } = useI18n();
+  const navigate = useNavigate();
   const { isMobile, drawerOpen, openMobileDrawer } = useMobileMenu();
   const statusLabel = streaming ? t("chat.activeRun") : t("chat.statusReady");
 
@@ -71,10 +73,17 @@ export function ChatHeader({
               <Menu className="h-5 w-5" />
             </button>
           ) : null}
-          <OvOLogo size={isMobile ? 22 : 24} />
-          <span className="truncate font-serif text-[15px] font-semibold text-text sm:font-sans sm:text-sm">
-            {t("chat.assistantName")}
-          </span>
+          <button
+            type="button"
+            onClick={() => navigate("/")}
+            aria-label={t("chat.assistantName")}
+            className="flex min-w-0 cursor-pointer items-center gap-1.5 rounded-lg transition-opacity hover:opacity-80 sm:gap-2.5"
+          >
+            <OvOLogo size={isMobile ? 22 : 24} />
+            <span className="truncate font-serif text-[15px] font-semibold text-text sm:font-sans sm:text-sm">
+              {t("chat.assistantName")}
+            </span>
+          </button>
           <span
             className={`h-1.5 w-1.5 shrink-0 rounded-full ${
               streaming ? "animate-pulse-dot bg-accent" : "bg-emerald-400"

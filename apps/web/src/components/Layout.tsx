@@ -47,6 +47,23 @@ export function useMobileMenu(): MobileMenuContextValue {
   return useContext(MobileMenuContext);
 }
 
+function useIsShortLandscape(): boolean {
+  const [matches, setMatches] = useState(() => {
+    if (typeof window === "undefined") return false;
+    return window.matchMedia("(max-height: 500px)").matches;
+  });
+
+  useEffect(() => {
+    const media = window.matchMedia("(max-height: 500px)");
+    const handler = (event: MediaQueryListEvent) => setMatches(event.matches);
+    setMatches(media.matches);
+    media.addEventListener("change", handler);
+    return () => media.removeEventListener("change", handler);
+  }, []);
+
+  return matches;
+}
+
 function NavItem({
   to,
   icon,
@@ -210,6 +227,7 @@ export function Layout({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
   const location = useLocation();
   const isMobile = useIsMobile(640);
+  const isShortLandscape = useIsShortLandscape();
   const isTablet = useIsMobile(1024) && !isMobile;
   const [storedCollapsed, setStoredCollapsed] = useState(() => {
     try {
@@ -373,7 +391,10 @@ export function Layout({ children }: { children: ReactNode }) {
       }
     ).ovoDesktop?.cobrowserToggle === "function";
 
-  const renderSidebarBody = (isCollapsed: boolean, onClose?: () => void) => (
+  const renderSidebarBody = (isCollapsed: boolean, onClose?: () => void) => {
+    // Portrait mobile keeps top-level page nav in the bottom 4-tab bar / More sheet.
+    const compactMobileDrawer = Boolean(onClose) && !isShortLandscape;
+    return (
     <>
       <div className="flex h-16 w-full shrink-0 items-center justify-between">
         <button
@@ -425,54 +446,63 @@ export function Layout({ children }: { children: ReactNode }) {
       ) : null}
 
       <nav className="no-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto py-2">
-        <SectionLabel label={t("nav.daily")} collapsed={isCollapsed} />
-        <div className="space-y-0.5">
-          <NavItem
-            to="/devices"
-            icon={<Monitor />}
-            label={t("nav.devices")}
-            collapsed={isCollapsed}
-          />
-          <NavItem
-            to="/workspace"
-            icon={<FolderOpen />}
-            label={t("nav.workspace")}
-            collapsed={isCollapsed}
-          />
-          <NavItem
-            to="/automations"
-            icon={<Clock />}
-            label={t("nav.automations")}
-            collapsed={isCollapsed}
-            dot={unreadAutomations > 0}
-          />
-        </div>
+        {!compactMobileDrawer ? (
+          <>
+            <SectionLabel label={t("nav.daily")} collapsed={isCollapsed} />
+            <div className="space-y-0.5">
+              <NavItem
+                to="/devices"
+                icon={<Monitor />}
+                label={t("nav.devices")}
+                collapsed={isCollapsed}
+              />
+              <NavItem
+                to="/workspace"
+                icon={<FolderOpen />}
+                label={t("nav.workspace")}
+                collapsed={isCollapsed}
+              />
+              <NavItem
+                to="/automations"
+                icon={<Clock />}
+                label={t("nav.automations")}
+                collapsed={isCollapsed}
+                dot={unreadAutomations > 0}
+              />
+            </div>
 
-        <div className="mt-4">
-          <SectionLabel label={t("nav.platform")} collapsed={isCollapsed} />
-          <div className="space-y-0.5">
-            <NavItem
-              to="/mcp"
-              icon={<Plug />}
-              label={t("nav.mcp")}
-              collapsed={isCollapsed}
-            />
-            <NavItem
-              to="/organizations"
-              icon={<Building2 />}
-              label={t("nav.organizations")}
-              collapsed={isCollapsed}
-            />
-            <NavItem
-              to="/usage"
-              icon={<BarChart3 />}
-              label={t("nav.usage")}
-              collapsed={isCollapsed}
-            />
-          </div>
-        </div>
+            <div className="mt-4">
+              <SectionLabel label={t("nav.platform")} collapsed={isCollapsed} />
+              <div className="space-y-0.5">
+                <NavItem
+                  to="/mcp"
+                  icon={<Plug />}
+                  label={t("nav.mcp")}
+                  collapsed={isCollapsed}
+                />
+                <NavItem
+                  to="/organizations"
+                  icon={<Building2 />}
+                  label={t("nav.organizations")}
+                  collapsed={isCollapsed}
+                />
+                <NavItem
+                  to="/usage"
+                  icon={<BarChart3 />}
+                  label={t("nav.usage")}
+                  collapsed={isCollapsed}
+                />
+              </div>
+            </div>
+          </>
+        ) : null}
 
-        <div className="mt-4 space-y-0.5 border-t border-border/70 pt-3">
+        <div
+          className={cn(
+            "space-y-0.5",
+            !compactMobileDrawer && "mt-4 border-t border-border/70 pt-3",
+          )}
+        >
           <CollapsibleList
             icon={<MessagesSquare />}
             label={t("nav.channelMessages")}
@@ -527,33 +557,36 @@ export function Layout({ children }: { children: ReactNode }) {
         </div>
       ) : null}
 
-      <button
-        type="button"
-        onClick={() => {
-          navigate("/settings");
-          onClose?.();
-        }}
-        title={isCollapsed ? userName : undefined}
-        className={cn(
-          "flex h-14 w-full shrink-0 cursor-pointer items-center border-t border-border text-left transition-colors hover:bg-surface2/60",
-          isCollapsed ? "justify-center px-0" : "gap-3 px-4",
-        )}
-      >
-        <Avatar src={me?.user?.image} name={me?.user?.name} email={me?.user?.email} size="md" />
-        {!isCollapsed ? (
-          <>
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-sm font-medium text-text">{userName}</span>
-              <span className="block truncate text-[11px] text-faint">
-                {t("nav.accountTagline")}
+      {!compactMobileDrawer ? (
+        <button
+          type="button"
+          onClick={() => {
+            navigate("/settings");
+            onClose?.();
+          }}
+          title={isCollapsed ? userName : undefined}
+          className={cn(
+            "flex h-14 w-full shrink-0 cursor-pointer items-center border-t border-border text-left transition-colors hover:bg-surface2/60",
+            isCollapsed ? "justify-center px-0" : "gap-3 px-4",
+          )}
+        >
+          <Avatar src={me?.user?.image} name={me?.user?.name} email={me?.user?.email} size="md" />
+          {!isCollapsed ? (
+            <>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm font-medium text-text">{userName}</span>
+                <span className="block truncate text-[11px] text-faint">
+                  {t("nav.accountTagline")}
+                </span>
               </span>
-            </span>
-            <Settings className="h-4 w-4 shrink-0 text-faint" />
-          </>
-        ) : null}
-      </button>
+              <Settings className="h-4 w-4 shrink-0 text-faint" />
+            </>
+          ) : null}
+        </button>
+      ) : null}
     </>
-  );
+    );
+  };
 
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-bg text-text">

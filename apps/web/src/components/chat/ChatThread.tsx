@@ -235,7 +235,7 @@ export function ChatThread({
   ]);
 
   return (
-    <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
+    <div ref={scrollRef} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
       <div className="mx-auto w-full max-w-3xl px-3 py-4 sm:px-6 sm:py-6">
         {loading && persisted.length === 0 ? (
           <div className="flex items-center justify-center py-16 text-sm text-muted">
