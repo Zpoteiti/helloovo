@@ -38,6 +38,7 @@ import {
   rollbackMemoryDocument,
   updateMemoryDocument,
 } from "../memory/service.js";
+import { defaultWorkspacePrefix } from "../workspaces/default.js";
 import { ApiHttpError, parseJsonBody, requireUser } from "./helpers.js";
 
 export const meRoutes = new Hono();
@@ -508,36 +509,69 @@ meRoutes.delete("/api/me", async (c) => {
     }
   }
 
-  // Gather personal resources to clean up before cascading DB deletion.
-  const [userDevices, personalChannels, activeRuns, personalWorkspaces] =
-    await Promise.all([
-      db
-        .select({ id: devices.id })
-        .from(devices)
-        .where(eq(devices.ownerUserId, user.id)),
-      db
-        .select({ id: channelConnections.id })
-        .from(channelConnections)
-        .where(
-          and(
-            eq(channelConnections.userId, user.id),
-            isNull(channelConnections.orgId),
-          ),
+  // Refuse deletion while the user still owns active devices or non-default workspaces.
+  const [userDevices, personalWorkspaces] = await Promise.all([
+    db
+      .select({ id: devices.id, name: devices.name, revokedAt: devices.revokedAt })
+      .from(devices)
+      .where(eq(devices.ownerUserId, user.id)),
+    db
+      .select({
+        id: workspaces.id,
+        name: workspaces.name,
+        storagePrefix: workspaces.storagePrefix,
+      })
+      .from(workspaces)
+      .where(eq(workspaces.ownerUserId, user.id)),
+  ]);
+  const defaultPrefix = defaultWorkspacePrefix(user.id);
+  const activeDevices = userDevices
+    .filter((d) => d.revokedAt === null)
+    .map((d) => ({ id: d.id, name: d.name }));
+  const nonDefaultWorkspaces = personalWorkspaces
+    .filter((ws) => ws.storagePrefix !== defaultPrefix)
+    .map((ws) => ({ id: ws.id, name: ws.name }));
+  if (activeDevices.length > 0 || nonDefaultWorkspaces.length > 0) {
+    const parts: string[] = [];
+    if (activeDevices.length > 0) {
+      parts.push(`device(s): ${activeDevices.map((d) => d.name).join(", ")}`);
+    }
+    if (nonDefaultWorkspaces.length > 0) {
+      parts.push(`workspace(s): ${nonDefaultWorkspaces.map((w) => w.name).join(", ")}`);
+    }
+    return c.json(
+      {
+        error: {
+          code: "conflict",
+          message: `Transfer ownership or delete the following first: ${parts.join("; ")}`,
+          details: { devices: activeDevices, workspaces: nonDefaultWorkspaces },
+        },
+      },
+      409,
+    );
+  }
+
+  // Gather remaining personal resources to clean up before cascading DB deletion.
+  const [personalChannels, activeRuns] = await Promise.all([
+    db
+      .select({ id: channelConnections.id })
+      .from(channelConnections)
+      .where(
+        and(
+          eq(channelConnections.userId, user.id),
+          isNull(channelConnections.orgId),
         ),
-      db
-        .select({ id: agentRuns.id })
-        .from(agentRuns)
-        .where(
-          and(
-            eq(agentRuns.userId, user.id),
-            inArray(agentRuns.status, ["queued", "running", "waiting_approval"]),
-          ),
+      ),
+    db
+      .select({ id: agentRuns.id })
+      .from(agentRuns)
+      .where(
+        and(
+          eq(agentRuns.userId, user.id),
+          inArray(agentRuns.status, ["queued", "running", "waiting_approval"]),
         ),
-      db
-        .select({ storagePrefix: workspaces.storagePrefix })
-        .from(workspaces)
-        .where(eq(workspaces.ownerUserId, user.id)),
-    ]);
+      ),
+  ]);
 
   await Promise.allSettled([
     ...activeRuns.map((run) => cancelRun(run.id)),
