@@ -32,7 +32,7 @@ Options:
   --server <url>      helloovo server URL (default: baked-in OVO_PUBLIC_BASE_URL)
   --code <code>       10-minute one-time pairing code from Web UI -> Devices
   --name <name>       Device name (default: hostname)
-  --root <dir>        Authorized workspace root (repeatable or comma-separated; default: $HOME)
+  --root <dir>        Optional: restrict file tools to specific directory (repeatable or comma-separated)
   --service           Install & enable background service without prompting
   --no-service        Do not install a background service
   --start             Start daemon after setup
@@ -610,6 +610,7 @@ ALREADY_PAIRED=0
 CURRENT_DEVICE_NAME=""
 CURRENT_SERVER_URL=""
 CURRENT_ROOTS=""
+CURRENT_RESTRICTED="0"
 STATUS_JSON="$("${BIN_DIR}/ovo" status 2>/dev/null || true)"
 if [ -n "$STATUS_JSON" ]; then
   PARSED_STATUS="$(printf '%s' "$STATUS_JSON" | run_node -e '
@@ -622,16 +623,18 @@ if [ -n "$STATUS_JSON" ]; then
         console.log(j.deviceName || "");
         console.log(j.serverUrl || "");
         console.log(Array.isArray(j.workspaceRoots) ? j.workspaceRoots.join(", ") : "");
+        console.log(j.restrictToWorkspaceRoots ? "1" : "0");
       } catch {
-        console.log("0\n\n\n");
+        console.log("0\n\n\n\n0");
       }
     });
-  ' 2>/dev/null || printf '0\n\n\n')"
+  ' 2>/dev/null || printf '0\n\n\n\n0')"
   ALREADY_PAIRED="$(printf '%s\n' "$PARSED_STATUS" | sed -n '1p')"
   if [ "$ALREADY_PAIRED" = "1" ]; then
     CURRENT_DEVICE_NAME="$(printf '%s\n' "$PARSED_STATUS" | sed -n '2p')"
     CURRENT_SERVER_URL="$(printf '%s\n' "$PARSED_STATUS" | sed -n '3p')"
     CURRENT_ROOTS="$(printf '%s\n' "$PARSED_STATUS" | sed -n '4p')"
+    CURRENT_RESTRICTED="$(printf '%s\n' "$PARSED_STATUS" | sed -n '5p')"
   fi
 fi
 
@@ -658,6 +661,7 @@ fi
 
 FINAL_DEVICE_NAME="${CURRENT_DEVICE_NAME:-}"
 FINAL_ROOTS_DISPLAY="${CURRENT_ROOTS:-}"
+FINAL_RESTRICTED="${CURRENT_RESTRICTED:-0}"
 
 if [ "$DO_PAIR" -eq 1 ]; then
   default_name="$(hostname 2>/dev/null || uname -n 2>/dev/null || printf 'helloovo-device')"
@@ -666,51 +670,12 @@ if [ "$DO_PAIR" -eq 1 ]; then
   fi
   [ -n "$DEVICE_NAME" ] || DEVICE_NAME="$default_name"
 
-  if [ "$ROOTS_SET" -eq 0 ]; then
-    while true; do
-      roots_raw="$(prompt_input "Authorized workspace root(s), comma-separated [${HOME}]: " "$HOME")"
-      ROOTS=()
-      append_roots "$roots_raw"
-      if [ "${#ROOTS[@]}" -eq 0 ]; then
-        ROOTS=("$HOME")
-      fi
-      expanded_roots=()
-      redo_roots=0
-      for r in "${ROOTS[@]}"; do
-        er="$(expand_tilde "$r")"
-        if [ "$er" = "/" ]; then
-          warn 'Authorizing "/" grants this device access to the entire filesystem.'
-          if [ "$INTERACTIVE" -eq 1 ]; then
-            if ! prompt_yes_no 'Are you sure you want to authorize "/"? [y/N]: ' "n"; then
-              redo_roots=1
-              break
-            fi
-          fi
-        fi
-        if [ ! -d "$er" ]; then
-          if [ "$INTERACTIVE" -eq 1 ]; then
-            if prompt_yes_no "Directory \"${er}\" does not exist. Create it? [Y/n]: " "y"; then
-              mkdir -p "$er"
-            else
-              warn "Keeping non-existent directory \"${er}\" (create it before using workspace tools)."
-            fi
-          else
-            warn "Workspace root \"${er}\" does not exist yet."
-          fi
-        fi
-        expanded_roots+=("$er")
-      done
-      if [ "$redo_roots" -eq 0 ]; then
-        ROOTS=("${expanded_roots[@]}")
-        break
-      fi
-    done
-  else
+  if [ "$ROOTS_SET" -eq 1 ]; then
     expanded_roots=()
     for r in "${ROOTS[@]}"; do
       er="$(expand_tilde "$r")"
       if [ "$er" = "/" ]; then
-        warn 'Authorizing "/" grants this device access to the entire filesystem.'
+        warn 'Restricting roots to "/" grants this device access to the entire filesystem.'
       fi
       if [ ! -d "$er" ]; then
         warn "Workspace root \"${er}\" does not exist yet."
@@ -744,14 +709,22 @@ fi
 # Step 4: Execute pairing
 if [ "$DO_PAIR" -eq 1 ]; then
   PAIR_ARGS=(pair --server "$SERVER_URL" --code "$PAIRING_CODE" --name "$DEVICE_NAME")
-  for r in "${ROOTS[@]}"; do
-    PAIR_ARGS+=(--root "$r")
-  done
+  if [ "$ROOTS_SET" -eq 1 ]; then
+    for r in "${ROOTS[@]}"; do
+      PAIR_ARGS+=(--root "$r")
+    done
+  fi
   info "Pairing device \"${DEVICE_NAME}\" with ${SERVER_URL}..."
   "${BIN_DIR}/ovo" "${PAIR_ARGS[@]}"
   ALREADY_PAIRED=1
   FINAL_DEVICE_NAME="$DEVICE_NAME"
-  FINAL_ROOTS_DISPLAY="$(IFS=', '; printf '%s' "${ROOTS[*]}")"
+  if [ "$ROOTS_SET" -eq 1 ]; then
+    FINAL_ROOTS_DISPLAY="$(IFS=', '; printf '%s' "${ROOTS[*]}")"
+    FINAL_RESTRICTED="1"
+  else
+    FINAL_ROOTS_DISPLAY=""
+    FINAL_RESTRICTED="0"
+  fi
   CURRENT_SERVER_URL="$SERVER_URL"
 fi
 
@@ -896,7 +869,11 @@ info ""
 info "=== helloovo daemon install complete ==="
 info "Server:     ${CURRENT_SERVER_URL:-$SERVER_URL}"
 info "Device:     ${FINAL_DEVICE_NAME:-(not paired yet)}"
-info "Roots:      ${FINAL_ROOTS_DISPLAY:-(not paired yet)}"
+if [ "$FINAL_RESTRICTED" = "1" ] && [ -n "$FINAL_ROOTS_DISPLAY" ]; then
+  info "Restricted roots: ${FINAL_ROOTS_DISPLAY}"
+else
+  info "Default directory: ${HOME} (file tools follow user OS permissions)"
+fi
 info "Service:    ${SERVICE_SUMMARY}"
 info "Binary:     ${BIN_DIR}/ovo"
 info "MCP config: ~/.helloovo/mcp.json"

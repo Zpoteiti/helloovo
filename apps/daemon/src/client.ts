@@ -154,7 +154,8 @@ export function buildMcpServer(
 ): McpServer {
   const server = new McpServer({ name: "helloovo-daemon", version: "0.1.0" });
   const roots = config.workspaceRoots;
-  const resolveCwd = (cwd?: string) => resolveSafePath(roots, cwd ?? ".");
+  const pathOpts = { restrict: Boolean(config.restrictToWorkspaceRoots) };
+  const resolveCwd = (cwd?: string) => resolveSafePath(roots, cwd ?? ".", pathOpts);
   if (config.serverUrl) {
     localMcp.setOAuthRedirectUrl(`${config.serverUrl.replace(/\/+$/, "")}/api/mcp/oauth/callback`);
   }
@@ -170,7 +171,7 @@ export function buildMcpServer(
         maxChars: z.number().int().optional(),
       },
     },
-    (args) => wrap(() => fsTools.readFileTool(roots, args)),
+    (args) => wrap(() => fsTools.readFileTool(roots, args, pathOpts)),
   );
   server.registerTool(
     "write_file",
@@ -178,7 +179,7 @@ export function buildMcpServer(
       description: "Write a UTF-8 file inside the workspace roots.",
       inputSchema: { path: z.string(), content: z.string() },
     },
-    (args) => wrap(() => fsTools.writeFileTool(roots, args)),
+    (args) => wrap(() => fsTools.writeFileTool(roots, args, pathOpts)),
   );
   server.registerTool(
     "edit_file",
@@ -191,7 +192,7 @@ export function buildMcpServer(
         replaceAll: z.boolean().optional(),
       },
     },
-    (args) => wrap(() => fsTools.editFileTool(roots, args)),
+    (args) => wrap(() => fsTools.editFileTool(roots, args, pathOpts)),
   );
   server.registerTool(
     "list_dir",
@@ -199,7 +200,7 @@ export function buildMcpServer(
       description: "List directory entries inside the workspace roots.",
       inputSchema: { path: z.string().optional() },
     },
-    (args) => wrap(() => fsTools.listDirTool(roots, args)),
+    (args) => wrap(() => fsTools.listDirTool(roots, args, pathOpts)),
   );
   server.registerTool(
     "glob",
@@ -207,7 +208,7 @@ export function buildMcpServer(
       description: "Find files by glob pattern relative to a workspace directory.",
       inputSchema: { pattern: z.string(), path: z.string().optional(), limit: z.number().int().optional() },
     },
-    (args) => wrap(() => fsTools.globTool(roots, args)),
+    (args) => wrap(() => fsTools.globTool(roots, args, pathOpts)),
   );
   server.registerTool(
     "grep",
@@ -221,7 +222,7 @@ export function buildMcpServer(
         caseSensitive: z.boolean().optional(),
       },
     },
-    (args) => wrap(() => fsTools.grepTool(roots, args)),
+    (args) => wrap(() => fsTools.grepTool(roots, args, pathOpts)),
   );
   server.registerTool(
     "exec",
@@ -382,7 +383,7 @@ export function buildMcpServer(
         path: z.string(),
       },
     },
-    (args) => wrap(() => fileManifest(roots, args.path)),
+    (args) => wrap(() => fileManifest(roots, args.path, pathOpts)),
   );
   server.registerTool(
     "file_pull_batch",
@@ -400,14 +401,18 @@ export function buildMcpServer(
         if (!config.serverUrl || !config.deviceToken) {
           throw new Error("Server URL or device token missing for file transfer");
         }
-        return filePullBatch(roots, {
-          serverUrl: config.serverUrl,
-          deviceToken: config.deviceToken,
-          dstPath: args.dstPath,
-          kind: args.kind,
-          overwrite: args.overwrite,
-          items: args.items,
-        });
+        return filePullBatch(
+          roots,
+          {
+            serverUrl: config.serverUrl,
+            deviceToken: config.deviceToken,
+            dstPath: args.dstPath,
+            kind: args.kind,
+            overwrite: args.overwrite,
+            items: args.items,
+          },
+          pathOpts,
+        );
       }),
   );
   server.registerTool(
@@ -425,13 +430,17 @@ export function buildMcpServer(
         if (!config.serverUrl || !config.deviceToken) {
           throw new Error("Server URL or device token missing for file transfer");
         }
-        return filePushBatch(roots, {
-          serverUrl: config.serverUrl,
-          deviceToken: config.deviceToken,
-          srcPath: args.srcPath,
-          kind: args.kind,
-          items: args.items,
-        });
+        return filePushBatch(
+          roots,
+          {
+            serverUrl: config.serverUrl,
+            deviceToken: config.deviceToken,
+            srcPath: args.srcPath,
+            kind: args.kind,
+            items: args.items,
+          },
+          pathOpts,
+        );
       }),
   );
   for (const extra of extraTools) {
@@ -452,6 +461,7 @@ export interface PairOptions {
   code: string;
   deviceName?: string;
   workspaceRoots?: string[];
+  restrictToWorkspaceRoots?: boolean;
   configPath?: string;
   /** Optional persistence hook so hosts can store the paired profile in their own encrypted store. */
   persist?: (config: DeviceConfig) => Promise<void>;
@@ -464,6 +474,9 @@ export async function pairDevice(options: PairOptions): Promise<DeviceConfig> {
     serverUrl: options.serverUrl,
     deviceName: validateDeviceName(options.deviceName ?? defaultConfig().deviceName),
     ...(options.workspaceRoots?.length ? { workspaceRoots: options.workspaceRoots } : {}),
+    ...(options.restrictToWorkspaceRoots !== undefined
+      ? { restrictToWorkspaceRoots: options.restrictToWorkspaceRoots }
+      : {}),
   };
   const { socket, ack, fingerprint } = await openAndHandshake(options.serverUrl, handshakeFrame(config, options.code), null);
   socket.close(1000, "paired");

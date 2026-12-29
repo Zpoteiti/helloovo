@@ -16,14 +16,15 @@ import {
 import { codedError, resolveSafePath } from "./security.js";
 
 export type Roots = string | string[];
+export type PathOpts = { restrict?: boolean };
 
 const TEXT_READ_BYTE_CAP = 2 * 1024 * 1024;
 const SKIP_DIRS = new Set([".git", "node_modules"]);
 
-async function suggestSimilarPaths(roots: Roots, requested: string): Promise<string[]> {
+async function suggestSimilarPaths(roots: Roots, requested: string, opts?: PathOpts): Promise<string[]> {
   try {
     const dir = path.dirname(requested);
-    const dirAbs = await resolveSafePath(roots, dir === "." ? "." : dir);
+    const dirAbs = await resolveSafePath(roots, dir === "." ? "." : dir, opts);
     const entries = await readdir(dirAbs);
     return findSimilarNames(entries, path.basename(requested)).map((entry) =>
       dir === "." ? entry : path.posix.join(dir.replace(/\\/g, "/"), entry),
@@ -52,13 +53,13 @@ export interface ReadFileArgs {
   maxChars?: number;
 }
 
-export async function readFileTool(roots: Roots, args: ReadFileArgs) {
+export async function readFileTool(roots: Roots, args: ReadFileArgs, opts?: PathOpts) {
   let abs: string;
   try {
-    abs = await resolveSafePath(roots, args.path);
+    abs = await resolveSafePath(roots, args.path, opts);
   } catch (err) {
     if ((err as { code?: string })?.code === "not_found") {
-      const suggestions = await suggestSimilarPaths(roots, args.path);
+      const suggestions = await suggestSimilarPaths(roots, args.path, opts);
       if (suggestions.length > 0) {
         throw codedError("not_found", `File not found: ${args.path}\n\nDid you mean one of these?\n${suggestions.join("\n")}`);
       }
@@ -69,7 +70,7 @@ export async function readFileTool(roots: Roots, args: ReadFileArgs) {
   try {
     info = await stat(abs);
   } catch {
-    const suggestions = await suggestSimilarPaths(roots, args.path);
+    const suggestions = await suggestSimilarPaths(roots, args.path, opts);
     const hint = suggestions.length > 0 ? `\n\nDid you mean one of these?\n${suggestions.join("\n")}` : "";
     throw codedError("not_found", `File not found: ${args.path}${hint}`);
   }
@@ -156,9 +157,9 @@ export async function readFileTool(roots: Roots, args: ReadFileArgs) {
   };
 }
 
-export async function writeFileTool(roots: Roots, args: { path: string; content: string }) {
+export async function writeFileTool(roots: Roots, args: { path: string; content: string }, opts?: PathOpts) {
   if (typeof args.content !== "string") throw codedError("invalid_argument", "content must be a string");
-  const abs = await resolveSafePath(roots, args.path);
+  const abs = await resolveSafePath(roots, args.path, opts);
   await writeAtomic(abs, args.content);
   return { path: args.path, bytes: Buffer.byteLength(args.content, "utf8") };
 }
@@ -166,9 +167,10 @@ export async function writeFileTool(roots: Roots, args: { path: string; content:
 export async function editFileTool(
   roots: Roots,
   args: { path: string; oldString: string; newString: string; replaceAll?: boolean },
+  opts?: PathOpts,
 ) {
   if (!args.oldString) throw codedError("invalid_argument", "oldString must not be empty");
-  const abs = await resolveSafePath(roots, args.path);
+  const abs = await resolveSafePath(roots, args.path, opts);
   const info = await stat(abs);
   if (!info.isFile()) throw codedError("not_a_file", `Not a file: ${args.path}`);
   if (info.size > MAX_EDIT_FILE_BYTES) {
@@ -189,8 +191,8 @@ export async function editFileTool(
   return { path: args.path, replacements: args.replaceAll ? count : 1 };
 }
 
-export async function listDirTool(roots: Roots, args: { path?: string }) {
-  const abs = await resolveSafePath(roots, args.path ?? ".");
+export async function listDirTool(roots: Roots, args: { path?: string }, opts?: PathOpts) {
+  const abs = await resolveSafePath(roots, args.path ?? ".", opts);
   const info = await stat(abs);
   if (!info.isDirectory()) throw codedError("not_a_directory", `Not a directory: ${args.path ?? "."}`);
   const entries = await readdir(abs, { withFileTypes: true });
@@ -202,17 +204,17 @@ export async function listDirTool(roots: Roots, args: { path?: string }) {
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-export async function globTool(roots: Roots, args: { pattern: string; path?: string; limit?: number }) {
+export async function globTool(roots: Roots, args: { pattern: string; path?: string; limit?: number }, opts?: PathOpts) {
   if (!args.pattern || path.isAbsolute(args.pattern) || args.pattern.split(/[\\/]/).includes("..")) {
     throw codedError("invalid_pattern", "Pattern must be relative and stay inside the workspace");
   }
-  const base = await resolveSafePath(roots, args.path ?? ".");
+  const base = await resolveSafePath(roots, args.path ?? ".", opts);
   const limit = Math.min(Math.max(1, args.limit ?? 500), 5000);
   const matches: string[] = [];
   for await (const match of fsGlob(args.pattern, { cwd: base })) {
     if (matches.length >= limit) break;
     try {
-      await resolveSafePath(roots, path.resolve(base, match));
+      await resolveSafePath(roots, path.resolve(base, match), opts);
     } catch {
       continue; // skip symlink escapes
     }
@@ -254,9 +256,10 @@ function compileSafeGrepRegex(pattern: string, caseSensitive?: boolean): RegExp 
 export async function grepTool(
   roots: Roots,
   args: { pattern: string; path?: string; glob?: string; maxResults?: number; caseSensitive?: boolean },
+  opts?: PathOpts,
 ) {
   const regex = compileSafeGrepRegex(args.pattern, args.caseSensitive);
-  const base = await resolveSafePath(roots, args.path ?? ".");
+  const base = await resolveSafePath(roots, args.path ?? ".", opts);
   const maxResults = Math.min(Math.max(1, args.maxResults ?? 100), 2000);
   const matches: GrepMatch[] = [];
 
@@ -277,7 +280,7 @@ export async function grepTool(
       if (args.glob && !path.matchesGlob(relToBase, args.glob)) continue;
       let real: string;
       try {
-        real = await resolveSafePath(roots, full);
+        real = await resolveSafePath(roots, full, opts);
       } catch {
         continue;
       }

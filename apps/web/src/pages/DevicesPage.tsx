@@ -107,7 +107,7 @@ export function DevicesPage() {
   const manualBundleUrl = `${serverUrl}/install/ovo.mjs`;
   const manualChecksumUrl = `${serverUrl}/install/ovo.mjs.sha256`;
   const manualVerifyCommand = "sha256sum -c ovo-daemon.mjs.sha256";
-  const manualPairCommand = `node ovo-daemon.mjs pair --server ${serverUrl} --code ${manualPairingCode} --name "$(hostname)" --root "$HOME"`;
+  const manualPairCommand = `node ovo-daemon.mjs pair --server ${serverUrl} --code ${manualPairingCode} --name "$(hostname)"`;
   const manualStartCommand = "node ovo-daemon.mjs start";
   const detected = detectPlatform();
   const detectedLabel =
