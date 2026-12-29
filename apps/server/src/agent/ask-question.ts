@@ -62,6 +62,21 @@ interface Waiter {
   resolve: (resolution: AskQuestionResolution) => void;
 }
 
+function emitQuestionResolved(
+  record: PendingAskQuestionRecord,
+  resolution: AskQuestionResolution,
+): void {
+  eventBus.append(record.runId, {
+    type: "ask_question_resolved",
+    questionId: record.questionId,
+    conversationId: record.conversationId,
+    status: resolution.status,
+    ...(resolution.answers !== undefined ? { answers: resolution.answers } : {}),
+    reason: resolution.reason ?? null,
+    resolvedByUserId: resolution.resolvedByUserId ?? null,
+  });
+}
+
 function tryGetRedis() {
   try {
     return getRedisClient();
@@ -264,8 +279,13 @@ export async function claimAndResolvePendingQuestion(
   if (client && rawJson) {
     const deleted = await deleteKeyIfMatch(pendingQuestionKey(record.questionId), rawJson);
     if (!deleted) {
-      // If a local waiter still exists (e.g. Redis key was written before reconnect), allow local claim only if Redis key is absent.
-      const stillPresent = await client.get(pendingQuestionKey(record.questionId)).catch(() => null);
+      // Fail closed on Redis errors so two replicas can never double-resolve.
+      let stillPresent: string | null;
+      try {
+        stillPresent = await client.get(pendingQuestionKey(record.questionId));
+      } catch {
+        return { claimed: false, resolved: false };
+      }
       if (stillPresent !== null || !askQuestionManager.hasWaiter(record.questionId)) {
         return { claimed: false, resolved: false };
       }
@@ -285,15 +305,7 @@ export async function claimAndResolvePendingQuestion(
   };
   const resolvedLocally = askQuestionManager.resolveLocal(record.questionId, enriched);
   if (resolvedLocally) {
-    eventBus.append(record.runId, {
-      type: "ask_question_resolved",
-      questionId: record.questionId,
-      conversationId: record.conversationId,
-      status: enriched.status,
-      ...(enriched.answers !== undefined ? { answers: enriched.answers } : {}),
-      reason: enriched.reason ?? null,
-      resolvedByUserId: enriched.resolvedByUserId ?? null,
-    });
+    emitQuestionResolved(record, enriched);
     return { claimed: true, resolved: true };
   }
 
@@ -374,15 +386,7 @@ export function initAskQuestionsCluster(): void {
     };
     const resolved = askQuestionManager.resolveLocal(payload.questionId, resolution);
     if (resolved) {
-      eventBus.append(pending.runId, {
-        type: "ask_question_resolved",
-        questionId: pending.questionId,
-        conversationId: pending.conversationId,
-        status: resolution.status,
-        ...(resolution.answers !== undefined ? { answers: resolution.answers } : {}),
-        reason: resolution.reason ?? null,
-        resolvedByUserId: resolution.resolvedByUserId ?? null,
-      });
+      emitQuestionResolved(pending, resolution);
     }
     return { resolved };
   });

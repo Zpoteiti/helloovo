@@ -190,7 +190,7 @@ function filterProviderOptions(
  * - strips foreign/unsigned reasoning blocks on provider switch
  * - normalizes toolCallId format
  * - splits tool image parts into a trailing user image block on Chat Completions
- * - degrades images to `/workspace/attachments/` notes on non-VLM models
+ * - degrades images to `/workspaces/default/attachments/` notes on non-VLM models
  */
 export function normalizeMessagesForProvider(
   messages: ModelMessage[],
