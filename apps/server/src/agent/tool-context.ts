@@ -72,6 +72,8 @@ interface SharedToolCallbacksOptions {
   resolveSelfConfigSecrets?: (
     secretValues?: Record<string, string>,
   ) => Promise<Record<string, string> | undefined>;
+  /** Optional hook invoked after workspace create/share/delete mutates accessible mounts. */
+  onWorkspacesChanged?: () => Promise<void>;
 }
 
 /**
@@ -144,7 +146,21 @@ export function createSharedToolCallbacks(
         const resolvedSecrets = opts.resolveSelfConfigSecrets
           ? await opts.resolveSelfConfigSecrets(secretValues)
           : secretValues;
-        return callSelfConfigTool(userId, toolName, args, resolvedSecrets);
+        const result = await callSelfConfigTool(userId, toolName, args, resolvedSecrets, {
+          isGroupChannel,
+        });
+        if (
+          opts.onWorkspacesChanged &&
+          (toolName === "ovo_workspace_create" ||
+            toolName === "ovo_workspace_share" ||
+            toolName === "ovo_workspace_delete") &&
+          result &&
+          typeof result === "object" &&
+          (result as { ok?: unknown }).ok === true
+        ) {
+          await opts.onWorkspacesChanged().catch(() => undefined);
+        }
+        return result;
       }
       if (toolName === READ_CHANNEL_ATTACHMENT_TOOL.name) {
         const requestedConversationId =

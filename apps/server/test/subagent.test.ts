@@ -188,11 +188,12 @@ describe("delegate_subagent & Plan/Build/Full access modes", () => {
     ).toBeNull();
   });
 
-  it("registers ovo_models_set_subagent as mutating self-config and advertises defaultSubagentModel in dynamic context", () => {
-    expect(isSelfConfigTool("ovo_models_set_subagent")).toBe(true);
+  it("registers ovo_models_update as mutating self-config and advertises defaultSubagentModel in dynamic context", () => {
+    expect(isSelfConfigTool("ovo_models_update")).toBe(true);
+    expect(isSelfConfigTool("ovo_models_set_subagent")).toBe(false);
     const engine = new PermissionEngine();
-    expect(engine.evaluate({ mode: "build", toolName: "ovo_models_set_subagent" }).verdict).toBe("ask");
-    expect(engine.evaluate({ mode: "plan", toolName: "ovo_models_set_subagent" }).verdict).toBe("deny");
+    expect(engine.evaluate({ mode: "build", toolName: "ovo_models_update" }).verdict).toBe("ask");
+    expect(engine.evaluate({ mode: "plan", toolName: "ovo_models_update" }).verdict).toBe("deny");
 
     const dynamic = buildTrailingDynamicContext({
       defaultSubagentModel: "gemini-2.5-flash (reasoning: low)",

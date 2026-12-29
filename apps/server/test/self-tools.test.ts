@@ -58,6 +58,15 @@ describe("self-config deferred toolset", () => {
         "ovo_channel_delete",
       ]),
     );
+    expect(searchSelfConfigTools("workspace").map((t) => t.name)).toEqual(
+      expect.arrayContaining([
+        "ovo_workspace_list",
+        "ovo_workspace_shares_list",
+        "ovo_workspace_create",
+        "ovo_workspace_share",
+        "ovo_workspace_delete",
+      ]),
+    );
 
     const baseSkills = BUILTIN_SKILLS.map((b) => ({
       id: b.id,
@@ -86,7 +95,10 @@ describe("self-config deferred toolset", () => {
       "ovo_mcp_add",
       "ovo_mcp_delete",
       "ovo_model_add_credential",
-      "ovo_skill_upsert",
+      "ovo_models_update",
+      "ovo_workspace_create",
+      "ovo_workspace_share",
+      "ovo_workspace_delete",
       "ovo_cron_create",
       "ovo_heartbeat_set",
       "ovo_dream_set",
@@ -99,6 +111,26 @@ describe("self-config deferred toolset", () => {
       expect(engine.evaluate({ mode: "build", toolName }).verdict).toBe("ask");
       expect(engine.evaluate({ mode: "plan", toolName }).verdict).toBe("deny");
       expect(engine.evaluate({ mode: "build", toolName, unattended: true }).verdict).toBe("deny");
+    }
+    // Verify removed/merged tools are gone from registry.
+    for (const removed of [
+      "ovo_skill_list",
+      "ovo_skill_upsert",
+      "ovo_skill_toggle",
+      "ovo_skill_delete",
+      "ovo_models_set_default",
+      "ovo_models_set_subagent",
+      "ovo_models_set_favorites",
+      "generate_image",
+      "generate_video",
+    ]) {
+      expect(isSelfConfigTool(removed)).toBe(false);
+    }
+    // Verify workspace read tools are auto-allowed.
+    for (const readTool of ["ovo_workspace_list", "ovo_workspace_shares_list"]) {
+      expect(isSelfConfigTool(readTool)).toBe(true);
+      expect(engine.evaluate({ mode: "plan", toolName: readTool }).verdict).toBe("allow");
+      expect(engine.evaluate({ mode: "build", toolName: readTool }).verdict).toBe("allow");
     }
   });
 
