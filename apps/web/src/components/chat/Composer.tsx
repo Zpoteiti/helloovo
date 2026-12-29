@@ -2,12 +2,18 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ClipboardEvent, KeyboardEvent } from "react";
 import {
   ChevronDown,
+  CornerDownRight,
   Eye,
   FileText,
+  HelpCircle,
+  Minimize2,
   Paperclip,
+  RotateCw,
   Send,
   ShieldCheck,
   Square,
+  Undo2,
+  WandSparkles,
   X,
   Zap,
 } from "lucide-react";
@@ -25,6 +31,12 @@ import { permissionLabelKey } from "../../lib/models";
 import { ModelPicker } from "../ModelPicker";
 import { SlashMenu } from "../SlashMenu";
 import type { SlashItem } from "../SlashMenu";
+import {
+  composeMessageWithSkills,
+  findActiveSlashToken,
+  removeSlashToken,
+  unpackChipToText,
+} from "./slashTokens";
 import { ContextRing } from "../ContextRing";
 import { Button, Spinner, cn } from "../ui";
 
@@ -66,6 +78,11 @@ function slugifySkill(name: string): string {
   return slug || "skill";
 }
 
+export interface ComposerCommandPayload {
+  text: string;
+  attachments: Attachment[];
+}
+
 export function Composer({
   onSend,
   onStop,
@@ -97,7 +114,7 @@ export function Composer({
   onPermissionModeChange: (mode: PermissionMode) => void;
   contextUsed?: number;
   contextLimit?: number | null;
-  onCommand: (command: string) => void;
+  onCommand: (command: string, payload?: ComposerCommandPayload) => void | Promise<void>;
   skills: Skill[];
   onAttach: (file: File) => Promise<Attachment>;
   disabled?: boolean;
@@ -106,6 +123,9 @@ export function Composer({
 }) {
   const { t } = useI18n();
   const [text, setText] = useState("");
+  const [caret, setCaret] = useState(0);
+  const [pendingCommand, setPendingCommand] = useState<SlashItem | null>(null);
+  const [selectedSkills, setSelectedSkills] = useState<SlashItem[]>([]);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [attaching, setAttaching] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
@@ -144,6 +164,7 @@ export function Composer({
         label: "new",
         description: t("chat.slashNewTitle"),
         kind: "command",
+        icon: <RotateCw className="h-3.5 w-3.5" />,
       },
       {
         id: "cmd-btw",
@@ -151,6 +172,7 @@ export function Composer({
         label: "btw",
         description: t("chat.slashBtwTitle"),
         kind: "command",
+        icon: <CornerDownRight className="h-3.5 w-3.5" />,
       },
       {
         id: "cmd-compact",
@@ -158,6 +180,7 @@ export function Composer({
         label: "compact",
         description: t("chat.slashCompactTitle"),
         kind: "command",
+        icon: <Minimize2 className="h-3.5 w-3.5" />,
       },
       {
         id: "cmd-undo",
@@ -165,6 +188,7 @@ export function Composer({
         label: "undo",
         description: t("chat.slashUndoTitle"),
         kind: "command",
+        icon: <Undo2 className="h-3.5 w-3.5" />,
       },
       {
         id: "cmd-help",
@@ -172,6 +196,7 @@ export function Composer({
         label: "help",
         description: t("chat.slashHelpTitle"),
         kind: "command",
+        icon: <HelpCircle className="h-3.5 w-3.5" />,
       },
     ],
     [t],
@@ -195,59 +220,120 @@ export function Composer({
     return result;
   }, [skills, t]);
 
-  const slashQuery = text.startsWith("/") && !/\s/.test(text) ? text.slice(1).toLowerCase() : null;
+  const activeSlashToken = useMemo(() => findActiveSlashToken(text, caret), [text, caret]);
   const slashItems = useMemo(() => {
-    if (slashQuery === null) return [];
-    const all = [...commandItems, ...skillItems];
-    if (!slashQuery) return all;
+    if (!activeSlashToken) return [];
+    const selectedSkillIds = new Set(selectedSkills.map((s) => s.id));
+    // Enforce at most one session command chip per message (prevents `/compact /new`).
+    const availableCommands = pendingCommand ? [] : commandItems;
+    const availableSkills = skillItems.filter((item) => !selectedSkillIds.has(item.id));
+    const all = [...availableCommands, ...availableSkills];
+    if (!activeSlashToken.query) return all;
     return all.filter((item) => {
       const hay = `${item.command} ${item.label} ${item.description}`.toLowerCase();
-      return hay.includes(slashQuery);
+      return hay.includes(activeSlashToken.query);
     });
-  }, [slashQuery, commandItems, skillItems]);
+  }, [activeSlashToken, commandItems, skillItems, pendingCommand, selectedSkills]);
 
-  const slashMenuOpen = slashQuery !== null && !slashClosed && !disabled;
+  const slashMenuOpen = activeSlashToken !== null && !slashClosed && !disabled;
   const activeIndex = slashItems.length > 0 ? slashIndex % slashItems.length : 0;
 
   useEffect(() => {
     setSlashIndex(0);
     setSlashClosed(false);
-  }, [text]);
+  }, [text, caret]);
+
+  const restoreCaret = (pos: number) => {
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(pos, pos);
+    });
+  };
 
   const selectSlash = (item: SlashItem) => {
-    if (item.kind === "command") {
-      setText("");
-      setSlashClosed(false);
-      onCommand(item.command);
+    if (activeSlashToken) {
+      const removed = removeSlashToken(text, activeSlashToken);
+      setText(removed.text);
+      setCaret(removed.caret);
+      restoreCaret(removed.caret);
     } else {
-      setText(`${item.command} `);
-      setSlashClosed(true);
-      textareaRef.current?.focus();
+      restoreCaret(caret);
     }
+    if (item.kind === "command") {
+      if (!pendingCommand) {
+        setPendingCommand(item);
+      }
+    } else {
+      setSelectedSkills((prev) =>
+        prev.some((existing) => existing.id === item.id) ? prev : [...prev, item],
+      );
+    }
+    setSlashClosed(true);
   };
 
   const handleSend = async () => {
     if (disabled || submitting) return;
-    const content = text.trim();
-    if (!content && attachments.length === 0) return;
+    const composed = composeMessageWithSkills(
+      selectedSkills.map((s) => s.command),
+      text,
+    );
+    if (pendingCommand) {
+      const cmd = pendingCommand.command;
+      const savedCommand = pendingCommand;
+      const savedSkills = selectedSkills;
+      const savedText = text;
+      const savedAttachments = attachments;
+      setPendingCommand(null);
+      setSelectedSkills([]);
+      setText("");
+      setCaret(0);
+      setAttachments([]);
+      setAttachError(null);
+      setSlashClosed(false);
+      setSubmitting(true);
+      try {
+        await onCommand(cmd, { text: composed, attachments: savedAttachments });
+      } catch {
+        setPendingCommand(savedCommand);
+        setSelectedSkills(savedSkills);
+        setText(savedText);
+        setCaret(savedText.length);
+        setAttachments(savedAttachments);
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+    if (!composed && attachments.length === 0) return;
     const wasStreaming = streaming;
+    const savedText = text;
+    const savedSkills = selectedSkills;
+    const savedAttachments = attachments;
     if (wasStreaming) {
       setText("");
+      setCaret(0);
+      setSelectedSkills([]);
       setAttachments([]);
       setAttachError(null);
       setSlashClosed(false);
     }
     setSubmitting(true);
     try {
-      const accepted = await onSend(content, attachments, model, permissionMode);
+      const accepted = await onSend(composed, savedAttachments, model, permissionMode);
       if (accepted && !wasStreaming) {
         setText("");
+        setCaret(0);
+        setSelectedSkills([]);
         setAttachments([]);
         setAttachError(null);
         setSlashClosed(false);
       } else if (!accepted && wasStreaming) {
-        setText(content);
-        setAttachments(attachments);
+        setText(savedText);
+        setCaret(savedText.length);
+        setSelectedSkills(savedSkills);
+        setAttachments(savedAttachments);
       }
     } finally {
       setSubmitting(false);
@@ -280,6 +366,29 @@ export function Composer({
         if (item) selectSlash(item);
         return;
       }
+    }
+    if (
+      event.key === "Backspace" &&
+      event.currentTarget.selectionStart === 0 &&
+      event.currentTarget.selectionEnd === 0 &&
+      (selectedSkills.length > 0 || pendingCommand !== null)
+    ) {
+      event.preventDefault();
+      if (selectedSkills.length > 0) {
+        const lastSkill = selectedSkills[selectedSkills.length - 1]!;
+        setSelectedSkills((prev) => prev.slice(0, -1));
+        const unpacked = unpackChipToText(lastSkill.command, text);
+        setText(unpacked.text);
+        setCaret(unpacked.caret);
+        restoreCaret(unpacked.caret);
+      } else if (pendingCommand) {
+        const unpacked = unpackChipToText(pendingCommand.command, text);
+        setPendingCommand(null);
+        setText(unpacked.text);
+        setCaret(unpacked.caret);
+        restoreCaret(unpacked.caret);
+      }
+      return;
     }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
@@ -324,9 +433,22 @@ export function Composer({
 
   const permission = PERMISSIONS.find((item) => item.value === permissionMode) ?? PERMISSIONS[1]!;
   const PermissionIcon = permission.icon;
-  const hasDraft = text.trim().length > 0 || attachments.length > 0;
+  const hasDraft =
+    pendingCommand !== null ||
+    selectedSkills.length > 0 ||
+    text.trim().length > 0 ||
+    attachments.length > 0;
   const canSend = hasDraft && !disabled;
   const showStopButton = streaming && !hasDraft;
+  const placeholderText = pendingCommand
+    ? pendingCommand.command === "/compact"
+      ? t("chat.slashCompactPlaceholder")
+      : pendingCommand.command === "/new"
+        ? t("chat.slashNewPlaceholder")
+        : pendingCommand.command === "/btw"
+          ? t("chat.slashBtwPlaceholder")
+          : t("chat.slashRunPlaceholder", { command: pendingCommand.command })
+    : t("chat.placeholder");
 
   return (
     <div className="relative w-full" data-ovo-composer="1">
@@ -421,10 +543,65 @@ export function Composer({
           </div>
         ) : null}
 
+        {pendingCommand || selectedSkills.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-1.5 px-3 pt-2.5 sm:px-4 sm:pt-3">
+            {pendingCommand ? (
+              <span
+                data-ovo-command-chip={pendingCommand.label}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-accent/35 bg-accent/12 px-2 py-0.5 text-xs font-medium text-accent"
+              >
+                {pendingCommand.icon}
+                <span className="font-mono">{pendingCommand.label}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingCommand(null);
+                    restoreCaret(caret);
+                  }}
+                  aria-label={t("chat.slashRemoveChip", { label: pendingCommand.command })}
+                  className="ml-0.5 flex h-4 w-4 cursor-pointer items-center justify-center rounded text-accent/70 hover:bg-accent/15 hover:text-accent"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            ) : null}
+            {selectedSkills.map((skill) => (
+              <span
+                key={skill.id}
+                data-ovo-skill-chip={skill.label}
+                className="inline-flex items-center gap-1 rounded-lg border border-border-strong bg-surface2 px-2 py-0.5 text-xs font-medium text-text"
+              >
+                <WandSparkles className="h-3 w-3 shrink-0 text-accent" />
+                <span className="max-w-[160px] truncate">{skill.label}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedSkills((prev) => prev.filter((item) => item.id !== skill.id));
+                    restoreCaret(caret);
+                  }}
+                  aria-label={t("chat.slashRemoveChip", { label: skill.command })}
+                  className="ml-0.5 flex h-4 w-4 cursor-pointer items-center justify-center rounded text-faint hover:bg-surface3 hover:text-text"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+        ) : null}
+
         <textarea
           ref={textareaRef}
           value={text}
-          onChange={(event) => setText(event.target.value)}
+          onChange={(event) => {
+            setText(event.target.value);
+            setCaret(event.target.selectionStart ?? event.target.value.length);
+          }}
+          onClick={(event) => {
+            setCaret(event.currentTarget.selectionStart ?? 0);
+          }}
+          onKeyUp={(event) => {
+            setCaret(event.currentTarget.selectionStart ?? 0);
+          }}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
           onCompositionStart={() => {
@@ -435,8 +612,11 @@ export function Composer({
           }}
           rows={1}
           disabled={disabled}
-          placeholder={t("chat.placeholder")}
-          className="max-h-[200px] w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-sm leading-relaxed text-text placeholder:text-faint focus:outline-none disabled:cursor-not-allowed sm:px-4 sm:pt-3.5"
+          placeholder={placeholderText}
+          className={cn(
+            "max-h-[200px] w-full resize-none bg-transparent px-3 pb-1 text-sm leading-relaxed text-text placeholder:text-faint focus:outline-none disabled:cursor-not-allowed sm:px-4",
+            pendingCommand || selectedSkills.length > 0 ? "pt-1.5" : "pt-2.5 sm:pt-3.5",
+          )}
         />
 
         <div className="flex flex-nowrap items-center gap-1 px-2 pt-1 pb-2 sm:px-2.5 sm:pb-2.5">

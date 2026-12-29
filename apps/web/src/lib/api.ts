@@ -228,10 +228,18 @@ export const api = {
     conversationId: string,
     command: "/new" | "/compact" | "/undo" | "/help",
     args?: string,
+    instruction?: string,
   ) =>
     request<{ ok?: boolean; message?: string; content?: string; help?: string[] }>(
       `/api/conversations/${encodeURIComponent(conversationId)}/commands`,
-      { method: "POST", body: { command, args } },
+      {
+        method: "POST",
+        body: {
+          command,
+          ...(args !== undefined ? { args } : {}),
+          ...(instruction ? { instruction } : {}),
+        },
+      },
     ),
   postOnboarding: async (
     conversationId: string,

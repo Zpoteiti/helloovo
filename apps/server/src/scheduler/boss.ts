@@ -281,6 +281,20 @@ export async function unscheduleCron(jobId: string): Promise<void> {
   });
 }
 
+export async function resyncDreamForUserTimezone(
+  userId: string,
+  timezone: string,
+): Promise<void> {
+  const [pref] = await db
+    .select({ dreamJson: userPreferences.dreamJson })
+    .from(userPreferences)
+    .where(eq(userPreferences.userId, userId))
+    .limit(1);
+  const parsed = DreamConfigSchema.safeParse(pref?.dreamJson);
+  if (!parsed.success || !parsed.data.enabled) return;
+  await syncDreamSchedule(userId, { ...parsed.data, timezone });
+}
+
 export async function enqueueWebhookRun(
   webhookId: string,
   payload: unknown,
