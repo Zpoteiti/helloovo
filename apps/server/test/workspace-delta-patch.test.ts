@@ -62,7 +62,6 @@ function makePlan(storagePrefix: string) {
       name: "Default",
       storagePrefix,
       ownerUserId: "u1",
-      orgId: null,
       role: "admin",
       writable: true,
       isDefault: true,

@@ -886,18 +886,11 @@ export const workspaces = pgTable(
       .references(() => users.id, {
         onDelete: "cascade",
       }),
-    /** @deprecated Kept nullable during rolling deploy; always NULL under Plan A owner-only workspaces. */
-    orgId: text("org_id").references(() => organizations.id, {
-      onDelete: "cascade",
-    }),
     name: text("name").notNull(),
     storagePrefix: text("storage_prefix").notNull().unique(),
     ...timestamps(),
   },
-  (table) => [
-    index("workspaces_owner_idx").on(table.ownerUserId),
-    index("workspaces_org_idx").on(table.orgId),
-  ],
+  (table) => [index("workspaces_owner_idx").on(table.ownerUserId)],
 );
 
 export const mcpServers = pgTable(

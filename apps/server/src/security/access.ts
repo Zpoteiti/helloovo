@@ -284,9 +284,7 @@ export interface AccessibleWorkspaceInfo {
   name: string;
   storagePrefix: string;
   ownerUserId: string;
-  orgId: string | null;
   ownerName?: string | null;
-  orgName?: string | null;
   role: ResourceRole;
   writable: boolean;
   isDefault: boolean;
@@ -379,9 +377,7 @@ export async function listAccessibleWorkspacesForUser(
       name: row.name,
       storagePrefix: row.storagePrefix,
       ownerUserId: row.ownerUserId,
-      orgId: null,
       ownerName: ownerNames.get(row.ownerUserId) ?? null,
-      orgName: null,
       role,
       writable: roleAtLeast(role, "editor"),
       isDefault,

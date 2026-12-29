@@ -11,7 +11,6 @@ const state = vi.hoisted(() => ({
   workspace: {
     id: "ws-1",
     ownerUserId: "user-1",
-    orgId: null,
     name: "Docs",
     storagePrefix: "workspaces/ws-1",
   },
@@ -87,7 +86,6 @@ beforeEach(() => {
   state.workspace = {
     id: "ws-1",
     ownerUserId: "user-1",
-    orgId: null,
     name: "Docs",
     storagePrefix: "workspaces/ws-1",
   };

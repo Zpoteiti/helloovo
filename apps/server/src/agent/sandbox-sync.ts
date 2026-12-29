@@ -57,7 +57,6 @@ export interface SandboxMountPlan {
   name: string;
   ownerUserId: string;
   ownerName?: string;
-  orgName?: string;
   storagePrefix: string;
   mountPath: string;
   writable: boolean;
@@ -96,7 +95,7 @@ export function resolveSandboxMountPlans(
     let mountPath = SANDBOX_DEFAULT_MOUNT_PATH;
     if (!ws.isDefault) {
       const baseSlug = slugifyWorkspaceName(ws.name);
-      const ownerLabel = (ws.ownerName ?? ws.orgName ?? "").trim();
+      const ownerLabel = (ws.ownerName ?? "").trim();
       const ownerSlug = slugifyWorkspaceName(ownerLabel);
       const shortId = `${baseSlug}-${ws.id.slice(0, 6).toLowerCase()}`;
       let slug = baseSlug;
@@ -117,7 +116,6 @@ export function resolveSandboxMountPlans(
       name: ws.name,
       ownerUserId: ws.ownerUserId,
       ownerName: ws.ownerName ?? undefined,
-      orgName: ws.orgName ?? undefined,
       storagePrefix: ws.storagePrefix,
       mountPath,
       writable: ws.isDefault ? true : ws.writable,

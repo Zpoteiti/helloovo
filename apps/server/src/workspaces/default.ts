@@ -7,15 +7,10 @@ export function defaultWorkspacePrefix(userId: string): string {
 }
 
 export function isDefaultWorkspace(row: {
-  ownerUserId: string | null;
-  orgId: string | null;
+  ownerUserId: string;
   storagePrefix: string;
 }): boolean {
-  return (
-    row.orgId === null &&
-    row.ownerUserId !== null &&
-    row.storagePrefix === defaultWorkspacePrefix(row.ownerUserId)
-  );
+  return row.storagePrefix === defaultWorkspacePrefix(row.ownerUserId);
 }
 
 /**
@@ -39,7 +34,6 @@ export async function getOrCreateDefaultWorkspace(
     .insert(workspaces)
     .values({
       ownerUserId: userId,
-      orgId: null,
       name: "Default",
       storagePrefix: prefix,
     })
