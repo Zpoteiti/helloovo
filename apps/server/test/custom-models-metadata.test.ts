@@ -15,19 +15,10 @@ let mockEndpointRows: Array<{
 
 vi.mock("../src/db/index.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/db/index.js")>();
-  const chain = {
-    from: () => chain,
-    where: () => chain,
-    limit: async () => [],
-    then: (resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) =>
-      Promise.resolve(mockEndpointRows).then(resolve, reject),
-  };
+  const { createSimpleSelectDb } = await import("./helpers/mock-db.js");
   return {
     ...actual,
-    db: {
-      ...actual.db,
-      select: () => chain,
-    },
+    db: { ...actual.db, ...createSimpleSelectDb(() => mockEndpointRows) },
   };
 });
 

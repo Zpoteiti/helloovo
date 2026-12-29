@@ -25,17 +25,12 @@ vi.mock("../src/auth/context.js", () => ({
   resolveRequestUser: async () => state.user,
 }));
 
-vi.mock("../src/db/index.js", () => ({
-  db: {
-    select: () => ({
-      from: () => ({
-        where: () => ({
-          limit: async () => (state.workspace ? [state.workspace] : []),
-        }),
-      }),
-    }),
-  },
-}));
+vi.mock("../src/db/index.js", async () => {
+  const { createSimpleSelectDb } = await import("./helpers/mock-db.js");
+  return {
+    db: createSimpleSelectDb(() => (state.workspace ? [state.workspace] : [])),
+  };
+});
 
 vi.mock("../src/security/access.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/security/access.js")>();

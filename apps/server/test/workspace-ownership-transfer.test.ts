@@ -61,126 +61,32 @@ vi.mock("../src/storage/index.js", async (importOriginal) => {
 
 vi.mock("../src/db/index.js", async () => {
   const schema = await import("../src/db/schema.js");
-  const { PgDialect } = await import("drizzle-orm/pg-core");
-  const dialect = new PgDialect();
+  const { createPgMockDb } = await import("./helpers/mock-db.js");
   mockState.tableRef.members = schema.members;
   mockState.tableRef.users = schema.users;
   mockState.tableRef.workspaces = schema.workspaces;
   mockState.tableRef.resourceShares = schema.resourceShares;
 
-  const camelOf = (col: string) =>
-    col.replace(/_([a-z])/g, (_, ch: string) => ch.toUpperCase());
-
-  const evalAtom = (row: Record<string, unknown>, raw: string, params: unknown[]): boolean => {
-    const atom = raw.trim().replace(/^\(+|\)+$/g, "").trim();
-    const inMatch = /^(?:"[^"]+"\.)?"([^"]+)"\s+in\s*\(([^)]+)\)?$/i.exec(atom);
-    if (inMatch) {
-      const val = row[camelOf(inMatch[1]!)];
-      const placeholders = [...inMatch[2]!.matchAll(/\$(\d+)/g)].map((m) => params[Number(m[1]) - 1]);
-      return placeholders.includes(val);
-    }
-    const eqMatch = /^(?:"[^"]+"\.)?"([^"]+)"\s*=\s*\$(\d+)$/i.exec(atom);
-    if (eqMatch) {
-      return row[camelOf(eqMatch[1]!)] === params[Number(eqMatch[2]) - 1];
-    }
-    throw new Error(`Unsupported SQL atom in workspace transfer mock: ${atom}`);
-  };
-
-  const matches = (row: Record<string, unknown>, where: unknown): boolean => {
-    if (!where) return true;
-    const { sql, params } = dialect.sqlToQuery(where as never);
-    return sql
-      .split(/\s+and\s+/i)
-      .every((part) => evalAtom(row, part, params));
-  };
-
-  const rowsForTable = (table: unknown): Array<Record<string, unknown>> => {
-    if (table === mockState.tableRef.members) return mockState.memberships as never;
-    if (table === mockState.tableRef.users) return mockState.users as never;
-    if (table === mockState.tableRef.workspaces) return mockState.workspaces;
-    if (table === mockState.tableRef.resourceShares) return mockState.shares;
-    throw new Error("Unexpected table in mock db");
-  };
-
-  const dbImpl = {
-    select: (proj?: Record<string, unknown>) => ({
-      from: (table: unknown) => {
-        const joinTables: Array<unknown> = [];
-        const makeExec = (where: unknown, lim?: number) => {
-          let rows: Array<Record<string, unknown>>;
-          if (joinTables.length === 1 && table === mockState.tableRef.members) {
-            rows = [];
-            for (const m of mockState.memberships) {
-              const u = mockState.users.find((x) => x.id === m.userId);
-              if (u) rows.push({ ...u, ...m });
-            }
-          } else {
-            rows = rowsForTable(table);
-          }
-          const filtered = rows.filter((r) => matches(r, where));
-          const sliced = lim !== undefined ? filtered.slice(0, lim) : filtered;
-          if (!proj) return sliced;
-          return sliced.map((r) => {
-            const out: Record<string, unknown> = {};
-            for (const [k, v] of Object.entries(proj)) {
-              const colName = (v as { name?: string })?.name;
-              out[k] = colName ? r[camelOf(colName)] : r[k];
-            }
-            return out;
-          });
-        };
-        const builder = {
-          innerJoin: (jt: unknown) => {
-            joinTables.push(jt);
-            return builder;
-          },
-          where: (w: unknown) => ({
-            limit: (n: number) => Promise.resolve(makeExec(w, n)),
-            then: (res: (v: unknown) => unknown, rej: (e: unknown) => unknown) =>
-              Promise.resolve(makeExec(w)).then(res, rej),
-          }),
-        };
-        return builder;
-      },
-    }),
-    update: (table: unknown) => ({
-      set: (patch: Record<string, unknown>) => ({
-        where: (w: unknown) => {
-          const run = () => {
-            if (table === mockState.tableRef.workspaces && mockState.simulateRaceOnUpdate) {
-              return [];
-            }
-            const rows = rowsForTable(table);
-            const updated: Array<Record<string, unknown>> = [];
-            for (const r of rows) {
-              if (matches(r, w)) {
-                Object.assign(r, patch);
-                updated.push({ ...r });
-              }
-            }
-            return updated;
-          };
-          return {
-            returning: () => Promise.resolve(run()),
-            then: (res: (v: unknown) => unknown, rej: (e: unknown) => unknown) =>
-              Promise.resolve(run()).then(res, rej),
-          };
-        },
-      }),
-    }),
-    delete: (table: unknown) => ({
-      where: (w: unknown) => {
-        const rows = rowsForTable(table);
-        for (let i = rows.length - 1; i >= 0; i -= 1) {
-          if (matches(rows[i]!, w)) rows.splice(i, 1);
-        }
-        return Promise.resolve();
-      },
-    }),
-    transaction: async <T>(fn: (tx: typeof dbImpl) => Promise<T>): Promise<T> => fn(dbImpl),
-  };
-
-  return { db: dbImpl };
+  const db = createPgMockDb({
+    rowsForTable: (table) => {
+      if (table === mockState.tableRef.members) return mockState.memberships as never;
+      if (table === mockState.tableRef.users) return mockState.users as never;
+      if (table === mockState.tableRef.workspaces) return mockState.workspaces;
+      if (table === mockState.tableRef.resourceShares) return mockState.shares;
+      throw new Error("Unexpected table in mock db");
+    },
+    joinRows: (table, joined) =>
+      joined.length === 1 && table === mockState.tableRef.members
+        ? mockState.memberships.flatMap((m) => {
+            const u = mockState.users.find((x) => x.id === m.userId);
+            return u ? [{ ...u, ...m }] : [];
+          })
+        : null,
+    onBeforeUpdate: (table) =>
+      table === mockState.tableRef.workspaces && mockState.simulateRaceOnUpdate ? [] : null,
+    fallbackProjectionValue: (row, alias) => row[alias],
+  });
+  return { db };
 });
 
 import { workspaceRoutes } from "../src/routes/workspaces.js";

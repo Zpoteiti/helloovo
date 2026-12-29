@@ -1,4 +1,14 @@
-import { sanitizeStorageKey, type StoredObject, type WorkspaceStorage } from "../../src/storage/index.js";
+import { createHash } from "node:crypto";
+import { vi } from "vitest";
+import {
+  sanitizeStorageKey,
+  type StoredObject,
+  type WorkspaceStorage,
+} from "../../src/storage/index.js";
+
+export function sha256Hex(input: string | Buffer): string {
+  return createHash("sha256").update(input).digest("hex");
+}
 
 /** Pure in-memory WorkspaceStorage test double (never imported by runtime code). */
 export class InMemoryWorkspaceStorage implements WorkspaceStorage {
@@ -42,4 +52,119 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
   async exists(key: string): Promise<boolean> {
     return this.store.has(sanitizeStorageKey(key));
   }
+}
+
+export interface FakeStorageOptions {
+  initial?: Record<string, string | Buffer>;
+  kind?: "s3" | "local";
+  presign?: boolean;
+  presignGetUrl?: (key: string) => string;
+  presignPutUrl?: (key: string) => string;
+  trackEtags?: boolean;
+  includeEtagInList?: boolean;
+  includeLastModified?: boolean;
+  normalizePrefixSlash?: boolean;
+  fixedEtag?: (key: string, buf: Buffer) => string;
+  onWrite?: (key: string, data: Buffer) => void;
+  onHead?: (key: string) => { size: number; etag?: string } | null | undefined;
+}
+
+export function createFakeStorage(opts: FakeStorageOptions = {}) {
+  const store = new Map<string, Buffer>(
+    Object.entries(opts.initial ?? {}).map(([k, v]) => [
+      k,
+      typeof v === "string" ? Buffer.from(v, "utf8") : Buffer.from(v),
+    ]),
+  );
+  const etagOf = (key: string, buf: Buffer) =>
+    opts.fixedEtag ? opts.fixedEtag(key, buf) : `etag-${sha256Hex(buf).slice(0, 8)}`;
+  const etags = new Map<string, string>(
+    [...store.entries()].map(([k, buf]) => [k, etagOf(k, buf)]),
+  );
+  const listCalls: string[] = [];
+  const writtenKeys: string[] = [];
+  const deletedKeys: string[] = [];
+
+  const read = vi.fn(async (key: string) => store.get(key) ?? null);
+  const write = vi.fn(async (key: string, data: string | Buffer | Uint8Array) => {
+    const buf = typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data);
+    writtenKeys.push(key);
+    opts.onWrite?.(key, buf);
+    store.set(key, buf);
+    if (opts.trackEtags) etags.set(key, etagOf(key, buf));
+  });
+  const del = vi.fn(async (key: string) => {
+    deletedKeys.push(key);
+    store.delete(key);
+    etags.delete(key);
+  });
+  const head = vi.fn(async (key: string) => {
+    const custom = opts.onHead?.(key);
+    if (custom !== undefined) return custom;
+    const buf = store.get(key);
+    if (!buf) return null;
+    const etag = opts.trackEtags ? (etags.get(key) ?? etagOf(key, buf)) : etagOf(key, buf);
+    return { size: buf.byteLength, etag };
+  });
+  const presignGet = vi.fn(
+    async (key: string) => opts.presignGetUrl?.(key) ?? `https://r2.example/${key}?sig=secret-get`,
+  );
+  const presignPut = vi.fn(
+    async (key: string) => opts.presignPutUrl?.(key) ?? `https://r2.example/${key}?sig=secret-put`,
+  );
+
+  const storage: WorkspaceStorage = {
+    kind: opts.kind ?? "s3",
+    async list(prefix: string) {
+      listCalls.push(prefix);
+      const p =
+        opts.normalizePrefixSlash === false
+          ? prefix
+          : prefix.endsWith("/")
+            ? prefix
+            : `${prefix}/`;
+      return [...store.entries()]
+        .filter(([k]) => k.startsWith(p))
+        .map(([key, buf]) => ({
+          key,
+          size: buf.byteLength,
+          ...(opts.includeEtagInList ? { etag: etags.get(key) ?? etagOf(key, buf) } : {}),
+          ...(opts.includeLastModified ? { lastModified: new Date() } : {}),
+        }));
+    },
+    read,
+    write,
+    delete: del,
+    async deletePrefix(prefix: string) {
+      let count = 0;
+      for (const k of [...store.keys()]) {
+        if (k.startsWith(prefix)) {
+          store.delete(k);
+          etags.delete(k);
+          count += 1;
+        }
+      }
+      return count;
+    },
+    async exists(key: string) {
+      return store.has(key);
+    },
+    head,
+    ...(opts.presign ? { presignGet, presignPut } : {}),
+  };
+
+  return {
+    store,
+    etags,
+    listCalls,
+    writtenKeys,
+    deletedKeys,
+    read,
+    write,
+    del,
+    head,
+    presignGet,
+    presignPut,
+    storage,
+  };
 }
