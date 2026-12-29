@@ -399,7 +399,8 @@ describe("per-workspace archive sync & presigned R2 transfer", () => {
     expect(presignGet).not.toHaveBeenCalled();
     expect(r1.warnings.some((w) => w.includes("server-relayed"))).toBe(true);
 
-    // Now test curl exit 28 (timeout) falling back cleanly with a single warning.
+    // Single exhausted curl exit 28 op falls back for this op while keeping direct enabled;
+    // 3 consecutive exhausted ops disable direct transfer with a single warning.
     const timeoutSbx = makeDirectSandbox({ curlPresent: true, curlExitCode: 28 });
     const s2 = new SandboxSyncSession(
       timeoutSbx.sandbox,
@@ -420,8 +421,16 @@ describe("per-workspace archive sync & presigned R2 transfer", () => {
     const r2 = await s2.pullAll();
     expect(r2.pulledFiles).toBe(1);
     expect(timeoutSbx.fs.get("/workspaces/team-fb/doc.txt")?.toString()).toBe("fallback-body");
+    expect(s2.isDirectTransferEnabled).toBe(true);
+    expect(r2.warnings.filter((w) => w.includes("server-relayed"))).toHaveLength(0);
+
+    const r3 = await s2.pullAll();
+    expect(s2.isDirectTransferEnabled).toBe(true);
+    expect(r3.warnings.filter((w) => w.includes("server-relayed"))).toHaveLength(0);
+
+    const r4 = await s2.pullAll();
     expect(s2.isDirectTransferEnabled).toBe(false);
-    expect(r2.warnings.filter((w) => w.includes("server-relayed"))).toHaveLength(1);
+    expect(r4.warnings.filter((w) => w.includes("server-relayed"))).toHaveLength(1);
 
     // 30 MB file is skipped in fallback mode (25 MB cap) without calling read().
     const bigKey = `${prefix}/huge.bin`;

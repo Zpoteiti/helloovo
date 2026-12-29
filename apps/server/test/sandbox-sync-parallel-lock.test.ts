@@ -21,6 +21,7 @@ vi.mock("../src/infra/redis.js", async (importOriginal) => {
 import { getRedisClient } from "../src/infra/redis.js";
 import {
   SandboxSyncSession,
+  parseBatchedScanOutput,
   resolveSandboxMountPlans,
   type SyncStorage,
 } from "../src/agent/sandbox-sync.js";
@@ -406,6 +407,49 @@ describe("sandbox-sync curl retry, per-file fallback, and ETag normalization", (
     expect(relayWrites).toContain(`${prefix}/bad.txt`);
     expect(relayWrites).not.toContain(`${prefix}/ok.txt`);
     expect(session.isDirectTransferEnabled).toBe(true);
+
+    // Serial single-file exhausted retries: 1st & 2nd exhausted ops keep direct ON; 3rd disables it.
+    let serialCalls = 0;
+    const serialSandbox: SandboxInstance = {
+      ...sandbox,
+      id: "sbx-serial-1",
+      async exec(cmd) {
+        if (cmd.includes("command -v curl")) return { exitCode: 0, stdout: "", stderr: "" };
+        if (cmd.includes("curl --parallel")) {
+          serialCalls += 1;
+          return { exitCode: 35, stdout: "", stderr: "TLS reset" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    };
+    const serialStorage: SyncStorage = {
+      ...storage,
+      list: async () => [{ key: `${prefix}/solo.txt`, size: 2 }],
+      read: async () => Buffer.from("hi"),
+    };
+    const serialSession = new SandboxSyncSession(serialSandbox, serialStorage, [plan!]);
+    const s1 = await serialSession.pullAll();
+    expect(serialCalls).toBe(3);
+    expect(serialSession.isDirectTransferEnabled).toBe(true);
+    expect(s1.warnings.filter((w) => w.includes("server-relayed"))).toHaveLength(0);
+
+    const s2 = await serialSession.pullAll();
+    expect(serialCalls).toBe(6);
+    expect(serialSession.isDirectTransferEnabled).toBe(true);
+    expect(s2.warnings.filter((w) => w.includes("server-relayed"))).toHaveLength(0);
+
+    const s3 = await serialSession.pullAll();
+    expect(serialCalls).toBe(9);
+    expect(serialSession.isDirectTransferEnabled).toBe(false);
+    expect(s3.warnings.filter((w) => w.includes("server-relayed"))).toHaveLength(1);
+
+    // Preserve leading spaces in filenames returned by sha256sum -z.
+    const leadHash = sha("lead");
+    expect(
+      parseBatchedScanOutput(
+        [`${leadHash}  ./ leading.txt`, "__OVO_SIZES__", "4", "./ leading.txt", ""].join("\0"),
+      ),
+    ).toEqual([{ hash: leadHash, size: 4, relPath: " leading.txt" }]);
 
     // Fatal CA cert failure (exit 60) disables immediately on first attempt.
     let certCalls = 0;

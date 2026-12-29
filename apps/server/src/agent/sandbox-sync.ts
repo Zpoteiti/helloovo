@@ -158,9 +158,9 @@ function parseSha256ZOutput(stdout: string): Array<{ hash: string; relPath: stri
   if (!stdout) return [];
   const out: Array<{ hash: string; relPath: string }> = [];
   for (const entry of stdout.split("\0")) {
-    const match = /^([0-9a-fA-F]{64})\s+[* ]?(?:\.\/)?(.*)$/s.exec(entry);
+    const match = /^([0-9a-fA-F]{64}) [ *](?:\.\/)?(.+)$/s.exec(entry);
     if (!match || !match[2]) continue;
-    out.push({ hash: match[1]!.toLowerCase(), relPath: match[2].replace(/^\.\//, "") });
+    out.push({ hash: match[1]!.toLowerCase(), relPath: match[2] });
   }
   return out;
 }
@@ -484,21 +484,20 @@ export class SandboxSyncSession {
       if (!CURL_TRANSIENT_FAILURE_CODES.has(res.exitCode)) {
         return res;
       }
-      this.consecutiveCurlNetworkFailures += 1;
-      if (this.consecutiveCurlNetworkFailures >= CURL_CONSECUTIVE_DISABLE_THRESHOLD) {
-        this.disableDirectTransfer(summary, `curl exit ${res.exitCode} ${opLabel}`);
-        return res;
-      }
       if (attempt < CURL_MAX_TRANSIENT_RETRIES) {
         console.warn(
           `[sandbox-sync] transient curl exit ${res.exitCode} ${opLabel} (attempt ${attempt + 1}/${CURL_MAX_TRANSIENT_RETRIES + 1}); retrying`,
         );
         await sleepMs(jitteredRetryDelayMs(attempt));
-      } else {
-        console.warn(
-          `[sandbox-sync] curl exit ${res.exitCode} ${opLabel} exhausted retries; falling back for this operation`,
-        );
       }
+    }
+    this.consecutiveCurlNetworkFailures += 1;
+    if (this.consecutiveCurlNetworkFailures >= CURL_CONSECUTIVE_DISABLE_THRESHOLD) {
+      this.disableDirectTransfer(summary, `curl exit ${lastRes.exitCode} ${opLabel}`);
+    } else {
+      console.warn(
+        `[sandbox-sync] curl exit ${lastRes.exitCode} ${opLabel} exhausted retries (${this.consecutiveCurlNetworkFailures}/${CURL_CONSECUTIVE_DISABLE_THRESHOLD}); falling back for this operation`,
+      );
     }
     return lastRes;
   }
