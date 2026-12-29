@@ -79,16 +79,19 @@ function installRenewLuaSupport() {
   const expireSpy = vi.spyOn(client, "expire").mockImplementation(async (key, seconds) => {
     return origExpire(key, seconds);
   });
-  const evalSpy = vi
+    const evalSpy = vi
     .spyOn(client, "eval")
     .mockImplementation(async (script: string, numkeys: number, ...args: (string | number)[]) => {
-      if (script.includes('redis.call("expire", KEYS[1], ARGV[2])')) {
+      if (script.includes('redis.call("hget", KEYS[1], ARGV[1])')) {
         const key = String(args[0]);
-        const expected = String(args[1]);
-        const ttl = Number(args[2]);
-        const cur = await client.get(key);
-        if (cur !== expected) return 0;
-        return client.expire(key, ttl);
+        const field = String(args[1]);
+        const exp = String(args[2]);
+        const ttl = Number(args[3]);
+        const cur = await client.hget(key, field);
+        if (!cur) return 0;
+        await client.hset(key, field, exp);
+        await client.expire(key, ttl);
+        return 1;
       }
       return origEval(script, numkeys, ...args);
     });
@@ -199,19 +202,19 @@ describe("sandbox-registry warm busy-lock heartbeat renewal", () => {
     );
     expect(await acquireWarmSandboxLock("sbx-hb-3", "run-c")).toBe(true);
 
-    // Simulate another replica/run taking over sbx-hb-2's lock in Redis.
-    await client.set("ovo:sandbox:busy:sbx-hb-2", "run-other-replica", "EX", 120);
+    // Simulate another replica/run releasing sbx-hb-2's lease and removing it from Redis.
+    await client.hdel("ovo:sandbox:leases:sbx-hb-2", "run-b");
+    await client.hset("ovo:sandbox:leases:sbx-hb-2", "run-other-replica", String(Date.now() + 60_000));
 
     // Trigger heartbeat callback registered by initSandboxRegistryCluster().
     await heartbeatHandlers[0]();
 
-    expect(expireSpy).toHaveBeenCalledWith("ovo:sandbox:busy:sbx-hb-1", 600);
-    expect(expireSpy).toHaveBeenCalledWith("ovo:sandbox:busy:sbx-hb-3", 600);
-    expect(expireSpy).not.toHaveBeenCalledWith("ovo:sandbox:busy:sbx-hb-2", 600);
-    expect(await client.get("ovo:sandbox:busy:sbx-hb-2")).toBe("run-other-replica");
+    expect(expireSpy).toHaveBeenCalledWith("ovo:sandbox:leases:sbx-hb-1", 660);
+    expect(expireSpy).toHaveBeenCalledWith("ovo:sandbox:leases:sbx-hb-3", 660);
+    expect(await client.hget("ovo:sandbox:leases:sbx-hb-2", "run-other-replica")).not.toBeNull();
 
     // Releasing sbx-hb-1 directly and sbx-hb-3 by runId stops further renewals;
-    // sbx-hb-2 was already pruned after compare-and-expire returned 0.
+    // sbx-hb-2 was already pruned after compare-and-renew returned 0.
     expireSpy.mockClear();
     await releaseWarmSandboxLock("sbx-hb-1", "run-a");
     await releaseWarmSandboxLockByRunId("run-c");
@@ -312,7 +315,8 @@ describe("sandbox-sync curl retry, per-file fallback, and ETag normalization", (
     expect(session.isDirectTransferEnabled).toBe(true);
     expect(pulled.warnings).toHaveLength(0);
 
-    // Push also retries exit 35, matches quoted head() ETag against unquoted baseline (no read/conflict), and avoids relay.
+    // Push also retries exit 35, matches quoted head() ETag against unquoted baseline (no read/conflict),
+    // avoids relay, and does NOT pack a .tar.gz archive on pushAll().
     localContent = "v2";
     readSpy.mockClear();
     const pushed = await session.pushAll();
@@ -320,6 +324,7 @@ describe("sandbox-sync curl retry, per-file fallback, and ETag normalization", (
     expect(pushed.pushedFiles).toBe(1);
     expect(readSpy).not.toHaveBeenCalled();
     expect(writeSpy.mock.calls.some((args) => args[0] === `${prefix}/a.txt`)).toBe(false);
+    expect(writeSpy.mock.calls.some((args) => String(args[0]).endsWith("1.manifest.json"))).toBe(false);
     expect(session.isDirectTransferEnabled).toBe(true);
     expect(pushed.warnings).toHaveLength(0);
   });

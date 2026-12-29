@@ -16,6 +16,12 @@ import { OnboardingStarterChips, SoulOnboardingCard } from "./Onboarding";
 import { ApprovalCard } from "./ApprovalCard";
 import { AskQuestionCard } from "./AskQuestionCard";
 import { OvOLogo } from "../Logo";
+import {
+  appendPersistedStepToSegments,
+  mergeLiveSegmentsOntoPersisted,
+  mergeToolCallLists,
+} from "./messageSegments";
+import type { MessageSegment } from "./WorkSegmentGroup";
 import type { LiveRun } from "./useRunStream";
 
 function authorLabel(raw: string | null | undefined, fallback: string): string {
@@ -23,36 +29,6 @@ function authorLabel(raw: string | null | undefined, fallback: string): string {
   const trimmed = raw.trim();
   if (!trimmed || /^(owner|主人)$/i.test(trimmed)) return fallback;
   return trimmed;
-}
-
-function mergeToolCalls(
-  base: ToolCallRecord[],
-  incoming: ToolCallRecord[],
-): ToolCallRecord[] {
-  if (incoming.length === 0) return base;
-  const out = [...base];
-  const indexById = new Map<string, number>();
-  for (let i = 0; i < out.length; i += 1) {
-    indexById.set(out[i]!.toolCallId, i);
-  }
-  for (const call of incoming) {
-    const existingIdx = indexById.get(call.toolCallId);
-    if (existingIdx === undefined) {
-      indexById.set(call.toolCallId, out.length);
-      out.push(call);
-    } else {
-      const prev = out[existingIdx]!;
-      out[existingIdx] = {
-        ...prev,
-        ...call,
-        summary: call.summary ?? prev.summary,
-        images: call.images?.length ? call.images : prev.images,
-        todos: call.todos ?? prev.todos,
-        askQuestion: call.askQuestion ?? prev.askQuestion,
-      };
-    }
-  }
-  return out;
 }
 
 function joinNonEmpty(a: string, b: string): string {
@@ -70,6 +46,7 @@ interface DisplayMessage {
   content: string;
   thinking: string;
   toolCalls: ToolCallRecord[];
+  segments: MessageSegment[];
   attachments?: ChatAttachment[];
   error: MessageError | string | null;
   failed: boolean;
@@ -98,12 +75,43 @@ export function groupDisplayMessages(
       if (prev && prev.role === "assistant") {
         prev.content = joinNonEmpty(prev.content, content);
         prev.thinking = joinNonEmpty(prev.thinking, thinking);
-        prev.toolCalls = mergeToolCalls(prev.toolCalls, toolCalls);
+        prev.toolCalls = mergeToolCallLists(prev.toolCalls, toolCalls);
+        prev.segments = appendPersistedStepToSegments(prev.segments, {
+          key: message.id,
+          thinking,
+          toolCalls,
+          content,
+          timestamp: message.createdAt,
+        });
         if (message.error) prev.error = message.error;
         if (message.status === "failed") prev.failed = true;
         if (message.source === "voice") prev.source = "voice";
         continue;
       }
+      const segments = appendPersistedStepToSegments([], {
+        key: message.id,
+        thinking,
+        toolCalls,
+        content,
+        timestamp: message.createdAt,
+      });
+      items.push({
+        key: message.id,
+        role: message.role,
+        authorName: message.authorName,
+        content,
+        thinking,
+        toolCalls: [...toolCalls],
+        segments,
+        attachments: message.attachments,
+        error: message.error ?? null,
+        failed: message.status === "failed",
+        streaming: false,
+        thinkingActive: false,
+        timestamp: message.createdAt,
+        source: message.source,
+      });
+      continue;
     }
     items.push({
       key: message.id,
@@ -112,6 +120,9 @@ export function groupDisplayMessages(
       content,
       thinking,
       toolCalls: [...toolCalls],
+      segments: content.trim()
+        ? [{ kind: "text", key: `text-${message.id}`, content }]
+        : [],
       attachments: message.attachments,
       error: message.error ?? null,
       failed: message.status === "failed",
@@ -128,7 +139,8 @@ export function groupDisplayMessages(
     if (last && last.role === "assistant") {
       last.content = joinNonEmpty(last.content, live.content);
       last.thinking = joinNonEmpty(last.thinking, live.thinking);
-      last.toolCalls = mergeToolCalls(last.toolCalls, live.toolCalls);
+      last.toolCalls = mergeToolCallLists(last.toolCalls, live.toolCalls);
+      last.segments = mergeLiveSegmentsOntoPersisted(last.segments, live.segments);
       if (live.error) last.error = live.error as MessageError;
       if (live.failed) last.failed = true;
       last.streaming = opts.streaming;
@@ -255,8 +267,7 @@ export function ChatThread({
                 role={message.role}
                 userName={authorLabel(message.authorName, currentUserName)}
                 content={message.content}
-                thinking={message.thinking || undefined}
-                toolCalls={message.toolCalls}
+                segments={message.segments}
                 attachments={message.attachments}
                 error={message.error}
                 failed={message.failed}
@@ -311,8 +322,7 @@ export function ChatThread({
                 role="assistant"
                 userName={currentUserName}
                 content={live.content}
-                thinking={live.thinking}
-                toolCalls={live.toolCalls}
+                segments={live.segments}
                 error={live.error as MessageError | null}
                 failed={live.failed}
                 streaming={streaming}

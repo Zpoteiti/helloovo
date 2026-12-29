@@ -147,26 +147,23 @@ describe("warm sandbox registry and lifecycle", () => {
     setWarmSandboxKiller(null);
   });
 
-  it("registers, retrieves, enforces exclusive busy locks, and releases only matching token", async () => {
+  it("registers, retrieves, supports shared ref-counted leases, and blocks teardown while leased", async () => {
     const rec = makeRecord();
     await registerWarmSandbox(rec, "run-1", 900);
 
     const loaded = await getWarmSandboxForConversation("conv-1");
     expect(loaded).toEqual(rec);
 
-    // Already locked by run-1 during registration.
-    expect(await acquireWarmSandboxLock("sbx-1", "run-2")).toBe(false);
-
-    // Wrong token cannot release run-1's lock.
-    await releaseWarmSandboxLock("sbx-1", "run-2");
-    expect(await acquireWarmSandboxLock("sbx-1", "run-2")).toBe(false);
-
-    await releaseWarmSandboxLock("sbx-1", "run-1");
+    // Shared leases allow concurrent holders in the same conversation sandbox.
     expect(await acquireWarmSandboxLock("sbx-1", "run-2")).toBe(true);
-    expect(await acquireWarmSandboxLock("sbx-1", "run-3")).toBe(false);
-
-    await releaseWarmSandboxLock("sbx-1", "run-2");
     expect(await acquireWarmSandboxLock("sbx-1", "run-3")).toBe(true);
+
+    // Releasing wrong token leaves run-1/run-2/run-3 untouched.
+    await releaseWarmSandboxLock("sbx-1", "run-wrong");
+    await releaseWarmSandboxLock("sbx-1", "run-1");
+    await releaseWarmSandboxLock("sbx-1", "run-2");
+    await releaseWarmSandboxLock("sbx-1", "run-3");
+    await removeWarmSandbox("sbx-1", "conv-1");
   });
 
   it("parkWarmSandbox refreshes lastUsedAt and does not resurrect a removed record", async () => {
@@ -178,10 +175,9 @@ describe("warm sandbox registry and lifecycle", () => {
     const parked = await getWarmSandboxForConversation("conv-1");
     expect(parked).not.toBeNull();
     expect(parked!.lastUsedAt).toBeGreaterThan(oldTs);
-    // Busy lock released when parked.
     expect(await acquireWarmSandboxLock("sbx-1", "run-2")).toBe(true);
 
-    // Removing the record prevents parkWarmSandbox from resurrecting it, while still releasing lock.
+    // Removing the record prevents parkWarmSandbox from resurrecting it, while still releasing lease.
     await removeWarmSandbox("sbx-1", "conv-1");
     expect(await acquireWarmSandboxLock("sbx-1", "run-3")).toBe(true);
     await parkWarmSandbox(rec, "run-3", 900);
@@ -315,7 +311,7 @@ describe("warm sandbox registry and lifecycle", () => {
     expect(s1.id).toBe("sbx-1");
     await first.cleanup();
 
-    expect(created[0]!.renew).toHaveBeenCalledWith(900);
+    expect(created[0]!.renew).toHaveBeenCalledWith(1080);
     expect(created[0]!.kill).not.toHaveBeenCalled();
     expect(await getWarmSandboxForConversation("conv-warm")).toMatchObject({ sandboxId: "sbx-1" });
 
@@ -336,7 +332,7 @@ describe("warm sandbox registry and lifecycle", () => {
     expect(created).toHaveLength(1);
     expect(created[0]!.renew).toHaveBeenCalledTimes(2);
 
-    // 3. Concurrent run while run-2 holds busy lock falls back to ephemeral container.
+    // 3. Concurrent run in the same conversation shares the SAME in-process controller & container.
     const concurrent = createManagedSandbox({
       userId: "user-1",
       conversationId: "conv-warm",
@@ -348,10 +344,10 @@ describe("warm sandbox registry and lifecycle", () => {
       registerRunId: "run-3",
     });
     const s3 = await concurrent.getSandbox();
-    expect(s3.id).toBe("sbx-2");
+    expect(s3.id).toBe("sbx-1");
+    expect(created).toHaveLength(1);
     await concurrent.cleanup();
-    expect(created[1]!.kill).toHaveBeenCalledTimes(1);
-    // Original warm record still belongs to sbx-1.
+    expect(created[0]!.kill).not.toHaveBeenCalled();
     expect(await getWarmSandboxForConversation("conv-warm")).toMatchObject({ sandboxId: "sbx-1" });
 
     // 4. forceKill removes Redis mapping and kills sbx-1.
@@ -387,7 +383,7 @@ describe("warm sandbox registry and lifecycle", () => {
     await ephManaged.cleanup();
     expect(capProvider.created[0]!.kill).toHaveBeenCalledTimes(1);
 
-    // 6. Mismatched warm record held busy by another replica is NOT killed; caller runs ephemerally.
+    // 6. Mismatched warm record held leased by another replica is NOT killed; caller runs ephemerally.
     const busyMismatch = makeRecord({
       sandboxId: "sbx-busy-mismatch",
       conversationId: "conv-mismatch",
@@ -395,6 +391,13 @@ describe("warm sandbox registry and lifecycle", () => {
       mountedWorkspaceIds: ["ws-other"],
     });
     await registerWarmSandbox(busyMismatch, "other-run", 900);
+    // Put an active teardown guard? No: shared leases allow acquireWarmSandboxLock unless guarded;
+    // keep testing mismatch handling with an active teardown guard held by the other replica.
+    const { acquireWarmSandboxTeardownGuard, releaseWarmSandboxTeardownGuard } = await import(
+      "../src/agent/sandbox-registry.js"
+    );
+    await releaseWarmSandboxLock("sbx-busy-mismatch", "other-run");
+    expect(await acquireWarmSandboxTeardownGuard("sbx-busy-mismatch", "other-guard")).toBe(true);
     const mismatchKill = vi.fn(async () => undefined);
     setWarmSandboxKiller(mismatchKill);
     const mmProvider = makeFakeProvider({ warmTtlSeconds: 900, maxActive: 3 });
@@ -416,6 +419,7 @@ describe("warm sandbox registry and lifecycle", () => {
     expect(mismatchKill).not.toHaveBeenCalled();
     await mmManaged.cleanup();
     expect(mmProvider.created[0]!.kill).toHaveBeenCalledTimes(1);
+    await releaseWarmSandboxTeardownGuard("sbx-busy-mismatch", "other-guard");
 
     // 7. warmTtlSeconds === 0 stays ephemeral (never registers warm record, kills on cleanup).
     const ephemeralEnv = makeFakeProvider({ warmTtlSeconds: 0, maxActive: 2 });

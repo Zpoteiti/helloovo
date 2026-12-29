@@ -27,7 +27,7 @@ import {
   drainSubagentSteers,
   enqueueRunWakeup,
   extractUtf8Tail,
-  getActiveBackgroundTaskLogTail,
+  getActiveBackgroundTaskLogTailAsync,
   getBackgroundTaskForUser,
   hasActiveBackgroundTaskAsync,
   killBackgroundTask,
@@ -127,6 +127,17 @@ export interface SubagentSessionContext {
   forceBackground?: boolean;
   /** Called when a background subagent finishes with no active run or voice call. */
   onBackgroundWakeup?: (conversationId: string) => Promise<void>;
+}
+
+export function isSubagentWarmSandboxEligible(
+  conversationId: string | null | undefined,
+  triggerSource: TriggerSource,
+): boolean {
+  return Boolean(
+    conversationId &&
+      triggerSource !== "cron" &&
+      (triggerSource as string) !== "dream",
+  );
 }
 
 export type CreateRunSubagentHandlerInput = SubagentSessionContext;
@@ -381,6 +392,8 @@ async function executeSubagentTurn(input: {
         userId: ctx.userId,
         workspaceId: ctx.workspaceId,
         workspacePrefix: ctx.workspacePrefix,
+        conversationId: ctx.conversationId,
+        warm: isSubagentWarmSandboxEligible(ctx.conversationId, ctx.triggerSource),
         storage: ctx.storage,
         sandboxProvider: ctx.sandboxProvider,
         logPrefix: "[subagent-sandbox]",
@@ -1104,7 +1117,7 @@ export function createManageTasksHandler(
       }
       let liveOutput: string | undefined;
       if (row.kind === "exec" && row.status === "running") {
-        const localTail = getActiveBackgroundTaskLogTail(row.id);
+        const localTail = await getActiveBackgroundTaskLogTailAsync(row.id);
         if (localTail) {
           liveOutput = extractUtf8Tail(localTail, 2000);
         } else if (
