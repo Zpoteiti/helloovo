@@ -27,10 +27,11 @@ import { ApiHttpError, handleRouteError, parseJsonBody, requireUser } from "./he
 export const workspaceRoutes = new Hono();
 workspaceRoutes.onError((error, c) => handleRouteError(c, error));
 
-const createWorkspaceSchema = z.object({
-  name: z.string().min(1).max(120),
-  orgId: z.string().min(1).optional(),
-});
+const createWorkspaceSchema = z
+  .object({
+    name: z.string().min(1).max(120),
+  })
+  .strict();
 
 const presignFileSchema = z.object({
   path: z.string().min(1).max(2048),
@@ -339,14 +340,12 @@ workspaceRoutes.put("/api/workspaces/:id/files/content", async (c) => {
   );
   const contentType = c.req.header("content-type") ?? "application/octet-stream";
   const buffer = await readBoundedBody(c.req.raw, MAX_UPLOAD_BYTES);
-  if (workspace.ownerUserId) {
-    await assertWorkspaceQuota({
-      ownerUserId: workspace.ownerUserId,
-      storage: workspaceStorage,
-      newBytes: buffer.byteLength,
-      existingKey: key,
-    });
-  }
+  await assertWorkspaceQuota({
+    ownerUserId: workspace.ownerUserId,
+    storage: workspaceStorage,
+    newBytes: buffer.byteLength,
+    existingKey: key,
+  });
   await workspaceStorage.write(key, buffer, contentType);
   await invalidateWorkspaceArchive(workspace.storagePrefix).catch(() => undefined);
   if (isDefaultWorkspace(workspace) && shouldInvalidateSkillsForPath(relativePath)) {

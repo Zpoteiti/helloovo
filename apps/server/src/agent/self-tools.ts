@@ -934,7 +934,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
   defineSelfTool({
     name: "ovo_workspace_list",
     description:
-      "List all accessible personal, organization, and shared cloud workspaces along with their actual sandbox mount path (/workspaces/default or /workspaces/<slug>), role, writable flag, and isDefault.",
+      "List all accessible personal and shared cloud workspaces along with their actual sandbox mount path (/workspaces/default or /workspaces/<slug>), owner, role, writable flag, and isDefault.",
     schema: EMPTY_SCHEMA,
     run: async ({ userId }) => ({
       ok: true,
@@ -960,11 +960,10 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
   defineSelfTool({
     name: "ovo_workspace_create",
     description:
-      "Create a new persistent personal or organization cloud workspace. Returns its /workspaces/<slug> mount path.",
+      "Create a new persistent cloud workspace owned by the caller (counts against their personal quota; share with orgs, groups, or users via ovo_workspace_share). Returns its /workspaces/<slug> mount path.",
     schema: z
       .object({
         name: z.string().trim().min(1).max(120),
-        orgId: z.string().min(1).optional().describe("Optional organization ID (must be a member)."),
       })
       .strict(),
     run: async ({ userId }, body) => {

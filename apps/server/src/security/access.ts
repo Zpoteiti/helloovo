@@ -118,12 +118,11 @@ async function findResourceOwnership(
       const [row] = await database
         .select({
           ownerUserId: workspaces.ownerUserId,
-          orgId: workspaces.orgId,
         })
         .from(workspaces)
         .where(eq(workspaces.id, resourceId))
         .limit(1);
-      return row ? { ownerUserId: row.ownerUserId, orgId: row.orgId } : null;
+      return row ? { ownerUserId: row.ownerUserId, orgId: null } : null;
     }
     case "mcp_server": {
       const [row] = await database
@@ -284,7 +283,7 @@ export interface AccessibleWorkspaceInfo {
   id: string;
   name: string;
   storagePrefix: string;
-  ownerUserId: string | null;
+  ownerUserId: string;
   orgId: string | null;
   ownerName?: string | null;
   orgName?: string | null;
@@ -294,9 +293,8 @@ export interface AccessibleWorkspaceInfo {
 }
 
 /**
- * List all workspaces accessible to the user across Personal, ALL joined orgs,
- * and user/org/org_group shares, with their highest effective role and whether
- * the user may write back to storage.
+ * List all workspaces accessible to the user (owned + shared via user/org/org_group
+ * `resource_shares`), with their highest effective role and whether the user may write.
  */
 export async function listAccessibleWorkspacesForUser(
   userId: string,
@@ -345,7 +343,6 @@ export async function listAccessibleWorkspacesForUser(
   }
   const sharedIds = [...sharedRoleMap.keys()];
   const wsConds = [eq(workspaces.ownerUserId, userId)];
-  if (accessCtx.orgIds.length > 0) wsConds.push(inArray(workspaces.orgId, accessCtx.orgIds));
   if (sharedIds.length > 0) wsConds.push(inArray(workspaces.id, sharedIds));
   const rows = await database
     .select()
@@ -355,50 +352,36 @@ export async function listAccessibleWorkspacesForUser(
   const ownerIdsToFetch = [
     ...new Set(
       rows
-        .filter((r) => r.ownerUserId && r.ownerUserId !== userId && !r.orgId)
-        .map((r) => r.ownerUserId!),
+        .filter((r) => r.ownerUserId !== userId)
+        .map((r) => r.ownerUserId),
     ),
   ];
-  const orgIdsToFetch = [
-    ...new Set(rows.filter((r) => r.orgId).map((r) => r.orgId!)),
-  ];
-  const [ownerRows, orgRows] = await Promise.all([
+  const ownerRows =
     ownerIdsToFetch.length > 0
-      ? database
+      ? await database
           .select({ id: users.id, name: users.name })
           .from(users)
           .where(inArray(users.id, ownerIdsToFetch))
-      : Promise.resolve([]),
-    orgIdsToFetch.length > 0
-      ? database
-          .select({ id: organizations.id, name: organizations.name })
-          .from(organizations)
-          .where(inArray(organizations.id, orgIdsToFetch))
-      : Promise.resolve([]),
-  ]);
+      : [];
   const ownerNames = new Map(ownerRows.map((u) => [u.id, u.name]));
-  const orgNames = new Map(orgRows.map((o) => [o.id, o.name]));
 
   const defaultPrefix = `users/${userId}/workspace`;
   const result: AccessibleWorkspaceInfo[] = [];
   for (const row of rows) {
     const roles: Array<ResourceRole | null> = [...(sharedRoleMap.get(row.id) ?? [])];
     if (row.ownerUserId === userId) roles.push("admin");
-    if (row.orgId && accessCtx.orgIds.includes(row.orgId)) roles.push("editor");
     const role = pickHighestRole(roles);
     if (!role) continue;
     const isDefault =
-      row.orgId === null &&
-      row.ownerUserId === userId &&
-      row.storagePrefix === defaultPrefix;
+      row.ownerUserId === userId && row.storagePrefix === defaultPrefix;
     result.push({
       id: row.id,
       name: row.name,
       storagePrefix: row.storagePrefix,
       ownerUserId: row.ownerUserId,
-      orgId: row.orgId,
-      ownerName: row.ownerUserId ? (ownerNames.get(row.ownerUserId) ?? null) : null,
-      orgName: row.orgId ? (orgNames.get(row.orgId) ?? null) : null,
+      orgId: null,
+      ownerName: ownerNames.get(row.ownerUserId) ?? null,
+      orgName: null,
       role,
       writable: roleAtLeast(role, "editor"),
       isDefault,

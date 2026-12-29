@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { api, errorText } from "../lib/api";
+import { useAuth } from "../lib/auth";
 import { useClickOutside } from "../lib/hooks";
 import { useI18n } from "../lib/i18n";
 import type { FileEntry } from "../lib/types";
@@ -42,6 +43,7 @@ import {
   DEFAULT_WORKSPACE_SORT,
   formatWorkspaceLabel,
   formatWorkspaceShortLabel,
+  isSharedWorkspace,
   sortWorkspaceEntries,
   toggleWorkspaceSort,
   type WorkspaceSortField,
@@ -53,6 +55,8 @@ const SORT_FIELD_ORDER: readonly WorkspaceSortField[] = ["name", "modified", "si
 
 export function WorkspacePage() {
   const { t } = useI18n();
+  const { me } = useAuth();
+  const currentUserId = me?.user?.id ?? null;
   const queryClient = useQueryClient();
   const workspacesQuery = useQuery({
     queryKey: ["workspaces"],
@@ -417,7 +421,7 @@ export function WorkspacePage() {
               ) : null}
               {workspaces.map((item) => (
                 <option key={item.id} value={item.id}>
-                  {formatWorkspaceLabel(item, wsLabels)}
+                  {formatWorkspaceLabel(item, wsLabels, currentUserId)}
                 </option>
               ))}
             </Select>
@@ -427,8 +431,8 @@ export function WorkspacePage() {
                   <Lock className="h-3 w-3" />
                   {t("workspace.defaultBadge")}
                 </Badge>
-              ) : workspace.orgId ? (
-                <Badge tone="accent">{workspace.orgName || t("workspace.shared")}</Badge>
+              ) : isSharedWorkspace(workspace, currentUserId) ? (
+                <Badge tone="accent">{workspace.ownerName || workspace.orgName || t("workspace.shared")}</Badge>
               ) : (
                 <Badge tone="default">{t("workspace.personal")}</Badge>
               )

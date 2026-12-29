@@ -14,7 +14,6 @@ import {
   providerCredentials,
   resourceShares,
   users,
-  workspaces,
 } from "../db/schema.js";
 import { generateOpaqueCode } from "../lib/crypto.js";
 import { ApiHttpError, parseJsonBody, requireUser } from "./helpers.js";
@@ -90,8 +89,7 @@ async function cleanupMemberOrgShares(
 
   // Also remove direct user shares granted to the departing user on resources
   // owned directly by this organization (where ownerUserId is null).
-  const [orgWs, orgMcps, orgCreds] = await Promise.all([
-    tx.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.orgId, orgId)),
+  const [orgMcps, orgCreds] = await Promise.all([
     tx.select({ id: mcpServers.id }).from(mcpServers).where(eq(mcpServers.orgId, orgId)),
     tx
       .select({ id: providerCredentials.id })
@@ -99,14 +97,6 @@ async function cleanupMemberOrgShares(
       .where(eq(providerCredentials.orgId, orgId)),
   ]);
   const orgOwnedConds = [];
-  if (orgWs.length > 0) {
-    orgOwnedConds.push(
-      and(
-        eq(resourceShares.resourceType, "workspace"),
-        inArray(resourceShares.resourceId, orgWs.map((r) => r.id)),
-      ),
-    );
-  }
   if (orgMcps.length > 0) {
     orgOwnedConds.push(
       and(

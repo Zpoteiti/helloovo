@@ -536,12 +536,7 @@ meRoutes.delete("/api/me", async (c) => {
       db
         .select({ storagePrefix: workspaces.storagePrefix })
         .from(workspaces)
-        .where(
-          and(
-            eq(workspaces.ownerUserId, user.id),
-            isNull(workspaces.orgId),
-          ),
-        ),
+        .where(eq(workspaces.ownerUserId, user.id)),
     ]);
 
   await Promise.allSettled([
