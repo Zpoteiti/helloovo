@@ -17,6 +17,7 @@ import {
 import { useI18n } from "../../lib/i18n";
 import type { MemoryVersion } from "../../lib/types";
 import { Markdown } from "../Markdown";
+import { DreamCard } from "../automations/DreamCard";
 import {
   Badge,
   Button,
@@ -35,6 +36,11 @@ export function SettingsMemory() {
   const memoryQuery = useQuery({
     queryKey: ["memory"],
     queryFn: api.getMemory,
+    retry: false,
+  });
+  const automationsQuery = useQuery({
+    queryKey: ["automations"],
+    queryFn: api.getAutomations,
     retry: false,
   });
   const memory = memoryQuery.data;
@@ -432,6 +438,8 @@ export function SettingsMemory() {
           )}
         </div>
       </Card>
+
+      <DreamCard config={automationsQuery.data?.dream} />
     </div>
   );
 }
