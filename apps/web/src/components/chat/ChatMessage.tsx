@@ -114,11 +114,14 @@ export function ChatMessageView({
 
   if (role === "system_divider" || role === "tool") {
     if (!content) return null;
+    const trimmed = content.trim();
     const isMultiline = content.includes("\n");
-    const compactMatch = /^Compacted(?: · (\d+) messages)?$/i.exec(content.trim());
+    const isNewTopic = trimmed === "New topic";
+    const compactMatch = /^Compacted(?: · (\d+) messages)?$/i.exec(trimmed);
+    const isSessionBoundary = isNewTopic || Boolean(compactMatch);
     const displayLabel =
       lang === "zh"
-        ? content.trim() === "New topic"
+        ? isNewTopic
           ? "新话题"
           : compactMatch
             ? compactMatch[1]
@@ -126,22 +129,35 @@ export function ChatMessageView({
               : "已压缩上下文"
             : content
         : content;
+    if (isSessionBoundary) {
+      return (
+        <div
+          data-ovo-divider="1"
+          className="my-6 flex items-center gap-3 text-[11px] font-medium tracking-wide text-muted"
+        >
+          <span className="h-px flex-1 bg-border-strong" />
+          <span className="max-w-[75%] truncate rounded-full border border-border-strong/70 bg-surface2/80 px-3 py-0.5 text-muted">
+            {displayLabel}
+          </span>
+          <span className="h-px flex-1 bg-border-strong" />
+        </div>
+      );
+    }
+    if (isMultiline) {
+      return (
+        <div data-ovo-notice="1" className="my-4 flex justify-center text-[11px] text-muted">
+          <span className="max-w-[85%] rounded-xl border border-border bg-surface2/60 px-3.5 py-2 text-center leading-relaxed whitespace-pre-line">
+            {displayLabel}
+          </span>
+        </div>
+      );
+    }
     return (
       <div
-        data-ovo-divider="1"
-        className="my-6 flex items-center gap-3 text-[11px] font-medium tracking-wide text-muted"
+        data-ovo-notice="1"
+        className="my-2 flex justify-center text-[11px] text-faint/80"
       >
-        <span className="h-px flex-1 bg-border-strong" />
-        <span
-          className={
-            isMultiline
-              ? "max-w-[85%] rounded-xl border border-border bg-surface2/80 px-3.5 py-2 text-center leading-relaxed whitespace-pre-line text-muted"
-              : "max-w-[75%] truncate rounded-full border border-border-strong/70 bg-surface2/80 px-3 py-0.5 text-muted"
-          }
-        >
-          {displayLabel}
-        </span>
-        <span className="h-px flex-1 bg-border-strong" />
+        <span className="max-w-[85%] truncate">{displayLabel}</span>
       </div>
     );
   }

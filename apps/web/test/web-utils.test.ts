@@ -17,6 +17,8 @@ import {
   mergeLiveSegmentsOntoPersisted,
 } from "../src/components/chat/messageSegments";
 import { extractToolPreview } from "../src/components/chat/WorkSegmentGroup";
+import { ChatMessageView } from "../src/components/chat/ChatMessage";
+import { I18nProvider } from "../src/lib/i18n";
 import { groupDisplayMessages } from "../src/components/chat/ChatThread";
 import {
   buildAskQuestionAnswers,
@@ -499,6 +501,37 @@ describe("groupDisplayMessages", () => {
       "assistant",
       "user",
     ]);
+  });
+});
+
+describe("ChatMessageView dividers", () => {
+  const renderDivider = (content: string) =>
+    renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        null,
+        createElement(ChatMessageView, {
+          role: "system_divider",
+          userName: "You",
+          content,
+        }),
+      ),
+    );
+
+  it("uses prominent horizontal dividers only for /new and /compact and subtle notices for background task updates", () => {
+    const newTopicHtml = renderDivider("New topic");
+    expect(newTopicHtml).toContain('data-ovo-divider="1"');
+
+    const compactHtml = renderDivider("Compacted · 17 messages");
+    expect(compactHtml).toContain('data-ovo-divider="1"');
+
+    const execNoticeHtml = renderDivider("exec (server) · completed — exit_code: 0 stdout: ok");
+    expect(execNoticeHtml).toContain('data-ovo-notice="1"');
+    expect(execNoticeHtml).not.toContain('data-ovo-divider="1"');
+
+    const multilineHtml = renderDivider("Commands:\n/new\n/compact");
+    expect(multilineHtml).toContain('data-ovo-notice="1"');
+    expect(multilineHtml).not.toContain('data-ovo-divider="1"');
   });
 });
 
