@@ -487,19 +487,22 @@ function stripPersistedOverlap(raw: string, existing: readonly string[]): string
   return bestPrefixLen > 0 ? candidate.slice(bestPrefixLen).trim() : raw;
 }
 
-export function mergeLiveSegmentsOntoPersisted(
-  persistedSegments: MessageSegment[],
-  liveSegments: MessageSegment[],
-): MessageSegment[] {
-  if (liveSegments.length === 0) return persistedSegments;
-  const out = [...persistedSegments];
+interface SeenSegmentState {
+  seenToolCallIds: Set<string>;
+  seenAskIds: Set<string>;
+  seenImageKeys: Set<string>;
+  existingTexts: string[];
+  existingThinkings: string[];
+}
+
+function collectSeenSegmentState(segments: MessageSegment[]): SeenSegmentState {
   const seenToolCallIds = new Set<string>();
   const seenAskIds = new Set<string>();
   const seenImageKeys = new Set<string>();
   const existingTexts: string[] = [];
   const existingThinkings: string[] = [];
 
-  for (const seg of out) {
+  for (const seg of segments) {
     if (seg.kind === "text") {
       const trimmed = seg.content.trim();
       if (trimmed) existingTexts.push(trimmed);
@@ -517,6 +520,115 @@ export function mergeLiveSegmentsOntoPersisted(
       }
     }
   }
+
+  return { seenToolCallIds, seenAskIds, seenImageKeys, existingTexts, existingThinkings };
+}
+
+function stringsSignificantlyOverlap(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  if (Math.min(a.length, b.length) < 12) return false;
+  return a === b || a.startsWith(b) || b.startsWith(a) || a.endsWith(b) || b.endsWith(a);
+}
+
+export function assistantSegmentsOverlapLive(
+  persistedSegments: MessageSegment[],
+  liveSegments: MessageSegment[],
+): boolean {
+  if (persistedSegments.length === 0 || liveSegments.length === 0) return false;
+  const persisted = collectSeenSegmentState(persistedSegments);
+  const live = collectSeenSegmentState(liveSegments);
+
+  for (const id of persisted.seenToolCallIds) {
+    if (live.seenToolCallIds.has(id)) return true;
+  }
+  for (const id of persisted.seenAskIds) {
+    if (live.seenAskIds.has(id)) return true;
+  }
+  for (const key of persisted.seenImageKeys) {
+    if (live.seenImageKeys.has(key)) return true;
+  }
+  for (const pText of persisted.existingTexts) {
+    if (live.existingTexts.some((lText) => stringsSignificantlyOverlap(pText, lText))) {
+      return true;
+    }
+  }
+  for (const pThought of persisted.existingThinkings) {
+    if (live.existingThinkings.some((lThought) => stringsSignificantlyOverlap(pThought, lThought))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function stripPersistedSegmentsFromLive(
+  priorSegments: MessageSegment[],
+  liveSegments: MessageSegment[],
+): MessageSegment[] {
+  if (priorSegments.length === 0 || liveSegments.length === 0) return liveSegments;
+  const {
+    seenToolCallIds,
+    seenAskIds,
+    seenImageKeys,
+    existingTexts,
+    existingThinkings,
+  } = collectSeenSegmentState(priorSegments);
+  const out: MessageSegment[] = [];
+
+  for (const seg of liveSegments) {
+    if (seg.kind === "text") {
+      const deduped = stripPersistedOverlap(seg.content, existingTexts);
+      if (!deduped.trim()) continue;
+      out.push(deduped === seg.content ? seg : { ...seg, content: deduped });
+      existingTexts.push(deduped.trim());
+      continue;
+    }
+    if (seg.kind === "ask_question") {
+      if (seenAskIds.has(seg.call.toolCallId)) continue;
+      seenAskIds.add(seg.call.toolCallId);
+      out.push(seg);
+      continue;
+    }
+    if (seg.kind === "images") {
+      if (seenImageKeys.has(seg.key)) continue;
+      seenImageKeys.add(seg.key);
+      out.push(seg);
+      continue;
+    }
+
+    const filteredSteps: WorkStep[] = [];
+    for (const step of seg.steps) {
+      const toolCalls = step.toolCalls.filter((call) => {
+        if (!call.toolCallId) return true;
+        if (seenToolCallIds.has(call.toolCallId)) return false;
+        seenToolCallIds.add(call.toolCallId);
+        return true;
+      });
+      const dedupedThinking = stripPersistedOverlap(step.thinking, existingThinkings);
+      if (dedupedThinking.trim()) existingThinkings.push(dedupedThinking.trim());
+      if (dedupedThinking.trim() || toolCalls.length > 0) {
+        filteredSteps.push({ ...step, thinking: dedupedThinking, toolCalls });
+      }
+    }
+    if (filteredSteps.length > 0) {
+      out.push({ ...seg, steps: filteredSteps });
+    }
+  }
+  return out;
+}
+
+export function mergeLiveSegmentsOntoPersisted(
+  persistedSegments: MessageSegment[],
+  liveSegments: MessageSegment[],
+): MessageSegment[] {
+  if (liveSegments.length === 0) return persistedSegments;
+  const out = [...persistedSegments];
+  const {
+    seenToolCallIds,
+    seenAskIds,
+    seenImageKeys,
+    existingTexts,
+    existingThinkings,
+  } = collectSeenSegmentState(out);
 
   for (const seg of liveSegments) {
     if (seg.kind === "text") {

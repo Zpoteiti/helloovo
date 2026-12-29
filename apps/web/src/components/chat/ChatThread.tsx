@@ -18,8 +18,10 @@ import { AskQuestionCard } from "./AskQuestionCard";
 import { OvOLogo } from "../Logo";
 import {
   appendPersistedStepToSegments,
+  assistantSegmentsOverlapLive,
   mergeLiveSegmentsOntoPersisted,
   mergeToolCallLists,
+  stripPersistedSegmentsFromLive,
 } from "./messageSegments";
 import type { MessageSegment } from "./WorkSegmentGroup";
 import type { LiveRun } from "./useRunStream";
@@ -56,11 +58,50 @@ interface DisplayMessage {
   source?: "voice";
 }
 
+function joinTextSegments(segments: MessageSegment[]): string {
+  return segments
+    .filter((seg): seg is Extract<MessageSegment, { kind: "text" }> => seg.kind === "text")
+    .map((seg) => seg.content.trim())
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+function collectToolCallsFromSegments(segments: MessageSegment[]): ToolCallRecord[] {
+  const out: ToolCallRecord[] = [];
+  for (const seg of segments) {
+    if (seg.kind !== "work") continue;
+    for (const step of seg.steps) {
+      out.push(...step.toolCalls);
+    }
+  }
+  return out;
+}
+
+function collectPriorOverlappingSegments(
+  items: DisplayMessage[],
+  liveSegments: MessageSegment[],
+): MessageSegment[] {
+  const prior: MessageSegment[] = [];
+  for (const item of items) {
+    if (item.role !== "assistant") continue;
+    if (assistantSegmentsOverlapLive(item.segments, liveSegments)) {
+      prior.push(...item.segments);
+    }
+  }
+  return prior;
+}
+
+export interface LiveRemainder {
+  content: string;
+  segments: MessageSegment[];
+  timestamp?: string;
+}
+
 export function groupDisplayMessages(
   persisted: ChatMessage[],
   live: LiveRun | null,
   opts: { canMergeLive: boolean; streaming: boolean },
-): { items: DisplayMessage[]; liveMerged: boolean } {
+): { items: DisplayMessage[]; liveMerged: boolean; liveRemainder: LiveRemainder | null } {
   const items: DisplayMessage[] = [];
   for (const message of persisted) {
     const content = message.content ?? message.text ?? "";
@@ -134,21 +175,50 @@ export function groupDisplayMessages(
   }
 
   let liveMerged = false;
+  let liveRemainder: LiveRemainder | null = null;
   if (opts.canMergeLive && live) {
     const last = items[items.length - 1];
     if (last && last.role === "assistant") {
-      last.content = joinNonEmpty(last.content, live.content);
-      last.thinking = joinNonEmpty(last.thinking, live.thinking);
-      last.toolCalls = mergeToolCallLists(last.toolCalls, live.toolCalls);
-      last.segments = mergeLiveSegmentsOntoPersisted(last.segments, live.segments);
+      // Mid-run steering or wakeup dividers split one live run across multiple
+      // persisted assistant groups; strip earlier groups' segments first so
+      // they are not replayed inside the trailing assistant bubble.
+      const priorSegments = collectPriorOverlappingSegments(
+        items.slice(0, -1),
+        live.segments,
+      );
+      const effectiveSegments =
+        priorSegments.length > 0
+          ? stripPersistedSegmentsFromLive(priorSegments, live.segments)
+          : live.segments;
+      const effectiveContent =
+        priorSegments.length > 0 ? joinTextSegments(effectiveSegments) : live.content;
+      const effectiveToolCalls =
+        priorSegments.length > 0
+          ? collectToolCallsFromSegments(effectiveSegments)
+          : live.toolCalls;
+      last.content = joinNonEmpty(last.content, effectiveContent);
+      last.thinking =
+        priorSegments.length > 0 ? last.thinking : joinNonEmpty(last.thinking, live.thinking);
+      last.toolCalls = mergeToolCallLists(last.toolCalls, effectiveToolCalls);
+      last.segments = mergeLiveSegmentsOntoPersisted(last.segments, effectiveSegments);
       if (live.error) last.error = live.error as MessageError;
       if (live.failed) last.failed = true;
       last.streaming = opts.streaming;
       last.thinkingActive = Boolean(live.thinkingActive);
       liveMerged = true;
+    } else {
+      const priorSegments = collectPriorOverlappingSegments(items, live.segments);
+      if (priorSegments.length > 0) {
+        const remainingSegments = stripPersistedSegmentsFromLive(priorSegments, live.segments);
+        liveRemainder = {
+          content: joinTextSegments(remainingSegments),
+          segments: remainingSegments,
+          timestamp: undefined,
+        };
+      }
     }
   }
-  return { items, liveMerged };
+  return { items, liveMerged, liveRemainder };
 }
 
 export function ChatThread({
@@ -247,10 +317,14 @@ export function ChatThread({
         ) : (() => {
           const canMergeLive =
             optimistic.length === 0 && !typingDots && !showSoulCard && !showStarterChips;
-          const { items: displayItems, liveMerged } = groupDisplayMessages(persisted, live, {
-            canMergeLive,
-            streaming,
-          });
+          const { items: displayItems, liveMerged, liveRemainder } = groupDisplayMessages(
+            persisted,
+            live,
+            {
+              canMergeLive,
+              streaming,
+            },
+          );
           return (
           <div className="space-y-7">
             {displayItems.map((message) => (
@@ -313,13 +387,13 @@ export function ChatThread({
               <ChatMessageView
                 role="assistant"
                 userName={currentUserName}
-                content={live.content}
-                segments={live.segments}
+                content={liveRemainder ? liveRemainder.content : live.content}
+                segments={liveRemainder ? liveRemainder.segments : live.segments}
                 error={live.error as MessageError | null}
                 failed={live.failed}
                 streaming={streaming}
                 thinkingActive={live.thinkingActive}
-                timestamp={live.startedAt}
+                timestamp={liveRemainder ? liveRemainder.timestamp : live.startedAt}
                 timezone={timezone}
               />
             ) : null}
