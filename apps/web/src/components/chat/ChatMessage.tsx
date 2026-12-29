@@ -133,7 +133,7 @@ export function ChatMessageView({
       return (
         <div
           data-ovo-divider="1"
-          className="my-6 flex items-center gap-3 text-[11px] font-medium tracking-wide text-muted"
+          className="flex items-center gap-3 py-1 text-[11px] font-medium tracking-wide text-muted"
         >
           <span className="h-px flex-1 bg-border-strong" />
           <span className="max-w-[75%] truncate rounded-full border border-border-strong/70 bg-surface2/80 px-3 py-0.5 text-muted">
@@ -145,7 +145,7 @@ export function ChatMessageView({
     }
     if (isMultiline) {
       return (
-        <div data-ovo-notice="1" className="my-4 flex justify-center text-[11px] text-muted">
+        <div data-ovo-notice="1" className="flex justify-center text-[11px] text-muted">
           <span className="max-w-[85%] rounded-xl border border-border bg-surface2/60 px-3.5 py-2 text-center leading-relaxed whitespace-pre-line">
             {displayLabel}
           </span>
@@ -155,7 +155,7 @@ export function ChatMessageView({
     return (
       <div
         data-ovo-notice="1"
-        className="my-2 flex justify-center text-[11px] text-faint/80"
+        className="flex justify-center text-[11px] text-faint/80"
       >
         <span className="max-w-[85%] truncate">{displayLabel}</span>
       </div>
