@@ -1,6 +1,6 @@
 import path from "node:path";
 import { config } from "../config.js";
-import { withRedisLock } from "../infra/redis.js";
+import { getRedisClient, withRedisLock } from "../infra/redis.js";
 import { sha256Hex } from "../lib/crypto.js";
 import { getUserWorkspaceUsage } from "../storage/quota.js";
 import type { AccessibleWorkspaceInfo } from "../security/access.js";
@@ -409,6 +409,39 @@ async function readSandboxFileNoFollow(
   return { ok: false, reason: "error", detail: res.stderr.trim() || `exit ${res.exitCode}` };
 }
 
+function sandboxSyncedGenKey(sandboxId: string, storagePrefix: string): string {
+  return `ovo:sandbox:gen:${sandboxId}:${sha256Hex(storagePrefix).slice(0, 16)}`;
+}
+
+async function getSandboxSyncedGen(sandboxId: string, storagePrefix: string): Promise<number | null> {
+  try {
+    const raw = await getRedisClient().get(sandboxSyncedGenKey(sandboxId, storagePrefix));
+    if (raw === null) return null;
+    const n = Number.parseInt(raw, 10);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+async function setSandboxSyncedGen(
+  sandboxId: string,
+  storagePrefix: string,
+  gen: number,
+  ttlSeconds = 1200,
+): Promise<void> {
+  try {
+    await getRedisClient().set(
+      sandboxSyncedGenKey(sandboxId, storagePrefix),
+      String(gen),
+      "EX",
+      Math.max(300, ttlSeconds),
+    );
+  } catch {
+    // Best-effort cache tracking.
+  }
+}
+
 /**
  * Bidirectional, per-workspace OpenSandbox <-> R2/S3 workspace synchronizer.
  * Uses short-lived presigned URLs via `curl -K` (mode 0600 temp file) so R2
@@ -431,8 +464,13 @@ export class SandboxSyncSession {
     private readonly sandbox: SandboxInstance,
     private readonly storage: SyncStorage,
     public readonly plans: SandboxMountPlan[],
+    private readonly options: { warmTtlSeconds?: number } = {},
   ) {
     for (const plan of plans) this.plansByPrefix.set(plan.storagePrefix, plan);
+  }
+
+  private syncedGenTtlSeconds(): number {
+    return Math.max(900, (this.options.warmTtlSeconds ?? 900) + 300);
   }
 
   get hasPulled(): boolean {
@@ -1098,6 +1136,12 @@ export class SandboxSyncSession {
 
       const currentGen = await getWorkspaceArchiveGen(plan.storagePrefix);
       this.pulledGens.set(plan.storagePrefix, currentGen);
+      await setSandboxSyncedGen(
+        this.sandbox.id,
+        plan.storagePrefix,
+        currentGen,
+        this.syncedGenTtlSeconds(),
+      );
 
       // Fast path (clean tarball) or dirty baseline path (base tarball + ETag delta patch).
       if (canDirectInitial && this.isDirectTransferEnabled) {
@@ -1217,6 +1261,244 @@ export class SandboxSyncSession {
   }
 
   /**
+   * Attach to an already-running warm sandbox without wiping local files or
+   * untarring over active background commands. Populates `baseline` from disk,
+   * and pulls external R2 updates only when `currentGen > syncedGen`.
+   */
+  async attachWarm(): Promise<SyncSummary> {
+    const summary: SyncSummary = {
+      pulledFiles: 0,
+      pulledBytes: 0,
+      pushedFiles: 0,
+      deletedFiles: 0,
+      skippedFiles: 0,
+      warnings: [],
+    };
+    if (this.plans.length === 0) {
+      this.pulled = true;
+      return summary;
+    }
+    await this.sandbox.exec(
+      this.plans.map((p) => `mkdir -p ${shellQuote(p.mountPath)}`).join(" && "),
+      { workingDirectory: "/", timeoutSeconds: 15 },
+    );
+    for (const plan of this.plans) {
+      const baseline = new Map<string, BaselineEntry>();
+      this.baselines.set(plan.mountPath, baseline);
+      const scanRes = await this.sandbox.exec(
+        buildBatchedScanCommand(plan.mountPath, SANDBOX_MAX_FILE_BYTES),
+        { workingDirectory: "/", timeoutSeconds: 60 },
+      );
+      if (scanRes.exitCode === 0) {
+        for (const rec of parseBatchedScanOutput(scanRes.stdout)) {
+          baseline.set(rec.relPath, { hash: rec.hash, size: rec.size });
+        }
+      }
+      const currentGen = await getWorkspaceArchiveGen(plan.storagePrefix);
+      const syncedGen = await getSandboxSyncedGen(this.sandbox.id, plan.storagePrefix);
+      this.pulledGens.set(plan.storagePrefix, syncedGen ?? currentGen);
+      if (syncedGen === null || currentGen > syncedGen) {
+        await this.pullExternalUpdatesForPlan(plan, baseline, currentGen, summary);
+      }
+    }
+    this.pulled = true;
+    return summary;
+  }
+
+  /**
+   * Pull any newly pushed external R2 updates on an already-attached sandbox
+   * without overwriting locally modified files. Zero-cost no-op when
+   * `currentGen === syncedGen`.
+   */
+  async refreshFromRemote(): Promise<SyncSummary> {
+    const summary: SyncSummary = {
+      pulledFiles: 0,
+      pulledBytes: 0,
+      pushedFiles: 0,
+      deletedFiles: 0,
+      skippedFiles: 0,
+      warnings: [],
+    };
+    if (!this.pulled) return summary;
+    for (const plan of this.plans) {
+      const currentGen = await getWorkspaceArchiveGen(plan.storagePrefix);
+      const syncedGen =
+        (await getSandboxSyncedGen(this.sandbox.id, plan.storagePrefix)) ??
+        this.pulledGens.get(plan.storagePrefix) ??
+        0;
+      if (currentGen <= syncedGen) continue;
+      let baseline = this.baselines.get(plan.mountPath);
+      if (!baseline) {
+        baseline = new Map();
+        this.baselines.set(plan.mountPath, baseline);
+      }
+      await this.pullExternalUpdatesForPlan(plan, baseline, currentGen, summary);
+    }
+    return summary;
+  }
+
+  private async pullExternalUpdatesForPlan(
+    plan: SandboxMountPlan,
+    baseline: Map<string, BaselineEntry>,
+    currentGen: number,
+    summary: SyncSummary,
+  ): Promise<void> {
+    const objects = await this.storage
+      .list(plan.storagePrefix, { limit: SANDBOX_MAX_FILES_PER_WORKSPACE * 2 })
+      .catch((err) => {
+        console.warn(`[sandbox-sync] refresh list failed prefix=${plan.storagePrefix}`, err);
+        return null;
+      });
+    if (!objects) return;
+    const prefixWithSlash = `${plan.storagePrefix}/`;
+    const toFetch: PullCandidate[] = [];
+    for (const obj of objects) {
+      const relPath = obj.key.startsWith(prefixWithSlash) ? obj.key.slice(prefixWithSlash.length) : "";
+      if (!relPath || isSkippedRelPath(relPath, "pull")) continue;
+      const etag = normalizeEtag(obj.etag);
+      const prev = baseline.get(relPath);
+      if (prev && prev.size === obj.size && prev.etag && etag && prev.etag === etag) continue;
+      if (obj.size > SANDBOX_MAX_FILE_BYTES) continue;
+      toFetch.push({ key: obj.key, size: obj.size, etag, relPath });
+    }
+    if (toFetch.length === 0) {
+      this.pulledGens.set(plan.storagePrefix, currentGen);
+      await setSandboxSyncedGen(
+        this.sandbox.id,
+        plan.storagePrefix,
+        currentGen,
+        this.syncedGenTtlSeconds(),
+      );
+      return;
+    }
+
+    // Re-scan only changed paths' local hashes so we never clobber locally modified files.
+    const localHashes = new Map<string, string>();
+    const existingRels = toFetch.filter((i) => baseline.has(i.relPath));
+    for (let i = 0; i < existingRels.length; i += DELTA_EXEC_BATCH_SIZE) {
+      const batch = existingRels.slice(i, i + DELTA_EXEC_BATCH_SIZE);
+      const hashRes = await this.sandbox.exec(
+        `cd ${shellQuote(plan.mountPath)} && sha256sum -z -- ${batch.map((b) => shellQuote(b.relPath)).join(" ")} 2>/dev/null || true`,
+        { workingDirectory: "/", timeoutSeconds: 30 },
+      );
+      if (hashRes.exitCode === 0) {
+        for (const rec of parseSha256ZOutput(hashRes.stdout)) {
+          localHashes.set(rec.relPath, rec.hash);
+        }
+      }
+    }
+
+    const safeToPull: PullCandidate[] = [];
+    for (const item of toFetch) {
+      const prev = baseline.get(item.relPath);
+      const diskHash = localHashes.get(item.relPath);
+      // Skip if file was modified locally since baseline (let pushAll conflict logic handle it).
+      if (prev && diskHash && diskHash !== prev.hash) continue;
+      safeToPull.push(item);
+    }
+
+    const totalBytesRef = { value: 0 };
+    if (safeToPull.length > 0) {
+      const canDirect = await this.ensureDirectTransferProbed(summary);
+      let pulledOk = false;
+      if (canDirect && this.isDirectTransferEnabled) {
+        pulledOk = (await this.downloadFilesDirect(safeToPull, plan.mountPath, summary)) === "ok";
+        if (pulledOk) {
+          for (let i = 0; i < safeToPull.length; i += DELTA_EXEC_BATCH_SIZE) {
+            const batch = safeToPull.slice(i, i + DELTA_EXEC_BATCH_SIZE);
+            const hashRes = await this.sandbox.exec(
+              `cd ${shellQuote(plan.mountPath)} && sha256sum -z -- ${batch.map((b) => shellQuote(b.relPath)).join(" ")} 2>/dev/null`,
+              { workingDirectory: "/", timeoutSeconds: 30 },
+            );
+            const hashes = new Map(
+              hashRes.exitCode === 0
+                ? parseSha256ZOutput(hashRes.stdout).map((r) => [r.relPath, r.hash])
+                : [],
+            );
+            for (const item of batch) {
+              const hash = hashes.get(item.relPath);
+              if (hash) {
+                baseline.set(item.relPath, {
+                  hash,
+                  size: item.size,
+                  ...(item.etag ? { etag: item.etag } : {}),
+                });
+              }
+              summary.pulledFiles += 1;
+              summary.pulledBytes += item.size;
+            }
+          }
+        }
+      }
+      if (!pulledOk) {
+        await this.pullPlanServerRelayed(plan, safeToPull, baseline, totalBytesRef, summary);
+      }
+    }
+    this.pulledGens.set(plan.storagePrefix, currentGen);
+    await setSandboxSyncedGen(
+      this.sandbox.id,
+      plan.storagePrefix,
+      currentGen,
+      this.syncedGenTtlSeconds(),
+    );
+  }
+
+  /**
+   * Pack dirty workspace `.tar.gz` baselines once before idle container kill.
+   */
+  async packDirtyArchives(): Promise<number> {
+    const summary: SyncSummary = {
+      pulledFiles: 0,
+      pulledBytes: 0,
+      pushedFiles: 0,
+      deletedFiles: 0,
+      skippedFiles: 0,
+      warnings: [],
+    };
+    const canDirect = await this.ensureDirectTransferProbed(summary);
+    if (!canDirect || !this.isDirectTransferEnabled) return 0;
+    let packedCount = 0;
+    for (const plan of this.plans) {
+      if (!plan.writable) continue;
+      const currentGen = await getWorkspaceArchiveGen(plan.storagePrefix);
+      const pointer = await getWorkspaceArchivePointer(plan.storagePrefix);
+      if (pointer && pointer.gen === currentGen) continue;
+      const scanRes = await this.sandbox.exec(
+        buildBatchedScanCommand(plan.mountPath, SANDBOX_MAX_FILE_BYTES),
+        { workingDirectory: "/", timeoutSeconds: 60 },
+      );
+      if (scanRes.exitCode !== 0) continue;
+      const baseline = new Map<string, BaselineEntry>();
+      for (const rec of parseBatchedScanOutput(scanRes.stdout)) {
+        baseline.set(rec.relPath, { hash: rec.hash, size: rec.size });
+      }
+      if (baseline.size === 0) continue;
+      if (typeof this.storage.list === "function") {
+        const objects = await this.storage
+          .list(plan.storagePrefix, { limit: SANDBOX_MAX_FILES_PER_WORKSPACE * 2 })
+          .catch(() => []);
+        const prefixWithSlash = `${plan.storagePrefix}/`;
+        for (const obj of objects) {
+          const rel = obj.key.startsWith(prefixWithSlash) ? obj.key.slice(prefixWithSlash.length) : "";
+          const entry = rel ? baseline.get(rel) : undefined;
+          const etag = normalizeEtag(obj.etag);
+          if (entry && etag) entry.etag = etag;
+        }
+      }
+      const packed = await this.tryPublishArchive(
+        plan,
+        currentGen,
+        baseline,
+        summary,
+        "idle teardown",
+        { mode: "monotonic" },
+      );
+      if (packed) packedCount += 1;
+    }
+    return packedCount;
+  }
+
+  /**
    * Mirror a single cloud `write_file`/`edit_file` into the already-booted
    * sandbox so subsequent `exec` commands see the update immediately.
    */
@@ -1308,6 +1590,14 @@ export class SandboxSyncSession {
     };
     if (!this.pulled) return summary;
 
+    return withRedisLock(
+      `ovo:sandbox:push:${this.sandbox.id}`,
+      () => this.pushAllUnlocked(summary),
+      { ttlSeconds: 60, waitMs: 30_000 },
+    );
+  }
+
+  private async pushAllUnlocked(summary: SyncSummary): Promise<SyncSummary> {
     await this.ensureDirectTransferProbed(summary, { allowRetryMissingTools: true });
     const maxTotalBytes = this.maxTotalBytes();
     let reservedBytes = 0;
@@ -1317,8 +1607,6 @@ export class SandboxSyncSession {
       await withStoragePrefixLock(plan.storagePrefix, async () => {
         const baseline = this.baselines.get(plan.mountPath) ?? new Map<string, BaselineEntry>();
         this.baselines.set(plan.mountPath, baseline);
-        const pulledGen = this.pulledGens.get(plan.storagePrefix);
-        const startGen = await getWorkspaceArchiveGen(plan.storagePrefix);
 
         const activeMaxFileBytes = this.isDirectTransferEnabled
           ? SANDBOX_MAX_FILE_BYTES
@@ -1561,26 +1849,27 @@ export class SandboxSyncSession {
 
         if (hasChanges) {
           const nextGen = await invalidateWorkspaceArchive(plan.storagePrefix);
-          const noExternalWrites =
-            !hasConflict &&
-            !truncated &&
-            pulledGen !== undefined &&
-            startGen === pulledGen &&
-            nextGen === startGen + 1;
-          if (noExternalWrites && this.isDirectTransferEnabled && baseline.size > 0) {
-            const packed = await this.tryPublishArchive(
-              plan,
-              nextGen,
-              baseline,
-              summary,
-              "push baseline",
-            );
-            if (packed) this.pulledGens.set(plan.storagePrefix, nextGen);
-          }
+          this.pulledGens.set(plan.storagePrefix, nextGen);
+          await setSandboxSyncedGen(
+            this.sandbox.id,
+            plan.storagePrefix,
+            nextGen,
+            this.syncedGenTtlSeconds(),
+          );
         }
       });
     }
 
     return summary;
   }
+}
+
+export async function packDirtyWorkspacesOnIdle(
+  sandbox: SandboxInstance,
+  storage: SyncStorage,
+  plans: SandboxMountPlan[],
+): Promise<number> {
+  if (plans.length === 0) return 0;
+  const session = new SandboxSyncSession(sandbox, storage, plans);
+  return session.packDirtyArchives();
 }

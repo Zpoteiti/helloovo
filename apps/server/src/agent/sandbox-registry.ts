@@ -37,18 +37,71 @@ interface EvictSandboxMessage {
 
 const WARM_HASH_KEY = "ovo:sandbox:warm";
 const WARM_BUSY_TTL_SECONDS = 600;
+const IDLE_SWEEP_LOCK_KEY = "ovo:sandbox:idle-sweep-lock";
+const IDLE_SWEEP_THROTTLE_SECONDS = 30;
+const TEARDOWN_GUARD_TTL_SECONDS = 120;
 
-const RELEASE_BUSY_LUA = `
-if redis.call("get", KEYS[1]) == ARGV[1] then
-  return redis.call("del", KEYS[1])
-else
-  return 0
+const ACQUIRE_SHARED_LEASE_LUA = `
+if redis.call("exists", KEYS[2]) == 1 then
+  return -1
 end
+local nowMs = tonumber(ARGV[2])
+local entries = redis.call("hgetall", KEYS[1])
+for i = 1, #entries, 2 do
+  local exp = tonumber(entries[i + 1])
+  if not exp or exp <= nowMs then
+    redis.call("hdel", KEYS[1], entries[i])
+  end
+end
+redis.call("hset", KEYS[1], ARGV[1], ARGV[3])
+redis.call("expire", KEYS[1], ARGV[4])
+return redis.call("hlen", KEYS[1])
 `;
 
-const RENEW_BUSY_LUA = `
+const RENEW_SHARED_LEASE_LUA = `
+local cur = redis.call("hget", KEYS[1], ARGV[1])
+if not cur then
+  return 0
+end
+redis.call("hset", KEYS[1], ARGV[1], ARGV[2])
+redis.call("expire", KEYS[1], ARGV[3])
+return 1
+`;
+
+const RELEASE_SHARED_LEASE_LUA = `
+local removed = redis.call("hdel", KEYS[1], ARGV[1])
+if redis.call("hlen", KEYS[1]) == 0 then
+  redis.call("del", KEYS[1])
+end
+return removed
+`;
+
+const ACQUIRE_TEARDOWN_GUARD_LUA = `
+if redis.call("exists", KEYS[2]) == 1 then
+  return 0
+end
+local nowMs = tonumber(ARGV[2])
+local entries = redis.call("hgetall", KEYS[1])
+local alive = 0
+for i = 1, #entries, 2 do
+  local exp = tonumber(entries[i + 1])
+  if not exp or exp <= nowMs then
+    redis.call("hdel", KEYS[1], entries[i])
+  else
+    alive = alive + 1
+  end
+end
+if alive > 0 then
+  return 0
+end
+redis.call("del", KEYS[1])
+redis.call("set", KEYS[2], ARGV[1], "EX", ARGV[3])
+return 1
+`;
+
+const RELEASE_TEARDOWN_GUARD_LUA = `
 if redis.call("get", KEYS[1]) == ARGV[1] then
-  return redis.call("expire", KEYS[1], ARGV[2])
+  return redis.call("del", KEYS[1])
 else
   return 0
 end
@@ -58,27 +111,63 @@ function warmConvKey(conversationId: string): string {
   return `ovo:sandbox:conv:${conversationId}`;
 }
 
-function warmBusyKey(sandboxId: string): string {
-  return `ovo:sandbox:busy:${sandboxId}`;
+function warmLeasesKey(sandboxId: string): string {
+  return `ovo:sandbox:leases:${sandboxId}`;
+}
+
+function warmTeardownKey(sandboxId: string): string {
+  return `ovo:sandbox:teardown:${sandboxId}`;
 }
 
 const activeSandboxes = new Map<string, ActiveSandboxEntry>();
-/** Locally owned warm busy locks (`sandboxId -> runId`) renewed on replica heartbeat. */
-const ownedWarmLocks = new Map<string, string>();
+/** Locally owned shared leases (`sandboxId -> Set<leaseToken>`) renewed on replica heartbeat. */
+const ownedWarmLeases = new Map<string, Set<string>>();
+/** Optional keep-alive callbacks per sandboxId (e.g. periodic OpenSandbox renew while leased). */
+const leaseRenewCallbacks = new Map<string, () => Promise<void>>();
 let unsubscribeEvict: (() => void) | null = null;
 let unregisterSandboxHeartbeat: (() => void) | null = null;
 let warmSandboxKiller: ((sandboxId: string, nodeId?: string) => Promise<void>) | null = null;
+let beforeIdleKillHook: ((record: WarmSandboxRecord) => Promise<void>) | null = null;
+let defaultWarmTtlSeconds = 0;
 
-function releaseOwnedWarmLock(sandboxId: string, runId: string): void {
-  if (ownedWarmLocks.get(sandboxId) === runId) {
-    ownedWarmLocks.delete(sandboxId);
+function trackOwnedLease(sandboxId: string, leaseToken: string): void {
+  let set = ownedWarmLeases.get(sandboxId);
+  if (!set) {
+    set = new Set();
+    ownedWarmLeases.set(sandboxId, set);
   }
+  set.add(leaseToken);
+}
+
+function untrackOwnedLease(sandboxId: string, leaseToken: string): void {
+  const set = ownedWarmLeases.get(sandboxId);
+  if (!set) return;
+  set.delete(leaseToken);
+  if (set.size === 0) ownedWarmLeases.delete(sandboxId);
 }
 
 export function setWarmSandboxKiller(
   killer: ((sandboxId: string, nodeId?: string) => Promise<void>) | null,
 ): void {
   warmSandboxKiller = killer;
+}
+
+export function setBeforeIdleKillHook(
+  hook: ((record: WarmSandboxRecord) => Promise<void>) | null,
+): void {
+  beforeIdleKillHook = hook;
+}
+
+export function setWarmSandboxIdleTtlSeconds(ttlSeconds: number): void {
+  defaultWarmTtlSeconds = Math.max(0, Math.floor(ttlSeconds));
+}
+
+export function setSandboxLeaseKeepAlive(
+  sandboxId: string,
+  fn: (() => Promise<void>) | null,
+): void {
+  if (fn) leaseRenewCallbacks.set(sandboxId, fn);
+  else leaseRenewCallbacks.delete(sandboxId);
 }
 
 async function listWarmSandboxRecords(): Promise<WarmSandboxRecord[]> {
@@ -124,53 +213,108 @@ export async function getWarmSandboxForConversation(
 
 export async function acquireWarmSandboxLock(
   sandboxId: string,
-  runId: string,
+  leaseToken: string,
 ): Promise<boolean> {
   try {
     const client = getRedisClient();
-    const ok = await client.set(
-      warmBusyKey(sandboxId),
-      runId,
-      "NX",
-      "EX",
-      WARM_BUSY_TTL_SECONDS,
+    const nowMs = Date.now();
+    const expiresAtMs = nowMs + WARM_BUSY_TTL_SECONDS * 1000;
+    const res = await client.eval(
+      ACQUIRE_SHARED_LEASE_LUA,
+      2,
+      warmLeasesKey(sandboxId),
+      warmTeardownKey(sandboxId),
+      leaseToken,
+      String(nowMs),
+      String(expiresAtMs),
+      String(WARM_BUSY_TTL_SECONDS + 60),
     );
-    if (ok === "OK") {
-      ownedWarmLocks.set(sandboxId, runId);
+    if (Number(res) > 0) {
+      trackOwnedLease(sandboxId, leaseToken);
       return true;
     }
     return false;
   } catch (err) {
-    console.warn(`[sandbox-registry] lock acquire failed sandbox=${sandboxId}`, err);
+    console.warn(`[sandbox-registry] lease acquire failed sandbox=${sandboxId}`, err);
     return false;
   }
 }
 
 export async function releaseWarmSandboxLock(
   sandboxId: string,
-  runId: string,
+  leaseToken: string,
 ): Promise<void> {
-  releaseOwnedWarmLock(sandboxId, runId);
+  untrackOwnedLease(sandboxId, leaseToken);
   try {
     const client = getRedisClient();
-    await client.eval(RELEASE_BUSY_LUA, 1, warmBusyKey(sandboxId), runId);
+    await client.eval(RELEASE_SHARED_LEASE_LUA, 1, warmLeasesKey(sandboxId), leaseToken);
   } catch {
-    // Ignore transient Redis errors; lock expires automatically.
+    // Ignore transient Redis errors; lease expires automatically.
+  }
+}
+
+export async function acquireWarmSandboxTeardownGuard(
+  sandboxId: string,
+  guardToken: string,
+): Promise<boolean> {
+  try {
+    const client = getRedisClient();
+    const res = await client.eval(
+      ACQUIRE_TEARDOWN_GUARD_LUA,
+      2,
+      warmLeasesKey(sandboxId),
+      warmTeardownKey(sandboxId),
+      guardToken,
+      String(Date.now()),
+      String(TEARDOWN_GUARD_TTL_SECONDS),
+    );
+    return Number(res) === 1;
+  } catch (err) {
+    console.warn(`[sandbox-registry] teardown guard failed sandbox=${sandboxId}`, err);
+    return false;
+  }
+}
+
+export async function releaseWarmSandboxTeardownGuard(
+  sandboxId: string,
+  guardToken: string,
+): Promise<void> {
+  try {
+    const client = getRedisClient();
+    await client.eval(RELEASE_TEARDOWN_GUARD_LUA, 1, warmTeardownKey(sandboxId), guardToken);
+  } catch {
+    // Ignore transient Redis errors; guard expires automatically.
+  }
+}
+
+export async function getActiveWarmLeaseCount(sandboxId: string): Promise<number> {
+  try {
+    const client = getRedisClient();
+    const raw = await client.hgetall(warmLeasesKey(sandboxId));
+    const nowMs = Date.now();
+    let count = 0;
+    for (const [token, expRaw] of Object.entries(raw)) {
+      const exp = Number(expRaw);
+      if (Number.isFinite(exp) && exp > nowMs) count += 1;
+      else await client.hdel(warmLeasesKey(sandboxId), token).catch(() => undefined);
+    }
+    return count;
+  } catch {
+    return 0;
   }
 }
 
 /**
- * Release any warm-sandbox busy lock currently owned by `runId` (using Lua
- * compare-and-del so locks held by other live runs are never disturbed).
+ * Release any warm-sandbox shared lease currently owned by `leaseToken` (using Lua
+ * so leases held by other live holders are never disturbed).
  */
 export async function releaseWarmSandboxLockByRunId(
-  runId: string,
+  leaseToken: string,
 ): Promise<number> {
-  if (!runId) return 0;
-  for (const [sandboxId, ownerRunId] of ownedWarmLocks.entries()) {
-    if (ownerRunId === runId) {
-      ownedWarmLocks.delete(sandboxId);
-    }
+  if (!leaseToken) return 0;
+  for (const [sandboxId, tokens] of ownedWarmLeases.entries()) {
+    tokens.delete(leaseToken);
+    if (tokens.size === 0) ownedWarmLeases.delete(sandboxId);
   }
   try {
     const client = getRedisClient();
@@ -178,23 +322,23 @@ export async function releaseWarmSandboxLockByRunId(
     let released = 0;
     for (const rec of records) {
       const res = await client.eval(
-        RELEASE_BUSY_LUA,
+        RELEASE_SHARED_LEASE_LUA,
         1,
-        warmBusyKey(rec.sandboxId),
-        runId,
+        warmLeasesKey(rec.sandboxId),
+        leaseToken,
       );
       if (Number(res) > 0) released += 1;
     }
     return released;
   } catch (err) {
-    console.warn(`[sandbox-registry] lock release by run failed run=${runId}`, err);
+    console.warn(`[sandbox-registry] lease release by run failed run=${leaseToken}`, err);
     return 0;
   }
 }
 
 export async function registerWarmSandbox(
   record: WarmSandboxRecord,
-  runId: string,
+  leaseToken: string,
   ttlSeconds: number,
 ): Promise<void> {
   try {
@@ -203,8 +347,10 @@ export async function registerWarmSandbox(
     if (!record.ephemeral && record.conversationId) {
       await client.set(warmConvKey(record.conversationId), record.sandboxId, "EX", ttlSeconds);
     }
-    await client.set(warmBusyKey(record.sandboxId), runId, "EX", WARM_BUSY_TTL_SECONDS);
-    ownedWarmLocks.set(record.sandboxId, runId);
+    const expiresAtMs = Date.now() + WARM_BUSY_TTL_SECONDS * 1000;
+    await client.hset(warmLeasesKey(record.sandboxId), leaseToken, String(expiresAtMs));
+    await client.expire(warmLeasesKey(record.sandboxId), WARM_BUSY_TTL_SECONDS + 60);
+    trackOwnedLease(record.sandboxId, leaseToken);
   } catch (err) {
     console.warn(`[sandbox-registry] register failed sandbox=${record.sandboxId}`, err);
   }
@@ -212,12 +358,12 @@ export async function registerWarmSandbox(
 
 export async function parkWarmSandbox(
   record: WarmSandboxRecord,
-  runId: string,
+  leaseToken: string,
   ttlSeconds: number,
 ): Promise<void> {
   try {
     const client = getRedisClient();
-    // Do not resurrect a container that was evicted while this run was active.
+    // Do not resurrect a container that was evicted while this holder was active.
     const existing = await client.hget(WARM_HASH_KEY, record.sandboxId);
     if (!existing) return;
     const updated: WarmSandboxRecord = { ...record, lastUsedAt: Date.now() };
@@ -226,7 +372,7 @@ export async function parkWarmSandbox(
   } catch (err) {
     console.warn(`[sandbox-registry] park failed sandbox=${record.sandboxId}`, err);
   } finally {
-    await releaseWarmSandboxLock(record.sandboxId, runId);
+    await releaseWarmSandboxLock(record.sandboxId, leaseToken);
   }
 }
 
@@ -234,7 +380,8 @@ export async function removeWarmSandbox(
   sandboxId: string,
   conversationId?: string,
 ): Promise<void> {
-  ownedWarmLocks.delete(sandboxId);
+  ownedWarmLeases.delete(sandboxId);
+  leaseRenewCallbacks.delete(sandboxId);
   try {
     const client = getRedisClient();
     await client.hdel(WARM_HASH_KEY, sandboxId);
@@ -244,9 +391,30 @@ export async function removeWarmSandbox(
         await client.del(warmConvKey(conversationId));
       }
     }
-    await client.del(warmBusyKey(sandboxId));
+    await client.del(warmLeasesKey(sandboxId));
   } catch {
     // Best-effort cleanup.
+  }
+}
+
+async function teardownIdleRecord(
+  rec: WarmSandboxRecord,
+  guardToken: string,
+  killById: (sandboxId: string, nodeId?: string) => Promise<void>,
+): Promise<boolean> {
+  const guarded = await acquireWarmSandboxTeardownGuard(rec.sandboxId, guardToken);
+  if (!guarded) return false;
+  try {
+    if (beforeIdleKillHook && !rec.ephemeral) {
+      await beforeIdleKillHook(rec).catch((err) => {
+        console.warn(`[sandbox-registry] beforeIdleKill failed sandbox=${rec.sandboxId}`, err);
+      });
+    }
+    await removeWarmSandbox(rec.sandboxId, rec.conversationId);
+    await killById(rec.sandboxId, rec.nodeId).catch(() => undefined);
+    return true;
+  } finally {
+    await releaseWarmSandboxTeardownGuard(rec.sandboxId, guardToken);
   }
 }
 
@@ -262,19 +430,8 @@ export async function evictLruWarmSandboxIfNeeded(opts: {
   const alive: WarmSandboxRecord[] = [];
   for (const rec of records) {
     if (now - rec.lastUsedAt > maxIdleMs) {
-      const probeLock = `exp-${REPLICA_ID}-${crypto.randomUUID()}`;
-      const locked = await acquireWarmSandboxLock(rec.sandboxId, probeLock);
-      if (!locked) {
-        alive.push(rec);
-        continue;
-      }
-      try {
-        await removeWarmSandbox(rec.sandboxId, rec.conversationId);
-        await opts.killById(rec.sandboxId, rec.nodeId).catch(() => undefined);
-      } finally {
-        await releaseWarmSandboxLock(rec.sandboxId, probeLock);
-      }
-      continue;
+      const guard = `exp-${REPLICA_ID}-${crypto.randomUUID()}`;
+      if (await teardownIdleRecord(rec, guard, opts.killById)) continue;
     }
     alive.push(rec);
   }
@@ -284,20 +441,48 @@ export async function evictLruWarmSandboxIfNeeded(opts: {
   let remaining = alive.length;
   for (const candidate of alive) {
     if (remaining < opts.maxActive) return;
-    const probeLock = `lru-${REPLICA_ID}-${crypto.randomUUID()}`;
-    const locked = await acquireWarmSandboxLock(candidate.sandboxId, probeLock);
-    if (!locked) continue;
-    try {
-      await removeWarmSandbox(candidate.sandboxId, candidate.conversationId);
-      await opts.killById(candidate.sandboxId, candidate.nodeId).catch(() => undefined);
+    const guard = `lru-${REPLICA_ID}-${crypto.randomUUID()}`;
+    if (await teardownIdleRecord(candidate, guard, opts.killById)) {
       remaining -= 1;
-    } finally {
-      await releaseWarmSandboxLock(candidate.sandboxId, probeLock);
     }
   }
   if (remaining >= opts.maxActive) {
     throw new Error("OpenSandbox max active sandboxes reached");
   }
+}
+
+export async function sweepIdleWarmSandboxes(opts?: {
+  warmTtlSeconds?: number;
+  killById?: (sandboxId: string, nodeId?: string) => Promise<void>;
+  skipThrottle?: boolean;
+}): Promise<number> {
+  const ttlSeconds = opts?.warmTtlSeconds ?? defaultWarmTtlSeconds;
+  const killer = opts?.killById ?? warmSandboxKiller;
+  if (ttlSeconds <= 0 || !killer) return 0;
+  if (!opts?.skipThrottle) {
+    try {
+      const claimed = await getRedisClient().set(
+        IDLE_SWEEP_LOCK_KEY,
+        REPLICA_ID,
+        "NX",
+        "EX",
+        IDLE_SWEEP_THROTTLE_SECONDS,
+      );
+      if (claimed !== "OK") return 0;
+    } catch {
+      return 0;
+    }
+  }
+  const now = Date.now();
+  const maxIdleMs = Math.max(ttlSeconds, 60) * 1000;
+  const records = await listWarmSandboxRecords();
+  let swept = 0;
+  for (const rec of records) {
+    if (now - rec.lastUsedAt <= maxIdleMs) continue;
+    const guard = `idle-${REPLICA_ID}-${crypto.randomUUID()}`;
+    if (await teardownIdleRecord(rec, guard, killer)) swept += 1;
+  }
+  return swept;
 }
 
 async function evictIdleWarmSandboxesMatching(
@@ -354,39 +539,45 @@ async function evictLocalSandboxesForUser(userId: string): Promise<number> {
 }
 
 /**
- * Renew TTL on warm busy locks held locally by this replica, using Lua
- * compare-and-expire so locks stolen by or held on another replica are untouched.
+ * Renew TTL on all shared warm leases held locally by this replica, plus run
+ * any active container keep-alive renew callback.
  */
 export async function renewOwnedWarmSandboxLocks(): Promise<number> {
-  if (ownedWarmLocks.size === 0) return 0;
+  if (ownedWarmLeases.size === 0) return 0;
   let client: ReturnType<typeof getRedisClient>;
   try {
     client = getRedisClient();
   } catch {
     return 0;
   }
-  const entries = [...ownedWarmLocks.entries()];
+  const expiresAtMs = Date.now() + WARM_BUSY_TTL_SECONDS * 1000;
+  const tasks: Array<Promise<void>> = [];
   let renewed = 0;
-  await Promise.all(
-    entries.map(async ([sandboxId, runId]) => {
-      try {
-        const res = await client.eval(
-          RENEW_BUSY_LUA,
-          1,
-          warmBusyKey(sandboxId),
-          runId,
-          String(WARM_BUSY_TTL_SECONDS),
-        );
-        if (Number(res) > 0) {
-          renewed += 1;
-        } else {
-          releaseOwnedWarmLock(sandboxId, runId);
-        }
-      } catch {
-        // Best-effort; transient Redis errors should not drop ownership or break heartbeats.
-      }
-    }),
-  );
+  for (const [sandboxId, tokens] of [...ownedWarmLeases.entries()]) {
+    for (const leaseToken of [...tokens]) {
+      tasks.push(
+        client
+          .eval(
+            RENEW_SHARED_LEASE_LUA,
+            1,
+            warmLeasesKey(sandboxId),
+            leaseToken,
+            String(expiresAtMs),
+            String(WARM_BUSY_TTL_SECONDS + 60),
+          )
+          .then((res) => {
+            if (Number(res) > 0) renewed += 1;
+            else untrackOwnedLease(sandboxId, leaseToken);
+          })
+          .catch(() => undefined),
+      );
+    }
+    const keepAlive = leaseRenewCallbacks.get(sandboxId);
+    if (keepAlive) {
+      tasks.push(keepAlive().catch(() => undefined));
+    }
+  }
+  await Promise.all(tasks);
   return renewed;
 }
 
@@ -409,6 +600,7 @@ export function initSandboxRegistryCluster(): void {
   unregisterSandboxHeartbeat?.();
   unregisterSandboxHeartbeat = registerHeartbeatCallback(async () => {
     await renewOwnedWarmSandboxLocks();
+    await sweepIdleWarmSandboxes();
   });
 }
 

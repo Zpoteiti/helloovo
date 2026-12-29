@@ -1096,6 +1096,9 @@ async function executeRun(runId: string): Promise<void> {
           };
         }
         const taskAbort = execInput.adopted?.abort ?? new AbortController();
+        // Synchronously hold a sandbox lease before returning so parent run cleanup
+        // never tears down or nulls syncSession while this cloud command runs.
+        const releaseSandboxLease = isCloud ? managedSandbox.holdLease() : null;
         const timeoutMs = Math.min(BACKGROUND_EXEC_TIMEOUT_MS, execInput.timeoutSeconds * 1000);
         const liveOutput = createLiveOutputTail(REMOTE_EXEC_BUFFER_MAX_CHARS);
         registerBackgroundTask({
@@ -1361,6 +1364,12 @@ async function executeRun(runId: string): Promise<void> {
             }
             const msg = error instanceof Error ? error.message : String(error);
             await finishExec("failed", "", "exec_error", msg);
+          } finally {
+            if (releaseSandboxLease) {
+              await releaseSandboxLease().catch((err) => {
+                console.warn(`[tasks] sandbox lease release failed task=${taskId}`, err);
+              });
+            }
           }
         })();
 
@@ -1593,6 +1602,14 @@ async function executeRun(runId: string): Promise<void> {
         }
         const freshWakeups: ModelMessage[] = [];
         if (fresh.length > 0) {
+          if (
+            managedSandbox.getWarmSandbox() &&
+            fresh.some((n) => (n.noticeKind ?? "completed") === "completed")
+          ) {
+            await managedSandbox.refreshFromRemote().catch((err) => {
+              console.warn(`[runtime] warm sandbox refresh failed conv=${run.conversationId}`, err);
+            });
+          }
           const text = fresh.map(formatBackgroundTaskNotice).join("\n\n");
           freshWakeups.push({ role: "user", content: text });
           await persistStepItems([
