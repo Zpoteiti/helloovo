@@ -506,4 +506,13 @@ export const zhApp = {
   "chat.queuedCancel": "取消",
   "chat.queuedSendWhileRunning": "加入队列（当前轮结束后发送）",
   "chat.queuedAttachments": "{count} 个附件",
+  "devices.manualTitle": "手动 / 离线安装",
+  "devices.manualStep1Title": "下载守护进程包",
+  "devices.manualStep1Body": "对于仅限局域网或离线机器，请确保已安装 Node.js ≥ 24，并从 GitHub Releases 下载 ovo-daemon.mjs（及 ovo-daemon.mjs.sha256）；若局域网可访问，也可直接从你的服务器下载。",
+  "devices.manualReleasesLink": "GitHub Releases",
+  "devices.manualStep2Title": "校验文件哈希",
+  "devices.manualStep2Note": "若直接从你自己的服务器复制，此步可选。若从 {bundleUrl} 下载，请对照 {checksumUrl} 校验。",
+  "devices.manualStep3Title": "配对到此服务器",
+  "devices.manualStep4Title": "启动并在后台运行",
+  "devices.manualStep4Note": "可使用 nohup 或 systemd --user 保持后台常驻。本地 MCP 配置位于 ~/.helloovo/mcp.json。",
 } as const;
