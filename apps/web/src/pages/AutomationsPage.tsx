@@ -4,7 +4,6 @@ import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { Button, InlineAlert, PageHeader, Spinner } from "../components/ui";
 import { HeartbeatCard } from "../components/automations/HeartbeatCard";
-import { DreamCard } from "../components/automations/DreamCard";
 import { CronsCard, WebhooksCard } from "../components/automations/CronsWebhooks";
 import { RunsList } from "../components/automations/RunsList";
 
@@ -51,10 +50,7 @@ export function AutomationsPage() {
           <>
             <HeartbeatCard config={data?.heartbeat} />
             <CronsCard crons={data?.crons ?? []} />
-            <div className="grid gap-4 lg:grid-cols-2">
-              <DreamCard config={data?.dream} />
-              <WebhooksCard webhooks={data?.webhooks ?? []} />
-            </div>
+            <WebhooksCard webhooks={data?.webhooks ?? []} />
             <RunsList runs={data?.runs ?? []} />
           </>
         )}
