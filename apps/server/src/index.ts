@@ -17,7 +17,16 @@ import {
   reapStaleRuns,
 } from "./agent/runtime.js";
 import { createSandboxProvider } from "./agent/sandbox.js";
-import { setWarmSandboxKiller } from "./agent/sandbox-registry.js";
+import {
+  setBeforeIdleKillHook,
+  setWarmSandboxIdleTtlSeconds,
+  setWarmSandboxKiller,
+} from "./agent/sandbox-registry.js";
+import {
+  packDirtyWorkspacesOnIdle,
+  resolveSandboxMountPlans,
+} from "./agent/sandbox-sync.js";
+import { listAccessibleWorkspacesForUser } from "./security/access.js";
 import { reapStaleVoiceCalls } from "./voice/registry.js";
 import { S3WorkspaceStorage, workspaceStorage } from "./storage/index.js";
 import {
@@ -44,10 +53,24 @@ try {
 const warmSandboxProvider = createSandboxProvider();
 if (warmSandboxProvider.connect) {
   const connect = warmSandboxProvider.connect.bind(warmSandboxProvider);
+  setWarmSandboxIdleTtlSeconds(warmSandboxProvider.warmTtlSeconds ?? 0);
   setWarmSandboxKiller(async (sandboxId, nodeId) => {
     const handle = await connect(sandboxId, nodeId);
     try {
       await handle.kill();
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+  });
+  setBeforeIdleKillHook(async (record) => {
+    if (!record.userId || record.mountedWorkspaceIds.length === 0) return;
+    const accessible = await listAccessibleWorkspacesForUser(record.userId);
+    const mountedSet = new Set(record.mountedWorkspaceIds);
+    const plans = resolveSandboxMountPlans(accessible.filter((ws) => mountedSet.has(ws.id)));
+    if (plans.length === 0) return;
+    const handle = await connect(record.sandboxId, record.nodeId);
+    try {
+      await packDirtyWorkspacesOnIdle(handle, workspaceStorage, plans);
     } finally {
       await handle.close().catch(() => undefined);
     }
