@@ -1,4 +1,5 @@
 import { and, eq } from "drizzle-orm";
+import type { TriggerSource } from "@helloovo/shared";
 import { db } from "../db/index.js";
 import { mcpServers, members } from "../db/schema.js";
 import { appendMessage, findConversationById } from "../db/conversation-repo.js";
@@ -24,6 +25,30 @@ import {
 } from "../channels/attachments.js";
 import { callSelfConfigTool, isSelfConfigTool } from "./self-tools.js";
 import type { ToolContext } from "./tools.js";
+
+/** Whether a run trigger executes without a human interactively watching the session. */
+export function isUnattendedTrigger(triggerSource: TriggerSource): boolean {
+  return (
+    triggerSource !== "web" &&
+    triggerSource !== "im" &&
+    triggerSource !== "approval_resume"
+  );
+}
+
+/** Project DB `saved_approvals` rows into the permission engine / ToolContext shape. */
+export function mapSavedApprovalRows(
+  rows: ReadonlyArray<{
+    toolPattern: string;
+    commandPattern: string | null;
+    targetDevice: string | null;
+  }>,
+): NonNullable<ToolContext["savedApprovals"]> {
+  return rows.map((row) => ({
+    toolPattern: row.toolPattern,
+    commandPattern: row.commandPattern ?? undefined,
+    targetDevice: row.targetDevice,
+  }));
+}
 
 /**
  * Single source of truth for matching an unqualified/qualified device tool name

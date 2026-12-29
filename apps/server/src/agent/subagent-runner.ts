@@ -44,10 +44,7 @@ import { hasActiveRunHandle } from "./active-runs.js";
 import { partsToModelMessages } from "./message-mapping.js";
 import { normalizeMessagesForProvider, resolveReasoningOption } from "./message-normalizer.js";
 import { createLanguageModel } from "../models/registry.js";
-import {
-  isSystemFreeCredentialId,
-  recordSystemFreeTokenUsage,
-} from "../models/system-free.js";
+import { isSystemFreeCredentialId } from "../models/system-free.js";
 import {
   resolveSubagentModel,
   validateReasoningForModel,
@@ -62,17 +59,14 @@ import {
   type ToolContext,
 } from "./tools.js";
 import {
-  buildStepMessageBatch,
-  computeStepUsageCost,
   createManagedSandbox,
-  extractStepReasoning,
-  recordStepUsageLedger,
+  prepareCompletedStep,
+  recordCompletedStepUsage,
   resolveChatModelCapabilities,
   resolvePdfSupport,
   resolveVisionSupport,
   unwrapMcpPayload,
   type ManagedSandbox,
-  type PersistedStepToolCall,
 } from "./execution-helpers.js";
 import { hasActiveVoiceCallAsync } from "../voice/registry.js";
 
@@ -474,84 +468,37 @@ async function executeSubagentTurn(input: {
     tools: subTools,
     stopWhen: stepCountIs(input.maxSteps),
     onStepFinish: async (step) => {
-      const usage = step.usage;
-      const inputTokens = usage.inputTokens ?? 0;
-      const outputTokens = usage.outputTokens ?? 0;
-      const cacheReadTokens = usage.inputTokenDetails?.cacheReadTokens ?? 0;
-      const cacheWriteTokens = usage.inputTokenDetails?.cacheWriteTokens ?? 0;
-      const reasoningTokens = usage.outputTokenDetails?.reasoningTokens ?? 0;
-      const costUsd = computeStepUsageCost({
+      const { metrics, batch: itemsToPersist } = prepareCompletedStep({
+        step,
         modelId: subModelId,
         catalogEntry: subCatalog,
         pricingOverride: subOverride,
-        inputTokens,
-        outputTokens,
-        cacheReadTokens,
-        cacheWriteTokens,
+        sourceProvider: subCred.provider,
+        userId: ctx.userId,
       });
       totalSteps += 1;
       totalToolCalls += step.toolCalls?.length ?? 0;
 
       // Persist completed step assistant + paired tool messages atomically
       // so kill/timeout/crash preserves prior steps without orphan tool-calls.
-      const itemsToPersist = buildStepMessageBatch({
-        text: step.text,
-        reasoning: extractStepReasoning(
-          step as {
-            reasoning?: ReadonlyArray<{
-              type?: string;
-              text?: string;
-              providerMetadata?: unknown;
-            }>;
-            reasoningText?: string;
-          },
-        ),
-        sourceProvider: subCred.provider,
-        toolCalls: (step.toolCalls ?? []).map(
-          (tc): PersistedStepToolCall => ({
-            toolCallId: tc.toolCallId,
-            toolName: tc.toolName,
-            input: tc.input,
-            providerMetadata: (tc as { providerMetadata?: Record<string, unknown> })
-              .providerMetadata,
-          }),
-        ),
-        toolResults: (step.toolResults ?? []).map((tr) => ({
-          toolCallId: tr.toolCallId,
-          toolName: tr.toolName,
-          output: tr.output,
-        })),
-        userId: ctx.userId,
-      });
       if (itemsToPersist.length > 0) {
         await queuePersist(async () => {
           await appendMessagesAtomic(subagentConversationId, itemsToPersist);
         });
       }
 
-      if (isSystemFreeCredentialId(subCred.id)) {
-        await recordSystemFreeTokenUsage(ctx.userId, inputTokens + outputTokens);
-      }
-
-      await recordStepUsageLedger({
+      await recordCompletedStepUsage({
         userId: ctx.userId,
         orgId: subCred.orgId ?? null,
         conversationId: ctx.conversationId,
         runId: ctx.runId,
         credentialId: subCred.id,
-        stepNumber: step.stepNumber,
-        provider: step.model.provider,
-        modelId: step.model.modelId,
+        isFreeModel: isSystemFreeCredentialId(subCred.id),
+        step,
         triggerSource: ctx.triggerSource,
-        metrics: {
-          inputTokens,
-          outputTokens,
-          cacheReadTokens,
-          cacheWriteTokens,
-          reasoningTokens,
-          costUsd,
-        },
-      }).catch((err) => console.warn(`[subagent] usage record failed task=${taskId}`, err));
+        metrics,
+        onLedgerError: (err) => console.warn(`[subagent] usage record failed task=${taskId}`, err),
+      });
     },
     prepareStep: async ({ messages: stepMessages }) => {
       const freshSteers = drainSubagentSteers(taskId);
