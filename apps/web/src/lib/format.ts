@@ -150,12 +150,54 @@ export function getBrowserTimezone(): string {
   }
 }
 
-export function detectPlatform(): "win32" | "darwin" | "linux" {
-  const ua = navigator.userAgent.toLowerCase();
-  const platform = (navigator.platform || "").toLowerCase();
-  if (ua.includes("win") || platform.includes("win")) return "win32";
-  if (ua.includes("mac") || platform.includes("mac")) return "darwin";
+export type ClientPlatform = "win32" | "darwin" | "linux" | "mobile";
+export type ClientArch = "x64" | "arm64" | "armv7";
+
+export function detectClientPlatform(
+  userAgent?: string,
+  platform?: string,
+): ClientPlatform {
+  const ua = (
+    userAgent ?? (typeof navigator !== "undefined" ? navigator.userAgent : "")
+  ).toLowerCase();
+  const plat = (
+    platform ?? (typeof navigator !== "undefined" ? navigator.platform : "")
+  ).toLowerCase();
+  if (/android|iphone|ipad|ipod/i.test(ua)) return "mobile";
+  if (ua.includes("win") || plat.includes("win")) return "win32";
+  if (ua.includes("mac") || plat.includes("mac")) return "darwin";
   return "linux";
+}
+
+export function detectPlatform(): "win32" | "darwin" | "linux" {
+  const detected = detectClientPlatform();
+  return detected === "mobile" ? "linux" : detected;
+}
+
+export async function detectClientArch(): Promise<ClientArch | null> {
+  try {
+    const nav = navigator as Navigator & {
+      userAgentData?: {
+        getHighEntropyValues?: (
+          hints: string[],
+        ) => Promise<{ architecture?: string; bitness?: string }>;
+      };
+    };
+    const values = await nav.userAgentData?.getHighEntropyValues?.([
+      "architecture",
+      "bitness",
+    ]);
+    if (!values?.architecture) return null;
+    const arch = values.architecture.toLowerCase();
+    const bitness = String(values.bitness ?? "");
+    if (arch === "arm64" || arch === "aarch64") return "arm64";
+    if (arch === "arm") return bitness === "32" ? "armv7" : "arm64";
+    if (arch === "x86_64" || arch === "amd64" || arch === "x64") return "x64";
+    if (arch === "x86" && bitness === "64") return "x64";
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export interface MemorySection {
