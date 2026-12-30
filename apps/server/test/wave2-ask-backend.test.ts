@@ -224,6 +224,7 @@ describe("ask_question tool & shared events", () => {
         'User answered: "Which database should we use?"="PostgreSQL (Recommended)", "Which checks should run?"="Typecheck, Unit tests"',
     });
     const frozen = createFrozenTools(ctx);
+    expect.assert(frozen.ask_question);
     const modelOut = frozen.ask_question.toModelOutput?.({
       toolCallId: "tc-ok",
       input: { questions: sampleQuestions },
@@ -498,6 +499,48 @@ describe("ask_question cluster store, HTTP routes & cross-replica progress pubsu
     expect(askQuestionRpcChannel("r1")).toBe("ovo:askq:cmd:r1");
   });
 
+  it("does not let a concurrent dismiss steal an answer already claimed in Redis", async () => {
+    const record = {
+      questionId: "q-concurrent", runId: "r-concurrent", conversationId: "conv-1",
+      toolCallId: "tc-race", userId: "user-owner", questions: sampleQuestions,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(), ownerReplicaId: REPLICA_ID,
+    };
+    const waiter = askQuestionManager.registerAndWait(record);
+    await new Promise((resolve) => setImmediate(resolve));
+    const { rawJson } = await lookupPendingQuestion(record.questionId);
+    const [answer, dismiss] = await Promise.all([
+      claimAndResolvePendingQuestion(record, rawJson, { status: "answered", answers: [["SQLite"], ["Typecheck"]] }),
+      claimAndResolvePendingQuestion(record, rawJson, { status: "dismissed" }),
+    ]);
+    expect(answer).toEqual({ claimed: true, resolved: true });
+    expect(dismiss).toEqual({ claimed: false, resolved: false });
+    expect(await waiter).toMatchObject({ status: "answered", answers: [["SQLite"], ["Typecheck"]] });
+    expect((await lookupPendingQuestion(record.questionId)).resolvedStatus).toBe("answered");
+    expect(eventBus.getSince(record.runId).events).toHaveLength(1);
+  });
+
+  it("registers the owner before a question is visible to another replica", async () => {
+    const redis = new InMemoryRedis();
+    setRedisClientsForTests(redis, redis);
+    const record = {
+      questionId: "q-fast", runId: "r-fast", conversationId: "conv-1",
+      toolCallId: "tc-fast", userId: "user-owner", questions: sampleQuestions,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(), ownerReplicaId: REPLICA_ID,
+    };
+    const controller = new AbortController();
+    const set = redis.set.bind(redis);
+    let readyAtFirstWrite = false;
+    vi.spyOn(redis, "set").mockImplementationOnce((key, value, ...args) => {
+      readyAtFirstWrite = askQuestionManager.hasWaiter(record.questionId);
+      return set(key, value, ...args);
+    });
+    const waiter = askQuestionManager.registerAndWait(record, 60_000, controller.signal);
+    controller.abort();
+    expect(await waiter).toMatchObject({ status: "cancelled" });
+    expect(readyAtFirstWrite).toBe(true);
+    expect((await lookupPendingQuestion(record.questionId)).record).toBeNull();
+  });
+
   it("fails closed when Redis eval fails to claim and fallback get throws", async () => {
     const redis = new InMemoryRedis();
     setRedisClientsForTests(redis, redis);
@@ -524,6 +567,7 @@ describe("ask_question cluster store, HTTP routes & cross-replica progress pubsu
     expect(res).toEqual({ claimed: false, resolved: false });
     expect(askQuestionManager.hasWaiter("q-fail-closed")).toBe(true);
     expect(eventBus.getSince("run-fc", 0).events).toHaveLength(0);
+    expect(getSpy).not.toHaveBeenCalled();
     evalSpy.mockRestore();
     getSpy.mockRestore();
     askQuestionManager.resolveLocal("q-fail-closed", { status: "cancelled", reason: "cleanup" });

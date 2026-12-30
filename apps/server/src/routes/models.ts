@@ -15,7 +15,6 @@ import {
 import { config } from "../config.js";
 import { db } from "../db/index.js";
 import {
-  members,
   modelEndpoints,
   modelPricingOverrides,
   organizations,
@@ -31,10 +30,9 @@ import {
   requireOrgAdminRole as requireOrgAdmin,
   requireOrgMember,
 } from "../security/access.js";
-import { findCatalogEntry, getModelCatalog, getCatalogUpdatedAt } from "../models/catalog.js";
+import { getModelCatalog, getCatalogUpdatedAt } from "../models/catalog.js";
 import {
   getGlobalFreeQuotaMetadata,
-  isGlobalProviderCredential,
   isSystemFreeCredentialId,
 } from "../models/system-free.js";
 import {

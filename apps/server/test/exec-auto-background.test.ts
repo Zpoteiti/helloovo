@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createFrozenTools, type ToolContext } from "../src/agent/tools.js";
+import { createFrozenTools, executeFrozenTool, type ToolContext } from "../src/agent/tools.js";
 import type { SandboxExecResult, SandboxInstance } from "../src/agent/sandbox.js";
 
 function makeCtx(overrides: Partial<ToolContext>): ToolContext {
@@ -26,6 +26,42 @@ function makeCtx(overrides: Partial<ToolContext>): ToolContext {
 }
 
 describe("exec auto-background", () => {
+  it.each([false, true])("reacquires an expired sandbox once and syncs only the successful command (auto=%s)", async (auto) => {
+    const expired = new Error("sandbox old not found");
+    const result = { exitCode: 0, stdout: "fresh", stderr: "", timedOut: false };
+    const renew = vi.fn().mockResolvedValue(undefined);
+    const exec = vi.fn().mockRejectedValueOnce(expired).mockResolvedValueOnce(result);
+    const getSandbox = vi.fn().mockResolvedValue({ renew, exec });
+    const invalidateSandbox = vi.fn().mockResolvedValue(undefined);
+    const afterSandboxExec = vi.fn().mockResolvedValue(undefined);
+    const runBackgroundExec = vi.fn();
+    const ctx = makeCtx({
+      getSandbox, invalidateSandbox, afterSandboxExec,
+      runBackgroundExec: auto ? runBackgroundExec : undefined,
+    });
+    expect(await executeFrozenTool(ctx, "exec", { command: "pwd" }, "retry")).toEqual(result);
+    expect(invalidateSandbox).toHaveBeenCalledTimes(1);
+    expect(getSandbox).toHaveBeenCalledTimes(2);
+    expect(renew).toHaveBeenCalledTimes(2);
+    expect(exec).toHaveBeenCalledTimes(2);
+    expect(afterSandboxExec).toHaveBeenCalledTimes(1);
+    expect(runBackgroundExec).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("never retries arbitrary command failures (auto=%s)", async (auto) => {
+    const exec = vi.fn().mockRejectedValue(new Error("workdir: no such file or directory"));
+    const invalidateSandbox = vi.fn();
+    const ctx = makeCtx({
+      getSandbox: vi.fn().mockResolvedValue({ renew: vi.fn(), exec }),
+      invalidateSandbox,
+      runBackgroundExec: auto ? vi.fn() : undefined,
+    });
+    const out = await executeFrozenTool(ctx, "exec", { command: "pwd", cwd: "/missing" }, "once");
+    expect(out).toMatchObject({ ok: false, error: { code: "workdir_not_found" } });
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(invalidateSandbox).not.toHaveBeenCalled();
+  });
+
   it("returns fast cloud commands inline without creating a background task", async () => {
     const afterSandboxExec = vi.fn().mockResolvedValue(undefined);
     const runBackgroundExec = vi.fn();

@@ -6,6 +6,7 @@ import type {
 import {
   REPLICA_ID,
   askQuestionRpcChannel,
+  deleteRedisKeyIfMatch,
   getRedisClient,
   registerRpcHandler,
   sendRpcToReplica,
@@ -15,14 +16,6 @@ import { eventBus } from "./event-bus.js";
 export const ASK_QUESTION_TIMEOUT_MS = 15 * 60_000;
 const RESOLVED_TOMBSTONE_TTL_SECONDS = 300;
 const PENDING_TTL_BUFFER_SECONDS = 60;
-
-const DELETE_IF_MATCH_LUA = `
-if redis.call("get", KEYS[1]) == ARGV[1] then
-  return redis.call("del", KEYS[1])
-else
-  return 0
-end
-`;
 
 export function pendingQuestionKey(questionId: string): string {
   return `ovo:askq:${questionId}`;
@@ -58,7 +51,6 @@ export interface AskQuestionResolution {
 
 interface Waiter {
   record: PendingAskQuestionRecord;
-  rawJson: string;
   resolve: (resolution: AskQuestionResolution) => void;
 }
 
@@ -89,9 +81,9 @@ async function deleteKeyIfMatch(key: string, expectedValue: string): Promise<boo
   const client = tryGetRedis();
   if (!client) return false;
   try {
-    const res = await client.eval(DELETE_IF_MATCH_LUA, 1, key, expectedValue);
-    return Number(res) === 1;
-  } catch {
+    return await deleteRedisKeyIfMatch(key, expectedValue, client);
+  } catch (err) {
+    console.warn(`[ask-question] conditional delete failed key=${key}`, err);
     return false;
   }
 }
@@ -129,25 +121,10 @@ class AskQuestionManager {
     record: PendingAskQuestionRecord,
     timeoutMs: number = ASK_QUESTION_TIMEOUT_MS,
     signal?: AbortSignal,
+    onReady?: () => void,
   ): Promise<AskQuestionResolution> {
     const rawJson = JSON.stringify(record);
-    const ttlSeconds = Math.max(60, Math.ceil(timeoutMs / 1000) + PENDING_TTL_BUFFER_SECONDS);
-    const client = tryGetRedis();
-    if (client) {
-      await client
-        .set(pendingQuestionKey(record.questionId), rawJson, "EX", ttlSeconds)
-        .catch((err) => console.warn(`[ask-question] failed to persist pending question id=${record.questionId}`, err));
-      await client
-        .set(
-          conversationPendingQuestionKey(record.conversationId),
-          record.questionId,
-          "EX",
-          ttlSeconds,
-        )
-        .catch((err) => console.warn(`[ask-question] failed to persist conv question mapping conv=${record.conversationId}`, err));
-    }
-
-    return new Promise((resolve) => {
+    const waiting = new Promise<AskQuestionResolution>((resolve) => {
       let settled = false;
       const finish = (resolution: AskQuestionResolution) => {
         if (settled) return;
@@ -156,12 +133,11 @@ class AskQuestionManager {
         signal?.removeEventListener("abort", onAbort);
         this.waiters.delete(record.questionId);
         this.rememberLocalTombstone(record.questionId, resolution.status);
-        void deleteKeyIfMatch(pendingQuestionKey(record.questionId), rawJson);
-        void deleteKeyIfMatch(
-          conversationPendingQuestionKey(record.conversationId),
-          record.questionId,
-        );
-        void writeTombstone(record.questionId, resolution.status);
+        if (!resolution.emittedByHandler) {
+          void deleteKeyIfMatch(pendingQuestionKey(record.questionId), rawJson);
+          void deleteKeyIfMatch(conversationPendingQuestionKey(record.conversationId), record.questionId);
+          void writeTombstone(record.questionId, resolution.status);
+        }
         resolve(resolution);
       };
       const onAbort = () =>
@@ -187,8 +163,24 @@ class AskQuestionManager {
         }
         signal.addEventListener("abort", onAbort, { once: true });
       }
-      this.waiters.set(record.questionId, { record, rawJson, resolve: finish });
+      this.waiters.set(record.questionId, { record, resolve: finish });
     });
+
+    // Install the RPC waiter before publishing either key. Dispatch both writes
+    // before yielding so an abort cannot leave a late conversation mapping.
+    const client = tryGetRedis();
+    if (client && this.hasWaiter(record.questionId)) {
+      const ttl = Math.max(60, Math.ceil(timeoutMs / 1000) + PENDING_TTL_BUFFER_SECONDS);
+      const results = await Promise.allSettled([
+        client.set(pendingQuestionKey(record.questionId), rawJson, "EX", ttl),
+        client.set(conversationPendingQuestionKey(record.conversationId), record.questionId, "EX", ttl),
+      ]);
+      for (const result of results) {
+        if (result.status === "rejected") console.warn(`[ask-question] failed to persist id=${record.questionId}`, result.reason);
+      }
+    }
+    if (this.hasWaiter(record.questionId)) onReady?.();
+    return waiting;
   }
 
   getPendingLocal(questionId: string): PendingAskQuestionRecord | null {
@@ -278,18 +270,9 @@ export async function claimAndResolvePendingQuestion(
   const client = tryGetRedis();
   if (client && rawJson) {
     const deleted = await deleteKeyIfMatch(pendingQuestionKey(record.questionId), rawJson);
-    if (!deleted) {
-      // Fail closed on Redis errors so two replicas can never double-resolve.
-      let stillPresent: string | null;
-      try {
-        stillPresent = await client.get(pendingQuestionKey(record.questionId));
-      } catch {
-        return { claimed: false, resolved: false };
-      }
-      if (stillPresent !== null || !askQuestionManager.hasWaiter(record.questionId)) {
-        return { claimed: false, resolved: false };
-      }
-    }
+    // A missing key is exactly what a concurrent winner leaves behind.
+    // Its RPC may not have reached the local waiter yet.
+    if (!deleted) return { claimed: false, resolved: false };
     await deleteKeyIfMatch(
       conversationPendingQuestionKey(record.conversationId),
       record.questionId,

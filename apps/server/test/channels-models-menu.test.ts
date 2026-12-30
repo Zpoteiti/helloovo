@@ -101,7 +101,7 @@ describe("3-tier /models menu", () => {
   });
 
   it("navigates Tier 1 Favorites+Sources -> Tier 2 Providers -> Tier 3 paginated models and sets default", async () => {
-    const setDefaultModel = vi.fn(async () => undefined);
+    const setDefaultModel = vi.fn(async (_userId: string, _model: ModelRef) => undefined);
     let lastUsed: ModelRef | null = {
       credentialId: "cred-personal",
       modelId: "gpt-4.1",
@@ -364,5 +364,96 @@ describe("3-tier /models menu", () => {
     expect(result?.reply).toBe(NO_MODEL_VISIBLE_MESSAGE);
     expect(result?.reply.length).toBeGreaterThan(20);
     expect(result?.reply.toLowerCase()).toContain("model");
+  });
+});
+
+describe("model choice side effects", () => {
+  const input = { userId: "u", key: "dm:chat:u", conversationId: "c" };
+
+  it("does not replace a newer search with a slower initial /models response", async () => {
+    const slow = Promise.withResolvers<ModelCandidate[]>();
+    const listCandidates = vi.fn(async () => candidates).mockReturnValueOnce(slow.promise);
+    const menu = new ModelsMenuService({ listCandidates, setDefaultModel: vi.fn() });
+    const first = menu.handleSlashCommand({ ...input, text: "/models" });
+    await menu.handleSlashCommand({ ...input, text: "/models deepseek" });
+    slow.resolve(candidates);
+    expect(await first).toEqual({ handled: true, reply: "" });
+    expect((await menu.handlePendingInput({ ...input, text: "1" }))?.selectedModel?.modelId).toMatch(/^deepseek/);
+  });
+
+  it("drops a cancelled or failed first load", async () => {
+    const listCandidates = vi.fn(async () => candidates);
+    const menu = new ModelsMenuService({ listCandidates, setDefaultModel: vi.fn() });
+    const first = menu.handleSlashCommand({ ...input, text: "/models" });
+    menu.clearPending(input.key);
+    expect(await first).toEqual({ handled: true, reply: "" });
+    listCandidates.mockRejectedValueOnce(new Error("offline"));
+    await expect(menu.handleSlashCommand({ ...input, text: "/models" })).rejects.toThrow("offline");
+    expect(menu.hasPending(input.key)).toBe(false);
+  });
+
+  it("saves a choice once for both scopes when two replies arrive together", async () => {
+    const setDefaultModel = vi.fn(async () => undefined);
+    const menu = new ModelsMenuService({ listCandidates: async () => candidates, setDefaultModel });
+    await menu.handleSlashCommand({ ...input, text: "/models" });
+    const results = await Promise.all([1, 2].map(() => menu.handlePendingInput({ ...input, text: "1" })));
+    expect(setDefaultModel).toHaveBeenCalledExactlyOnceWith("u", {
+      credentialId: "cred-personal", modelId: "gpt-4.1", reasoning: "provider-default",
+    }, "c");
+    expect(results.filter((result) => result?.selectedModel)).toHaveLength(1);
+    expect(menu.hasPending(input.key)).toBe(false);
+  });
+
+  it("cannot resurrect a cancelled menu from a delayed catalog response", async () => {
+    let release!: (value: ModelCandidate[]) => void;
+    const loading = new Promise<ModelCandidate[]>((resolve) => { release = resolve; });
+    const listCandidates = vi.fn(async () => candidates).mockReturnValueOnce(Promise.resolve(candidates))
+      .mockReturnValueOnce(loading);
+    const menu = new ModelsMenuService({ listCandidates, setDefaultModel: vi.fn() });
+    await menu.handleSlashCommand({ ...input, text: "/models" });
+    const pending = menu.handlePendingInput({ ...input, text: "2" });
+    menu.clearPending(input.key);
+    release(candidates);
+    expect((await pending)?.selectedModel).toBeUndefined();
+    expect(menu.hasPending(input.key)).toBe(false);
+  });
+
+  it("does not drop a fresh menu while the previous save finishes", async () => {
+    let finish!: () => void;
+    const saving = new Promise<void>((resolve) => { finish = resolve; });
+    const setDefaultModel = vi.fn(() => saving);
+    const menu = new ModelsMenuService({ listCandidates: async () => candidates, setDefaultModel });
+    await menu.handleSlashCommand({ ...input, text: "/models" });
+    const first = menu.handlePendingInput({ ...input, text: "1" });
+    await vi.waitFor(() => expect(setDefaultModel).toHaveBeenCalledOnce());
+    await menu.handleSlashCommand({ ...input, text: "/models deepseek" });
+    finish();
+    await first;
+    expect(menu.hasPending(input.key)).toBe(true);
+    expect((await menu.handlePendingInput({ ...input, text: "1" }))?.selectedModel?.modelId).toMatch(/^deepseek/);
+  });
+
+  it("preserves the root labels, numbering and back button across channels", async () => {
+    for (const channelKind of ["telegram", "discord"] as const) {
+      const menu = new ModelsMenuService({ channelKind, listCandidates: async () => candidates, setDefaultModel: vi.fn() });
+      const root = await menu.handleSlashCommand({ ...input, text: "/models" });
+      expect(root?.reply).toContain("1. gpt-4.1 (OpenAI Personal · Personal)");
+      expect(root?.reply).toContain("2. Personal (1 providers · 2 models)");
+      if (channelKind === "telegram") {
+        expect(root?.replyMarkup).toMatchObject({ inline_keyboard: expect.arrayContaining([
+          [{ text: "⭐ gpt-4.1 (Personal)", callback_data: "ovo:menu:1" }],
+          [{ text: "📂 Personal (2)", callback_data: "ovo:menu:2" }],
+        ]) });
+        const next = await menu.handlePendingInput({ ...input, text: "2" });
+        expect(next?.replyMarkup).toMatchObject({ inline_keyboard: expect.arrayContaining([
+          [{ text: "← Back", callback_data: "ovo:menu:0" }],
+        ]) });
+      } else {
+        expect(root?.components).toMatchObject([{ components: [{
+          placeholder: "Choose a favorite or source",
+          options: expect.arrayContaining([{ label: "Personal", description: "1 providers · 2 models", value: "ovo:menu:2" }]),
+        }] }]);
+      }
+    }
   });
 });

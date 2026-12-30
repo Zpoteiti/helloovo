@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { and, desc, eq, gt, inArray, isNull, lte } from "drizzle-orm";
 import { ToolLoopAgent, pruneMessages, stepCountIs, type ModelMessage } from "ai";
 import {
@@ -18,7 +19,6 @@ import {
   deviceStatusEvents,
   devices,
   mcpServers,
-  pendingApprovals,
   pendingMessages,
   savedApprovals,
   usageLedger,
@@ -31,10 +31,10 @@ import {
   findActiveRun,
   findConversationById,
   listMessages,
+  type AppendMessageInput,
 } from "../db/conversation-repo.js";
 import {
-  approvalManager,
-  approvalSignaturePayload,
+  requestRunApproval,
   cancelPendingApprovalsForConversation,
 } from "./approvals.js";
 import {
@@ -74,10 +74,17 @@ import {
   setBackgroundTaskNotifyTimer,
   unregisterBackgroundTask,
   type BackgroundTaskNotice,
-  type BackgroundTaskStatus,
 } from "./background-tasks.js";
 import { formatKeepEndsPreview } from "./tool-output-persistence.js";
-import type { SandboxExecResult } from "./sandbox.js";
+import {
+  claimTaskCompletions,
+  commandOutcome,
+  freshTaskNotices,
+  settleTask,
+  taskCompletionNotice,
+  type CommandExit,
+  type TaskOutcome,
+} from "./task-completion.js";
 import {
   createManageTasksHandler,
   createRunSubagentHandler,
@@ -125,7 +132,6 @@ import {
   renewSystemFreeRunSlot,
 } from "../models/system-free.js";
 import { workspaceStorage } from "../storage/index.js";
-import { signApprovalPayload } from "../lib/crypto.js";
 import {
   INTERNAL_DEVICE_RPC_TOOLS,
   getOnlineDeviceSnapshot,
@@ -139,7 +145,6 @@ import { listAccessibleDeviceIds, listAccessibleWorkspacesForUser } from "../sec
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
 import { getMemoryDocuments } from "../memory/service.js";
 import {
-  buildApprovalDeepLink,
   buildConversationDeepLink,
   sendPushToUser,
 } from "../notifications/web-push.js";
@@ -155,7 +160,9 @@ import {
   listActiveRunHandles,
   registerActiveRun,
   unregisterActiveRun,
+  type ActiveRunHandle,
 } from "./active-runs.js";
+import { claimQueuedRun, finishOwnedRun, renewRunLease } from "./run-lease.js";
 import {
   appendTrailingUserContext,
   attachmentWorkspacePath,
@@ -180,24 +187,12 @@ import {
 } from "./context-budget.js";
 import { scoreToolSearchMatch } from "./tool-search.js";
 
-const LEASE_DURATION_MS = 60_000;
 const LEASE_HEARTBEAT_MS = 20_000;
-const APPROVAL_TIMEOUT_MS = 10 * 60_000;
 const REMOTE_EXEC_BUFFER_MAX_CHARS = 500_000;
 
-export interface RunBackgroundExecInput {
-  command: string;
-  cwd?: string;
-  timeoutSeconds: number;
-  targetDevice: string | null;
-  toolCallId: string;
-  notifyAfterSeconds?: number;
-  adopted?: {
-    promise: Promise<SandboxExecResult>;
-    abort: AbortController;
-    getOutput?: () => string;
-  };
-}
+type BackgroundExecHandler = NonNullable<ToolContext["runBackgroundExec"]>;
+export type RunBackgroundExecInput = Parameters<BackgroundExecHandler>[0];
+export type RunBackgroundExecResult = Awaited<ReturnType<BackgroundExecHandler>>;
 
 export function isWarmSandboxEligibleRun(
   triggerSource: TriggerSource,
@@ -210,16 +205,6 @@ export function isWarmSandboxEligibleRun(
     (triggerSource === "heartbeat" &&
       (conversationKind === "main" || conversationKind === "side_quest"))
   );
-}
-
-export interface RunBackgroundExecResult {
-  ok: boolean;
-  taskId?: string;
-  status?: "running";
-  logPath?: string;
-  notifyAt?: string | null;
-  note?: string;
-  error?: { code: string; message: string };
 }
 
 export function resolveMirrorFallbackReply(input: {
@@ -434,15 +419,8 @@ function isShutdownAbort(signal: AbortSignal): boolean {
 }
 
 async function executeRun(runId: string): Promise<void> {
-  const [run] = await db
-    .select()
-    .from(agentRuns)
-    .where(eq(agentRuns.id, runId))
-    .limit(1);
+  const run = await claimQueuedRun(runId);
   if (!run) return;
-  if (run.status === "cancelled" || run.status === "interrupted") return;
-  const conversation = await findConversationById(run.conversationId);
-  if (!conversation) return;
 
   const abort = new AbortController();
   let releaseFreeSlot: (() => Promise<void>) | null = null;
@@ -450,63 +428,43 @@ async function executeRun(runId: string): Promise<void> {
   let telemetryOptInForTrace = false;
   let enteredLangfuseTrace = false;
   const leaseTimer = setInterval(() => {
-    void db
-      .update(agentRuns)
-      .set({ leaseExpiresAt: new Date(Date.now() + LEASE_DURATION_MS), updatedAt: new Date() })
-      .where(and(eq(agentRuns.id, runId), eq(agentRuns.leaseOwner, REPLICA_ID)))
-      .catch((err) => console.warn(`[runtime] lease renew failed run=${runId}`, err));
-    if (renewFreeSlot) {
-      void renewFreeSlot().catch((err) => console.warn(`[runtime] free slot renew failed run=${runId}`, err));
-    }
+    if (abort.signal.aborted) return;
+    void renewRunLease(runId).then(async (owned) => {
+      if (getActiveRunHandle(runId)?.abort !== abort) return;
+      if (!owned || owned.cancelRequested) {
+        abort.abort(new Error(owned ? "cancelled" : "lease_lost"));
+        return;
+      }
+      await renewFreeSlot?.();
+    }).catch((err) => console.warn(`[runtime] lease renew failed run=${runId}`, err));
   }, LEASE_HEARTBEAT_MS);
-  leaseTimer.unref?.();
+  leaseTimer.unref();
+  const handle: ActiveRunHandle = { abort, leaseTimer };
+  registerActiveRun(runId, handle);
 
   let lastAssistantText = "";
-  const sandboxProvider = createSandboxProvider();
-  const defaultWs = await getOrCreateDefaultWorkspace(run.userId);
-  const workspacePrefix = defaultWs.storagePrefix;
-  const managedSandbox = createManagedSandbox({
-    userId: run.userId,
-    conversationId: run.conversationId,
-    warm: isWarmSandboxEligibleRun(run.triggerSource, conversation.kind),
-    workspaceId: defaultWs.id,
-    workspacePrefix,
-    storage: workspaceStorage,
-    sandboxProvider,
-    registerRunId: runId,
-    logPrefix: "[sandbox-sync]",
-  });
-  registerActiveRun(runId, {
-    abort,
-    leaseTimer,
-    killSandbox: managedSandbox.forceKill,
-  });
-
+  let finishedHere = false;
+  let cleanupSandbox: (() => Promise<void>) | undefined;
+  let conversationInfo: Pick<typeof conversations.$inferSelect, "title" | "kind"> | undefined;
   const finish = async (
     status: "completed" | "failed" | "cancelled" | "interrupted",
     error?: { code: string; message: string },
   ) => {
-    unregisterActiveRun(runId);
-    clearRunWakeups(runId);
-    await managedSandbox.cleanup();
+    await cleanupSandbox?.().catch((err) => console.warn(`[runtime] sandbox cleanup failed run=${runId}`, err));
     // Free the per-user free-model slot before flipping DB status to terminal
     // or emitting SSE `done` so immediate follow-ups never race the lock.
     if (releaseFreeSlot) {
+      renewFreeSlot = null;
       await releaseFreeSlot().catch((err) => console.warn(`[runtime] free slot release failed run=${runId}`, err));
     }
-    await db
-      .update(agentRuns)
-      .set({
-        status,
-        leaseOwner: null,
-        leaseExpiresAt: null,
-        finishedAt: new Date(),
-        errorCode: error?.code ?? null,
-        errorMessage: error?.message ?? null,
-        updatedAt: new Date(),
-      })
-      .where(eq(agentRuns.id, runId))
+    const committed = await finishOwnedRun(runId, status, error)
       .catch((err) => console.warn(`[runtime] failed to persist terminal run status run=${runId} status=${status}`, err));
+    unregisterActiveRun(runId);
+    clearRunWakeups(runId);
+    if (!committed) return;
+    finishedHere = true;
+    if (committed !== status) error = undefined;
+    status = committed;
     if (error) {
       emit(runId, { type: "error", code: error.code, message: error.message });
     }
@@ -516,7 +474,7 @@ async function executeRun(runId: string): Promise<void> {
     // unless an action requires HITL approval (handled separately below).
     if (status === "completed" && run.triggerSource === "web") {
       void sendPushToUser(run.userId, {
-        title: conversation.title?.trim() || "OvO",
+        title: conversationInfo?.title?.trim() || "OvO",
         body: "New reply from OvO",
         url: buildConversationDeepLink(run.conversationId),
         tag: `conv:${run.conversationId}`,
@@ -526,8 +484,9 @@ async function executeRun(runId: string): Promise<void> {
     }
     // Deliver replies back to IM channels when the run was not started by
     // ingress.ts (e.g. durable approval_resume or post-restart wakeup runs).
+    if (!conversationInfo) return;
     const mirrorReply = resolveMirrorFallbackReply({
-      conversationKind: conversation.kind,
+      conversationKind: conversationInfo.kind,
       triggerSource: run.triggerSource,
       sourceRef: run.sourceRef,
       status,
@@ -546,16 +505,26 @@ async function executeRun(runId: string): Promise<void> {
   };
 
   try {
-    await db
-      .update(agentRuns)
-      .set({
-        status: "running",
-        leaseOwner: REPLICA_ID,
-        leaseExpiresAt: new Date(Date.now() + LEASE_DURATION_MS),
-        startedAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(eq(agentRuns.id, runId));
+    const conversation = await findConversationById(run.conversationId);
+    if (!conversation) throw new Error("Conversation not found");
+    conversationInfo = conversation;
+    const sandboxProvider = createSandboxProvider();
+    const defaultWs = await getOrCreateDefaultWorkspace(run.userId);
+    abort.signal.throwIfAborted();
+    const workspacePrefix = defaultWs.storagePrefix;
+    const managedSandbox = createManagedSandbox({
+      userId: run.userId,
+      conversationId: run.conversationId,
+      warm: isWarmSandboxEligibleRun(run.triggerSource, conversation.kind),
+      workspaceId: defaultWs.id,
+      workspacePrefix,
+      storage: workspaceStorage,
+      sandboxProvider,
+      registerRunId: runId,
+      logPrefix: "[sandbox-sync]",
+    });
+    handle.killSandbox = managedSandbox.forceKill;
+    cleanupSandbox = managedSandbox.cleanup;
 
     const [preference] = await db
       .select()
@@ -593,17 +562,7 @@ async function executeRun(runId: string): Promise<void> {
         await renewSystemFreeRunSlot(run.userId, runId);
       };
     }
-    const languageModel = createLanguageModel(
-      {
-        id: credential.id,
-        provider: credential.provider,
-        capability: credential.capability,
-        baseUrl: credential.baseUrl,
-        encryptedApiKey: credential.encryptedApiKey,
-      },
-      modelId,
-      { capability: "chat" },
-    );
+    const languageModel = createLanguageModel(credential, modelId, { capability: "chat" });
     const {
       isCustom,
       catalogEntry,
@@ -633,12 +592,12 @@ async function executeRun(runId: string): Promise<void> {
     const initialMessageRows = await listMessages(run.conversationId, {
       minSeq: activeTopicStartSeq,
     });
-    const hydratedHistory = await hydrateModelMessages(initialMessageRows, {
+    const hydration = {
       storage: workspaceStorage,
       supportsVision,
-      canReadKey: (key) =>
-        accessiblePrefixes.some((prefix) => key.startsWith(`${prefix}/`)),
-    });
+      canReadKey: (key: string) => accessiblePrefixes.some((prefix) => key.startsWith(`${prefix}/`)),
+    };
+    const hydratedHistory = await hydrateModelMessages(initialMessageRows, hydration);
     const effectiveReasoning = validateReasoningForModel(
       modelId,
       modelRef?.reasoning,
@@ -658,29 +617,8 @@ async function executeRun(runId: string): Promise<void> {
     const effectiveContextWindow = contextWindow ?? catalogEntry?.contextWindow ?? null;
     let lastStepInputTokens = 0;
     let autoCompactedInRun = false;
-    const reloadHistoryWithContext = async () => {
-      const reloaded = await hydrateModelMessages(
-        await listMessages(run.conversationId, { minSeq: activeTopicStartSeq }),
-        {
-        storage: workspaceStorage,
-        supportsVision,
-        canReadKey: (key) =>
-          accessiblePrefixes.some((prefix) => key.startsWith(`${prefix}/`)),
-      });
-      return attachDynamicTrailingContext({
-        history: reloaded,
-        conversationId: run.conversationId,
-        userId: run.userId,
-        lastDeviceEventAt: conversation.lastDeviceEventAt,
-        timezone: preference?.timezone ?? "UTC",
-        isGroupChannel,
-        defaultSubagentModel: defaultSubagentModelLabel,
-        sandboxWorkspaces:
-          sandboxProvider.enabled && sandboxPlans.length > 0 ? sandboxPlans : undefined,
-      });
-    };
-    let history = await attachDynamicTrailingContext({
-      history: hydratedHistory,
+    const withContext = (history: ModelMessage[]) => attachDynamicTrailingContext({
+      history,
       conversationId: run.conversationId,
       userId: run.userId,
       lastDeviceEventAt: conversation.lastDeviceEventAt,
@@ -689,6 +627,26 @@ async function executeRun(runId: string): Promise<void> {
       defaultSubagentModel: defaultSubagentModelLabel,
       sandboxWorkspaces: sandboxProvider.enabled && sandboxPlans.length > 0 ? sandboxPlans : undefined,
     });
+    const reloadHistoryWithContext = async () => {
+      const rows = await listMessages(run.conversationId, { minSeq: activeTopicStartSeq });
+      return withContext(await hydrateModelMessages(rows, hydration));
+    };
+    const autoCompact = async () => {
+      const result = await compactConversation(run.conversationId, run.userId, {
+        languageModel,
+        keepRecentExchanges: 8,
+        source: "auto",
+        abortSignal: abort.signal,
+      });
+      if (result.compacted) {
+        autoCompactedInRun = true;
+        if (typeof result.summarySeq === "number") {
+          activeTopicStartSeq = Math.max(activeTopicStartSeq, result.summarySeq);
+        }
+      }
+      return result;
+    };
+    let history = await withContext(hydratedHistory);
     if (effectiveContextWindow && effectiveContextWindow > 0) {
       let latestBoundaryAt = 0;
       for (const row of initialMessageRows) {
@@ -719,17 +677,8 @@ async function executeRun(runId: string): Promise<void> {
         : estimateMessagesTokens(hydratedHistory);
       if (projectedInputTokens >= effectiveContextWindow * 0.85) {
         try {
-          const compacted = await compactConversation(run.conversationId, run.userId, {
-            languageModel,
-            keepRecentExchanges: 8,
-            source: "auto",
-            abortSignal: abort.signal,
-          });
+          const compacted = await autoCompact();
           if (compacted.compacted) {
-            autoCompactedInRun = true;
-            if (typeof compacted.summarySeq === "number") {
-              activeTopicStartSeq = Math.max(activeTopicStartSeq, compacted.summarySeq);
-            }
             history = await reloadHistoryWithContext();
             console.log(
               `[runtime] pre-flight auto-compacted conversation=${run.conversationId} projected=${projectedInputTokens} limit=${effectiveContextWindow} summarized=${compacted.summarizedCount ?? 0} kept=${compacted.keptCount ?? 0} llm=${Boolean(compacted.usedLlm)}`,
@@ -760,7 +709,7 @@ async function executeRun(runId: string): Promise<void> {
     });
     const mappedSavedApprovals = mapSavedApprovalRows(savedApprovalRows);
     const unattended = isUnattendedTrigger(run.triggerSource);
-    const subagentHandlerDeps = {
+    const sharedToolContext = {
       conversationId: run.conversationId,
       userId: run.userId,
       runId,
@@ -774,6 +723,15 @@ async function executeRun(runId: string): Promise<void> {
       sandboxProvider,
       savedApprovals: mappedSavedApprovals,
       isGroupChannel,
+      getSandbox: managedSandbox.getSandbox,
+      onCloudFileWrite: managedSandbox.onCloudFileWrite,
+      afterSandboxExec: managedSandbox.afterSandboxExec,
+      callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
+    };
+    const taskOwner = { runId, conversationId: run.conversationId, onBackgroundWakeup: triggerBackgroundWakeupRun };
+    const subagentHandlerDeps = {
+      ...sharedToolContext,
+      onBackgroundWakeup: taskOwner.onBackgroundWakeup,
       userDefaultSubagentModel: preference?.subagentModelJson ?? null,
       parent: {
         credential,
@@ -781,181 +739,19 @@ async function executeRun(runId: string): Promise<void> {
         reasoning: effectiveReasoning,
       },
       parentAbortSignal: abort.signal,
-      getSandbox: managedSandbox.getSandbox,
-      onCloudFileWrite: managedSandbox.onCloudFileWrite,
-      afterSandboxExec: managedSandbox.afterSandboxExec,
-      callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
-      onBackgroundWakeup: (convId: string) => triggerBackgroundWakeupRun(convId),
     };
     const ctx: ToolContext = {
-      runId,
-      conversationId: run.conversationId,
-      userId: run.userId,
-      permissionMode: run.permissionMode,
-      unattended,
-      triggerSource: run.triggerSource,
-      workspaceId: defaultWs.id,
-      workspacePrefix,
-      mountedWorkspaces: sandboxPlans,
-      storage: workspaceStorage,
-      sandboxProvider,
+      ...sharedToolContext,
       isVisionModel: supportsVision,
       supportsPdf,
-      isGroupChannel,
       isDreamRun,
-      savedApprovals: mappedSavedApprovals,
-      getSandbox: managedSandbox.getSandbox,
       getWarmSandbox: managedSandbox.getWarmSandbox,
       invalidateSandbox: managedSandbox.invalidateSandbox,
-      onCloudFileWrite: managedSandbox.onCloudFileWrite,
-      afterSandboxExec: managedSandbox.afterSandboxExec,
       emit: (payload) => emit(runId, payload),
       recordToolImages: (toolCallId, images) => {
         toolImagesByCallId.set(toolCallId, images);
       },
-      requestApproval: async (approvalInput) => {
-        const approvalId = crypto.randomUUID();
-        const expiresAt = new Date(Date.now() + APPROVAL_TIMEOUT_MS);
-        const argsWithSecretMeta: Record<string, unknown> = approvalInput.requiresSecret
-          ? {
-              ...approvalInput.args,
-              requiresSecret: true,
-              secretFields: approvalInput.secretFields ?? ["apiKey"],
-            }
-          : approvalInput.args;
-        const payload = approvalSignaturePayload({
-          runId,
-          toolCallId: approvalInput.toolCallId,
-          toolName: approvalInput.toolName,
-          targetDevice: approvalInput.targetDevice ?? null,
-          argumentsJson: argsWithSecretMeta,
-          requiredApproverUserId: run.userId,
-          expiresAt,
-        });
-        const signature = signApprovalPayload(payload);
-        await db.insert(pendingApprovals).values({
-          id: approvalId,
-          runId,
-          conversationId: run.conversationId,
-          toolCallId: approvalInput.toolCallId,
-          toolName: approvalInput.toolName,
-          targetDevice: approvalInput.targetDevice ?? null,
-          argumentsJson: argsWithSecretMeta,
-          requiredApproverUserId: run.userId,
-          hmacSignature: signature,
-          status: "pending",
-          expiresAt,
-        });
-        await db
-          .update(agentRuns)
-          .set({ status: "waiting_approval", updatedAt: new Date() })
-          .where(eq(agentRuns.id, runId));
-        emit(runId, {
-          type: "approval_required",
-          approvalId,
-          toolCallId: approvalInput.toolCallId,
-          toolName: approvalInput.toolName,
-          targetDevice: approvalInput.targetDevice ?? null,
-          argsSummary: argsWithSecretMeta,
-          requiredApproverUserId: run.userId,
-          expiresAt: expiresAt.toISOString(),
-        });
-        void sendPushToUser(run.userId, {
-          title: "OvO · Approval required",
-          body: approvalInput.requiresSecret
-            ? `Tap to enter secret for ${approvalInput.toolName}`
-            : approvalInput.targetDevice
-              ? `${approvalInput.toolName} on ${approvalInput.targetDevice}`
-              : approvalInput.toolName,
-          url: buildApprovalDeepLink(run.conversationId, approvalId),
-          tag: `approval:${approvalId}`,
-          kind: "approval",
-          approvalId,
-          conversationId: run.conversationId,
-          requireInteraction: true,
-        });
-        void (async () => {
-          try {
-            const { channelManager } = await import("../channels/manager.js");
-            await channelManager.notifyApproval({
-              id: approvalId,
-              runId,
-              conversationId: run.conversationId,
-              toolCallId: approvalInput.toolCallId,
-              toolName: approvalInput.toolName,
-              targetDevice: approvalInput.targetDevice ?? null,
-              argumentsJson: approvalInput.args,
-              requiredApproverUserId: run.userId,
-              hmacSignature: signature,
-              status: "pending",
-              decidedByUserId: null,
-              decisionReason: null,
-              secretValuesEncrypted: null,
-              expiresAt,
-              resolvedAt: null,
-              createdAt: new Date(),
-            });
-          } catch {
-            // IM approval dispatch is best-effort; Web approval always works.
-          }
-        })();
-        const decision = await approvalManager.waitForDecision(
-          approvalId,
-          run.conversationId,
-          APPROVAL_TIMEOUT_MS,
-          abort.signal,
-        );
-        const cancelledOrSuperseded =
-          abort.signal.aborted ||
-          decision.reason === "superseded_by_new_message" ||
-          decision.reason === "run_interrupted";
-        const status = decision.approved
-          ? "approved"
-          : cancelledOrSuperseded
-            ? "cancelled"
-            : decision.reason === "approval_timeout"
-              ? "expired"
-              : "rejected";
-        const [clearedPending] = await db
-          .update(pendingApprovals)
-          .set({
-            status,
-            decisionReason: decision.reason ?? null,
-            secretValuesEncrypted: null,
-            resolvedAt: new Date(),
-          })
-          .where(and(eq(pendingApprovals.id, approvalId), eq(pendingApprovals.status, "pending")))
-          .returning({ id: pendingApprovals.id });
-        if (!clearedPending && decision.secretValues) {
-          await db
-            .update(pendingApprovals)
-            .set({ secretValuesEncrypted: null })
-            .where(eq(pendingApprovals.id, approvalId));
-        }
-        if (!cancelledOrSuperseded) {
-          await db
-            .update(agentRuns)
-            .set({ status: "running", updatedAt: new Date() })
-            .where(
-              and(
-                eq(agentRuns.id, runId),
-                eq(agentRuns.status, "waiting_approval"),
-                eq(agentRuns.cancelRequested, false),
-              ),
-            );
-          emit(runId, {
-            type: "approval_resolved",
-            approvalId,
-            status,
-            decidedByUserId: decision.approved ? run.userId : null,
-          });
-        }
-        return {
-          approved: decision.approved,
-          reason: decision.reason,
-          secretValues: decision.secretValues,
-        };
-      },
+      requestApproval: (input) => requestRunApproval(run, input, abort.signal),
       requestQuestion: async (questionInput) => {
         const questionId = crypto.randomUUID();
         const expiresAt = new Date(Date.now() + ASK_QUESTION_TIMEOUT_MS);
@@ -972,19 +768,19 @@ async function executeRun(runId: string): Promise<void> {
         const waitSignal = questionInput.abortSignal
           ? AbortSignal.any([abort.signal, questionInput.abortSignal])
           : abort.signal;
-        emit(runId, {
-          type: "ask_question_requested",
-          questionId,
-          conversationId: run.conversationId,
-          toolCallId: questionInput.toolCallId,
-          questions: questionInput.questions,
-          requiredUserId: run.userId,
-          expiresAt: record.expiresAt,
-        });
         const resolution = await askQuestionManager.registerAndWait(
           record,
           ASK_QUESTION_TIMEOUT_MS,
           waitSignal,
+          () => emit(runId, {
+            type: "ask_question_requested",
+            questionId,
+            conversationId: run.conversationId,
+            toolCallId: questionInput.toolCallId,
+            questions: questionInput.questions,
+            requiredUserId: run.userId,
+            expiresAt: record.expiresAt,
+          }),
         );
         if (!resolution.emittedByHandler) {
           emit(runId, {
@@ -1004,7 +800,6 @@ async function executeRun(runId: string): Promise<void> {
           reason: resolution.reason ?? null,
         };
       },
-      callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
       mcpSearchTools: async (query, targetDevice) => {
         const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
         const deviceTools = await listDeviceTools(
@@ -1014,28 +809,12 @@ async function executeRun(runId: string): Promise<void> {
           run.userId,
         );
         const cloudTools = await searchCloudToolsForUser(run.userId, query);
-        const channelTools: Array<{
-          name: string;
-          description?: string;
-          inputSchema?: unknown;
-        }> = [];
-        if (conversation.kind === "channel_mirror") {
-          const haystack = `${READ_CHANNEL_ATTACHMENT_TOOL.name} ${READ_CHANNEL_ATTACHMENT_TOOL.description}`;
-          if (scoreToolSearchMatch(haystack, query) > 0) {
-            channelTools.push({
-              name: READ_CHANNEL_ATTACHMENT_TOOL.name,
-              description: READ_CHANNEL_ATTACHMENT_TOOL.description,
-              inputSchema: READ_CHANNEL_ATTACHMENT_TOOL.inputSchema,
-            });
-          }
-        }
-        const selfConfigTools = isGroupChannel
-          ? []
-          : searchSelfConfigTools(query).map((tool) => ({
-              name: tool.name,
-              description: tool.description,
-              inputSchema: tool.inputSchema,
-            }));
+        const attachment = READ_CHANNEL_ATTACHMENT_TOOL;
+        const channelTools = conversation.kind === "channel_mirror" &&
+          scoreToolSearchMatch(`${attachment.name} ${attachment.description}`, query) > 0
+          ? [attachment]
+          : [];
+        const selfConfigTools = isGroupChannel ? [] : searchSelfConfigTools(query);
         return [
           ...selfConfigTools,
           ...channelTools,
@@ -1096,6 +875,8 @@ async function executeRun(runId: string): Promise<void> {
           };
         }
         const taskAbort = execInput.adopted?.abort ?? new AbortController();
+        // A cancellation may have run its child-task sweep while this reservation waited.
+        if (abort.signal.aborted) taskAbort.abort(abort.signal.reason);
         // Synchronously hold a sandbox lease before returning so parent run cleanup
         // never tears down or nulls syncSession while this cloud command runs.
         const releaseSandboxLease = isCloud ? managedSandbox.holdLease() : null;
@@ -1119,9 +900,8 @@ async function executeRun(runId: string): Promise<void> {
           timer.unref?.();
           setBackgroundTaskNotifyTimer(taskId, timer);
         }
-        const convId = run.conversationId;
         const finishExec = async (
-          finalStatus: BackgroundTaskStatus,
+          status: TaskOutcome["status"],
           summaryText: string,
           errorCode: string | null,
           errorMessage: string | null,
@@ -1137,23 +917,6 @@ async function executeRun(runId: string): Promise<void> {
               savedLogPath = null;
             }
           }
-          if (finalStatus === "cancelled") {
-            await db
-              .update(backgroundTasks)
-              .set({
-                status: "cancelled",
-                errorCode,
-                errorMessage,
-                ...(savedLogPath ? { logPath: savedLogPath } : {}),
-                notifyAt: null,
-                wakePending: false,
-                finishedAt: new Date(),
-                updatedAt: new Date(),
-              })
-              .where(and(eq(backgroundTasks.id, taskId), eq(backgroundTasks.status, "running")))
-              .catch((err) => console.warn(`[tasks] failed to mark cancelled task=${taskId}`, err));
-            return;
-          }
           let finalSummary = summaryText;
           if (Buffer.byteLength(summaryText, "utf8") > BG_EXEC_LOG_PREVIEW_BYTES) {
             finalSummary = savedLogPath
@@ -1166,49 +929,40 @@ async function executeRun(runId: string): Promise<void> {
           const logTail = summaryText
             ? extractUtf8Tail(summaryText, BG_EXEC_LOG_TAIL_BYTES)
             : null;
-          const [settled] = await db
-            .update(backgroundTasks)
-            .set({
-              status: finalStatus,
-              resultSummary: finalSummary || null,
-              logPath: savedLogPath,
-              notifyAt: null,
+          await settleTask(
+            taskOwner,
+            taskId,
+            {
+              status,
               errorCode,
               errorMessage,
-              wakePending: true,
-              finishedAt: new Date(),
-              updatedAt: new Date(),
-            })
-            .where(and(eq(backgroundTasks.id, taskId), eq(backgroundTasks.status, "running")))
-            .returning({ id: backgroundTasks.id });
-          if (!settled) return;
-          const notice: BackgroundTaskNotice = {
-            taskId,
-            kind: "exec",
-            role: `exec (${target})`,
-            status: finalStatus,
-            logPath: savedLogPath,
-            logTail,
-            steps: 1,
-            toolCallCount: 1,
-            summary: finalSummary,
-            errorCode,
-            errorMessage,
-          };
-          if (hasActiveRunHandle(runId)) {
-            enqueueRunWakeup(runId, notice);
-          } else if (await hasActiveVoiceCallAsync(convId)) {
-            // Leave wakePending=true so the active voice call owns completion delivery.
-          } else {
-            await triggerBackgroundWakeupRun(convId).catch((err) => {
-              console.warn("[tasks] exec wakeup run failed", err);
-            });
-          }
+              ...(status === "cancelled" ? {} : { resultSummary: finalSummary || null }),
+              ...(status !== "cancelled" || savedLogPath ? { logPath: savedLogPath } : {}),
+            },
+            { kind: "exec", role: `exec (${target})`, logTail },
+          );
+        };
+        const finishCommand = (exit: CommandExit, stdout: string, stderr: string) => {
+          const { status, errorCode, errorMessage } = commandOutcome(exit);
+          const combined = [
+            typeof exit.exitCode === "number" ? `exit_code: ${exit.exitCode}` : errorMessage,
+            stdout ? `stdout:\n${stdout}` : "",
+            stderr ? `stderr:\n${stderr}` : "",
+          ].filter(Boolean).join("\n\n");
+          return finishExec(status, combined, errorCode, errorMessage);
         };
 
         void (async () => {
           let activeRemoteJobId: string | null = null;
+          const stopRemote = async () => {
+            if (!activeRemoteJobId) return;
+            const jobId = activeRemoteJobId;
+            activeRemoteJobId = null;
+            await sharedCallbacks.callDeviceBuiltin!(target, "exec_kill", { jobId })
+              .catch((err) => console.warn(`[tasks] remote stop failed task=${taskId}`, err));
+          };
           try {
+            taskAbort.signal.throwIfAborted();
             if (isCloud) {
               const sbx = await ctx.getSandbox();
               await sbx.renew(Math.ceil(timeoutMs / 1000) + 120).catch((err) => console.warn(`[tasks] sandbox renew failed task=${taskId}`, err));
@@ -1238,19 +992,7 @@ async function executeRun(runId: string): Promise<void> {
                 if (onAbort) taskAbort.signal.removeEventListener("abort", onAbort);
               }
               await ctx.afterSandboxExec?.().catch((err) => console.warn(`[tasks] post-exec sandbox sync failed task=${taskId}`, err));
-              const combined = [
-                `exit_code: ${res.exitCode}`,
-                res.stdout ? `stdout:\n${res.stdout}` : "",
-                res.stderr ? `stderr:\n${res.stderr}` : "",
-              ]
-                .filter(Boolean)
-                .join("\n\n");
-              await finishExec(
-                res.exitCode === 0 ? "completed" : "failed",
-                combined,
-                res.exitCode === 0 ? null : `exit_${res.exitCode}`,
-                res.exitCode === 0 ? null : `Command exited with code ${res.exitCode}`,
-              );
+              await finishCommand(res, res.stdout, res.stderr);
               return;
             }
             const startedRaw = await sharedCallbacks.callDeviceBuiltin!(
@@ -1282,21 +1024,13 @@ async function executeRun(runId: string): Promise<void> {
             let consecutivePollErrors = 0;
             const MAX_CONSECUTIVE_POLL_ERRORS = 5;
             for (;;) {
-              if (taskAbort.signal.aborted) {
-                await sharedCallbacks
-                  .callDeviceBuiltin!(target, "exec_kill", { jobId })
-                  .catch(() => undefined);
-                await finishExec("cancelled", "", "cancelled", "Background exec was cancelled");
-                return;
-              }
+              taskAbort.signal.throwIfAborted();
               if (Date.now() > deadline) {
-                await sharedCallbacks
-                  .callDeviceBuiltin!(target, "exec_kill", { jobId })
-                  .catch(() => undefined);
+                await stopRemote();
                 await finishExec("failed", liveOutput.joined(), "timeout", "Background exec timed out");
                 return;
               }
-              await new Promise((r) => setTimeout(r, delayMs));
+              await delay(delayMs, undefined, { signal: taskAbort.signal });
               delayMs = Math.min(5000, Math.round(delayMs * 1.4));
               let pollRaw: unknown;
               try {
@@ -1311,9 +1045,7 @@ async function executeRun(runId: string): Promise<void> {
                 if (consecutivePollErrors < MAX_CONSECUTIVE_POLL_ERRORS) {
                   continue;
                 }
-                await sharedCallbacks
-                  .callDeviceBuiltin!(target, "exec_kill", { jobId })
-                  .catch(() => undefined);
+                await stopRemote();
                 const msg = pollErr instanceof Error ? pollErr.message : String(pollErr);
                 await finishExec(
                   "failed",
@@ -1323,9 +1055,8 @@ async function executeRun(runId: string): Promise<void> {
                 );
                 return;
               }
-              const poll = unwrapMcpPayload(pollRaw) as {
-                status?: string;
-                exitCode?: number | null;
+              taskAbort.signal.throwIfAborted();
+              const poll = unwrapMcpPayload(pollRaw) as CommandExit & {
                 stdout?: string;
                 stderr?: string;
                 offsets?: { stdout?: number; stderr?: number };
@@ -1334,30 +1065,14 @@ async function executeRun(runId: string): Promise<void> {
               if (poll.stderr) liveOutput.appendStderr(poll.stderr);
               if (typeof poll.offsets?.stdout === "number") outOffset = poll.offsets.stdout;
               if (typeof poll.offsets?.stderr === "number") errOffset = poll.offsets.stderr;
-              if (poll.status === "exited") {
-                const code = typeof poll.exitCode === "number" ? poll.exitCode : 0;
-                const combined = [
-                  `exit_code: ${code}`,
-                  liveOutput.stdout ? `stdout:\n${liveOutput.stdout}` : "",
-                  liveOutput.stderr ? `stderr:\n${liveOutput.stderr}` : "",
-                ]
-                  .filter(Boolean)
-                  .join("\n\n");
-                await finishExec(
-                  code === 0 ? "completed" : "failed",
-                  combined,
-                  code === 0 ? null : `exit_${code}`,
-                  code === 0 ? null : `Command exited with code ${code}`,
-                );
+              if (poll.status === "exited" || poll.status === "killed") {
+                activeRemoteJobId = null;
+                await finishCommand(poll, liveOutput.stdout, liveOutput.stderr);
                 return;
               }
             }
           } catch (error) {
-            if (activeRemoteJobId) {
-              await sharedCallbacks
-                .callDeviceBuiltin!(target, "exec_kill", { jobId: activeRemoteJobId })
-                .catch(() => undefined);
-            }
+            await stopRemote();
             if (taskAbort.signal.aborted) {
               await finishExec("cancelled", "", "cancelled", "Background exec was cancelled");
               return;
@@ -1371,7 +1086,7 @@ async function executeRun(runId: string): Promise<void> {
               });
             }
           }
-        })();
+        })().catch((err) => console.warn(`[tasks] background exec failed task=${taskId}`, err));
 
         return {
           ok: true,
@@ -1392,13 +1107,7 @@ async function executeRun(runId: string): Promise<void> {
     let totalSteps = 0;
     let persistedSteps = 0;
     let persistChain: Promise<void> = Promise.resolve();
-    const persistStepItems = (
-      items: Array<{
-        role: "user" | "assistant" | "tool" | "system_divider";
-        partsJson: unknown[];
-        userId?: string | null;
-      }>,
-    ): Promise<void> => {
+    const persistStepItems = (items: AppendMessageInput[]): Promise<void> => {
       if (items.length === 0) return persistChain;
       persistChain = persistChain.then(async () => {
         await appendMessagesAtomic(run.conversationId, items);
@@ -1471,51 +1180,11 @@ async function executeRun(runId: string): Promise<void> {
         // Active voice calls own background task completion delivery via /notices.
         const dbNotices = (await hasActiveVoiceCallAsync(run.conversationId))
           ? []
-          : await db
-              .update(backgroundTasks)
-              .set({ wakePending: false, updatedAt: new Date() })
-              .where(
-                and(
-                  eq(backgroundTasks.conversationId, run.conversationId),
-                  eq(backgroundTasks.wakePending, true),
-                  inArray(backgroundTasks.status, [
-                    "completed",
-                    "failed",
-                    "cancelled",
-                    "interrupted",
-                  ]),
-                ),
-              )
-              .returning()
-              .catch((err) => { console.warn(`[tasks] failed to claim background notices conv=${run.conversationId}`, err); return []; });
-        const fresh: BackgroundTaskNotice[] = [];
-        for (const notice of memNotices) {
-          const wakeupKey = `${notice.taskId}:${notice.noticeKind ?? "completed"}`;
-          if (seenWakeupIds.has(wakeupKey)) continue;
-          seenWakeupIds.add(wakeupKey);
-          fresh.push(notice);
-        }
-        for (const row of dbNotices) {
-          const wakeupKey = `${row.id}:completed`;
-          if (seenWakeupIds.has(wakeupKey)) continue;
-          seenWakeupIds.add(wakeupKey);
-          fresh.push({
-            taskId: row.id,
-            kind: row.kind,
-            role: row.role ?? "Subagent",
-            modelId: row.modelId,
-            status: row.status as BackgroundTaskStatus,
-            logPath: row.logPath ?? null,
-            logTail: row.resultSummary
-              ? extractUtf8Tail(row.resultSummary, BG_EXEC_LOG_TAIL_BYTES)
-              : null,
-            steps: row.steps,
-            toolCallCount: row.toolCallCount,
-            summary: row.resultSummary ?? "",
-            errorCode: row.errorCode,
-            errorMessage: row.errorMessage,
-          });
-        }
+          : await claimTaskCompletions(run.conversationId).catch((err) => {
+              console.warn(`[tasks] failed to claim background notices conv=${run.conversationId}`, err);
+              return [];
+            });
+        const fresh = freshTaskNotices([...memNotices, ...dbNotices.map(taskCompletionNotice)], seenWakeupIds);
         const freshWakeups: ModelMessage[] = [];
         if (fresh.length > 0) {
           if (
@@ -1541,49 +1210,31 @@ async function executeRun(runId: string): Promise<void> {
         }).catch((err) => { console.warn(`[runtime] failed to claim steered messages conv=${run.conversationId}`, err); return []; });
         const steeredModelMessages: ModelMessage[] = [];
         if (steeredRows.length > 0) {
-          const itemsToPersist: Array<{
-            role: "user";
-            partsJson: unknown[];
-            userId: string;
-          }> = [];
-          const rowsToHydrate: Array<typeof pendingMessages.$inferSelect & { partsJson: unknown[] }> = [];
+          const itemsToPersist: AppendMessageInput[] = [];
           for (const row of steeredRows) {
-            const parts = await buildUserMessageParts(
+            const partsJson = await buildUserMessageParts(
               row.userId,
               row.content,
               Array.isArray(row.attachmentsJson) ? row.attachmentsJson : [],
             );
-            itemsToPersist.push({
-              role: "user",
-              partsJson: parts,
-              userId: row.userId,
-            });
-            rowsToHydrate.push({ ...row, partsJson: parts });
+            itemsToPersist.push({ role: "user", userId: row.userId, partsJson });
           }
           await persistStepItems(itemsToPersist).catch((err) => {
             console.warn("[runtime] failed to persist steered message(s)", err);
           });
-          const hydratedSteers = await hydrateModelMessages(
-            rowsToHydrate.map((row) => ({
-              id: row.id,
-              conversationId: run.conversationId,
-              seq: 0,
-              role: "user" as const,
-              partsJson: row.partsJson,
-              supersededBySeq: null,
-              isCompactedSummary: false,
-              userId: row.userId,
-              createdAt: row.createdAt,
-              updatedAt: row.updatedAt,
-            })) as Parameters<typeof hydrateModelMessages>[0],
-            {
-              storage: workspaceStorage,
-              supportsVision,
-              canReadKey: (key) =>
-                accessiblePrefixes.some((prefix) => key.startsWith(`${prefix}/`)),
-            },
-          );
-          steeredModelMessages.push(...hydratedSteers);
+          const rowsToHydrate = steeredRows.map((row, index) => ({
+            id: row.id,
+            conversationId: run.conversationId,
+            seq: 0,
+            role: "user" as const,
+            partsJson: itemsToPersist[index]!.partsJson,
+            supersededBySeq: null,
+            isCompactedSummary: false,
+            userId: row.userId,
+            createdAt: row.createdAt,
+            updatedAt: row.updatedAt,
+          }));
+          steeredModelMessages.push(...await hydrateModelMessages(rowsToHydrate, hydration));
         }
         const injectedMessages = [...freshWakeups, ...steeredModelMessages];
         let combinedMessages =
@@ -1601,18 +1252,9 @@ async function executeRun(runId: string): Promise<void> {
           if (!autoCompactedInRun && projectedStepTokens >= effectiveContextWindow * 0.85) {
             await persistChain.catch((err) => console.warn(`[runtime] persistChain failed before compaction run=${runId}`, err));
             try {
-              const compacted = await compactConversation(run.conversationId, run.userId, {
-                languageModel,
-                keepRecentExchanges: 8,
-                source: "auto",
-                abortSignal: abort.signal,
-              });
+              const compacted = await autoCompact();
               if (compacted.compacted) {
-                autoCompactedInRun = true;
                 lastStepInputTokens = 0;
-                if (typeof compacted.summarySeq === "number") {
-                  activeTopicStartSeq = Math.max(activeTopicStartSeq, compacted.summarySeq);
-                }
                 combinedMessages = await reloadHistoryWithContext();
                 console.log(
                   `[runtime] auto-compacted conversation=${run.conversationId} summarized=${compacted.summarizedCount ?? 0} kept=${compacted.keptCount ?? 0} llm=${Boolean(compacted.usedLlm)}`,
@@ -1622,18 +1264,14 @@ async function executeRun(runId: string): Promise<void> {
               console.warn("[runtime] auto-compaction failed", err);
             }
           }
-          if (lastStepInputTokens >= effectiveContextWindow * 0.8 || projectedStepTokens >= effectiveContextWindow * 0.8) {
-            if (!autoCompactedInRun || lastStepInputTokens > 0) {
-              const degraded = degradeOlderInlineImages(combinedMessages, {
-                keepLastUserImages: 1,
-              });
-              combinedMessages = pruneMessages({
-                messages: degraded.messages,
-                reasoning: "before-last-message",
-                toolCalls: "before-last-3-messages",
-                emptyMessages: "remove",
-              });
-            }
+          if (!autoCompactedInRun || lastStepInputTokens > 0) {
+            const degraded = degradeOlderInlineImages(combinedMessages, { keepLastUserImages: 1 });
+            combinedMessages = pruneMessages({
+              messages: degraded.messages,
+              reasoning: "before-last-message",
+              toolCalls: "before-last-3-messages",
+              emptyMessages: "remove",
+            });
           }
         }
         return {
@@ -1783,19 +1421,7 @@ async function executeRun(runId: string): Promise<void> {
           let didCompact = false;
           if (!autoCompactedInRun) {
             try {
-              const compacted = await compactConversation(run.conversationId, run.userId, {
-                languageModel,
-                keepRecentExchanges: 8,
-                source: "auto",
-                abortSignal: abort.signal,
-              });
-              didCompact = compacted.compacted;
-              if (didCompact) {
-                autoCompactedInRun = true;
-                if (typeof compacted.summarySeq === "number") {
-                  activeTopicStartSeq = Math.max(activeTopicStartSeq, compacted.summarySeq);
-                }
-              }
+              didCompact = (await autoCompact()).compacted;
             } catch (err) {
               console.warn("[runtime] overflow retry compaction failed", err);
             }
@@ -1897,7 +1523,7 @@ async function executeRun(runId: string): Promise<void> {
     if (releaseFreeSlot) {
       await releaseFreeSlot().catch((err) => console.warn(`[runtime] free slot release failed run=${runId}`, err));
     }
-    if (!isShutdownAbort(abort.signal)) {
+    if (finishedHere && !isShutdownAbort(abort.signal)) {
       await drainPendingAndContinue(run.conversationId).catch((err) => console.warn(`[runtime] drain pending failed conv=${run.conversationId}`, err));
       await triggerBackgroundWakeupRun(run.conversationId).catch((err) => console.warn(`[runtime] background wakeup failed conv=${run.conversationId}`, err));
     }
@@ -1994,35 +1620,7 @@ export async function triggerBackgroundWakeupRun(conversationId: string): Promis
   const active = await findActiveRun(conversationId);
   if (active) return;
   if (await hasActiveVoiceCallAsync(conversationId)) return;
-  const settled = await db
-    .select()
-    .from(backgroundTasks)
-    .where(
-      and(
-        eq(backgroundTasks.conversationId, conversationId),
-        eq(backgroundTasks.wakePending, true),
-        inArray(backgroundTasks.status, [
-          "completed",
-          "failed",
-          "cancelled",
-          "interrupted",
-        ]),
-      ),
-    );
-  if (settled.length === 0) return;
-  const claimed = await db
-    .update(backgroundTasks)
-    .set({ wakePending: false, updatedAt: new Date() })
-    .where(
-      and(
-        inArray(
-          backgroundTasks.id,
-          settled.map((row) => row.id),
-        ),
-        eq(backgroundTasks.wakePending, true),
-      ),
-    )
-    .returning();
+  const claimed = await claimTaskCompletions(conversationId);
   if (claimed.length === 0) return;
   const conversation = await findConversationById(conversationId);
   if (!conversation) return;
@@ -2038,24 +1636,7 @@ export async function triggerBackgroundWakeupRun(conversationId: string): Promis
   await appendMessage({
     conversationId,
     role: "system_divider",
-    partsJson: buildBackgroundTaskNoticeParts(
-      claimed.map((row) => ({
-        taskId: row.id,
-        kind: row.kind,
-        role: row.role ?? "Subagent",
-        modelId: row.modelId,
-        status: row.status as BackgroundTaskStatus,
-        logPath: row.logPath ?? null,
-        logTail: row.resultSummary
-          ? extractUtf8Tail(row.resultSummary, BG_EXEC_LOG_TAIL_BYTES)
-          : null,
-        steps: row.steps,
-        toolCallCount: row.toolCallCount,
-        summary: row.resultSummary ?? "",
-        errorCode: row.errorCode,
-        errorMessage: row.errorMessage,
-      })),
-    ),
+    partsJson: buildBackgroundTaskNoticeParts(claimed.map(taskCompletionNotice)),
     userId: claimed[0]!.userId,
   });
   const latest = claimed[claimed.length - 1]!;
@@ -2130,40 +1711,22 @@ export async function buildUserMessageParts(
       : [];
   for (const attachment of attachments) {
     const wsPath = attachmentWorkspacePath(attachment.storageKey, attachment.filename);
-    if (attachment.mimeType.startsWith("image/")) {
+    const image = attachment.mimeType.startsWith("image/");
+    const detail = `${wsPath} (${attachment.mimeType}, ${attachment.sizeBytes} bytes)`;
+    userParts.push({
+      type: "text",
+      text: image
+        ? `[Image attachment: ${detail} — attached inline when vision is enabled; do not call read_file on it unless you need the file on disk.]`
+        : `[File attachment: ${detail}]`,
+    });
+    if (allowedPrefixes.some((prefix) => attachment.storageKey.startsWith(`${prefix}/`))) {
       userParts.push({
-        type: "text",
-        text: `[Image attachment: ${wsPath} (${attachment.mimeType}, ${attachment.sizeBytes} bytes) — attached inline when vision is enabled; do not call read_file on it unless you need the file on disk.]`,
+        type: image ? "image-ref" : "file-ref",
+        storageKey: attachment.storageKey,
+        filename: attachment.filename,
+        mimeType: attachment.mimeType,
+        sizeBytes: attachment.sizeBytes,
       });
-      const keyAllowed = allowedPrefixes.some((prefix) =>
-        attachment.storageKey.startsWith(`${prefix}/`),
-      );
-      if (keyAllowed) {
-        userParts.push({
-          type: "image-ref",
-          storageKey: attachment.storageKey,
-          filename: attachment.filename,
-          mimeType: attachment.mimeType,
-          sizeBytes: attachment.sizeBytes,
-        });
-      }
-    } else {
-      userParts.push({
-        type: "text",
-        text: `[File attachment: ${wsPath} (${attachment.mimeType}, ${attachment.sizeBytes} bytes)]`,
-      });
-      const keyAllowed = allowedPrefixes.some((prefix) =>
-        attachment.storageKey.startsWith(`${prefix}/`),
-      );
-      if (keyAllowed) {
-        userParts.push({
-          type: "file-ref",
-          storageKey: attachment.storageKey,
-          filename: attachment.filename,
-          mimeType: attachment.mimeType,
-          sizeBytes: attachment.sizeBytes,
-        });
-      }
     }
   }
   return userParts;
@@ -2246,20 +1809,24 @@ export async function dispatchUserMessage(input: {
 
   let active = await findActiveRun(input.conversationId);
   if (active?.status === "waiting_approval") {
-    await cancelPendingApprovalsForConversation(
-      input.conversationId,
-      "superseded_by_new_message",
-    );
-    await db
-      .update(agentRuns)
-      .set({
-        status: "cancelled",
-        finishedAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(eq(agentRuns.id, active.id));
-    getActiveRunHandle(active.id)?.abort.abort(new Error("superseded"));
-    active = null;
+    // If the approval already dispatched, queue behind that run instead of cancelling a stale snapshot.
+    const [superseded] = await db.update(agentRuns)
+      .set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(), leaseOwner: null, leaseExpiresAt: null })
+      .where(and(eq(agentRuns.id, active.id), eq(agentRuns.status, "waiting_approval")))
+      .returning({ id: agentRuns.id });
+    if (superseded) {
+      await cancelPendingApprovalsForConversation(input.conversationId, "superseded_by_new_message", db, active.id);
+      const handle = getActiveRunHandle(active.id);
+      handle?.abort.abort(new Error("superseded"));
+      if (!handle && active.leaseOwner && active.leaseOwner !== REPLICA_ID) {
+        await publishJson(REDIS_CHANNELS.CTRL_CANCEL_RUN, { runId: active.id });
+      }
+      await eventBus.restoreRun(active.id);
+      eventBus.appendDone(active.id, "cancelled");
+      active = null;
+    } else {
+      active = await findActiveRun(input.conversationId);
+    }
   }
 
   if (active) {
@@ -2437,18 +2004,18 @@ export async function startApprovalResumeRun(input: {
 }
 
 export async function cancelRun(runId: string): Promise<boolean> {
-  const [run] = await db
-    .select()
-    .from(agentRuns)
-    .where(eq(agentRuns.id, runId))
-    .limit(1);
-  if (!run) return false;
-  await db
-    .update(agentRuns)
+  const liveRun = and(eq(agentRuns.id, runId), inArray(agentRuns.status, ["queued", "running", "waiting_approval"]));
+  const [run] = await db.update(agentRuns)
     .set({ cancelRequested: true, updatedAt: new Date() })
-    .where(eq(agentRuns.id, runId));
+    .where(liveRun).returning();
+  if (!run) {
+    const [existing] = await db.select({ id: agentRuns.id }).from(agentRuns).where(eq(agentRuns.id, runId)).limit(1);
+    // A completed parent can still have live children.
+    if (existing) await cancelBackgroundTasksForParentRun(runId, "parent_run_cancelled");
+    return Boolean(existing);
+  }
   if (run.status === "waiting_approval") {
-    await cancelPendingApprovalsForConversation(run.conversationId, "run_cancelled");
+    await cancelPendingApprovalsForConversation(run.conversationId, "run_cancelled", db, runId);
   }
   await cancelPendingQuestionsForConversation(run.conversationId, "run_cancelled");
   const localHandle = getActiveRunHandle(runId);
@@ -2459,16 +2026,16 @@ export async function cancelRun(runId: string): Promise<boolean> {
     remoteOwnerAlive = await isReplicaAlive(run.leaseOwner);
   }
   await cancelBackgroundTasksForParentRun(runId, "parent_run_cancelled");
-  if (
-    !hasActiveRunHandle(runId) &&
-    !remoteOwnerAlive &&
-    ["queued", "running", "waiting_approval"].includes(run.status)
-  ) {
-    await db
-      .update(agentRuns)
-      .set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date() })
-      .where(eq(agentRuns.id, runId));
-    eventBus.appendDone(runId, "cancelled");
+  if (!hasActiveRunHandle(runId) && !remoteOwnerAlive) {
+    const [closed] = await db.update(agentRuns)
+      .set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(), leaseOwner: null, leaseExpiresAt: null })
+      .where(and(liveRun, eq(agentRuns.cancelRequested, true),
+        run.leaseOwner ? eq(agentRuns.leaseOwner, run.leaseOwner) : isNull(agentRuns.leaseOwner)))
+      .returning({ id: agentRuns.id });
+    if (closed) {
+      await eventBus.restoreRun(runId);
+      eventBus.appendDone(runId, "cancelled");
+    }
   }
   return true;
 }

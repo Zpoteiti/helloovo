@@ -16,6 +16,9 @@ vi.mock("../src/security/access.js", async (importOriginal) => {
 
 import {
   acquireWarmSandboxLock,
+  acquireWarmSandboxTeardownGuard,
+  getActiveWarmLeaseCount,
+  sweepIdleWarmSandboxes,
   evictLruWarmSandboxIfNeeded,
   evictSandboxesForUser,
   evictSandboxesForWorkspace,
@@ -25,9 +28,11 @@ import {
   releaseWarmSandboxLock,
   removeWarmSandbox,
   setWarmSandboxKiller,
+  setBeforeIdleKillHook,
   type WarmSandboxRecord,
 } from "../src/agent/sandbox-registry.js";
 import { createManagedSandbox } from "../src/agent/execution-helpers.js";
+import { getRedisClient } from "../src/infra/redis.js";
 import { loadConfig } from "../src/config.js";
 import { OpenSandboxPoolProvider, createSandboxProvider } from "../src/agent/sandbox.js";
 import { createFakeStorage } from "./helpers/memory-storage.js";
@@ -71,7 +76,6 @@ describe("warm sandbox registry and lifecycle", () => {
         name: "Default",
         storagePrefix: "users/user-1/workspace",
         ownerUserId: "user-1",
-        orgId: null,
         role: "admin",
         writable: true,
         isDefault: true,
@@ -119,6 +123,163 @@ describe("warm sandbox registry and lifecycle", () => {
     await parkWarmSandbox(rec, "run-3", 900);
     expect(await getWarmSandboxForConversation("conv-1")).toBeNull();
     expect(await acquireWarmSandboxLock("sbx-1", "run-4")).toBe(true);
+  });
+
+  it("protects a newly registered record against a simultaneous idle teardown", async () => {
+    const rec = makeRecord({ sandboxId: "sbx-fresh" });
+    const registration = registerWarmSandbox(rec, "owner", 60);
+    const acquired = await acquireWarmSandboxTeardownGuard(rec.sandboxId, "other-replica");
+    expect(await registration).toBe(true);
+    expect(acquired).toBe(false);
+    expect(await getActiveWarmLeaseCount(rec.sandboxId)).toBe(1);
+    await removeWarmSandbox(rec.sandboxId, rec.conversationId);
+  });
+
+  it.each(["teardown", "redis-error"] as const)("never parks a new sandbox when registration fails (%s)", async (failure) => {
+    const redis = getRedisClient();
+    const { provider, created } = createFakeSandboxProvider({ idPrefix: failure });
+    const sandboxId = `${failure}-1`;
+    const managed = createManagedSandbox({
+      userId: "user-1", conversationId: failure, warm: true, registerRunId: "new-run",
+      workspaceId: "ws-default", workspacePrefix: "users/user-1/workspace",
+      storage: makeFakeStorage(), sandboxProvider: provider,
+    });
+    if (failure === "teardown") {
+      expect(await acquireWarmSandboxTeardownGuard(sandboxId, "sweeper")).toBe(true);
+    } else {
+      vi.spyOn(redis, "eval").mockImplementationOnce(async () => {
+        // The first write may have succeeded before the client saw an error.
+        await redis.hset(`ovo:sandbox:leases:${sandboxId}`, "new-run", String(Date.now() + 60_000));
+        throw new Error("cannot finish registration");
+      });
+    }
+    try {
+      expect((await managed.getSandbox()).id).toBe(sandboxId);
+      expect(await getActiveWarmLeaseCount(sandboxId)).toBe(0);
+      expect(await getWarmSandboxForConversation(failure)).toBeNull();
+      expect(await redis.hget("ovo:sandbox:warm", sandboxId)).toBeNull();
+    } finally {
+      await managed.cleanup();
+    }
+    expect(created[0]!.renew).not.toHaveBeenCalled();
+    expect(created[0]!.kill).toHaveBeenCalledTimes(1);
+    expect(created[0]!.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not steal a newer conversation binding when an old lease parks", async () => {
+    const stale = makeRecord({ sandboxId: "stale" });
+    const next = makeRecord({ sandboxId: "next" });
+    await registerWarmSandbox(stale, "first", 60);
+    await registerWarmSandbox(next, "second", 60);
+    await parkWarmSandbox(stale, "first", 60);
+    expect(await getWarmSandboxForConversation(next.conversationId)).toEqual(next);
+    expect(await getActiveWarmLeaseCount(stale.sandboxId)).toBe(0);
+    expect(await getActiveWarmLeaseCount(next.sandboxId)).toBe(1);
+    await removeWarmSandbox(next.sandboxId, next.conversationId);
+  });
+
+  it("preserves the new binding if it changes during cleanup of a stale one", async () => {
+    const redis = getRedisClient();
+    const old = makeRecord({ sandboxId: "old" });
+    const key = `ovo:sandbox:conv:${old.conversationId}`;
+    await registerWarmSandbox(old, "owner", 90);
+    const removal = removeWarmSandbox(old.sandboxId, old.conversationId);
+    await Promise.resolve();
+    await redis.set(key, "replacement");
+    await removal;
+    expect(await redis.get(key)).toBe("replacement");
+  });
+
+  it("does not destroy a sandbox parked after an idle scan took its snapshot", async () => {
+    const redis = getRedisClient();
+    const old = makeRecord({ sandboxId: "renewed", lastUsedAt: Date.now() - 120_000 });
+    await registerWarmSandbox(old, "holder", 60);
+    const readAll = redis.hgetall.bind(redis);
+    vi.spyOn(redis, "hgetall").mockImplementationOnce(async (key) => {
+      const snapshot = await readAll(key);
+      await parkWarmSandbox(old, "holder", 60);
+      return snapshot;
+    });
+    const killById = vi.fn(async () => undefined);
+    expect(await sweepIdleWarmSandboxes({ warmTtlSeconds: 60, skipThrottle: true, killById })).toBe(0);
+    expect(killById).not.toHaveBeenCalled();
+    expect((await getWarmSandboxForConversation(old.conversationId))?.lastUsedAt).toBeGreaterThan(old.lastUsedAt);
+  });
+
+  it("does not kill a new lease holder if the teardown guard expires during archive packing", async () => {
+    const redis = getRedisClient();
+    const old = makeRecord({ sandboxId: "slow-pack", lastUsedAt: Date.now() - 120_000 });
+    await registerWarmSandbox(old, "current", 60);
+    await releaseWarmSandboxLock(old.sandboxId, "current");
+    const killById = vi.fn(async () => undefined);
+    setBeforeIdleKillHook(async () => {
+      await redis.del(`ovo:sandbox:teardown:${old.sandboxId}`);
+      await acquireWarmSandboxLock(old.sandboxId, "new-owner");
+    });
+    try {
+      expect(await sweepIdleWarmSandboxes({ warmTtlSeconds: 60, skipThrottle: true, killById })).toBe(0);
+      expect(killById).not.toHaveBeenCalled();
+      expect(await getActiveWarmLeaseCount(old.sandboxId)).toBe(1);
+    } finally {
+      setBeforeIdleKillHook(null);
+      await removeWarmSandbox(old.sandboxId, old.conversationId);
+    }
+  });
+
+  it("never kills a remote holder's mismatched mounts under a shared lease", async () => {
+    const record = makeRecord({ sandboxId: "remote-busy", conversationId: "mismatch" });
+    await registerWarmSandbox(record, "remote-holder", 900);
+    const { provider, created, connectedIds } = makeFakeProvider({ maxActive: 2 });
+    const managed = createManagedSandbox({
+      userId: record.userId,
+      conversationId: record.conversationId,
+      warm: true,
+      workspaceId: "ws-default",
+      workspacePrefix: "users/user-1/workspace",
+      storage: makeFakeStorage(),
+      sandboxProvider: provider,
+      registerRunId: "local-call",
+    });
+    try {
+      await managed.getSandbox();
+      expect(connectedIds).not.toContain(record.sandboxId);
+      expect(await getWarmSandboxForConversation(record.conversationId)).toEqual(record);
+      expect(await getActiveWarmLeaseCount(record.sandboxId)).toBe(1);
+    } finally {
+      await managed.cleanup();
+      await removeWarmSandbox(record.sandboxId, record.conversationId);
+    }
+    expect(created[0]?.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not kill mismatched mounts when the guard expires before removal", async () => {
+    const redis = getRedisClient();
+    const record = makeRecord({ sandboxId: "old-mounts", conversationId: "changed-mounts" });
+    await registerWarmSandbox(record, "old-run", 900);
+    await releaseWarmSandboxLock(record.sandboxId, "old-run");
+    const { provider, created, connectedIds } = makeFakeProvider();
+    const managed = createManagedSandbox({
+      userId: record.userId, conversationId: record.conversationId, warm: true, registerRunId: "local-run",
+      workspaceId: "ws-default", workspacePrefix: "users/user-1/workspace",
+      storage: makeFakeStorage(), sandboxProvider: provider,
+    });
+    const evalScript = redis.eval.bind(redis);
+    vi.spyOn(redis, "eval").mockImplementationOnce(async (...args) => {
+      const acquired = await evalScript(...args);
+      await redis.del(`ovo:sandbox:teardown:${record.sandboxId}`);
+      await acquireWarmSandboxLock(record.sandboxId, "remote-run");
+      return acquired;
+    });
+    try {
+      await managed.getSandbox();
+      expect(connectedIds).not.toContain(record.sandboxId);
+      expect(await getWarmSandboxForConversation(record.conversationId)).toEqual(record);
+      expect(await getActiveWarmLeaseCount(record.sandboxId)).toBe(1);
+    } finally {
+      await managed.cleanup();
+      await removeWarmSandbox(record.sandboxId, record.conversationId);
+    }
+    expect(created[0]!.kill).toHaveBeenCalledTimes(1);
   });
 
   it("evictLruWarmSandboxIfNeeded prunes expired idle, skips busy, evicts oldest idle, and throws only when all busy", async () => {

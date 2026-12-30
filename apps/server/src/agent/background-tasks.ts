@@ -1,8 +1,9 @@
-import { and, count, desc, eq, inArray, lt, lte, ne, sql } from "drizzle-orm";
+import { and, count, desc, eq, lt, lte, ne, or, sql } from "drizzle-orm";
 import { db } from "../db/index.js";
 import { backgroundTasks } from "../db/schema.js";
 import {
   REDIS_CHANNELS,
+  deleteRedisKeyIfMatch,
   getRedisClient,
   publishJson,
   registerHeartbeatCallback,
@@ -100,12 +101,16 @@ export interface ActiveBackgroundTaskHandle {
   parentRunId: string | null;
   userId: string;
   abort: AbortController;
+  /** A resumed subagent reuses the task ID but owns a fresh heartbeat. */
+  turnToken?: string;
   getLogTail?: () => string | null | undefined;
   notifyTimer?: ReturnType<typeof setTimeout> | null;
 }
 
 export interface BackgroundTaskNotice {
   taskId: string;
+  /** Internal delivery identity only. Never included in model or wire payloads. */
+  turnToken?: string;
   kind: string;
   role: string;
   modelId?: string | null;
@@ -132,13 +137,32 @@ function taskAliveKey(taskId: string): string {
   return `ovo:task:${taskId}:alive`;
 }
 
+export function subagentTurnToken(row: Pick<typeof backgroundTasks.$inferSelect, "kind" | "startedAt">) {
+  return row.kind === "subagent" ? String(row.startedAt.getTime()) : undefined;
+}
+
+// A late heartbeat must never replace a resumed turn's liveness marker.
+const REFRESH_TURN_LUA = `
+local current = tonumber(redis.call("get", KEYS[1]))
+if current and current > tonumber(ARGV[1]) then return 0 end
+redis.call("set", KEYS[1], ARGV[1], "EX", ARGV[2])
+return 1
+`;
+
 export function taskTailKey(taskId: string): string {
   return `ovo:task:${taskId}:tail`;
 }
 
 async function mirrorTaskAliveToRedis(taskId: string): Promise<void> {
+  const handle = activeTasks.get(taskId);
+  if (!handle) return;
   try {
     const client = getRedisClient();
+    if (handle.turnToken) {
+      const current = await client.eval(REFRESH_TURN_LUA, 1, taskAliveKey(taskId), handle.turnToken, TASK_ALIVE_TTL_SECONDS);
+      if (!Number(current)) abortActiveTask(taskId, "superseded", handle.parentRunId, handle.turnToken);
+      return;
+    }
     await client.set(taskAliveKey(taskId), String(Date.now()), "EX", TASK_ALIVE_TTL_SECONDS);
     const tail = getActiveBackgroundTaskLogTail(taskId);
     if (tail) {
@@ -154,11 +178,12 @@ async function mirrorTaskAliveToRedis(taskId: string): Promise<void> {
   }
 }
 
-async function removeTaskAliveFromRedis(taskId: string): Promise<void> {
+async function removeTaskAliveFromRedis({ taskId, turnToken }: ActiveBackgroundTaskHandle): Promise<void> {
   try {
-    await getRedisClient().del(taskAliveKey(taskId), taskTailKey(taskId));
-  } catch {
-    // Best-effort cleanup; TTL expires orphaned keys.
+    if (turnToken) await deleteRedisKeyIfMatch(taskAliveKey(taskId), turnToken);
+    else await getRedisClient().del(taskAliveKey(taskId), taskTailKey(taskId));
+  } catch (err) {
+    console.warn(`[tasks] heartbeat cleanup failed task=${taskId}; waiting for expiry`, err);
   }
 }
 
@@ -173,23 +198,16 @@ export function initBackgroundTasksCluster(): void {
   });
 
   unsubscribeKillTask = subscribeJson(REDIS_CHANNELS.CTRL_KILL_TASK, (payload) => {
-    const taskId = (payload as { taskId?: unknown } | null)?.taskId;
-    if (typeof taskId !== "string" || !taskId) return;
-    const handle = activeTasks.get(taskId);
-    if (!handle) return;
-    if (handle.notifyTimer) {
-      clearTimeout(handle.notifyTimer);
-      handle.notifyTimer = null;
-    }
-    handle.abort.abort(new Error("cancelled"));
-    activeTasks.delete(taskId);
-    void removeTaskAliveFromRedis(taskId);
+    const msg = payload as { taskId?: unknown; parentRunId?: string | null; turnToken?: string } | null;
+    if (typeof msg?.taskId !== "string" || !msg.taskId) return;
+    abortActiveTask(msg.taskId, "cancelled", msg.parentRunId, msg.turnToken);
   });
 
   unsubscribeSteerTask = subscribeJson(REDIS_CHANNELS.CTRL_STEER_TASK, (payload) => {
-    const msg = payload as { taskId?: unknown; message?: unknown } | null;
+    const msg = payload as { taskId?: unknown; message?: unknown; turnToken?: string } | null;
     if (!msg || typeof msg.taskId !== "string" || typeof msg.message !== "string") return;
-    if (!activeTasks.has(msg.taskId)) return;
+    const handle = activeTasks.get(msg.taskId);
+    if (!handle || handle.turnToken !== msg.turnToken) return;
     enqueueSubagentSteer(msg.taskId, msg.message);
   });
 }
@@ -219,6 +237,14 @@ export function countSubagentSteers(taskId: string): number {
 }
 
 export function registerBackgroundTask(handle: ActiveBackgroundTaskHandle): void {
+  const previous = activeTasks.get(handle.taskId);
+  if (previous?.turnToken && handle.turnToken) {
+    if (Number(previous.turnToken) >= Number(handle.turnToken)) {
+      handle.abort.abort(new Error("superseded"));
+      return;
+    }
+    abortActiveTask(handle.taskId, "superseded", previous.parentRunId, previous.turnToken);
+  }
   activeTasks.set(handle.taskId, handle);
   void mirrorTaskAliveToRedis(handle.taskId);
 }
@@ -258,25 +284,37 @@ export async function getActiveBackgroundTaskLogTailAsync(taskId: string): Promi
   }
 }
 
-export function unregisterBackgroundTask(taskId: string): void {
+export function unregisterBackgroundTask(taskId: string, owner?: AbortController): boolean {
   const handle = activeTasks.get(taskId);
-  if (handle?.notifyTimer) {
+  if (!handle || (owner && handle.abort !== owner)) return false;
+  if (handle.notifyTimer) {
     clearTimeout(handle.notifyTimer);
     handle.notifyTimer = null;
   }
   activeTasks.delete(taskId);
   pendingSteersByTask.delete(taskId);
-  void removeTaskAliveFromRedis(taskId);
+  void removeTaskAliveFromRedis(handle);
+  return true;
+}
+
+function abortActiveTask(taskId: string, reason: string, parentRunId?: string | null, turnToken?: string): boolean {
+  const handle = activeTasks.get(taskId);
+  if (!handle || handle.turnToken !== turnToken || (parentRunId !== undefined && handle.parentRunId !== parentRunId)) return false;
+  unregisterBackgroundTask(taskId, handle.abort);
+  handle.abort.abort(new Error(reason));
+  return true;
 }
 
 export function hasActiveBackgroundTask(taskId: string): boolean {
   return activeTasks.has(taskId);
 }
 
-export async function hasActiveBackgroundTaskAsync(taskId: string): Promise<boolean> {
-  if (activeTasks.has(taskId)) return true;
+export async function hasActiveBackgroundTaskAsync(taskId: string, turnToken?: string): Promise<boolean> {
+  const local = activeTasks.get(taskId);
+  if (local && (!turnToken || local.turnToken === turnToken)) return true;
   try {
-    return (await getRedisClient().exists(taskAliveKey(taskId))) > 0;
+    const remote = await getRedisClient().get(taskAliveKey(taskId));
+    return turnToken ? remote === turnToken : remote !== null;
   } catch {
     return false;
   }
@@ -285,13 +323,14 @@ export async function hasActiveBackgroundTaskAsync(taskId: string): Promise<bool
 export async function sendSteerToBackgroundTaskAsync(
   taskId: string,
   message: string,
+  turnToken?: string,
 ): Promise<number> {
-  if (activeTasks.has(taskId)) {
+  if (activeTasks.has(taskId) && activeTasks.get(taskId)?.turnToken === turnToken) {
     return enqueueSubagentSteer(taskId, message);
   }
   const trimmed = message.trim();
   if (!trimmed) return 0;
-  await publishJson(REDIS_CHANNELS.CTRL_STEER_TASK, { taskId, message: trimmed });
+  await publishJson(REDIS_CHANNELS.CTRL_STEER_TASK, { taskId, message: trimmed, turnToken });
   return 1;
 }
 
@@ -388,12 +427,14 @@ export async function reserveBackgroundTaskSlot(input: {
   notifyAt?: Date | null;
   permissionMode: PermissionMode;
   triggerSource: TriggerSource;
-}): Promise<{ ok: true } | { ok: false; code: "task_limit_reached"; message: string }> {
+}): Promise<{ ok: true; startedAt: Date } | { ok: false; code: "task_limit_reached"; message: string }> {
   return db.transaction(async (tx) => {
     const slot = await lockAndCheckTaskSlots(tx, input.conversationId, input.userId);
     if (!slot.ok) return slot;
+    const startedAt = new Date();
     await tx.insert(backgroundTasks).values({
       id: input.taskId,
+      startedAt,
       conversationId: input.conversationId,
       parentRunId: input.parentRunId,
       userId: input.userId,
@@ -415,7 +456,7 @@ export async function reserveBackgroundTaskSlot(input: {
       triggerSource: input.triggerSource,
       status: "running",
     });
-    return { ok: true };
+    return { ok: true, startedAt };
   });
 }
 
@@ -495,7 +536,9 @@ export async function reserveSubagentResumeSlot(
     }
     const slot = await checkTaskSlotLimits(tx, input.conversationId, input.userId);
     if (!slot.ok) return slot;
-    const now = new Date();
+    // The same task and parent can be reused on another replica in the same
+    // millisecond. Make startedAt a strictly increasing turn identifier.
+    const now = new Date(Math.max(Date.now(), (existing.startedAt?.getTime() ?? 0) + 1));
     const [updated] = await tx
       .update(backgroundTasks)
       .set({
@@ -511,6 +554,7 @@ export async function reserveSubagentResumeSlot(
         errorMessage: null,
         wakePending: false,
         notifyAt: null,
+        startedAt: now,
         finishedAt: null,
         updatedAt: now,
       })
@@ -554,29 +598,15 @@ export async function cancelBackgroundTasksForParentRun(
         eq(backgroundTasks.status, "running"),
       ),
     )
-    .returning({ id: backgroundTasks.id });
-  let aborted = 0;
-  const abortedLocalIds = new Set<string>();
-  for (const [taskId, handle] of [...activeTasks.entries()]) {
-    if (handle.parentRunId !== parentRunId) continue;
-    if (handle.notifyTimer) {
-      clearTimeout(handle.notifyTimer);
-      handle.notifyTimer = null;
-    }
-    handle.abort.abort(new Error(reason));
-    activeTasks.delete(taskId);
-    abortedLocalIds.add(taskId);
-    removeTaskWakeupsEverywhere(taskId);
-    void removeTaskAliveFromRedis(taskId);
-    aborted += 1;
-  }
+    .returning({ id: backgroundTasks.id, kind: backgroundTasks.kind, startedAt: backgroundTasks.startedAt });
   for (const row of updated) {
-    removeTaskWakeupsEverywhere(row.id);
-    if (!abortedLocalIds.has(row.id)) {
-      void publishJson(REDIS_CHANNELS.CTRL_KILL_TASK, { taskId: row.id });
+    const turnToken = subagentTurnToken(row);
+    removeTaskWakeupsEverywhere(row.id, turnToken);
+    if (!abortActiveTask(row.id, reason, parentRunId, turnToken)) {
+      void publishJson(REDIS_CHANNELS.CTRL_KILL_TASK, { taskId: row.id, parentRunId, turnToken });
     }
   }
-  return Math.max(updated.length, aborted);
+  return updated.length;
 }
 
 /**
@@ -641,29 +671,19 @@ export function buildBackgroundTaskNoticeParts(
 }
 
 export function enqueueRunWakeup(runId: string, notice: BackgroundTaskNotice): void {
-  const incomingKind = notice.noticeKind ?? "completed";
   const list = pendingWakeupsByRun.get(runId) ?? [];
-  if (incomingKind === "completed") {
-    const filtered = list.filter(
-      (item) => !(item.taskId === notice.taskId && (item.noticeKind ?? "completed") === "progress"),
-    );
-    if (!filtered.some((item) => item.taskId === notice.taskId && (item.noticeKind ?? "completed") === "completed")) {
-      filtered.push(notice);
-    }
-    pendingWakeupsByRun.set(runId, filtered);
-    return;
+  const index = list.findIndex((item) => item.taskId === notice.taskId && item.turnToken === notice.turnToken);
+  if (index < 0) list.push(notice);
+  else if (list[index]?.noticeKind === "progress" && notice.noticeKind !== "progress") {
+    list[index] = notice;
   }
-  if (list.some((item) => item.taskId === notice.taskId)) {
-    return;
-  }
-  list.push(notice);
   pendingWakeupsByRun.set(runId, list);
 }
 
-export function removeTaskWakeupsEverywhere(taskId: string): number {
+export function removeTaskWakeupsEverywhere(taskId: string, turnToken?: string): number {
   let removed = 0;
   for (const [runId, list] of [...pendingWakeupsByRun.entries()]) {
-    const next = list.filter((item) => item.taskId !== taskId);
+    const next = list.filter((item) => item.taskId !== taskId || (turnToken && item.turnToken !== turnToken));
     removed += list.length - next.length;
     if (next.length === 0) {
       pendingWakeupsByRun.delete(runId);
@@ -832,6 +852,15 @@ export async function checkDueBackgroundTaskNotifications(
   return due.length;
 }
 
+// Older rows used PostgreSQL now() with sub-millisecond precision. Accept
+// that fraction but never the next (strictly newer) turn of this task.
+function scannedTask(row: Pick<typeof backgroundTasks.$inferSelect, "id" | "startedAt">) {
+  return and(
+    eq(backgroundTasks.id, row.id),
+    row.startedAt && lt(backgroundTasks.startedAt, new Date(row.startedAt.getTime() + 1)),
+  );
+}
+
 export async function killBackgroundTask(
   taskId: string,
   userId: string,
@@ -868,9 +897,7 @@ export async function killBackgroundTask(
       finishedAt: now,
       updatedAt: now,
     })
-    .where(
-      and(eq(backgroundTasks.id, taskId), eq(backgroundTasks.status, "running")),
-    )
+    .where(and(scannedTask(row), eq(backgroundTasks.status, "running")))
     .returning();
   if (!updated) {
     const latest = await getBackgroundTaskForUser(taskId, userId);
@@ -889,23 +916,16 @@ export async function killBackgroundTask(
       quiet,
     };
   }
-  const handle = activeTasks.get(taskId);
-  if (handle) {
-    if (handle.notifyTimer) {
-      clearTimeout(handle.notifyTimer);
-      handle.notifyTimer = null;
-    }
-    handle.abort.abort(new Error("cancelled"));
-    activeTasks.delete(taskId);
-    void removeTaskAliveFromRedis(taskId);
-  } else {
-    await publishJson(REDIS_CHANNELS.CTRL_KILL_TASK, { taskId });
+  const turnToken = subagentTurnToken(updated);
+  if (!abortActiveTask(taskId, "cancelled", updated.parentRunId, turnToken)) {
+    await publishJson(REDIS_CHANNELS.CTRL_KILL_TASK, { taskId, parentRunId: updated.parentRunId, turnToken });
   }
   if (quiet) {
-    removeTaskWakeupsEverywhere(taskId);
+    removeTaskWakeupsEverywhere(taskId, turnToken);
   } else {
     const notice: BackgroundTaskNotice = {
       taskId,
+      turnToken,
       kind: updated.kind,
       role: updated.role ?? "Subagent",
       modelId: updated.modelId,
@@ -953,21 +973,20 @@ export async function reapStaleBackgroundTasks(
   if (!options.startup && runningIds.length > 0) {
     conds.push(...runningIds.map((id) => ne(backgroundTasks.id, id)));
   }
-  const rows = await db
-    .select({ id: backgroundTasks.id })
+  let rows = await db
+    .select({ id: backgroundTasks.id, startedAt: backgroundTasks.startedAt })
     .from(backgroundTasks)
     .where(and(...conds));
   if (rows.length === 0) return 0;
-  let ids = rows.map((row) => row.id);
-  if (!options.startup && ids.length > 0) {
+  if (!options.startup) {
     try {
-      const aliveValues = await getRedisClient().mget(...ids.map(taskAliveKey));
-      ids = ids.filter((_, idx) => aliveValues[idx] === null || aliveValues[idx] === undefined);
+      const aliveValues = await getRedisClient().mget(...rows.map((row) => taskAliveKey(row.id)));
+      rows = rows.filter((_, idx) => aliveValues[idx] == null);
     } catch {
       // Transient Redis error: skip reaping so healthy remote tasks are not interrupted.
       return 0;
     }
-    if (ids.length === 0) return 0;
+    if (!rows.length) return 0;
   }
   const updated = await db
     .update(backgroundTasks)
@@ -979,9 +998,7 @@ export async function reapStaleBackgroundTasks(
       finishedAt: now,
       updatedAt: now,
     })
-    .where(
-      and(inArray(backgroundTasks.id, ids), eq(backgroundTasks.status, "running")),
-    )
+    .where(and(or(...rows.map(scannedTask)), eq(backgroundTasks.status, "running")))
     .returning({ id: backgroundTasks.id });
   return updated.length;
 }

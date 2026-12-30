@@ -4,7 +4,6 @@ import {
   agentRuns,
   conversations,
   messages,
-  pendingApprovals,
   type Conversation,
   type MessageRow,
 } from "../db/schema.js";
@@ -78,7 +77,7 @@ export interface AppendMessageInput {
 export async function appendMessagesAtomic(
   conversationId: string,
   items: AppendMessageInput[],
-  database: Database = db,
+  database: Pick<Database, "transaction"> = db,
 ): Promise<MessageRow[]> {
   if (items.length === 0) return [];
   return database.transaction(async (tx) => {
@@ -167,21 +166,6 @@ export async function findActiveRun(
     .orderBy(asc(agentRuns.createdAt))
     .limit(1);
   return row ?? null;
-}
-
-export async function listPendingApprovalsForConversation(
-  conversationId: string,
-  database: Database = db,
-) {
-  return database
-    .select()
-    .from(pendingApprovals)
-    .where(
-      and(
-        eq(pendingApprovals.conversationId, conversationId),
-        eq(pendingApprovals.status, "pending"),
-      ),
-    );
 }
 
 /**

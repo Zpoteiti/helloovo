@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { PgDialect } from "drizzle-orm/pg-core";
+import type { SQL } from "drizzle-orm";
 import {
   buildSyntheticApprovalToolResult,
   isApprovalSupersededByNewerMessage,
@@ -99,7 +101,17 @@ describe("waiting_approval cancellation on new message", () => {
         return {
           set(values: Record<string, unknown>) {
             updates.push(values);
-            return { where: async () => undefined };
+            return {
+              where: (filter: SQL) => ({
+                returning: async () => {
+                  const { sql, params } = new PgDialect().sqlToQuery(filter);
+                  expect(sql).toContain('"conversation_id" =');
+                  expect(sql).toContain('"status" =');
+                  expect(params).toEqual(expect.arrayContaining(["conv-1", "pending"]));
+                  return pending.splice(0);
+                },
+              }),
+            };
           },
         };
       },
@@ -116,12 +128,14 @@ describe("waiting_approval cancellation on new message", () => {
     };
 
     const waiter = approvalManager.waitForDecision("approval-1", "conv-1", 5_000);
-    const count = await cancelPendingApprovalsForConversation(
+    const cancel = () => cancelPendingApprovalsForConversation(
       "conv-1",
       "superseded_by_new_message",
       fakeDb as never,
     );
+    const [count, competingCount] = await Promise.all([cancel(), cancel()]);
     expect(count).toBe(1);
+    expect(competingCount).toBe(0);
     expect(updates[0]).toMatchObject({
       status: "cancelled",
       decisionReason: "superseded_by_new_message",

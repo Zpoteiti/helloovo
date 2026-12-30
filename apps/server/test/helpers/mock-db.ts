@@ -70,9 +70,18 @@ export function createPgMockDb(opts: PgMockDbOptions) {
     if (neMatch) {
       return row[camelOf(neMatch[1]!)] !== params[Number(neMatch[2]) - 1];
     }
-    const eqMatch = /^(?:"[^"]+"\.)?"([^"]+)"\s*=\s*\$(\d+)$/i.exec(atom);
-    if (eqMatch) {
-      return row[camelOf(eqMatch[1]!)] === params[Number(eqMatch[2]) - 1];
+    const cmp = /^(?:"[^"]+"\.)?"([^"]+)"\s*(=|<|<=)\s*\$(\d+)$/i.exec(atom);
+    if (cmp) {
+      const value = row[camelOf(cmp[1]!)];
+      const expected = params[Number(cmp[3]) - 1];
+      if (value instanceof Date) {
+        const ms = expected instanceof Date ? expected.getTime() : Date.parse(String(expected));
+        if (cmp[2] === "<") return value.getTime() < ms;
+        if (cmp[2] === "<=") return value.getTime() <= ms;
+        return value.getTime() === ms;
+      }
+      if (cmp[2] === "=") return value === expected;
+      if (value == null) return false;
     }
     throw new Error(`Unhandled SQL atom in mock: ${atom} (params=${JSON.stringify(params)})`);
   };
@@ -83,7 +92,7 @@ export function createPgMockDb(opts: PgMockDbOptions) {
     return sql.split(/\s+and\s+/i).every((part) => evalAtom(row, part, params));
   };
 
-  const db = {
+  const queries = {
     select: (projection?: Record<string, unknown>) => {
       let table: unknown = null;
       const joinedTables: unknown[] = [];
@@ -99,6 +108,7 @@ export function createPgMockDb(opts: PgMockDbOptions) {
           return chain;
         },
         leftJoin: () => chain,
+        for: () => chain,
         where: (c: unknown) => {
           whereCond = c;
           return chain;
@@ -162,7 +172,10 @@ export function createPgMockDb(opts: PgMockDbOptions) {
         return Promise.resolve();
       },
     }),
-    transaction: async <T>(fn: (tx: typeof db) => Promise<T>): Promise<T> => fn(db),
+  };
+  const db = {
+    ...queries,
+    transaction: async <T>(fn: (tx: typeof queries) => Promise<T>): Promise<T> => fn(db),
   };
 
   return db;

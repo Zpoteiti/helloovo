@@ -14,6 +14,7 @@ import {
 import {
   processApprovalResume,
   queueApprovalResume,
+  recoverWaitingApprovals,
 } from "../agent/approval-resume.js";
 
 export const QUEUE_REAPER = "ovo.reaper";
@@ -141,6 +142,7 @@ export async function startScheduler(): Promise<{ started: boolean; reason?: str
       await instance.work<Record<string, unknown>>(QUEUE_REAPER, async (jobs) => {
         for (const _job of jobs) {
           await runReaperTask();
+          await recoverWaitingApprovals(enqueueApprovalResume);
         }
       });
       await instance.work<Record<string, unknown>>(QUEUE_HEARTBEAT, async (jobs) => {

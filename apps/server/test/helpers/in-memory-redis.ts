@@ -122,6 +122,7 @@ export class InMemoryRedis implements RedisLikeClient, RedisSubLikeClient {
     for (const f of fields) {
       if (map.delete(f)) removed += 1;
     }
+    if (map.size === 0) this.hashes.delete(key);
     return removed;
   }
 
@@ -171,14 +172,41 @@ export class InMemoryRedis implements RedisLikeClient, RedisSubLikeClient {
     return "PONG";
   }
 
-  async eval(script: string, _numkeys: number, ...args: (string | number)[]): Promise<unknown> {
+  async eval(script: string, numkeys: number, ...args: (string | number)[]): Promise<unknown> {
+    if (script.includes('current > tonumber(ARGV[1])')) {
+      const key = String(args[0]);
+      if (Number(this.strings.get(key)) > Number(args[1])) return 0;
+      this.strings.set(key, String(args[1]));
+      return 1;
+    }
+    if (script.includes('redis.call("get", KEYS[3]) ~= ARGV[2]')) {
+      const recordsKey = String(args[0]);
+      const sandboxId = String(args[numkeys]);
+      const guardToken = String(args[numkeys + 1]);
+      if (guardToken && this.strings.get(String(args[2])) !== guardToken) return 0;
+      const removed = this.hashes.get(recordsKey)?.delete(sandboxId);
+      if (!this.hashes.get(recordsKey)?.size) this.hashes.delete(recordsKey);
+      this.hashes.delete(String(args[1]));
+      if (numkeys === 4 && this.strings.get(String(args[3])) === sandboxId) this.strings.delete(String(args[3]));
+      return removed ? 1 : 0;
+    }
+    if (script.includes('redis.call("hexists", KEYS[2], ARGV[2])')) {
+      const [recordsKey, leasesKey, bindingKey, sandboxId, token, data] = args.map(String);
+      const records = this.hashes.get(recordsKey!);
+      if (!records?.has(sandboxId!) || !this.hashes.get(leasesKey!)?.has(token!)) return 0;
+      const current = this.strings.get(bindingKey!);
+      if (current && current !== sandboxId) return 0;
+      records.set(sandboxId!, data!);
+      this.strings.set(bindingKey!, sandboxId!);
+      return 1;
+    }
     if (script.includes('redis.call("hset", KEYS[1], ARGV[1], ARGV[3])')) {
       const leasesKey = String(args[0]);
       const teardownKey = String(args[1]);
       if (this.strings.has(teardownKey)) return -1;
-      const token = String(args[2]);
-      const nowMs = Number(args[3]);
-      const expiresAtMs = String(args[4]);
+      const token = String(args[numkeys]);
+      const nowMs = Number(args[numkeys + 1]);
+      const expiresAtMs = String(args[numkeys + 2]);
       let map = this.hashes.get(leasesKey);
       if (!map) {
         map = new Map();
@@ -189,6 +217,14 @@ export class InMemoryRedis implements RedisLikeClient, RedisSubLikeClient {
         if (!Number.isFinite(exp) || exp <= nowMs) map.delete(k);
       }
       map.set(token, expiresAtMs);
+      if (numkeys >= 3) {
+        const recordsKey = String(args[2]);
+        const id = String(args[numkeys + 4]);
+        const records = this.hashes.get(recordsKey) ?? new Map<string, string>();
+        records.set(id, String(args[numkeys + 5]));
+        this.hashes.set(recordsKey, records);
+        if (numkeys === 4) this.strings.set(String(args[3]), id);
+      }
       return map.size;
     }
     if (script.includes('redis.call("hget", KEYS[1], ARGV[1])')) {
@@ -199,15 +235,6 @@ export class InMemoryRedis implements RedisLikeClient, RedisSubLikeClient {
       if (!map?.has(token)) return 0;
       map.set(token, expiresAtMs);
       return 1;
-    }
-    if (script.includes('redis.call("hdel", KEYS[1], ARGV[1])')) {
-      const leasesKey = String(args[0]);
-      const token = String(args[1]);
-      const map = this.hashes.get(leasesKey);
-      if (!map) return 0;
-      const removed = map.delete(token) ? 1 : 0;
-      if (map.size === 0) this.hashes.delete(leasesKey);
-      return removed;
     }
     if (script.includes('redis.call("set", KEYS[2], ARGV[1], "EX", ARGV[3])')) {
       const leasesKey = String(args[0]);
@@ -251,7 +278,7 @@ export class InMemoryRedis implements RedisLikeClient, RedisSubLikeClient {
 
   on(
     event: "message" | "ready" | "reconnecting" | "end" | "error",
-    listener: (...args: never[]) => void,
+    listener: ((channel: string, message: string) => void) | (() => void) | ((error: Error) => void),
   ): unknown {
     this.emitter.on(event, listener);
     return this;
