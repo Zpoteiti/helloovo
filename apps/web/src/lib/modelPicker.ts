@@ -2,6 +2,7 @@ import {
   findProviderPresetForCredential,
   stripLitellmProviderPrefix,
 } from "@helloovo/shared";
+import { providerLabel } from "./models";
 import type { CatalogEntry, ProviderCredential, VoiceModelOption } from "./types";
 
 export const FAV_KEY = "ovo:fav-models";
@@ -37,96 +38,64 @@ export function writeFavorites(favorites: Set<string>): void {
   }
 }
 
-function entryId(entry: CatalogEntry): string {
-  return entry.modelId || (entry as unknown as { id?: string }).id || "";
-}
-
-function matchesCredentialPreset(
-  entry: CatalogEntry,
-  credential: ProviderCredential,
-): boolean {
-  const preset = findProviderPresetForCredential(
-    credential.provider,
-    credential.baseUrl,
-  );
-  if (preset && !preset.isCustom && preset.litellmProviders.length > 0) {
-    if (entry.litellmProvider) {
-      return preset.litellmProviders.includes(entry.litellmProvider.toLowerCase());
-    }
-    return entry.provider === preset.provider;
+export function findPickerCredential(sources: readonly Source[], id?: string) {
+  if (!id) return;
+  for (const source of sources) {
+    const credential = source.credentials.find((item) => item.id === id);
+    if (credential) return { source, credential };
   }
-  const normalizedProvider = (credential.provider || "").toLowerCase().replace(/[^a-z]/g, "");
-  const entryProvider = (entry.provider || "").toLowerCase().replace(/[^a-z]/g, "");
-  return !entryProvider || !normalizedProvider || entryProvider === normalizedProvider;
 }
 
 export function mergeCatalogModels(
   credential: ProviderCredential,
-  catalog: CatalogEntry[],
+  catalog: readonly CatalogEntry[],
 ): ModelOption[] {
-  const preset = findProviderPresetForCredential(
-    credential.provider,
-    credential.baseUrl,
-  );
+  const { provider, baseUrl } = credential;
+  const modelIds = credential.modelIds ?? [];
+  const preset = findProviderPresetForCredential(provider, baseUrl);
+  const endpointById = new Map((credential.endpoints ?? []).map((ep) => [ep.modelId, ep]));
   if (preset?.isCustom) {
-    const endpointById = new Map(
-      (credential.endpoints ?? []).map((ep) => [ep.modelId, ep]),
-    );
-    const ids = Array.from(
-      new Set([
-        ...(credential.endpoints ?? []).map((ep) => ep.modelId),
-        ...(credential.modelIds ?? []),
-      ]),
-    ).filter(Boolean);
-    return ids.map((modelId) => {
-      const ep = endpointById.get(modelId);
-      return {
-        modelId,
-        name: modelId,
-        ...(ep?.contextWindow ? { contextWindow: ep.contextWindow } : {}),
-      };
+    // Custom IDs may overlap with official models, but never inherit their metadata.
+    const ids = new Set([...endpointById.keys(), ...modelIds]);
+    return Array.from(ids).filter(Boolean).map((modelId) => {
+      const contextWindow = endpointById.get(modelId)?.contextWindow;
+      return { modelId, name: modelId, ...(contextWindow ? { contextWindow } : {}) };
     });
+  }
+
+  const normalized = (value?: string) => (value ?? "").toLowerCase().replace(/[^a-z]/g, "");
+  const normalizedProvider = normalized(provider);
+  function matches(entry: CatalogEntry) {
+    if (preset?.litellmProviders.length) {
+      return entry.litellmProvider
+        ? preset.litellmProviders.includes(entry.litellmProvider.toLowerCase())
+        : entry.provider === preset.provider;
+    }
+    const entryProvider = normalized(entry.provider);
+    return !entryProvider || !normalizedProvider || entryProvider === normalizedProvider;
   }
 
   const byId = new Map<string, CatalogEntry>();
   for (const entry of catalog) {
-    const rawId = entryId(entry);
-    if (!rawId) continue;
-    if (!matchesCredentialPreset(entry, credential)) continue;
+    const rawId = entry.modelId || (entry as { id?: string }).id;
+    if (!rawId || !matches(entry)) continue;
     const apiId = stripLitellmProviderPrefix(rawId, entry.litellmProvider);
     if (!byId.has(apiId)) byId.set(apiId, entry);
-    if (!byId.has(rawId)) byId.set(rawId, entry);
+    // Explicit credentials can use the raw ID. Browsing the catalog only lists API IDs.
+    if (modelIds.length && !byId.has(rawId)) byId.set(rawId, entry);
   }
-
-  if (credential.modelIds && credential.modelIds.length > 0) {
-    const endpointById = new Map(
-      (credential.endpoints ?? []).map((ep) => [ep.modelId, ep]),
-    );
-    return credential.modelIds.filter(Boolean).map((modelId) => {
-      const entry = byId.get(modelId);
-      const ep = endpointById.get(modelId);
-      return {
-        modelId,
-        name: entry?.displayName || entry?.name || modelId,
-        contextWindow: ep?.contextWindow ?? entry?.contextWindow,
-      };
-    });
-  }
-
-  const seen = new Set<string>();
-  const options: ModelOption[] = [];
-  for (const entry of catalog) {
-    const rawId = entryId(entry);
-    if (!rawId || !matchesCredentialPreset(entry, credential)) continue;
-    const modelId = stripLitellmProviderPrefix(rawId, entry.litellmProvider);
-    if (seen.has(modelId)) continue;
-    seen.add(modelId);
-    options.push({
+  const ids = modelIds.length ? modelIds.filter(Boolean) : Array.from(byId.keys());
+  const options = ids.map((modelId) => {
+    const entry = byId.get(modelId);
+    return {
       modelId,
-      name: entry.displayName || entry.name || modelId,
-      contextWindow: entry.contextWindow,
-    });
-  }
+      name: entry?.displayName || entry?.name || modelId,
+      contextWindow: (modelIds.length ? endpointById.get(modelId)?.contextWindow : null)
+        ?? entry?.contextWindow,
+    };
+  });
+  if (modelIds.length) return options;
+
   const rank = (id: string): number => {
     const lower = id.toLowerCase();
     if (/(robotics|deep-research|tts|embedding|whisper|imagen|veo|audio)/.test(lower)) return 4;
@@ -138,6 +107,27 @@ export function mergeCatalogModels(
     return 1;
   };
   return options.sort((a, b) => rank(a.modelId) - rank(b.modelId) || a.modelId.localeCompare(b.modelId));
+}
+
+// Build once for a catalog/credential change. Search and star toggles only filter these rows.
+export function buildModelOptions(
+  sources: readonly Source[],
+  catalog: readonly CatalogEntry[],
+  only?: ProviderCredential,
+) {
+  return sources.flatMap((source) =>
+    source.credentials.flatMap((credential) => {
+      if (only && only.id !== credential.id) return [];
+      const provider = providerLabel(credential.provider, credential.baseUrl);
+      const context = `${credential.label} ${provider} ${source.name}`;
+      return mergeCatalogModels(credential, catalog).map((model) => ({
+        credential,
+        model,
+        key: `${credential.id}:${model.modelId}`,
+        search: `${model.modelId} ${model.name} ${context}`.toLowerCase(),
+      }));
+    }),
+  );
 }
 
 export function buildVoiceModelSources(

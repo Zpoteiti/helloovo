@@ -1,3 +1,4 @@
+import { isEnter } from "../lib/keyboard";
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -15,7 +16,6 @@ import { api, errorText } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useI18n } from "../lib/i18n";
 import { CAPABILITIES } from "../lib/models";
-import type { Organization } from "../lib/types";
 import {
   Badge,
   Button,
@@ -272,7 +272,7 @@ export function OrganizationsPage() {
                       onChange={(event) => setCreateName(event.target.value)}
                       placeholder={t("orgs.orgNamePlaceholder")}
                       onKeyDown={(event) => {
-                        if (event.key === "Enter") void handleCreate();
+                        if (isEnter(event)) void handleCreate();
                       }}
                     />
                   </Field>
@@ -298,7 +298,7 @@ export function OrganizationsPage() {
                       onChange={(event) => setJoinCode(event.target.value)}
                       placeholder={t("orgs.invitePlaceholder")}
                       onKeyDown={(event) => {
-                        if (event.key === "Enter") void handleJoin();
+                        if (isEnter(event)) void handleJoin();
                       }}
                     />
                   </Field>

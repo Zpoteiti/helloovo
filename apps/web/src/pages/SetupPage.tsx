@@ -1,3 +1,4 @@
+import { isEnter } from "../lib/keyboard";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -302,7 +303,7 @@ export function SetupPage() {
                     onChange={(event) => setInviteCode(event.target.value)}
                     placeholder={t("setup.invitePlaceholder")}
                     onKeyDown={(event) => {
-                      if (event.key === "Enter") void handleJoin();
+                      if (isEnter(event)) void handleJoin();
                     }}
                   />
                 </Field>
@@ -422,7 +423,7 @@ export function SetupPage() {
                     placeholder={t("setup.searchModelsPlaceholder")}
                     className="pl-9"
                     onKeyDown={(event) => {
-                      if (event.key === "Enter") {
+                      if (isEnter(event)) {
                         const target = filteredModels[0]?.modelId ?? trimmedQuery;
                         if (target) void handlePickModel(target);
                       }

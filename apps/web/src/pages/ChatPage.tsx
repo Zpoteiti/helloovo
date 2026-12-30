@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
 import { ApiError, api, attachmentRawUrl, errorText } from "../lib/api";
 import { useAuth } from "../lib/auth";
+import { useModelPreferences } from "../lib/useModelPreferences";
 import { useI18n } from "../lib/i18n";
 import { buildBuiltinSkills } from "../lib/skills";
 import type {
@@ -41,6 +42,7 @@ export function ChatPage() {
   const queryClient = useQueryClient();
   const { t, lang } = useI18n();
   const { me } = useAuth();
+  const saveModelPreferences = useModelPreferences();
 
   const conversationsQuery = useQuery({
     queryKey: ["conversations"],
@@ -491,10 +493,7 @@ export function ChatPage() {
 
   const handleModelChange = (next: ModelRef | null) => {
     setModel(next);
-    void api
-      .patchMe({ lastUsedModel: next })
-      .then(() => queryClient.invalidateQueries({ queryKey: ["me"] }))
-      .catch(() => undefined);
+    saveModelPreferences({ lastUsedModel: next });
   };
 
   const handlePermissionChange = (next: PermissionMode) => {

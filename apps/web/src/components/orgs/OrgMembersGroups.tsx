@@ -1,3 +1,4 @@
+import { isEnter } from "../../lib/keyboard";
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight, LogOut, Plus, Trash2, UserMinus, UserPlus, Users, X } from "lucide-react";
@@ -372,7 +373,7 @@ export function OrgMembersGroups({ org }: { org: Organization }) {
             placeholder={t("orgs.groupName")}
             className="h-8 text-xs"
             onKeyDown={(event) => {
-              if (event.key === "Enter") void addGroup();
+              if (isEnter(event)) void addGroup();
             }}
           />
           <Button

@@ -1,3 +1,4 @@
+import { isComposing } from "../../lib/keyboard";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ClipboardEvent, KeyboardEvent } from "react";
 import {
@@ -341,7 +342,7 @@ export function Composer({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (composingRef.current || event.nativeEvent.isComposing) return;
+    if (composingRef.current || isComposing(event)) return;
     if (slashMenuOpen) {
       if (event.key === "ArrowDown") {
         event.preventDefault();

@@ -1,3 +1,4 @@
+import { isEnter } from "../../lib/keyboard";
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -299,7 +300,7 @@ export function DeviceList({
                           className="h-8 min-w-0 flex-1 sm:w-52 sm:flex-none text-xs"
                           autoFocus
                           onKeyDown={(event) => {
-                            if (event.key === "Enter") void saveRename(device);
+                            if (isEnter(event)) void saveRename(device);
                             if (event.key === "Escape") setEditingId(null);
                           }}
                         />

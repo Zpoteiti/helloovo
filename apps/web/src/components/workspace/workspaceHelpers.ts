@@ -45,7 +45,7 @@ export function sortWorkspaceEntries(
   });
 
   const factor = sort.dir === "asc" ? 1 : -1;
-  return [...visible].sort((a, b) => {
+  return visible.sort((a, b) => {
     const aFolder = a.type === "folder" ? 0 : 1;
     const bFolder = b.type === "folder" ? 0 : 1;
     if (aFolder !== bFolder) return aFolder - bFolder;

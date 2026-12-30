@@ -1,3 +1,4 @@
+import { isEnter } from "../../lib/keyboard";
 import { useI18n } from "../../lib/i18n";
 import { Button, Field, Input, Modal, Spinner } from "../ui";
 
@@ -45,7 +46,7 @@ export function WorkspaceNewModal({
           placeholder={t("workspace.workspaceName")}
           autoFocus
           onKeyDown={(event) => {
-            if (event.key === "Enter") onCreate();
+            if (isEnter(event) && !creating && name.trim()) onCreate();
           }}
         />
       </Field>

@@ -163,6 +163,7 @@ export interface AskQuestionSummary {
 
 export interface ToolCallRecord {
   toolCallId: string;
+  approvalId?: string;
   toolName: string;
   targetDevice?: string | null;
   args?: unknown;

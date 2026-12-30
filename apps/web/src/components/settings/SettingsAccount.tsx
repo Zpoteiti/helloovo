@@ -1,3 +1,4 @@
+import { isEnter } from "../../lib/keyboard";
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -375,7 +376,7 @@ export function SettingsAccount() {
               placeholder={t("settings.deleteAccountPlaceholder")}
               autoComplete="off"
               onKeyDown={(event) => {
-                if (event.key === "Enter" && emailMatches && !deleting) {
+                if (isEnter(event) && emailMatches && !deleting) {
                   void handleDeleteAccount();
                 }
               }}

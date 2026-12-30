@@ -62,7 +62,7 @@ import type {
   Workspace,
 } from "./types";
 
-import { ApiError, asArray, fetchResponse, getList, normalizeConversation, normalizeMessage, normalizeMessagesWithToolResults, request } from "./api-core";
+import { asArray, fetchResponse, getList, normalizeConversation, normalizeMessage, normalizeMessagesWithToolResults, request } from "./api-core";
 export { ApiError, attachmentRawUrl, errorText } from "./api-core";
 
 export const api = {

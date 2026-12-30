@@ -1,3 +1,4 @@
+import { isEnter } from "../lib/keyboard";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { DragEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -901,7 +902,7 @@ export function WorkspacePage() {
             placeholder={t("workspace.folderName")}
             autoFocus
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              if (isEnter(event)) {
                 void createFolder();
               }
             }}

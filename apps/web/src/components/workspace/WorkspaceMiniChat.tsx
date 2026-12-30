@@ -1,3 +1,4 @@
+import { isEnter } from "../../lib/keyboard";
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { MessageCircle, PanelRightClose, Send, Sparkles } from "lucide-react";
@@ -245,7 +246,7 @@ export function WorkspaceMiniChat({
             value={input}
             onChange={(event) => setInput(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+              if (isEnter(event) && !event.shiftKey) {
                 event.preventDefault();
                 void handleSend();
               }
