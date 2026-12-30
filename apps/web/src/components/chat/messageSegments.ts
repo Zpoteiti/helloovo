@@ -175,12 +175,11 @@ export function createInitialLiveRun(
 }
 
 function updateToolCallInSegments(
-  segments: MessageSegment[],
+  prev: LiveRunState,
   call: ToolCallRecord,
-  options: { createIfMissing: boolean; stepKey: string; startedAt: string; forceNewStep: boolean },
 ): { segments: MessageSegment[]; createdStep: boolean } {
   let found = false;
-  const mapped = segments.map((seg) => {
+  const mapped = prev.segments.map((seg) => {
     if (seg.kind !== "work") return seg;
     let changed = false;
     const steps = seg.steps.map((step) => {
@@ -198,14 +197,14 @@ function updateToolCallInSegments(
     });
     return changed ? { ...seg, steps } : seg;
   });
-  if (found || !options.createIfMissing) {
+  if (found) {
     return { segments: mapped, createdStep: false };
   }
   const target = ensureTrailingWorkStep(
     mapped,
-    options.stepKey,
-    options.startedAt,
-    options.forceNewStep,
+    nextSegKey(prev, "step"),
+    new Date().toISOString(),
+    prev.pendingStepBoundary,
   );
   const work = target.segments[target.workIdx] as Extract<MessageSegment, { kind: "work" }>;
   const steps = [...work.steps];
@@ -216,28 +215,6 @@ function updateToolCallInSegments(
   };
   target.segments[target.workIdx] = { ...work, steps };
   return { segments: target.segments, createdStep: true };
-}
-
-function updateToolCallStatusInSegments(
-  segments: MessageSegment[],
-  matcher: (call: ToolCallRecord) => boolean,
-  updater: (call: ToolCallRecord) => ToolCallRecord,
-): MessageSegment[] {
-  return segments.map((seg) => {
-    if (seg.kind !== "work") return seg;
-    let changed = false;
-    const steps = seg.steps.map((step) => {
-      let stepChanged = false;
-      const toolCalls = step.toolCalls.map((item) => {
-        if (!matcher(item)) return item;
-        stepChanged = true;
-        changed = true;
-        return updater(item);
-      });
-      return stepChanged ? { ...step, toolCalls } : step;
-    });
-    return changed ? { ...seg, steps } : seg;
-  });
 }
 
 function nextSegKey(state: LiveRunState, prefix: string): string {
@@ -256,8 +233,8 @@ export function applyLiveRunEvent(
     | { type: "text_delta"; text: string }
     | { type: "tool_call"; toolCallId: string; toolName: string; targetDevice?: string | null; args?: unknown }
     | { type: "tool_result"; toolCallId: string; toolName: string; ok: boolean; durationMs?: number; summary?: string; images?: ToolCallRecord["images"] }
-    | { type: "approval_required"; toolCallId: string; toolName: string; targetDevice?: string | null; argsSummary?: unknown }
-    | { type: "approval_resolved"; status: string }
+    | { type: "approval_required"; approvalId: string; toolCallId: string; toolName: string; targetDevice?: string | null; argsSummary?: unknown }
+    | { type: "approval_resolved"; approvalId: string; status: string }
     | { type: "ask_question_requested"; toolCallId: string; questionId: string; questions: AskQuestionPrompt[] }
     | { type: "ask_question_resolved"; questionId: string; status: AskQuestionStatus; answers?: string[][]; reason?: string | null }
     | { type: "error"; code?: string; message?: string }
@@ -313,27 +290,21 @@ export function applyLiveRunEvent(
         thinkingActive: false,
       };
     }
-    case "tool_call": {
+    case "tool_call":
+    case "approval_required": {
+      const approval = event.type === "approval_required";
       const call: ToolCallRecord = {
         toolCallId: event.toolCallId,
         toolName: event.toolName,
         targetDevice: event.targetDevice,
-        args: event.args,
-        status: "running",
+        args: approval ? event.argsSummary : event.args,
+        status: approval ? "pending_approval" : "running",
+        ...(approval && { approvalId: event.approvalId }),
       };
-      const toolCalls = mergeToolCallLists(prev.toolCalls, [call]);
-      const segRes = isVisibleWorkToolCall(call)
-        ? updateToolCallInSegments(prev.segments, call, {
-            createIfMissing: true,
-            stepKey: nextSegKey(prev, "step"),
-            startedAt: new Date().toISOString(),
-            forceNewStep: prev.pendingStepBoundary,
-          })
-        : { segments: prev.segments, createdStep: false };
       return {
         ...prev,
-        toolCalls,
-        segments: segRes.segments,
+        toolCalls: mergeToolCallLists(prev.toolCalls, [call]),
+        segments: approval || isVisibleWorkToolCall(call) ? updateToolCallInSegments(prev, call).segments : prev.segments,
         pendingStepBoundary: false,
         thinkingActive: false,
       };
@@ -352,12 +323,7 @@ export function applyLiveRunEvent(
       let segments: MessageSegment[];
       let createdStep = false;
       if (isVisibleWorkToolCall(updated)) {
-        const segRes = updateToolCallInSegments(prev.segments, updated, {
-          createIfMissing: true,
-          stepKey: nextSegKey(prev, "step"),
-          startedAt: new Date().toISOString(),
-          forceNewStep: prev.pendingStepBoundary,
-        });
+        const segRes = updateToolCallInSegments(prev, updated);
         segments = segRes.segments;
         createdStep = segRes.createdStep;
       } else {
@@ -383,43 +349,18 @@ export function applyLiveRunEvent(
         pendingStepBoundary: prev.pendingStepBoundary && !createdStep,
       };
     }
-    case "approval_required": {
-      const updated: ToolCallRecord = {
-        toolCallId: event.toolCallId,
-        toolName: event.toolName,
-        targetDevice: event.targetDevice,
-        args: event.argsSummary,
-        status: "pending_approval",
-      };
-      const toolCalls = mergeToolCallLists(prev.toolCalls, [updated]);
-      const segRes = updateToolCallInSegments(prev.segments, updated, {
-        createIfMissing: true,
-        stepKey: nextSegKey(prev, "step"),
-        startedAt: new Date().toISOString(),
-        forceNewStep: prev.pendingStepBoundary,
-      });
+    case "approval_resolved": {
+      const pending = prev.toolCalls.find(call =>
+        call.status === "pending_approval" && call.approvalId === event.approvalId,
+      );
+      if (!pending) return prev;
+      const call: ToolCallRecord = { ...pending, status: event.status === "approved" ? "running" : "error" };
       return {
         ...prev,
-        toolCalls,
-        segments: segRes.segments,
-        pendingStepBoundary: false,
-        thinkingActive: false,
+        toolCalls: mergeToolCallLists(prev.toolCalls, [call]),
+        segments: updateToolCallInSegments(prev, call).segments,
       };
     }
-    case "approval_resolved":
-      return {
-        ...prev,
-        toolCalls: prev.toolCalls.map((item) =>
-          item.status === "pending_approval"
-            ? { ...item, status: event.status === "approved" ? "running" : "error" }
-            : item,
-        ),
-        segments: updateToolCallStatusInSegments(
-          prev.segments,
-          (item) => item.status === "pending_approval",
-          (item) => ({ ...item, status: event.status === "approved" ? "running" : "error" }),
-        ),
-      };
     case "ask_question_requested": {
       const updated: ToolCallRecord = {
         toolCallId: event.toolCallId,
@@ -495,7 +436,7 @@ interface SeenSegmentState {
   existingThinkings: string[];
 }
 
-function collectSeenSegmentState(segments: MessageSegment[]): SeenSegmentState {
+export function collectSeenSegmentState(segments: MessageSegment[]): SeenSegmentState {
   const seenToolCallIds = new Set<string>();
   const seenAskIds = new Set<string>();
   const seenImageKeys = new Set<string>();
@@ -532,11 +473,10 @@ function stringsSignificantlyOverlap(a: string, b: string): boolean {
 
 export function assistantSegmentsOverlapLive(
   persistedSegments: MessageSegment[],
-  liveSegments: MessageSegment[],
+  live: SeenSegmentState,
 ): boolean {
-  if (persistedSegments.length === 0 || liveSegments.length === 0) return false;
+  if (persistedSegments.length === 0) return false;
   const persisted = collectSeenSegmentState(persistedSegments);
-  const live = collectSeenSegmentState(liveSegments);
 
   for (const id of persisted.seenToolCallIds) {
     if (live.seenToolCallIds.has(id)) return true;

@@ -37,6 +37,8 @@ function safeDate(value: string | number | Date | null | undefined): Date | null
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
+let chatClock: { locale: string; timezone?: string | null; formatter: Intl.DateTimeFormat } | undefined;
+
 export function formatTime(
   value: string | number | Date | null | undefined,
   timezone?: string | null,
@@ -45,11 +47,15 @@ export function formatTime(
   const date = safeDate(value);
   if (!date) return "";
   try {
-    return new Intl.DateTimeFormat(locale === "zh" ? "zh-CN" : "en-US", {
-      hour: "2-digit",
-      minute: "2-digit",
-      timeZone: timezone || undefined,
-    }).format(date);
+    if (chatClock?.locale !== locale || chatClock.timezone !== timezone) {
+      const formatter = new Intl.DateTimeFormat(locale === "zh" ? "zh-CN" : "en-US", {
+        hour: "2-digit",
+        minute: "2-digit",
+        timeZone: timezone || undefined,
+      });
+      chatClock = { locale, timezone, formatter };
+    }
+    return chatClock.formatter.format(date);
   } catch {
     return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   }

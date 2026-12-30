@@ -1,3 +1,4 @@
+import { isEnter } from "../../lib/keyboard";
 import { useState } from "react";
 import {
   ArrowRight,
@@ -85,7 +86,7 @@ export function QueuedMessagesBar({
         <div className="divide-y divide-border/70 border-t border-border/70">
           {items.map((item) => {
             const isEditing = editingId === item.id;
-            const isBusy = busyId === item.id;
+            const isBusy = busyId === item.id || item.id.startsWith("optimistic-");
             const attachmentCount = item.attachments?.length ?? 0;
 
             return (
@@ -101,7 +102,7 @@ export function QueuedMessagesBar({
                       disabled={isBusy}
                       onChange={(event) => setDraft(event.target.value)}
                       onKeyDown={(event) => {
-                        if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                        if (isEnter(event)) {
                           event.preventDefault();
                           void commitEdit(item);
                         } else if (event.key === "Escape") {

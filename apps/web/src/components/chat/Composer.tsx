@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { isComposing } from "../../lib/keyboard";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { ClipboardEvent, KeyboardEvent } from "react";
 import {
   ChevronDown,
@@ -17,6 +18,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { BrowserDraftContext } from "../../lib/browserDraft";
 import { attachmentRawUrl } from "../../lib/api";
 import { formatBytes } from "../../lib/format";
 import { useClickOutside } from "../../lib/hooks";
@@ -83,9 +85,14 @@ export interface ComposerCommandPayload {
   attachments: Attachment[];
 }
 
+export type ComposerCommandHandler = (
+  command: string, payload: ComposerCommandPayload,
+) => Promise<void | "retry-message">;
+
 export function Composer({
   onSend,
   onStop,
+  stopping,
   streaming,
   model,
   onModelChange,
@@ -107,6 +114,7 @@ export function Composer({
     permissionMode: PermissionMode,
   ) => Promise<boolean>;
   onStop: () => void;
+  stopping: boolean;
   streaming: boolean;
   model: ModelRef | null;
   onModelChange: (model: ModelRef | null) => void;
@@ -114,7 +122,7 @@ export function Composer({
   onPermissionModeChange: (mode: PermissionMode) => void;
   contextUsed?: number;
   contextLimit?: number | null;
-  onCommand: (command: string, payload?: ComposerCommandPayload) => void | Promise<void>;
+  onCommand: ComposerCommandHandler;
   skills: Skill[];
   onAttach: (file: File) => Promise<Attachment>;
   disabled?: boolean;
@@ -140,6 +148,13 @@ export function Composer({
     () => setPermissionOpen(false),
     permissionOpen,
   );
+
+  const browserDraft = useContext(BrowserDraftContext);
+  useEffect(() => browserDraft?.attach((excerpt) => {
+    setText((current) => current ? `${current}\n\n${excerpt}` : excerpt);
+    setSlashClosed(true);
+    textareaRef.current?.focus();
+  }), [browserDraft]);
 
   useEffect(() => {
     if (initialText) {
@@ -274,74 +289,44 @@ export function Composer({
   };
 
   const handleSend = async () => {
-    if (disabled || submitting) return;
-    const composed = composeMessageWithSkills(
-      selectedSkills.map((s) => s.command),
-      text,
-    );
-    if (pendingCommand) {
-      const cmd = pendingCommand.command;
-      const savedCommand = pendingCommand;
-      const savedSkills = selectedSkills;
-      const savedText = text;
-      const savedAttachments = attachments;
-      setPendingCommand(null);
-      setSelectedSkills([]);
-      setText("");
-      setCaret(0);
-      setAttachments([]);
-      setAttachError(null);
-      setSlashClosed(false);
-      setSubmitting(true);
-      try {
-        await onCommand(cmd, { text: composed, attachments: savedAttachments });
-      } catch {
-        setPendingCommand(savedCommand);
-        setSelectedSkills(savedSkills);
-        setText(savedText);
-        setCaret(savedText.length);
-        setAttachments(savedAttachments);
-      } finally {
-        setSubmitting(false);
-      }
-      return;
-    }
-    if (!composed && attachments.length === 0) return;
-    const wasStreaming = streaming;
-    const savedText = text;
-    const savedSkills = selectedSkills;
-    const savedAttachments = attachments;
-    if (wasStreaming) {
-      setText("");
-      setCaret(0);
-      setSelectedSkills([]);
-      setAttachments([]);
-      setAttachError(null);
-      setSlashClosed(false);
-    }
+    if (disabled || attaching || submitting) return;
+    const composed = composeMessageWithSkills(selectedSkills.map(s => s.command), text);
+    if (!pendingCommand && !composed && attachments.length === 0) return;
+
+    // Clear only the submitted draft. Edits and browser excerpts arriving during the request belong to the next turn.
+    setPendingCommand(null);
+    setSelectedSkills([]);
+    setText("");
+    setCaret(0);
+    setAttachments([]);
+    setAttachError(null);
+    setSlashClosed(false);
     setSubmitting(true);
+    const restore = () => {
+      setText(current => [text, current].filter(Boolean).join("\n\n"));
+      setCaret(current => current || text.length);
+      setSelectedSkills(current => [...selectedSkills, ...current.filter(s => !selectedSkills.some(old => old.id === s.id))]);
+      setAttachments(current => [...attachments, ...current.filter(a => !attachments.some(old => old.storageKey === a.storageKey))]);
+    };
     try {
-      const accepted = await onSend(composed, savedAttachments, model, permissionMode);
-      if (accepted && !wasStreaming) {
-        setText("");
-        setCaret(0);
-        setSelectedSkills([]);
-        setAttachments([]);
-        setAttachError(null);
-        setSlashClosed(false);
-      } else if (!accepted && wasStreaming) {
-        setText(savedText);
-        setCaret(savedText.length);
-        setSelectedSkills(savedSkills);
-        setAttachments(savedAttachments);
+      if (pendingCommand) {
+        const result = await onCommand(pendingCommand.command, { text: composed, attachments });
+        if (result === "retry-message") restore();
+      } else if (!await onSend(composed, attachments, model, permissionMode)) {
+        restore();
       }
+    } catch (error) {
+      // ChatPage displays the request error. Only restore the command if the command itself failed.
+      console.warn("Chat submission failed", error instanceof Error ? error.name : typeof error);
+      setPendingCommand(current => current ?? pendingCommand);
+      restore();
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (composingRef.current || event.nativeEvent.isComposing) return;
+    if (composingRef.current || isComposing(event)) return;
     if (slashMenuOpen) {
       if (event.key === "ArrowDown") {
         event.preventDefault();
@@ -438,7 +423,7 @@ export function Composer({
     selectedSkills.length > 0 ||
     text.trim().length > 0 ||
     attachments.length > 0;
-  const canSend = hasDraft && !disabled;
+  const canSend = hasDraft && !disabled && !attaching;
   const showStopButton = streaming && !hasDraft;
   const placeholderText = pendingCommand
     ? pendingCommand.command === "/compact"
@@ -717,11 +702,13 @@ export function Composer({
               variant="danger"
               size="icon"
               onClick={onStop}
+              disabled={stopping}
+              aria-busy={stopping}
               title={t("chat.stopGenerating")}
               aria-label={t("chat.stopGenerating")}
               className="h-8 w-8 shrink-0 rounded-xl sm:h-9 sm:w-9"
             >
-              <Square className="h-3.5 w-3.5 fill-current" />
+              {stopping ? <Spinner className="h-3.5 w-3.5" /> : <Square className="h-3.5 w-3.5 fill-current" />}
             </Button>
           ) : (
             <Button

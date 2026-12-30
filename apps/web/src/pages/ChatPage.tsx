@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
 import { ApiError, api, attachmentRawUrl, errorText } from "../lib/api";
+import { conversationList } from "../lib/conversations";
 import { useAuth } from "../lib/auth";
+import { useModelPreferences } from "../lib/useModelPreferences";
 import { useI18n } from "../lib/i18n";
 import { buildBuiltinSkills } from "../lib/skills";
 import type {
   AskQuestionAnswers,
   Attachment,
   ChatMessage,
+  MessagesResponse,
   ModelRef,
   PendingApproval,
   PendingMessageItem,
@@ -41,13 +44,9 @@ export function ChatPage() {
   const queryClient = useQueryClient();
   const { t, lang } = useI18n();
   const { me } = useAuth();
+  const saveModelPreferences = useModelPreferences();
 
-  const conversationsQuery = useQuery({
-    queryKey: ["conversations"],
-    queryFn: api.getConversations,
-    staleTime: 15_000,
-    retry: false,
-  });
+  const conversationsQuery = useQuery(conversationList);
   const mainConversation = conversationsQuery.data?.main ?? null;
   const conversationId = paramId ?? mainConversation?.id ?? null;
   const isMain = !paramId || (Boolean(mainConversation?.id) && paramId === mainConversation?.id);
@@ -71,7 +70,7 @@ export function ChatPage() {
 
   const messagesQuery = useQuery({
     queryKey: ["messages", conversationId],
-    queryFn: () => api.getMessages(conversationId as string),
+    queryFn: ({ signal }) => api.getMessages(conversationId as string, signal),
     enabled: Boolean(conversationId),
     staleTime: 5_000,
     retry: 1,
@@ -125,7 +124,9 @@ export function ChatPage() {
   const [optimistic, setOptimistic] = useState<ChatMessage[]>([]);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [pendingQuestions, setPendingQuestions] = useState<PendingQuestion[]>([]);
-  const [model, setModel] = useState<ModelRef | null>(null);
+  const [chosenModel, setChosenModel] = useState<ModelRef | null | undefined>(undefined);
+  const model = chosenModel === undefined
+    ? messagesQuery.data?.lastUsedModel ?? me?.lastUsedModel ?? null : chosenModel;
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("build");
   const [allowOthers, setAllowOthers] = useState(false);
   const [usage, setUsage] = useState<{ used: number | null; limit: number | null }>({
@@ -137,7 +138,6 @@ export function ChatPage() {
   const [commandStatus, setCommandStatus] = useState<{ label: string; detail?: string } | null>(null);
   const [optimisticQueued, setOptimisticQueued] = useState<PendingMessageItem[]>([]);
   const [composerInitial, setComposerInitial] = useState("");
-  const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [visibleLimit, setVisibleLimit] = useState<number | null>(null);
   const [typingDots, setTypingDots] = useState(false);
   const [soulSaving, setSoulSaving] = useState(false);
@@ -154,7 +154,7 @@ export function ChatPage() {
   const resumedRef = useRef<string | null>(null);
   const seedStartedRef = useRef<string | null>(null);
   const revealTimersRef = useRef<number[]>([]);
-  const refreshSeqRef = useRef(0);
+  const prevQueuedCountRef = useRef(0);
   const commandInFlightRef = useRef(false);
   const currentStreamRef = useRef<{ runId: string; startedAtMs: number } | null>(null);
 
@@ -163,27 +163,14 @@ export function ChatPage() {
   const conversationIdRef = useRef<string | undefined>(conversationId);
   conversationIdRef.current = conversationId;
 
-  const refreshMessages = useCallback(async (): Promise<ChatMessage[]> => {
-    const requestedId = conversationId;
-    if (!requestedId) return [];
-    const seq = ++refreshSeqRef.current;
-    try {
-      const res = await api.getMessages(requestedId);
-      if (
-        conversationIdRef.current !== requestedId ||
-        refreshSeqRef.current !== seq
-      ) {
-        return [];
-      }
-      queryClient.setQueryData(["messages", requestedId], res);
-      if (res.pendingApprovals) setApprovals(res.pendingApprovals);
-      if (res.pendingQuestions) setPendingQuestions(res.pendingQuestions);
-      void queryClient.invalidateQueries({ queryKey: ["conversations"] });
-      return res.messages;
-    } catch {
-      return [];
-    }
-  }, [conversationId, queryClient]);
+  const refetchMessages = messagesQuery.refetch;
+  const refreshMessages = useCallback(async () => {
+    if (!conversationId || conversationIdRef.current !== conversationId) return [];
+    const result = await refetchMessages();
+    if (conversationIdRef.current !== conversationId || !result.isSuccess) return [];
+    void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+    return result.data.messages;
+  }, [conversationId, queryClient, refetchMessages]);
 
   const { live, streaming, start, stop, clear } = useRunStream({
     onApprovalRequired: (approval) => {
@@ -214,7 +201,6 @@ export function ChatPage() {
       if (currentStreamRef.current && currentStreamRef.current.runId !== runId) {
         return;
       }
-      setActiveRunId(null);
       void (async () => {
         const persisted = await refreshMessages();
         if (conversationIdRef.current !== doneConversationId) return;
@@ -254,19 +240,13 @@ export function ChatPage() {
         return;
       }
       void (async () => {
-        const res = disconnectConversationId
-          ? await api.getMessages(disconnectConversationId).catch(() => null)
-          : null;
-        if (!res || conversationIdRef.current !== disconnectConversationId) return;
-        if (currentStreamRef.current && currentStreamRef.current.runId !== runId) {
-          return;
-        }
-        queryClient.setQueryData(["messages", disconnectConversationId], res);
-        if (res.pendingApprovals) setApprovals(res.pendingApprovals);
+        const result = await refetchMessages();
+        if (!result.isSuccess || conversationIdRef.current !== disconnectConversationId) return;
+        if (currentStreamRef.current && currentStreamRef.current.runId !== runId) return;
+        const res = result.data;
         if (!res.activeRunId) {
           const startedAtMs = currentStreamRef.current?.startedAtMs ?? Date.now();
           currentStreamRef.current = null;
-          setActiveRunId(null);
           setOptimistic((prev) =>
             prev.filter((item) => {
               const createdMs = item.createdAt ? new Date(item.createdAt).getTime() : 0;
@@ -345,6 +325,10 @@ export function ChatPage() {
     setNotice(null);
     setCommandStatus(null);
     setOptimisticQueued([]);
+    setComposerInitial("");
+    setChosenModel(undefined);
+    setPermissionMode("build");
+    setAllowOthers(false);
     setSendError(null);
     commandInFlightRef.current = false;
     setUsage({ used: null, limit: null });
@@ -354,7 +338,7 @@ export function ChatPage() {
     setTodoOpen(false);
     setVoiceOpen(false);
     setVoiceState({ status: "idle", durationSeconds: 0, hasError: false });
-    refreshSeqRef.current += 1;
+    prevQueuedCountRef.current = 0;
     currentStreamRef.current = null;
     resumedRef.current = null;
     seedStartedRef.current = null;
@@ -377,17 +361,12 @@ export function ChatPage() {
     setAllowOthers(Boolean(data.allowOthersPersonalResources));
   }, [messagesQuery.data]);
 
-  useEffect(() => {
-    setModel((prev) => prev ?? messagesQuery.data?.lastUsedModel ?? me?.lastUsedModel ?? null);
-  }, [messagesQuery.data?.lastUsedModel, me?.lastUsedModel]);
-
   // Resume an in-flight run after reload or approval resume.
   useEffect(() => {
     const active = messagesQuery.data?.activeRunId;
     if (!active || streaming || resumedRef.current === active) return;
     resumedRef.current = active;
     currentStreamRef.current = { runId: active, startedAtMs: Date.now() };
-    setActiveRunId(active);
     start(active, 0);
   }, [messagesQuery.data?.activeRunId, streaming, start]);
 
@@ -490,11 +469,8 @@ export function ChatPage() {
   };
 
   const handleModelChange = (next: ModelRef | null) => {
-    setModel(next);
-    void api
-      .patchMe({ lastUsedModel: next })
-      .then(() => queryClient.invalidateQueries({ queryKey: ["me"] }))
-      .catch(() => undefined);
+    setChosenModel(next);
+    saveModelPreferences({ lastUsedModel: next });
   };
 
   const handlePermissionChange = (next: PermissionMode) => {
@@ -518,7 +494,7 @@ export function ChatPage() {
 
   const pendingMessagesQuery = useQuery({
     queryKey: ["pending-messages", conversationId],
-    queryFn: () => api.getPendingMessages(conversationId as string),
+    queryFn: ({ signal }) => api.getPendingMessages(conversationId as string, signal),
     enabled: Boolean(conversationId) && !isChannelMirror,
     staleTime: 1_000,
     retry: false,
@@ -528,62 +504,37 @@ export function ChatPage() {
     () => [...(pendingMessagesQuery.data ?? []), ...optimisticQueued],
     [pendingMessagesQuery.data, optimisticQueued],
   );
-  const prevQueuedCountRef = useRef(0);
+  const pendingCount = pendingMessagesQuery.data?.length ?? 0;
   useEffect(() => {
-    if (
-      streaming &&
-      prevQueuedCountRef.current > 0 &&
-      queuedMessages.length < prevQueuedCountRef.current
-    ) {
-      void refreshMessages();
+    if (streaming && pendingCount < prevQueuedCountRef.current) void refreshMessages();
+    prevQueuedCountRef.current = pendingCount;
+  }, [pendingCount, streaming, refreshMessages]);
+
+  const changeQueued = async (pendingId: string, patch?: { steer: true } | { content: string }) => {
+    if (!conversationId) return;
+    const key = ["pending-messages", conversationId];
+    try {
+      let item: PendingMessageItem | undefined;
+      if (patch) item = (await api.updatePendingMessage(conversationId, pendingId, patch)).item;
+      else await api.deletePendingMessage(conversationId, pendingId);
+      if (conversationIdRef.current !== conversationId) return;
+      // A poll started before this write must not undo it. Never restore a consumed row.
+      await queryClient.cancelQueries({ queryKey: key });
+      if (conversationIdRef.current !== conversationId) return;
+      queryClient.setQueryData<PendingMessageItem[]>(key, (rows) => {
+        if (!rows) return;
+        if (item) return rows.map((row) => row.id === pendingId ? item : row);
+        const remaining = rows.filter((row) => row.id !== pendingId);
+        // A local deletion does not append a new message to the conversation.
+        if (remaining.length < rows.length) prevQueuedCountRef.current = remaining.length;
+        return remaining;
+      });
+    } catch (error) {
+      if (conversationIdRef.current !== conversationId) return;
+      setSendError(errorText(error, t("common.error")));
+      void queryClient.invalidateQueries({ queryKey: key });
     }
-    prevQueuedCountRef.current = queuedMessages.length;
-  }, [queuedMessages.length, streaming, refreshMessages]);
-
-  const handleSteerQueued = useCallback(
-    async (pendingId: string) => {
-      if (!conversationId) return;
-      try {
-        await api.updatePendingMessage(conversationId, pendingId, { steer: true });
-        await queryClient.invalidateQueries({
-          queryKey: ["pending-messages", conversationId],
-        });
-      } catch (error) {
-        setSendError(errorText(error, t("common.error")));
-      }
-    },
-    [conversationId, queryClient, t],
-  );
-
-  const handleEditQueued = useCallback(
-    async (pendingId: string, content: string) => {
-      if (!conversationId) return;
-      try {
-        await api.updatePendingMessage(conversationId, pendingId, { content });
-        await queryClient.invalidateQueries({
-          queryKey: ["pending-messages", conversationId],
-        });
-      } catch (error) {
-        setSendError(errorText(error, t("common.error")));
-      }
-    },
-    [conversationId, queryClient, t],
-  );
-
-  const handleDeleteQueued = useCallback(
-    async (pendingId: string) => {
-      if (!conversationId) return;
-      try {
-        await api.deletePendingMessage(conversationId, pendingId);
-        await queryClient.invalidateQueries({
-          queryKey: ["pending-messages", conversationId],
-        });
-      } catch (error) {
-        setSendError(errorText(error, t("common.error")));
-      }
-    },
-    [conversationId, queryClient, t],
-  );
+  };
 
   const handleSend = async (
     content: string,
@@ -600,37 +551,24 @@ export function ChatPage() {
     const hadUnpersistedLive = !wasStreaming && Boolean(live);
     const now = new Date().toISOString();
     const optimisticId = `optimistic-${Date.now()}`;
-    if (!wasStreaming) {
-      setOptimistic((prev) => [
-        ...prev,
-        {
-          id: optimisticId,
-          role: "user",
-          content,
-          createdAt: now,
-          authorName: currentUserName,
-          attachments: attachments.map((att) => ({
-            kind: att.mimeType.startsWith("image/") ? "image" : "file",
-            url: attachmentRawUrl(att.storageKey),
-            filename: att.filename,
-            mimeType: att.mimeType,
-            sizeBytes: att.sizeBytes,
-            storageKey: att.storageKey,
-          })),
-        },
-      ]);
-    } else {
-      setOptimisticQueued((prev) => [
-        ...prev,
-        {
-          id: optimisticId,
-          content,
-          attachments,
-          steer: false,
-          createdAt: now,
-        },
-      ]);
-    }
+    const message: ChatMessage = {
+      id: optimisticId,
+      role: "user",
+      content,
+      createdAt: now,
+      authorName: currentUserName,
+      attachments: attachments.map((att) => ({
+        kind: att.mimeType.startsWith("image/") ? "image" : "file",
+        url: attachmentRawUrl(att.storageKey),
+        filename: att.filename,
+        mimeType: att.mimeType,
+        sizeBytes: att.sizeBytes,
+        storageKey: att.storageKey,
+      })),
+    };
+    const queued = { id: optimisticId, content, attachments, steer: false, createdAt: now };
+    if (wasStreaming) setOptimisticQueued((prev) => [...prev, queued]);
+    else setOptimistic((prev) => [...prev, message]);
     try {
       const res = await api.sendMessage(sendConversationId, {
         content,
@@ -643,42 +581,46 @@ export function ChatPage() {
       if (conversationIdRef.current !== sendConversationId) return true;
       if (res.queued) {
         setOptimistic((prev) => prev.filter((item) => item.id !== optimisticId));
-        await queryClient.invalidateQueries({
-          queryKey: ["pending-messages", sendConversationId],
-        });
+        const key = ["pending-messages", sendConversationId];
+        await queryClient.cancelQueries({ queryKey: key });
+        if (conversationIdRef.current !== sendConversationId) return true;
+        queryClient.setQueryData<PendingMessageItem[]>(key, (rows) =>
+          rows?.some((row) => row.id === res.messageId) ? rows : [...(rows ?? []), { ...queued, id: res.messageId }],
+        );
         setOptimisticQueued((prev) => prev.filter((item) => item.id !== optimisticId));
+        // A different tab may have started the run while this tab was idle.
+        if (currentStreamRef.current?.runId !== res.runId) {
+          void refreshMessages();
+          void queryClient.invalidateQueries({ queryKey: key });
+        }
         return true;
       }
       setOptimisticQueued((prev) => prev.filter((item) => item.id !== optimisticId));
-      if (res.runId) {
-        if (hadUnpersistedLive) {
-          // Pull the just-finished turn and new user row before replacing `live`
-          // so the prior assistant reply never vanishes between the two user bubbles.
-          const rows = await refreshMessages();
-          if (conversationIdRef.current !== sendConversationId) return true;
-          if (rows.length > 0) {
-            setOptimistic((prev) => prev.filter((item) => item.id !== optimisticId));
-          }
-        }
-        currentStreamRef.current = { runId: res.runId, startedAtMs: Date.now() };
-        setActiveRunId(res.runId);
-        resumedRef.current = res.runId;
-        start(res.runId, 0);
-        if (!hadUnpersistedLive) {
-          // Move the persisted user prompt into query cache promptly so a failed
-          // or dropped SSE stream never hides it when the next message is sent.
-          void refreshMessages().then((rows) => {
-            if (rows.length > 0) {
-              setOptimistic((prev) => prev.filter((item) => item.id !== optimisticId));
-            }
-          });
-        }
-      } else {
+      const key = ["messages", sendConversationId];
+      const snapshot = queryClient.getQueryData<MessagesResponse>(key);
+      if (hadUnpersistedLive || wasStreaming || !snapshot || snapshot.activeRunId ||
+          snapshot.pendingApprovals?.length || queryClient.isFetching({ queryKey: key })) {
+        // Reconcile overlapping turns before replacing the previous live reply.
         await refreshMessages();
-        setOptimistic((prev) => prev.filter((item) => item.id !== optimisticId));
+        if (conversationIdRef.current !== sendConversationId) return true;
       }
+      // The POST confirms the user row even if a concurrent history read failed.
+      const updated = queryClient.setQueryData<MessagesResponse>(key, (current) => current && ({
+        ...current,
+        activeRunId: res.runId,
+        permissionMode: mode,
+        lastUsedModel: selectedModel ?? current.lastUsedModel,
+        messages: current.messages.some((row) => row.id === res.messageId)
+          ? current.messages
+          : [...current.messages, { ...message, id: res.messageId }],
+      }));
+      if (updated) setOptimistic((prev) => prev.filter((item) => item.id !== optimisticId));
+      currentStreamRef.current = { runId: res.runId, startedAtMs: Date.now() };
+      resumedRef.current = res.runId;
+      start(res.runId, 0);
       return true;
     } catch (error) {
+      if (conversationIdRef.current !== sendConversationId) return false;
       setOptimistic((prev) => prev.filter((item) => item.id !== optimisticId));
       setOptimisticQueued((prev) => prev.filter((item) => item.id !== optimisticId));
       setSendError(errorText(error, t("common.error")));
@@ -686,21 +628,23 @@ export function ChatPage() {
     }
   };
 
-  const handleStop = async () => {
-    const runId = live?.runId ?? activeRunId;
-    if (runId) {
-      try {
-        await api.cancelRun(runId);
-      } catch {
-        // Still stop local streaming.
-      }
-    }
-    stop();
-    currentStreamRef.current = null;
-    setActiveRunId(null);
-    setPendingQuestions([]);
-    setNotice(t("chat.runCancelled"));
-  };
+  const cancel = useMutation({
+    mutationFn: api.cancelRun,
+    onMutate: () => setSendError(null),
+    onSuccess: (_, runId) => {
+      if (currentStreamRef.current?.runId !== runId) return;
+      stop();
+      currentStreamRef.current = null;
+      queryClient.setQueryData<MessagesResponse>(["messages", conversationId], (snapshot) =>
+        snapshot?.activeRunId === runId ? { ...snapshot, activeRunId: null } : snapshot,
+      );
+      setPendingQuestions([]);
+      setNotice(t("chat.runCancelled"));
+    },
+    onError: (error, runId) => {
+      if (currentStreamRef.current?.runId === runId) setSendError(errorText(error, t("common.error")));
+    },
+  });
 
   const handleCommand = async (
     command: string,
@@ -733,7 +677,8 @@ export function ChatPage() {
         const res = await api.createSideQuest({ parentConversationId: conversationId });
         const newId = res.id ?? res.conversationId;
         void queryClient.invalidateQueries({ queryKey: ["conversations"] });
-        if (newId) {
+        if (!newId) throw new Error(t("common.error"));
+        if (conversationIdRef.current === conversationId) {
           if (followUpText || followUpAttachments.length > 0) {
             await api.sendMessage(newId, {
               content: followUpText,
@@ -744,7 +689,7 @@ export function ChatPage() {
               interrupt: false,
             });
           }
-          navigate(`/c/${newId}`);
+          if (conversationIdRef.current === conversationId) navigate(`/c/${newId}`);
         }
         return;
       }
@@ -756,6 +701,7 @@ export function ChatPage() {
         undefined,
         instruction,
       );
+      if (conversationIdRef.current !== conversationId) return;
       if (command === "/help") {
         setNotice(
           res.content ||
@@ -787,15 +733,20 @@ export function ChatPage() {
         setOptimistic([]);
       }
       await refreshMessages();
+      if (conversationIdRef.current !== conversationId) return;
       if (command === "/new" && (followUpText || followUpAttachments.length > 0)) {
         setCommandStatus(null);
-        await handleSend(followUpText, followUpAttachments, model, permissionMode);
+        if (!await handleSend(followUpText, followUpAttachments, model, permissionMode)) return "retry-message" as const;
       }
     } catch (error) {
+      if (conversationIdRef.current !== conversationId) return;
       setSendError(errorText(error, t("common.error")));
+      throw error;
     } finally {
-      commandInFlightRef.current = false;
-      setCommandStatus(null);
+      if (conversationIdRef.current === conversationId) {
+        commandInFlightRef.current = false;
+        setCommandStatus(null);
+      }
     }
   };
 
@@ -984,10 +935,12 @@ export function ChatPage() {
         />
       </div>
       <ChatComposerBar
+        key={conversationId}
         readOnly={isChannelMirror}
         hasNoModel={me?.hasAnyModel === false && !model}
         onSend={handleSend}
-        onStop={() => void handleStop()}
+        onStop={() => live && cancel.mutate(live.runId)}
+        stopping={cancel.isPending && cancel.variables === live?.runId}
         streaming={streaming}
         model={model}
         onModelChange={handleModelChange}
@@ -995,15 +948,15 @@ export function ChatPage() {
         onPermissionModeChange={handlePermissionChange}
         contextUsed={usage.used ?? undefined}
         contextLimit={usage.limit}
-        onCommand={(command, payload) => void handleCommand(command, payload)}
+        onCommand={handleCommand}
         skills={skills}
         onAttach={handleAttach}
         initialText={composerInitial}
         onInitialTextConsumed={() => setComposerInitial("")}
         queuedMessages={queuedMessages}
-        onSteerQueued={handleSteerQueued}
-        onEditQueued={handleEditQueued}
-        onDeleteQueued={handleDeleteQueued}
+        onSteerQueued={(id) => changeQueued(id, { steer: true })}
+        onEditQueued={(id, content) => changeQueued(id, { content })}
+        onDeleteQueued={changeQueued}
       />
     </div>
   );
