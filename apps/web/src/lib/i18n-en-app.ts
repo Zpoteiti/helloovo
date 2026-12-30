@@ -6,6 +6,8 @@ export const enApp = {
   "workspace.createFolder": "Create",
   "workspace.selectWorkspace": "Workspace",
   "workspace.askOvoError": "OvO could not answer right now.",
+  "workspace.miniChatContinue": "Open chat to continue, answer questions or review approvals",
+  "workspace.miniChatQueued": "Message queued. Open the chat to see the reply.",
   "workspace.miniChatTag": "Context: {workspace}{file}",
   "workspace.noFile": "workspace root",
   "workspace.ovo": "OvO",

@@ -1,11 +1,12 @@
 import { isEnter } from "../../lib/keyboard";
 import { useEffect, useRef, useState } from "react";
+import { Link } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { MessageCircle, PanelRightClose, Send, Sparkles } from "lucide-react";
 import { api, errorText } from "../../lib/api";
 import { useIsMobile } from "../../lib/hooks";
 import { useI18n } from "../../lib/i18n";
-import { streamRun } from "../../lib/sse";
+import { followRun } from "../../lib/sse";
 import type { FileEntry, Workspace } from "../../lib/types";
 import { Markdown } from "../Markdown";
 import { Button, Spinner } from "../ui";
@@ -36,6 +37,7 @@ export function WorkspaceMiniChat({
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [conversationId, setConversationId] = useState<string | null>(null);
+  const request = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -43,11 +45,7 @@ export function WorkspaceMiniChat({
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages]);
 
-  useEffect(() => {
-    setMessages([]);
-    setConversationId(null);
-    setInput("");
-  }, [workspace?.id]);
+  useEffect(() => () => request.current?.abort(), []);
 
   useEffect(() => {
     if (collapsed) return;
@@ -78,6 +76,9 @@ export function WorkspaceMiniChat({
   const handleSend = async () => {
     const text = input.trim();
     if (!text || sending || !workspace) return;
+    const controller = new AbortController();
+    request.current = controller;
+    const { signal } = controller;
     setInput("");
     setSending(true);
     const userMessage: MiniMessage = {
@@ -98,6 +99,7 @@ export function WorkspaceMiniChat({
         const created = await api.createSideQuest({
           title: `Workspace: ${workspaceName}${activeFile ? ` / ${activeFile.name}` : ""}`,
         });
+        if (signal.aborted) return;
         convId = created.id ?? created.conversationId ?? null;
         if (!convId) throw new Error(t("workspace.askOvoError"));
         setConversationId(convId);
@@ -111,8 +113,13 @@ export function WorkspaceMiniChat({
         steer: false,
         interrupt: false,
       });
+      if (signal.aborted) return;
+      if (res.queued) {
+        updateLast((message) => ({ ...message, content: t("workspace.miniChatQueued"), streaming: false }));
+        return;
+      }
       if (res.runId) {
-        await streamRun(res.runId, 0, (event) => {
+        await followRun(res.runId, 0, (event) => {
           if (event.type === "text_delta") {
             updateLast((message) => ({
               ...message,
@@ -127,14 +134,16 @@ export function WorkspaceMiniChat({
           } else if (event.type === "done") {
             updateLast((message) => ({ ...message, streaming: false }));
           }
-        });
+        }, signal);
       }
+      if (signal.aborted) return;
       updateLast((message) => ({ ...message, streaming: false }));
     } catch (error) {
+      if (signal.aborted) return;
       const message = errorText(error, t("workspace.askOvoError"));
       updateLast((item) => ({ ...item, error: message, streaming: false }));
     } finally {
-      setSending(false);
+      if (!signal.aborted) setSending(false);
     }
   };
 
@@ -235,6 +244,11 @@ export function WorkspaceMiniChat({
         )}
       </div>
 
+      {conversationId && (
+        <Link className="px-3 pb-2 text-xs text-accent hover:underline" to={`/c/${conversationId}`}>
+          {t("workspace.miniChatContinue")}
+        </Link>
+      )}
       <div className="border-t border-border p-3">
         <div className="mb-2 flex items-center gap-1.5">
           <span className="max-w-full truncate rounded-full border border-accent/20 bg-accent/10 px-2 py-0.5 text-[10px] text-accent">

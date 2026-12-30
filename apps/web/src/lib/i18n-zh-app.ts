@@ -6,6 +6,8 @@ export const zhApp = {
   "workspace.createFolder": "创建",
   "workspace.selectWorkspace": "工作区",
   "workspace.askOvoError": "OvO 暂时无法回答。",
+  "workspace.miniChatContinue": "在完整对话中继续、回答问题或审批",
+  "workspace.miniChatQueued": "消息已排队，请在完整对话中查看回复。",
   "workspace.miniChatTag": "上下文：{workspace}{file}",
   "workspace.noFile": "工作区根目录",
   "workspace.ovo": "OvO",

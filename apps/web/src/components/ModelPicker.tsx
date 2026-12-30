@@ -18,7 +18,6 @@ import {
 } from "lucide-react";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
-import { useIsMobile } from "../lib/hooks";
 import { isEnter } from "../lib/keyboard";
 import { useModelPreferences } from "../lib/useModelPreferences";
 import { useI18n } from "../lib/i18n";
@@ -100,7 +99,8 @@ export function ModelPicker({
   const { me } = useAuth();
   const savePreferences = useModelPreferences();
   const client = useQueryClient();
-  const isMobile = useIsMobile(640);
+  const [hostWidth, setHostWidth] = useState(() => typeof window === "undefined" ? 0 : window.innerWidth);
+  const isMobile = hostWidth > 0 && hostWidth < 640;
   const [open, setOpen] = useState(false);
   const [filterCapability, setFilterCapability] = useState<ModelCapability>(capability);
   const [credentialId, setCredentialId] = useState<string>();
@@ -242,6 +242,24 @@ export function ModelPicker({
   const showReasoningColumn = Boolean(target && tiers.length > 1);
   const desiredWidth = showReasoningColumn ? (isSearching ? 680 : 780) : 700;
 
+  // A native Co-Browser resize changes #root's content box without a window resize.
+  useLayoutEffect(() => {
+    if (!open) return;
+    const root = document.getElementById("root");
+    const measure = () => {
+      const reserved = parseFloat(document.documentElement.style.getPropertyValue("--ovo-browser-width")) || 0;
+      setHostWidth(Math.max(1, window.innerWidth - reserved));
+    };
+    measure();
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null;
+    if (root) observer?.observe(root);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [open]);
+
   useLayoutEffect(() => {
     if (!open || isMobile) return;
     function position(event?: Event) {
@@ -253,7 +271,7 @@ export function ModelPicker({
         desiredWidth,
         placement,
         align,
-        viewportWidth: window.innerWidth,
+        viewportWidth: hostWidth || window.innerWidth,
         viewportHeight: window.innerHeight,
       });
       setDesktopStyle({ position: "fixed", ...bounds });
@@ -265,7 +283,7 @@ export function ModelPicker({
       window.removeEventListener("resize", position);
       window.removeEventListener("scroll", position, true);
     };
-  }, [open, isMobile, desiredWidth, placement, align]);
+  }, [open, isMobile, hostWidth, desiredWidth, placement, align]);
 
   const triggerTooltip = value
     ? [
@@ -703,7 +721,7 @@ export function ModelPicker({
         role="dialog"
         aria-modal={isMobile}
         aria-label={t("chat.modelPickerTitle")}
-        style={isMobile ? undefined : desktopStyle ?? { position: "fixed", visibility: "hidden" }}
+        style={isMobile ? { right: "calc(var(--ovo-browser-width, 0px) + 0.5rem)" } : desktopStyle ?? { position: "fixed", visibility: "hidden" }}
         className={cn(
           "z-[90] flex flex-col overflow-hidden border border-border bg-surface shadow-2xl",
           isMobile

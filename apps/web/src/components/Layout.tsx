@@ -23,6 +23,7 @@ import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useIsMobile } from "../lib/hooks";
 import { useI18n } from "../lib/i18n";
+import { BrowserDraftContext, useBrowserDraft } from "../lib/browserDraft";
 import { useDesktopAutoPair } from "../lib/useDesktopAutoPair";
 import type { Conversation } from "../lib/types";
 import { OvOLogo } from "./Logo";
@@ -226,6 +227,8 @@ export function Layout({ children }: { children: ReactNode }) {
   useDesktopAutoPair(Boolean(me));
   const navigate = useNavigate();
   const location = useLocation();
+  const openChat = useCallback(() => { void navigate("/"); }, [navigate]);
+  const browserDraft = useBrowserDraft(openChat);
   const isMobile = useIsMobile(640);
   const isShortLandscape = useIsShortLandscape();
   const isTablet = useIsMobile(1024) && !isMobile;
@@ -653,7 +656,9 @@ export function Layout({ children }: { children: ReactNode }) {
         <MobileMenuContext.Provider
           value={{ isMobile, drawerOpen, openMobileDrawer: () => void openMobileDrawer() }}
         >
-          <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">{children}</main>
+          <BrowserDraftContext.Provider value={browserDraft}>
+            <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">{children}</main>
+          </BrowserDraftContext.Provider>
         </MobileMenuContext.Provider>
       </div>
       {isMobile ? <MobileBottomNav unreadAutomations={unreadAutomations} /> : null}

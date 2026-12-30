@@ -60,3 +60,53 @@ export async function streamRun(
     if (!signal?.aborted) throw error;
   }
 }
+
+const STREAM_RETRY_DELAYS_MS = [400, 800, 1500, 2500, 4000] as const;
+
+function waitWithSignal(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** Reconnect both chat surfaces from the last consumed frame, never replaying its prefix. */
+export async function followRun(
+  runId: string,
+  afterSeq: number,
+  onEvent: (event: RunStreamEvent) => void,
+  signal: AbortSignal,
+): Promise<void> {
+  let cursor = afterSeq;
+  let terminal = false;
+  for (let attempt = 0; !signal.aborted; attempt++) {
+    let failure: unknown;
+    let inHandler = false;
+    try {
+      await streamRun(runId, cursor, (event) => {
+        // A non-SSE HTTP error has the request cursor, including structured API errors.
+        terminal = event.type === "done" || (event.type === "error" && event.seq === cursor);
+        inHandler = true;
+        onEvent(event);
+        inHandler = false;
+        cursor = event.seq;
+      }, signal);
+    } catch (error) {
+      if (inHandler) throw error;
+      if (signal.aborted) return;
+      failure = error;
+    }
+    if (terminal || signal.aborted) return;
+    const delay = STREAM_RETRY_DELAYS_MS[attempt];
+    if (delay === undefined) throw failure ?? new Error("Stream disconnected");
+    if (!await waitWithSignal(delay, signal)) return;
+  }
+}

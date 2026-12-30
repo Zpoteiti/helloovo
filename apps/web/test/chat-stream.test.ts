@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyLiveRunEvent, createInitialLiveRun } from "../src/components/chat/messageSegments";
-import { streamRun } from "../src/lib/sse";
+import { followRun, streamRun } from "../src/lib/sse";
 import type { RunStreamEvent } from "../src/lib/types";
 
 it("resolves only the matching approval, leaving the other tool and question pending", () => {
@@ -76,5 +76,40 @@ describe("run stream delivery", () => {
     const receive = vi.fn();
     await streamRun("r", 7, receive);
     expect(receive).toHaveBeenCalledExactlyOnceWith({ runId: "r", type: "error", seq: 7, code: "http_503", message: "Offline" });
+  });
+
+  it("reconnects from the last delivered sequence without replaying earlier text", async () => {
+    const done = { runId: "r", seq: 3, type: "done", status: "completed" };
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response(frame(delta(1))))
+      .mockResolvedValueOnce(new Response([delta(1), delta(2), done].map(frame).join("")));
+    vi.stubGlobal("fetch", fetch);
+    const seen: RunStreamEvent[] = [];
+    await followRun("r", 0, event => seen.push(event), new AbortController().signal);
+    expect(seen).toEqual([delta(1), delta(2), done]);
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      "/api/runs/r/stream?after_seq=0", "/api/runs/r/stream?after_seq=1",
+    ]);
+  });
+
+  it("stops after a structured API error even if the code lacks an HTTP prefix", async () => {
+    const error = { code: "not_found", message: "Gone" };
+    const fetch = vi.fn().mockResolvedValue(Response.json({ error }, { status: 404 }));
+    vi.stubGlobal("fetch", fetch);
+    const receive = vi.fn();
+    await followRun("r", 7, receive, new AbortController().signal);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(receive).toHaveBeenCalledExactlyOnceWith({ runId: "r", type: "error", seq: 7, ...error });
+  });
+
+  it("does not reconnect on a consumer failure or a conversation switch", async () => {
+    response(frame(delta(1)));
+    await expect(followRun("r", 0, () => { throw new Error("consumer"); }, new AbortController().signal))
+      .rejects.toThrow("consumer");
+    expect(fetch).toHaveBeenCalledOnce();
+    const controller = new AbortController();
+    response(frame(delta(1)));
+    await followRun("r", 0, () => controller.abort(), controller.signal);
+    expect(fetch).toHaveBeenCalledOnce();
   });
 });

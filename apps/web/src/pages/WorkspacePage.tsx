@@ -794,6 +794,7 @@ export function WorkspacePage() {
         ) : null}
 
         <WorkspaceMiniChat
+          key={workspace?.id}
           workspace={workspace}
           activeFile={selectedFile}
           collapsed={!miniOpen}

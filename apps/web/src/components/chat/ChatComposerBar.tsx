@@ -8,7 +8,7 @@ import type {
   PermissionMode,
   Skill,
 } from "../../lib/types";
-import { Composer, type ComposerCommandPayload } from "./Composer";
+import { Composer, type ComposerCommandHandler } from "./Composer";
 import { QueuedMessagesBar } from "./QueuedMessagesBar";
 
 export function ChatComposerBar({
@@ -49,7 +49,7 @@ export function ChatComposerBar({
   onPermissionModeChange: (mode: PermissionMode) => void;
   contextUsed?: number;
   contextLimit?: number | null;
-  onCommand: (command: string, payload?: ComposerCommandPayload) => void | Promise<void>;
+  onCommand: ComposerCommandHandler;
   skills: Skill[];
   onAttach: (file: File) => Promise<Attachment>;
   initialText?: string;

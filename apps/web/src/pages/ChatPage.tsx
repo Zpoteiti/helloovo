@@ -127,7 +127,9 @@ export function ChatPage() {
   const [optimistic, setOptimistic] = useState<ChatMessage[]>([]);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [pendingQuestions, setPendingQuestions] = useState<PendingQuestion[]>([]);
-  const [model, setModel] = useState<ModelRef | null>(null);
+  const [chosenModel, setChosenModel] = useState<ModelRef | null | undefined>(undefined);
+  const model = chosenModel === undefined
+    ? messagesQuery.data?.lastUsedModel ?? me?.lastUsedModel ?? null : chosenModel;
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("build");
   const [allowOthers, setAllowOthers] = useState(false);
   const [usage, setUsage] = useState<{ used: number | null; limit: number | null }>({
@@ -347,6 +349,11 @@ export function ChatPage() {
     setNotice(null);
     setCommandStatus(null);
     setOptimisticQueued([]);
+    setActiveRunId(null);
+    setComposerInitial("");
+    setChosenModel(undefined);
+    setPermissionMode("build");
+    setAllowOthers(false);
     setSendError(null);
     commandInFlightRef.current = false;
     setUsage({ used: null, limit: null });
@@ -378,10 +385,6 @@ export function ChatPage() {
     if (data.permissionMode) setPermissionMode(data.permissionMode);
     setAllowOthers(Boolean(data.allowOthersPersonalResources));
   }, [messagesQuery.data]);
-
-  useEffect(() => {
-    setModel((prev) => prev ?? messagesQuery.data?.lastUsedModel ?? me?.lastUsedModel ?? null);
-  }, [messagesQuery.data?.lastUsedModel, me?.lastUsedModel]);
 
   // Resume an in-flight run after reload or approval resume.
   useEffect(() => {
@@ -492,7 +495,7 @@ export function ChatPage() {
   };
 
   const handleModelChange = (next: ModelRef | null) => {
-    setModel(next);
+    setChosenModel(next);
     saveModelPreferences({ lastUsedModel: next });
   };
 
@@ -678,6 +681,7 @@ export function ChatPage() {
       }
       return true;
     } catch (error) {
+      if (conversationIdRef.current !== sendConversationId) return false;
       setOptimistic((prev) => prev.filter((item) => item.id !== optimisticId));
       setOptimisticQueued((prev) => prev.filter((item) => item.id !== optimisticId));
       setSendError(errorText(error, t("common.error")));
@@ -732,7 +736,8 @@ export function ChatPage() {
         const res = await api.createSideQuest({ parentConversationId: conversationId });
         const newId = res.id ?? res.conversationId;
         void queryClient.invalidateQueries({ queryKey: ["conversations"] });
-        if (newId) {
+        if (!newId) throw new Error(t("common.error"));
+        if (conversationIdRef.current === conversationId) {
           if (followUpText || followUpAttachments.length > 0) {
             await api.sendMessage(newId, {
               content: followUpText,
@@ -743,7 +748,7 @@ export function ChatPage() {
               interrupt: false,
             });
           }
-          navigate(`/c/${newId}`);
+          if (conversationIdRef.current === conversationId) navigate(`/c/${newId}`);
         }
         return;
       }
@@ -755,6 +760,7 @@ export function ChatPage() {
         undefined,
         instruction,
       );
+      if (conversationIdRef.current !== conversationId) return;
       if (command === "/help") {
         setNotice(
           res.content ||
@@ -786,15 +792,20 @@ export function ChatPage() {
         setOptimistic([]);
       }
       await refreshMessages();
+      if (conversationIdRef.current !== conversationId) return;
       if (command === "/new" && (followUpText || followUpAttachments.length > 0)) {
         setCommandStatus(null);
-        await handleSend(followUpText, followUpAttachments, model, permissionMode);
+        if (!await handleSend(followUpText, followUpAttachments, model, permissionMode)) return "retry-message" as const;
       }
     } catch (error) {
+      if (conversationIdRef.current !== conversationId) return;
       setSendError(errorText(error, t("common.error")));
+      throw error;
     } finally {
-      commandInFlightRef.current = false;
-      setCommandStatus(null);
+      if (conversationIdRef.current === conversationId) {
+        commandInFlightRef.current = false;
+        setCommandStatus(null);
+      }
     }
   };
 
@@ -983,6 +994,7 @@ export function ChatPage() {
         />
       </div>
       <ChatComposerBar
+        key={conversationId}
         readOnly={isChannelMirror}
         hasNoModel={me?.hasAnyModel === false && !model}
         onSend={handleSend}
@@ -994,7 +1006,7 @@ export function ChatPage() {
         onPermissionModeChange={handlePermissionChange}
         contextUsed={usage.used ?? undefined}
         contextLimit={usage.limit}
-        onCommand={(command, payload) => void handleCommand(command, payload)}
+        onCommand={handleCommand}
         skills={skills}
         onAttach={handleAttach}
         initialText={composerInitial}
