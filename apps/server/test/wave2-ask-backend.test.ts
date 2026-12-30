@@ -29,6 +29,8 @@ import {
   REDIS_CHANNELS,
   REPLICA_ID,
   askQuestionRpcChannel,
+  getRedisClient,
+  sendRpcToReplica,
   publishJson,
   setRedisClientsForTests,
 } from "../src/infra/redis.js";
@@ -45,6 +47,7 @@ import {
 import {
   askQuestionManager,
   cancelPendingQuestionsForConversation,
+  conversationPendingQuestionKey,
   claimAndResolvePendingQuestion,
   initAskQuestionsCluster,
   lookupPendingQuestion,
@@ -416,6 +419,47 @@ describe("ask_question cluster store, HTTP routes & cross-replica progress pubsu
       body: JSON.stringify({ answers: [["SQLite"], ["Typecheck"]] }),
     });
     expect(missing.status).toBe(404);
+  });
+
+  it.each(["answer", "dismiss"])("keeps %s retryable while the owner is unreachable", async (action) => {
+    const redis = getRedisClient();
+    const record = {
+      questionId: "q-offline", runId: "run-offline", conversationId: "conv-1",
+      toolCallId: "tc-offline", userId: "user-owner", questions: sampleQuestions,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(), ownerReplicaId: "offline",
+    };
+    const raw = JSON.stringify(record);
+    await redis.set(pendingQuestionKey(record.questionId), raw, "EX", 60);
+    const mapping = conversationPendingQuestionKey(record.conversationId);
+    await redis.set(mapping, record.questionId, "EX", 60);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await app.request(`/api/conversations/conv-1/questions/q-offline/${action}`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify(action === "answer" ? { answers: [["SQLite"], ["Typecheck"]] } : {}),
+      });
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({ error: { code: "question_unavailable" } });
+      expect(await lookupPendingQuestion(record.questionId)).toEqual({ record, rawJson: raw, resolvedStatus: null });
+      expect(await redis.get(mapping)).toBe(record.questionId);
+    }
+    expect(eventBus.getSince(record.runId).events).toEqual([]);
+  });
+
+  it("lets the RPC owner consume the key once, even if a reply is retried", async () => {
+    const record = {
+      questionId: "q-owner", runId: "run-owner", conversationId: "conv-1",
+      toolCallId: "tc-owner", userId: "user-owner", questions: sampleQuestions,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(), ownerReplicaId: REPLICA_ID,
+    };
+    const waiter = askQuestionManager.registerAndWait(record);
+    const deliver = () => sendRpcToReplica(REPLICA_ID, askQuestionRpcChannel(REPLICA_ID), {
+      questionId: record.questionId, resolution: { status: "answered", answers: [["SQLite"], ["Typecheck"]] },
+    });
+    expect(await deliver()).toEqual({ claimed: true, resolved: true });
+    expect(await waiter).toMatchObject({ status: "answered", answers: [["SQLite"], ["Typecheck"]] });
+    expect(await deliver()).toEqual({ claimed: false, resolved: false });
+    expect((await lookupPendingQuestion(record.questionId)).resolvedStatus).toBe("answered");
+    expect(eventBus.getSince(record.runId).events).toHaveLength(1);
   });
 
   it("handles dismiss, abort cleanup, and local cancel without duplicate resolution", async () => {

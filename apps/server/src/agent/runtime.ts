@@ -108,6 +108,7 @@ import {
   isReplicaAlive,
   publishJson,
   subscribeJson,
+  withRedisLock,
 } from "../infra/redis.js";
 import {
   SELF_CONFIG_TOOLS,
@@ -418,6 +419,12 @@ function isShutdownAbort(signal: AbortSignal): boolean {
   return signal.aborted && signal.reason === SHUTDOWN_ABORT_REASON;
 }
 
+// Serialize the idle check, queue handoff and run insertion across replicas.
+// The lock is never held for model execution or an interactive wait.
+function withConversationDispatch<T>(conversationId: string, fn: () => Promise<T>) {
+  return withRedisLock(`ovo:conversation:dispatch:${conversationId}`, fn, { retryMs: 25 });
+}
+
 async function executeRun(runId: string): Promise<void> {
   const run = await claimQueuedRun(runId);
   if (!run) return;
@@ -457,8 +464,15 @@ async function executeRun(runId: string): Promise<void> {
       renewFreeSlot = null;
       await releaseFreeSlot().catch((err) => console.warn(`[runtime] free slot release failed run=${runId}`, err));
     }
-    const committed = await finishOwnedRun(runId, status, error)
-      .catch((err) => console.warn(`[runtime] failed to persist terminal run status run=${runId} status=${status}`, err));
+    const committed = await withConversationDispatch(run.conversationId, async () => {
+      const terminal = await finishOwnedRun(runId, status, error);
+      // Publish done only after a queued successor is visible to the client's refresh.
+      if (terminal && !isShutdownAbort(abort.signal)) {
+        await drainPendingAndContinue(run.conversationId)
+          .catch(err => console.warn(`[runtime] drain pending failed conv=${run.conversationId}`, err));
+      }
+      return terminal;
+    }).catch((err) => console.warn(`[runtime] failed to persist terminal run status run=${runId} status=${status}`, err));
     unregisterActiveRun(runId);
     clearRunWakeups(runId);
     if (!committed) return;
@@ -1524,7 +1538,6 @@ async function executeRun(runId: string): Promise<void> {
       await releaseFreeSlot().catch((err) => console.warn(`[runtime] free slot release failed run=${runId}`, err));
     }
     if (finishedHere && !isShutdownAbort(abort.signal)) {
-      await drainPendingAndContinue(run.conversationId).catch((err) => console.warn(`[runtime] drain pending failed conv=${run.conversationId}`, err));
       await triggerBackgroundWakeupRun(run.conversationId).catch((err) => console.warn(`[runtime] background wakeup failed conv=${run.conversationId}`, err));
     }
   }
@@ -1573,78 +1586,41 @@ export function initProgressWakeupCluster(): void {
   );
 }
 
-export async function triggerBackgroundProgressWakeup(
-  conversationId: string,
-  notice: BackgroundTaskNotice,
-): Promise<void> {
-  const active = await findActiveRun(conversationId);
-  if (active) {
-    if (hasActiveRunHandle(active.id)) {
-      enqueueRunWakeup(active.id, notice);
-    } else {
-      await publishJson(REDIS_CHANNELS.CTRL_WAKE_PROGRESS, {
-        runId: active.id,
-        notice,
-      });
-    }
-    return;
-  }
-  if (await hasActiveVoiceCallAsync(conversationId)) return;
-  const conversation = await findConversationById(conversationId);
-  if (!conversation) return;
-  const recentMessages = await listMessages(conversationId, {
-    minSeq: conversation.topicStartSeq,
-  });
-  if (countWakeupDepth(recentMessages) >= MAX_BACKGROUND_WAKEUP_DEPTH) {
-    console.warn(
-      `[tasks] wakeup chain depth limit (${MAX_BACKGROUND_WAKEUP_DEPTH}) reached for conversation ${conversationId}; skipping progress wakeup run`,
-    );
-    return;
-  }
-  await appendMessage({
-    conversationId,
-    role: "system_divider",
-    partsJson: buildBackgroundTaskNoticeParts([notice]),
-    userId: conversation.ownerUserId,
-  });
-  await enqueueRun({
-    conversationId,
-    userId: conversation.ownerUserId,
-    triggerSource: "heartbeat",
-    modelJson: conversation.lastUsedModelJson,
-    permissionMode: conversation.permissionMode,
-  });
+export function triggerBackgroundProgressWakeup(conversationId: string, notice: BackgroundTaskNotice) {
+  return withConversationDispatch(conversationId, () => dispatchWakeupLocked(conversationId, notice));
 }
 
-export async function triggerBackgroundWakeupRun(conversationId: string): Promise<void> {
+export function triggerBackgroundWakeupRun(conversationId: string) {
+  return withConversationDispatch(conversationId, () => dispatchWakeupLocked(conversationId));
+}
+
+async function dispatchWakeupLocked(conversationId: string, notice?: BackgroundTaskNotice): Promise<void> {
   const active = await findActiveRun(conversationId);
-  if (active) return;
+  if (active) {
+    if (!notice) return; // The active run claims completions at its next step or on exit.
+    if (hasActiveRunHandle(active.id)) enqueueRunWakeup(active.id, notice);
+    else await publishJson(REDIS_CHANNELS.CTRL_WAKE_PROGRESS, { runId: active.id, notice });
+    return;
+  }
   if (await hasActiveVoiceCallAsync(conversationId)) return;
-  const claimed = await claimTaskCompletions(conversationId);
-  if (claimed.length === 0) return;
+  const claimed = notice ? [] : await claimTaskCompletions(conversationId);
+  if (!notice && claimed.length === 0) return;
   const conversation = await findConversationById(conversationId);
   if (!conversation) return;
-  const recentMessages = await listMessages(conversationId, {
-    minSeq: conversation.topicStartSeq,
-  });
+  const recentMessages = await listMessages(conversationId, { minSeq: conversation.topicStartSeq });
   if (countWakeupDepth(recentMessages) >= MAX_BACKGROUND_WAKEUP_DEPTH) {
-    console.warn(
-      `[tasks] wakeup chain depth limit (${MAX_BACKGROUND_WAKEUP_DEPTH}) reached for conversation ${conversationId}; skipping automatic wakeup run`,
-    );
+    console.warn(`[tasks] wakeup chain depth limit (${MAX_BACKGROUND_WAKEUP_DEPTH}) reached for conversation ${conversationId}; skipping wakeup run`);
     return;
   }
   await appendMessage({
     conversationId,
     role: "system_divider",
-    partsJson: buildBackgroundTaskNoticeParts(claimed.map(taskCompletionNotice)),
-    userId: claimed[0]!.userId,
+    partsJson: buildBackgroundTaskNoticeParts(notice ? [notice] : claimed.map(taskCompletionNotice)),
+    userId: claimed[0]?.userId ?? conversation.ownerUserId,
   });
-  const latest = claimed[claimed.length - 1]!;
-  // Automatic wakeups run unattended (cannot execute interactive HITL or
-  // unapproved destructive actions on paired devices).
   await enqueueRun({
     conversationId,
-    userId: latest.userId,
+    userId: claimed.at(-1)?.userId ?? conversation.ownerUserId,
     triggerSource: "heartbeat",
     modelJson: conversation.lastUsedModelJson,
     permissionMode: conversation.permissionMode,
@@ -1733,6 +1709,7 @@ export async function buildUserMessageParts(
 }
 
 async function drainPendingAndContinue(conversationId: string): Promise<void> {
+  if (await findActiveRun(conversationId)) return;
   const claimed = await claimPendingMessages(conversationId);
   if (claimed.length === 0) return;
   const conversation = await findConversationById(conversationId);
@@ -1769,7 +1746,7 @@ export interface DispatchMessageResult {
   queued: boolean;
 }
 
-export async function dispatchUserMessage(input: {
+type DispatchMessageInput = {
   conversationId: string;
   userId: string;
   content: string;
@@ -1779,7 +1756,13 @@ export async function dispatchUserMessage(input: {
   triggerSource?: TriggerSource;
   steer?: boolean;
   interrupt?: boolean;
-}): Promise<DispatchMessageResult> {
+};
+
+export function dispatchUserMessage(input: DispatchMessageInput): Promise<DispatchMessageResult> {
+  return withConversationDispatch(input.conversationId, () => dispatchMessageLocked(input));
+}
+
+async function dispatchMessageLocked(input: DispatchMessageInput): Promise<DispatchMessageResult> {
   const conversation = await findConversationById(input.conversationId);
   if (!conversation) {
     throw Object.assign(new Error("Conversation not found"), { code: "not_found" });
@@ -1967,39 +1950,34 @@ export async function releaseOwnedRunLeases(): Promise<number> {
   return updated.length;
 }
 
-export async function startRestartResumeRun(input: {
+type ResumeRunInput = {
   conversationId: string;
   userId: string;
-  triggerSource: TriggerSource;
   model?: ModelRef | null;
   permissionMode?: PermissionMode;
-}): Promise<string> {
-  const conversation = await findConversationById(input.conversationId);
-  return enqueueRun({
-    conversationId: input.conversationId,
-    userId: input.userId,
-    triggerSource: input.triggerSource,
-    sourceRef: "restart_resume",
-    modelJson: input.model ?? conversation?.lastUsedModelJson ?? null,
-    permissionMode:
-      input.permissionMode ?? conversation?.permissionMode ?? "build",
-  });
+};
+
+export function startRestartResumeRun(input: ResumeRunInput & { triggerSource: TriggerSource }) {
+  return resumeIfIdle(input, input.triggerSource, "restart_resume");
 }
 
-export async function startApprovalResumeRun(input: {
-  conversationId: string;
-  userId: string;
-  model?: ModelRef | null;
-  permissionMode?: PermissionMode;
-}): Promise<string> {
-  const conversation = await findConversationById(input.conversationId);
-  return enqueueRun({
-    conversationId: input.conversationId,
-    userId: input.userId,
-    triggerSource: "approval_resume",
-    modelJson: input.model ?? conversation?.lastUsedModelJson ?? null,
-    permissionMode:
-      input.permissionMode ?? conversation?.permissionMode ?? "build",
+export function startApprovalResumeRun(input: ResumeRunInput) {
+  return resumeIfIdle(input, "approval_resume");
+}
+
+function resumeIfIdle(input: ResumeRunInput, triggerSource: TriggerSource, sourceRef?: string) {
+  return withConversationDispatch(input.conversationId, async () => {
+    const active = await findActiveRun(input.conversationId);
+    if (active) return active.id;
+    const conversation = await findConversationById(input.conversationId);
+    return enqueueRun({
+      conversationId: input.conversationId,
+      userId: input.userId,
+      triggerSource,
+      sourceRef,
+      modelJson: input.model ?? conversation?.lastUsedModelJson ?? null,
+      permissionMode: input.permissionMode ?? conversation?.permissionMode ?? "build",
+    });
   });
 }
 

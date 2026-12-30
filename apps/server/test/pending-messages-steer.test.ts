@@ -123,7 +123,8 @@ vi.mock("../src/db/index.js", async (importOriginal) => {
           const tblName = String((table as { [Symbol.toStringTag]?: string; _: { name?: string } })?._?.name ?? "");
           if (tblName === "agent_runs" || "triggerSource" in vals) {
             state.enqueuedRuns += 1;
-            const id = `run-${state.enqueuedRuns}`;
+            const id = String(vals.id);
+            state.activeRun = { id, status: "queued" };
             return {
               returning: async () => [{ id }],
               onConflictDoUpdate: async () => undefined,
@@ -233,6 +234,19 @@ describe("pending messages queue & mid-run steering", () => {
     state.appendedMessages = [];
     state.enqueuedRuns = 0;
     state.idSeq = 0;
+  });
+
+  it("starts only one run when two sends reach the same idle conversation together", async () => {
+    const messages = ["first", "second"];
+    const results = await Promise.all(messages.map(content =>
+      dispatchUserMessage({ conversationId: "c1", userId: "u1", content })));
+    expect(state.enqueuedRuns).toBe(1);
+    expect(results.map(r => r.queued).sort()).toEqual([false, true]);
+    expect(results[0]!.runId).toBe(results[1]!.runId);
+    expect(state.pending).toMatchObject([{ runId: results[0]!.runId, content: messages[results.findIndex(r => r.queued)] }]);
+    expect(state.appendedMessages).toMatchObject([{ role: "user", partsJson: [
+      { type: "text", text: messages[results.findIndex(r => !r.queued)] },
+    ] }]);
   });
 
   it("queues multiple messages separately without appending to messages yet", async () => {

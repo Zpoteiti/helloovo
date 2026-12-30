@@ -41,13 +41,7 @@ async function requireOwnedConversation(conversationId: string, userId: string) 
   return conv;
 }
 
-askQuestionRoutes.post("/api/conversations/:id/questions/:questionId/answer", async (c) => {
-  const user = await requireUser(c);
-  const conversationId = c.req.param("id");
-  const questionId = c.req.param("questionId");
-  await requireOwnedConversation(conversationId, user.id);
-
-  const body = await parseJsonBody(c, answerBodySchema);
+async function requirePendingQuestion(conversationId: string, questionId: string, userId: string) {
   const lookedUp = await lookupPendingQuestion(questionId);
   if (!lookedUp.record) {
     if (lookedUp.resolvedStatus) {
@@ -63,11 +57,11 @@ askQuestionRoutes.post("/api/conversations/:id/questions/:questionId/answer", as
   if (record.conversationId !== conversationId) {
     throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Pending question not found");
   }
-  if (record.userId !== user.id) {
+  if (record.userId !== userId) {
     throw new ApiHttpError(
       403,
       ErrorCodes.FORBIDDEN,
-      "Only the designated user may answer this question",
+      "Only the designated user may resolve this question",
     );
   }
 
@@ -75,20 +69,35 @@ askQuestionRoutes.post("/api/conversations/:id/questions/:questionId/answer", as
   if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
     throw new ApiHttpError(409, ErrorCodes.CONFLICT, "Question already expired");
   }
+  return { record, rawJson };
+}
 
+async function deliverQuestion(...args: Parameters<typeof claimAndResolvePendingQuestion>) {
+  const result = await claimAndResolvePendingQuestion(...args);
+  if (result.unavailable) {
+    throw new ApiHttpError(503, ErrorCodes.QUESTION_UNAVAILABLE, "Could not confirm delivery. Please retry.");
+  }
+  if (!result.resolved) throw new ApiHttpError(409, ErrorCodes.CONFLICT, "Question already resolved");
+}
+
+askQuestionRoutes.post("/api/conversations/:id/questions/:questionId/answer", async (c) => {
+  const user = await requireUser(c);
+  const conversationId = c.req.param("id");
+  const questionId = c.req.param("questionId");
+  await requireOwnedConversation(conversationId, user.id);
+
+  const body = await parseJsonBody(c, answerBodySchema);
+  const { record, rawJson } = await requirePendingQuestion(conversationId, questionId, user.id);
   const validated = validateAskQuestionAnswers(record.questions, body.answers);
   if (!validated.ok) {
     throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, validated.error);
   }
 
-  const { claimed } = await claimAndResolvePendingQuestion(record, rawJson, {
+  await deliverQuestion(record, rawJson, {
     status: "answered",
     answers: validated.answers,
     resolvedByUserId: user.id,
   });
-  if (!claimed) {
-    throw new ApiHttpError(409, ErrorCodes.CONFLICT, "Question already resolved");
-  }
 
   return c.json({
     ok: true,
@@ -128,38 +137,13 @@ askQuestionRoutes.post("/api/conversations/:id/questions/:questionId/dismiss", a
     }
   }
 
-  const lookedUp = await lookupPendingQuestion(questionId);
-  if (!lookedUp.record) {
-    if (lookedUp.resolvedStatus) {
-      throw new ApiHttpError(
-        409,
-        ErrorCodes.CONFLICT,
-        `Question already ${lookedUp.resolvedStatus}`,
-      );
-    }
-    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Pending question not found");
-  }
-  const { record, rawJson } = lookedUp;
-  if (record.conversationId !== conversationId) {
-    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Pending question not found");
-  }
-  if (record.userId !== user.id) {
-    throw new ApiHttpError(
-      403,
-      ErrorCodes.FORBIDDEN,
-      "Only the designated user may dismiss this question",
-    );
-  }
-
+  const { record, rawJson } = await requirePendingQuestion(conversationId, questionId, user.id);
   const reason = rawReason?.trim() ? rawReason.trim() : null;
-  const { claimed } = await claimAndResolvePendingQuestion(record, rawJson, {
+  await deliverQuestion(record, rawJson, {
     status: "dismissed",
     reason,
     resolvedByUserId: user.id,
   });
-  if (!claimed) {
-    throw new ApiHttpError(409, ErrorCodes.CONFLICT, "Question already resolved");
-  }
 
   return c.json({
     ok: true,

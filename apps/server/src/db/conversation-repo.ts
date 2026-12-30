@@ -168,6 +168,20 @@ export async function findActiveRun(
   return row ?? null;
 }
 
+export function buildClonedMessages(sourceRows: MessageRow[], targetConversationId: string) {
+  return sourceRows.map((msg) => ({
+    conversationId: targetConversationId,
+    seq: msg.seq,
+    role: msg.role,
+    partsJson: structuredClone(msg.partsJson),
+    supersededBySeq: msg.supersededBySeq,
+    isCompactedSummary: msg.isCompactedSummary,
+    userId: msg.userId,
+    createdAt: msg.createdAt,
+    updatedAt: msg.updatedAt,
+  }));
+}
+
 /**
  * Clone all messages from `sourceConversationId` into `targetConversationId`
  * inside the caller's transaction/db without mutating the source rows.
@@ -183,17 +197,7 @@ export async function cloneConversationMessages(
     .where(eq(messages.conversationId, sourceConversationId))
     .orderBy(asc(messages.seq));
   if (sourceRows.length === 0) return 0;
-  const cloned = sourceRows.map((msg) => ({
-    conversationId: targetConversationId,
-    seq: msg.seq,
-    role: msg.role,
-    partsJson: structuredClone(msg.partsJson),
-    supersededBySeq: msg.supersededBySeq,
-    isCompactedSummary: msg.isCompactedSummary,
-    userId: msg.userId,
-    createdAt: msg.createdAt,
-    updatedAt: msg.updatedAt,
-  }));
+  const cloned = buildClonedMessages(sourceRows, targetConversationId);
   await database.insert(messages).values(cloned);
   return cloned.length;
 }

@@ -258,62 +258,57 @@ export async function lookupPendingQuestion(questionId: string): Promise<{
   };
 }
 
-/**
- * Atomically claim and resolve a pending question across replicas.
- * Must be called ONLY after authorization and answer validation succeed.
- */
+type QuestionClaim = { claimed: boolean; resolved: boolean; unavailable?: boolean };
+type QuestionRpc = { questionId: string; resolution: AskQuestionResolution };
+const unavailable: QuestionClaim = { claimed: false, resolved: false, unavailable: true };
+const conflict: QuestionClaim = { claimed: false, resolved: false };
+
+// Only the replica that can actually wake the tool consumes its Redis record.
+// If RPC fails before arrival, an HTTP retry can still deliver the answer.
+async function resolveOwnedQuestion(
+  questionId: string,
+  rawJson: string | null,
+  resolution: AskQuestionResolution,
+): Promise<QuestionClaim> {
+  const record = askQuestionManager.getPendingLocal(questionId);
+  if (!record) return askQuestionManager.getLocalTombstone(questionId) ? conflict : unavailable;
+  if (record.ownerReplicaId !== REPLICA_ID) return unavailable;
+  const expected = JSON.stringify(record);
+  if (rawJson && rawJson !== expected) return conflict;
+  try {
+    if (!await deleteRedisKeyIfMatch(pendingQuestionKey(questionId), expected, getRedisClient())) return conflict;
+  } catch (error) {
+    console.warn(`[ask-question] claim failed id=${questionId}`, error);
+    return unavailable;
+  }
+  const enriched = { ...resolution, emittedByHandler: true };
+  // Cancellation or timeout may have settled the waiter during the Redis call.
+  if (!askQuestionManager.resolveLocal(questionId, enriched)) return conflict;
+  emitQuestionResolved(record, enriched);
+  await Promise.all([
+    deleteKeyIfMatch(conversationPendingQuestionKey(record.conversationId), questionId),
+    writeTombstone(questionId, resolution.status),
+  ]);
+  return { claimed: true, resolved: true };
+}
+
+/** Call only after authorization and answer validation. */
 export async function claimAndResolvePendingQuestion(
   record: PendingAskQuestionRecord,
   rawJson: string | null,
   resolution: Omit<AskQuestionResolution, "emittedByHandler">,
-): Promise<{ claimed: boolean; resolved: boolean }> {
-  const client = tryGetRedis();
-  if (client && rawJson) {
-    const deleted = await deleteKeyIfMatch(pendingQuestionKey(record.questionId), rawJson);
-    // A missing key is exactly what a concurrent winner leaves behind.
-    // Its RPC may not have reached the local waiter yet.
-    if (!deleted) return { claimed: false, resolved: false };
-    await deleteKeyIfMatch(
-      conversationPendingQuestionKey(record.conversationId),
-      record.questionId,
+): Promise<QuestionClaim> {
+  const { ownerReplicaId, questionId } = record;
+  if (ownerReplicaId === REPLICA_ID) return resolveOwnedQuestion(questionId, rawJson, resolution);
+  try {
+    const result = await sendRpcToReplica<QuestionRpc, QuestionClaim>(
+      ownerReplicaId, askQuestionRpcChannel(ownerReplicaId), { questionId, resolution }, 3_000,
     );
-    await writeTombstone(record.questionId, resolution.status);
-  } else if (!askQuestionManager.hasWaiter(record.questionId)) {
-    return { claimed: false, resolved: false };
+    return result?.resolved ? { claimed: true, resolved: true } : result?.claimed === false ? result : unavailable;
+  } catch (error) {
+    console.warn(`[ask-question] owner unreachable id=${questionId}`, error instanceof Error ? error.message : error);
+    return unavailable;
   }
-
-  const enriched: AskQuestionResolution = {
-    ...resolution,
-    emittedByHandler: true,
-  };
-  const resolvedLocally = askQuestionManager.resolveLocal(record.questionId, enriched);
-  if (resolvedLocally) {
-    emitQuestionResolved(record, enriched);
-    return { claimed: true, resolved: true };
-  }
-
-  if (record.ownerReplicaId && record.ownerReplicaId !== REPLICA_ID) {
-    try {
-      const rpcRes = await sendRpcToReplica<
-        { questionId: string; resolution: AskQuestionResolution },
-        { resolved: boolean }
-      >(
-        record.ownerReplicaId,
-        askQuestionRpcChannel(record.ownerReplicaId),
-        { questionId: record.questionId, resolution: enriched },
-        3_000,
-      );
-      return { claimed: true, resolved: Boolean(rpcRes?.resolved) };
-    } catch (error) {
-      console.warn(
-        "[ask-question] remote RPC resolve failed:",
-        error instanceof Error ? error.message : String(error),
-      );
-      return { claimed: true, resolved: false };
-    }
-  }
-
-  return { claimed: true, resolved: false };
 }
 
 /**
@@ -354,23 +349,11 @@ let unregisterAskQuestionRpc: (() => void) | null = null;
 
 export function initAskQuestionsCluster(): void {
   unregisterAskQuestionRpc?.();
-  unregisterAskQuestionRpc = registerRpcHandler<
-    { questionId?: string; resolution?: AskQuestionResolution },
-    { resolved: boolean }
-  >(askQuestionRpcChannel(REPLICA_ID), async (payload) => {
-    if (!payload || typeof payload.questionId !== "string" || !payload.resolution) {
-      return { resolved: false };
-    }
-    const pending = askQuestionManager.getPendingLocal(payload.questionId);
-    if (!pending) return { resolved: false };
-    const resolution: AskQuestionResolution = {
-      ...payload.resolution,
-      emittedByHandler: true,
-    };
-    const resolved = askQuestionManager.resolveLocal(payload.questionId, resolution);
-    if (resolved) {
-      emitQuestionResolved(pending, resolution);
-    }
-    return { resolved };
-  });
+  unregisterAskQuestionRpc = registerRpcHandler<QuestionRpc, QuestionClaim>(
+    askQuestionRpcChannel(REPLICA_ID),
+    async (payload) => {
+      if (!payload || typeof payload.questionId !== "string" || !payload.resolution) return conflict;
+      return resolveOwnedQuestion(payload.questionId, null, payload.resolution);
+    },
+  );
 }

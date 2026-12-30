@@ -32,6 +32,7 @@ import { approvalSignaturePayload, verifiedApprovalDecision } from "./approvals.
 import { isGroupChannelConversation } from "../channels/formatting.js";
 import { eventBus } from "./event-bus.js";
 import { createManagedSandbox } from "./execution-helpers.js";
+import { serializeToolOutputForPersistence } from "./tool-output-persistence.js";
 import { createSandboxProvider } from "./sandbox.js";
 import {
   FROZEN_TOOL_NAMES,
@@ -54,24 +55,6 @@ export type ApprovalResumeOutcome =
   | "rejected"
   | "skipped"
   | "cancelled";
-
-function toolResultOutput(result: unknown): Record<string, unknown> {
-  if (typeof result === "string") {
-    return { type: "text", value: result };
-  }
-  if (
-    result &&
-    typeof result === "object" &&
-    "type" in result &&
-    typeof (result as { type?: unknown }).type === "string" &&
-    ["text", "json", "error-text", "error-json", "content", "execution-denied"].includes(
-      (result as { type: string }).type,
-    )
-  ) {
-    return result as Record<string, unknown>;
-  }
-  return { type: "json", value: result ?? null };
-}
 
 export function buildSyntheticApprovalToolResult(
   approval: Pick<PendingApproval, "toolCallId" | "toolName">,
@@ -377,7 +360,7 @@ export async function processApprovalResume(
         type: "tool-result",
         toolCallId: approval.toolCallId,
         toolName: approval.toolName,
-        output: toolResultOutput(result),
+        output: typeof result === "string" ? { type: "text", value: result } : serializeToolOutputForPersistence(result),
       };
     } else {
       const reason = approval.decisionReason ? ` (${approval.decisionReason})` : "";

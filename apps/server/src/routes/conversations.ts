@@ -20,6 +20,7 @@ import {
 } from "../db/schema.js";
 import {
   appendMessage,
+  cloneConversationMessages,
   findActiveRun,
   findConversationForUser,
   getOrCreateMainConversation,
@@ -149,23 +150,6 @@ conversationRoutes.get("/api/conversations", async (c) => {
   });
 });
 
-export function buildSideQuestClonedMessages(
-  parentMessages: Array<typeof messages.$inferSelect>,
-  targetConversationId: string,
-) {
-  return parentMessages.map((msg) => ({
-    conversationId: targetConversationId,
-    seq: msg.seq,
-    role: msg.role,
-    partsJson: structuredClone(msg.partsJson),
-    supersededBySeq: msg.supersededBySeq,
-    isCompactedSummary: msg.isCompactedSummary,
-    userId: msg.userId,
-    createdAt: msg.createdAt,
-    updatedAt: msg.updatedAt,
-  }));
-}
-
 conversationRoutes.post("/api/conversations/side-quest", async (c) => {
   const user = await requireUser(c);
   const body = await parseJsonBody(c, sideQuestSchema);
@@ -193,15 +177,7 @@ conversationRoutes.post("/api/conversations/side-quest", async (c) => {
     if (parent && conv) {
       // Clone the exact parent prefix (including tool-call / tool-result) so /btw
       // hits the parent's prompt cache while remaining fully isolated.
-      const parentMessages = await tx
-        .select()
-        .from(messages)
-        .where(eq(messages.conversationId, parent.id))
-        .orderBy(asc(messages.seq));
-      if (parentMessages.length > 0) {
-        const cloned = buildSideQuestClonedMessages(parentMessages, conv.id);
-        await tx.insert(messages).values(cloned);
-      }
+      await cloneConversationMessages(parent.id, conv.id, tx);
     }
     return conv;
   });
@@ -695,12 +671,21 @@ conversationRoutes.get("/api/runs/:runId/stream", async (c) => {
       );
       if (stream.aborted) break;
       if (!batch || batch.events.length === 0) {
-        if (await eventBus.isDoneAsync(runId)) break;
+        if (await eventBus.isDoneAsync(runId)) {
+          // A timeout can race the final Redis append. Flush the tail before closing.
+          const remaining = await eventBus.getSinceAsync(runId, lastSeq);
+          if (!await writeEvents(remaining.events)) {
+            const status = await eventBus.getDoneStatusAsync(runId);
+            if (status) await writeEvents([{ runId, seq: lastSeq + 1, type: "done", status }]);
+          }
+          break;
+        }
         await stream.write(": ping\n\n");
         continue;
       }
+      // The writer may already be done while this batch only contains the
+      // first token of its last burst. Keep draining up to the actual done event.
       if (await writeEvents(batch.events)) break;
-      if (await eventBus.isDoneAsync(runId)) break;
     }
     await stream.close();
   });

@@ -25,7 +25,8 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `POST /api/conversations/:id/messages` → `SendMessageInput` → `{ runId, messageId }` (rejects `channel_mirror` with `403 channel_mirror_readonly`; if `waiting_approval`, auto-cancels pending approval with synthetic `tool_result`)
 - `POST /api/conversations/:id/commands` → `{ command: "/new" | "/compact" | "/undo" | "/help", args? }`
 - `POST /api/runs/:runId/cancel` → `{ ok: true }`
-- `GET /api/runs/:runId/stream?after_seq=<n>` → SSE stream of `RunStreamEvent` JSON payloads
+- `GET /api/runs/:runId/stream?after_seq=<n>` → SSE stream of `RunStreamEvent` JSON payloads, in sequence order through the terminal `done` event.
+- `POST /api/conversations/:id/questions/:questionId/answer` takes `{ answers: string[][] }`. The matching `/dismiss` endpoint takes `{ reason?: string }`. Both return success after the owner accepts the decision, `409 conflict` for an already resolved question, or `503 question_unavailable` if delivery cannot be confirmed. Retry the same decision after a 503.
 
 ## Approvals (HITL)
 - `GET /api/approvals` → pending approvals visible to current user
