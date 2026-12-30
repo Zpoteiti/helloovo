@@ -372,7 +372,13 @@ export class CobrowserManager {
 
   private _relayout(): void {
     const host = this.hostWindow;
-    if (!host || host.isDestroyed() || host.webContents.isDestroyed()) return;
+    if (!host || host.isDestroyed()) return;
+    // Removing native views must not depend on the chat renderer being ready.
+    if (!this.visible) {
+      for (const tab of this.tabs) this._detachView(tab);
+      this._detachToolbarView();
+    }
+    if (host.webContents.isDestroyed()) return;
     const [windowWidth = 0, windowHeight = 0] = host.getContentSize();
     const layout = computeCobrowserLayout({
       windowWidth,
@@ -382,13 +388,14 @@ export class CobrowserManager {
       viewportBounds: this.viewportBounds,
     });
     // Keep the host and native views on the same layout, including zero on collapse.
-    host.webContents.send(IPC_CHANNELS.cobrowserLayout, layout.reservedRightPx);
-    const active = this._activeTab();
-    if (!this.visible) {
-      for (const tab of this.tabs) this._detachView(tab);
-      this._detachToolbarView();
-      return;
+    try {
+      host.webContents.send(IPC_CHANNELS.cobrowserLayout, layout.reservedRightPx);
+    } catch (error) {
+      // A navigation can replace the host frame mid-send. did-finish-load replays the current layout.
+      console.warn("Co-Browser host layout delivery failed", error);
     }
+    if (!this.visible) return;
+    const active = this._activeTab();
     if (this._isViewAlive(this.toolbarView)) {
       this.toolbarView.setBounds(layout.toolbar);
       if (!this.toolbarAttached) {

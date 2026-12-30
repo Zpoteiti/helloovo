@@ -1,3 +1,4 @@
+import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 
 const { createdViews } = vi.hoisted(() => ({
@@ -91,6 +92,8 @@ vi.mock("electron", async () => {
   }
 
   return {
+    contextBridge: { exposeInMainWorld: vi.fn() },
+    ipcRenderer: Object.assign(new EventEmitter(), { invoke: vi.fn() }),
     BrowserWindow: MockBrowserWindow,
     WebContentsView: MockWebContentsView,
     Menu: { buildFromTemplate: () => ({ popup: vi.fn() }) },
@@ -104,9 +107,10 @@ vi.mock("electron", async () => {
   };
 });
 
-import { BrowserWindow } from "electron";
-import { IPC_CHANNELS } from "../src/shared/ipc-contract";
+import { BrowserWindow, contextBridge, ipcRenderer } from "electron";
+import { CoBrowserSetVisiblePayloadSchema, IPC_CHANNELS } from "../src/shared/ipc-contract";
 import { CobrowserManager } from "../src/main/cobrowser/cobrowser";
+import { buildCobrowserToolbarHtml } from "../src/main/cobrowser/toolbar-html";
 
 function makeWindow() {
   return new BrowserWindow() as unknown as Electron.BrowserWindow & {
@@ -117,6 +121,69 @@ function makeWindow() {
 }
 
 describe("CobrowserManager host window lifecycle", () => {
+  it("routes a toolbar Collapse click through the preload without losing tabs or a paused takeover", async () => {
+    const manager = new CobrowserManager();
+    const win = makeWindow();
+    manager.attach(win);
+    manager.setVisible(true);
+    await manager.newTab();
+    manager.pauseByUser();
+    const before = manager.getState();
+    const invoke = vi.mocked(ipcRenderer.invoke).mockImplementation(async (channel, raw) => {
+      if (channel === IPC_CHANNELS.cobrowserSetVisible) {
+        manager.setVisible(CoBrowserSetVisiblePayloadSchema.parse(raw).visible);
+      }
+      return manager.getState();
+    });
+    vi.stubGlobal("location", { protocol: "data:" });
+    try {
+      await import("../src/preload/index");
+      const bridge = vi.mocked(contextBridge.exposeInMainWorld).mock.calls.at(-1);
+      expect(bridge?.[0]).toBe("ovoDesktop");
+      const html = buildCobrowserToolbarHtml();
+      const element = () => Object.assign(new EventTarget(), { appendChild: vi.fn() });
+      const elements = new Map([...html.matchAll(/ id="([^"]+)"/g)].map(match => [match[1], element()]));
+      runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)![1]!, {
+        window: { ovoDesktop: bridge?.[1] },
+        document: { getElementById: (id: string) => elements.get(id), createElement: element },
+        console,
+      });
+      elements.get("collapse")!.dispatchEvent(new Event("click"));
+      expect(invoke).toHaveBeenLastCalledWith(IPC_CHANNELS.cobrowserSetVisible, { visible: false });
+      expect(win.children).toHaveLength(0);
+      expect(win.webContents.send).toHaveBeenLastCalledWith(IPC_CHANNELS.cobrowserLayout, 0);
+      expect(manager.getState()).toEqual({ ...before, visible: false });
+      expect(manager.toggleVisible()).toEqual(before);
+      expect(win.children).toHaveLength(2);
+    } finally {
+      vi.unstubAllGlobals();
+      ipcRenderer.removeAllListeners();
+      invoke.mockReset();
+      manager.detach();
+    }
+  });
+
+  it("removes both views even when the host frame is reloading and replays zero on load", () => {
+    const manager = new CobrowserManager();
+    const win = makeWindow();
+    manager.attach(win);
+    manager.setVisible(true);
+    const frameError = new Error("Frame replaced");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      vi.mocked(win.webContents.send).mockImplementationOnce(() => { throw frameError; });
+      manager.setVisible(false);
+      expect(win.children).toHaveLength(0);
+      expect(warn).toHaveBeenCalledWith("Co-Browser host layout delivery failed", frameError);
+      win.webContents.emit("did-finish-load");
+      expect(win.webContents.send).toHaveBeenLastCalledWith(IPC_CHANNELS.cobrowserLayout, 0);
+      expect(manager.getState().visible).toBe(false);
+    } finally {
+      warn.mockRestore();
+      manager.detach();
+    }
+  });
+
   it("reclaims the full host width on every collapse, retaining the active tab", () => {
     const manager = new CobrowserManager();
     const win = makeWindow();
