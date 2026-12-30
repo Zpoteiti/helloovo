@@ -1,3 +1,4 @@
+import { isEnter } from "../../lib/keyboard";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -247,7 +248,7 @@ export function SettingsMemory() {
                 placeholder={t("settings.rememberPlaceholder")}
                 className="min-w-[200px] flex-1"
                 onKeyDown={(event) => {
-                  if (event.key === "Enter") void handleRemember();
+                  if (isEnter(event)) void handleRemember();
                 }}
               />
               <Button

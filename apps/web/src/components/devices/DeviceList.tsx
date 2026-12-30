@@ -1,3 +1,4 @@
+import { isEnter } from "../../lib/keyboard";
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -182,7 +183,6 @@ export function DeviceList({
 
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ["devices"] });
-    void queryClient.invalidateQueries({ queryKey: ["conversations"] });
   };
 
   const startRename = (device: Device) => {
@@ -299,7 +299,7 @@ export function DeviceList({
                           className="h-8 min-w-0 flex-1 sm:w-52 sm:flex-none text-xs"
                           autoFocus
                           onKeyDown={(event) => {
-                            if (event.key === "Enter") void saveRename(device);
+                            if (isEnter(event)) void saveRename(device);
                             if (event.key === "Escape") setEditingId(null);
                           }}
                         />
@@ -506,10 +506,7 @@ export function DeviceList({
           resourceType="device"
           resourceId={transferDevice.id}
           resourceName={transferDevice.name}
-          onTransferred={() => {
-            setNotice(t("transfer.deviceSuccess"));
-            refresh();
-          }}
+          onTransferred={() => setNotice(t("transfer.deviceSuccess"))}
         />
       ) : null}
       {localMcpDevice ? (

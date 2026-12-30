@@ -1,3 +1,4 @@
+import { isEnter } from "../lib/keyboard";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -25,7 +26,7 @@ export function SetupPage() {
   const { t } = useI18n();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { me, refetch } = useAuth();
+  const { me, refetch, updateMe } = useAuth();
 
   const {
     status: oauthStatus,
@@ -51,8 +52,8 @@ export function SetupPage() {
   const handleToggleTelemetry = async (next: boolean) => {
     setTelemetrySaving(true);
     try {
-      await api.patchMe({ telemetryOptIn: next });
-      await queryClient.invalidateQueries({ queryKey: ["me"] });
+      const { telemetryOptIn } = await api.patchMe({ telemetryOptIn: next });
+      updateMe((current) => ({ ...current, telemetryOptIn }));
     } catch {
       // Non-blocking during onboarding; user can toggle later in Settings.
     } finally {
@@ -77,7 +78,7 @@ export function SetupPage() {
     }
     void api
       .patchMe({ timezone: detected })
-      .then(() => queryClient.invalidateQueries({ queryKey: ["me"] }))
+      .then(({ timezone }) => updateMe((current) => ({ ...current, timezone })))
       .catch(() => {
         try {
           localStorage.removeItem(key);
@@ -85,7 +86,7 @@ export function SetupPage() {
           // ignore
         }
       });
-  }, [me?.user?.id, me?.timezone, queryClient]);
+  }, [me?.user?.id, me?.timezone, updateMe]);
 
   const credentialsQuery = useQuery({
     queryKey: ["credentials"],
@@ -178,7 +179,7 @@ export function SetupPage() {
     try {
       const org = await api.joinOrganization(inviteCode.trim());
       setJoinedName(org?.name || inviteCode.trim());
-      await refetch();
+      void refetch();
       setStep(2);
     } catch (err) {
       setError(errorText(err, t("common.error")));
@@ -187,12 +188,9 @@ export function SetupPage() {
     }
   };
 
-  const handleProviderSaved = async (created?: ProviderCredential) => {
+  const handleProviderSaved = (created?: ProviderCredential) => {
     setError(null);
-    await Promise.all([
-      refetch(),
-      queryClient.invalidateQueries({ queryKey: ["credentials"] }),
-    ]);
+    void refetch();
     if (created?.id) {
       setSelectedCredentialId(created.id);
       setModelQuery("");
@@ -302,7 +300,7 @@ export function SetupPage() {
                     onChange={(event) => setInviteCode(event.target.value)}
                     placeholder={t("setup.invitePlaceholder")}
                     onKeyDown={(event) => {
-                      if (event.key === "Enter") void handleJoin();
+                      if (isEnter(event)) void handleJoin();
                     }}
                   />
                 </Field>
@@ -422,7 +420,7 @@ export function SetupPage() {
                     placeholder={t("setup.searchModelsPlaceholder")}
                     className="pl-9"
                     onKeyDown={(event) => {
-                      if (event.key === "Enter") {
+                      if (isEnter(event)) {
                         const target = filteredModels[0]?.modelId ?? trimmedQuery;
                         if (target) void handlePickModel(target);
                       }
@@ -592,7 +590,7 @@ export function SetupPage() {
                   defaultOpen
                   startWithFormOpen={chatCredentials.length === 0 && !freeCredential}
                   oauthReturnTo="/setup"
-                  onSaved={(created) => void handleProviderSaved(created)}
+                  onSaved={handleProviderSaved}
                 />
 
                 <p className="flex items-start gap-2 rounded-lg border border-border bg-surface2/40 px-3 py-2 text-xs leading-relaxed text-muted">

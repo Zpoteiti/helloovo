@@ -76,12 +76,8 @@ export function ResourceTransferDialog({
       } else {
         await api.transferDevice(resourceId, targetUserId, deviceName.trim() || undefined);
       }
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["workspaces"] }),
-        queryClient.invalidateQueries({ queryKey: ["devices"] }),
-        queryClient.invalidateQueries({ queryKey: ["shares", resourceType, resourceId] }),
-        queryClient.invalidateQueries({ queryKey: ["conversations"] }),
-      ]);
+      void queryClient.invalidateQueries({ queryKey: [resourceType === "workspace" ? "workspaces" : "devices"] });
+      queryClient.removeQueries({ queryKey: ["shares", resourceType, resourceId] });
       onTransferred?.();
       onClose();
     } catch (err) {

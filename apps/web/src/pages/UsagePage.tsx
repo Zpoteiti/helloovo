@@ -1,3 +1,4 @@
+import { usageSeries, type UsageBucket } from "@helloovo/shared";
 import { useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -123,7 +124,7 @@ export function UsagePage() {
   const { t, lang } = useI18n();
   const zh = lang === "zh";
   const [days, setDays] = useState<7 | 30 | 90>(30);
-  const [bucket, setBucket] = useState<"day" | "week" | "month">("day");
+  const [bucket, setBucket] = useState<UsageBucket>("day");
   const [orgId, setOrgId] = useState("");
 
   const isOrgScope = Boolean(orgId && orgId !== "personal");
@@ -134,12 +135,13 @@ export function UsagePage() {
     retry: false,
   });
   const usageQuery = useQuery({
-    queryKey: ["usage", days, orgId, bucket],
-    queryFn: () => api.getUsage(days, orgId || undefined, bucket),
+    queryKey: ["usage", days, orgId],
+    queryFn: ({ signal }) => api.getUsage(days, orgId || undefined, "day", signal),
     retry: false,
   });
 
   const data = usageQuery.data;
+  const series = useMemo(() => usageSeries(data?.dailyHeatmap ?? [], bucket), [data?.dailyHeatmap, bucket]);
   const totals = data?.totals ?? {};
   const inputTokens = totals.inputTokens ?? 0;
   const outputTokens = totals.outputTokens ?? 0;
@@ -407,16 +409,16 @@ export function UsagePage() {
               </div>
               {bucket === "day" ? (
                 <UsageHeatmap data={data?.dailyHeatmap ?? []} days={days} />
-              ) : (data?.series?.length ?? 0) === 0 ? (
+              ) : series.length === 0 ? (
                 <p className="py-8 text-center text-xs text-muted">{t("usage.noUsage")}</p>
               ) : (
                 <div className="space-y-2">
                   {(() => {
                     const maxCost = Math.max(
-                      ...((data?.series ?? []).map((p) => p.costUsd || 0)),
+                      ...series.map((p) => p.costUsd),
                       0.0001,
                     );
-                    return (data?.series ?? []).map((point) => {
+                    return series.map((point) => {
                       const tokens = point.inputTokens + point.outputTokens;
                       const pct = Math.max(2, Math.round((point.costUsd / maxCost) * 100));
                       return (
