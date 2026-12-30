@@ -37,6 +37,13 @@ export function buildCobrowserToolbarHtml(): string {
   #status { flex: 1 1 auto; min-width: 0; font-size: 10px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #status.alert { color: #fca5a5; font-weight: 700; }
   #status.human { color: #fde68a; font-weight: 700; }
+  /* Keep both controls reachable at the minimum 15% panel width. */
+  @media (max-width: 320px) { .brand { display: none; } }
+  @media (max-width: 180px) {
+    #bar { padding-inline: 3px; }
+    .row { gap: 2px; }
+    button { font-size: 10px; padding-inline: 3px; }
+  }
 </style>
 </head>
 <body>
@@ -76,12 +83,18 @@ export function buildCobrowserToolbarHtml(): string {
     var newTabBtn = document.getElementById("new-tab");
     var state = { tabs: [], activeTabId: null, visible: true, takeover: "cooperative", agentLabel: null, takeoverDetail: null };
 
+    function showError(method, err) {
+      console.warn("Co-Browser toolbar action failed", method, err);
+      statusEl.className = "alert";
+      statusEl.textContent = method === "cobrowserSetVisible" ? "Unable to collapse. Try again." : "Browser action failed.";
+    }
+
     function call(method) {
-      if (!api || typeof api[method] !== "function") return;
       try {
+        if (!api || typeof api[method] !== "function") throw new Error("Desktop bridge unavailable");
         var result = api[method].apply(api, Array.prototype.slice.call(arguments, 1));
-        if (result && typeof result.then === "function") result.then(render).catch(function () {});
-      } catch (err) {}
+        if (result && typeof result.then === "function") result.then(render).catch(function (err) { showError(method, err); });
+      } catch (err) { showError(method, err); }
     }
 
     function render(next) {
@@ -153,7 +166,7 @@ export function buildCobrowserToolbarHtml(): string {
     newTabBtn.addEventListener("click", function () { call("cobrowserTabOpen", ""); });
 
     if (api) {
-      if (typeof api.cobrowserState === "function") api.cobrowserState().then(render).catch(function () {});
+      if (typeof api.cobrowserState === "function") call("cobrowserState");
       if (typeof api.onCoBrowserStatus === "function") {
         api.onCoBrowserStatus(function (next) { render(next); });
       }

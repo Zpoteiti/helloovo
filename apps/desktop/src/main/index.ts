@@ -47,7 +47,6 @@ import {
   getActiveProfile,
   getProfile,
   loadConfigStoreFromFile,
-  normalizeServerOrigin,
   removeServerProfile,
   setActiveServer,
   upsertServerProfile,
@@ -85,7 +84,6 @@ import {
 } from "./desktop-auth";
 import { isToggleCobrowserShortcut, statusToTrayDot, trayIconPath, trayIconSize, trayTooltip } from "./tray-status";
 import {
-  CoBrowserBoundsSchema,
   CoBrowserNavigatePayloadSchema,
   CoBrowserSendContextPayloadSchema,
   CoBrowserSetBoundsPayloadSchema,
@@ -101,7 +99,6 @@ import {
   ServerUrlPayloadSchema,
   ThemePayloadSchema,
   type AppState,
-  type CoBrowserBounds,
   type CoBrowserState,
   type DeviceConnectionStatus,
   type DeviceProbeServerResult,
@@ -140,7 +137,6 @@ let pendingDeepLink: string | null = null;
 let securityAlertDialogOpen = false;
 let showingOfflineScreen = false;
 let offlineFallbackPending = false;
-let dragBounds: CoBrowserBounds | null = null;
 
 function configFilePath(): string {
   return path.join(app.getPath("userData"), "helloovo-desktop-config.json");
@@ -467,7 +463,6 @@ function createWindow(): void {
 
   mainWindow.on("closed", () => {
     mainWindow = null;
-    dragBounds = null;
     cobrowser?.detach();
   });
 
@@ -1572,10 +1567,7 @@ function registerIpc(): void {
   handleCobrowserPayload(
     IPC_CHANNELS.cobrowserSetBounds,
     (raw) => CoBrowserSetBoundsPayloadSchema.parse(raw),
-    (parsed) => {
-      dragBounds = parsed.bounds ? CoBrowserBoundsSchema.parse(parsed.bounds) : null;
-      cobrowser?.setViewportBounds(dragBounds);
-    },
+    ({ bounds }) => cobrowser?.setViewportBounds(bounds),
   );
   handleCobrowserPayload(
     IPC_CHANNELS.cobrowserNavigate,
