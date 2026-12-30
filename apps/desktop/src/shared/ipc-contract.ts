@@ -42,6 +42,7 @@ export const IPC_CHANNELS = {
   cobrowserInspectStart: "ovo:cobrowser:inspect-start",
   cobrowserInspectCancel: "ovo:cobrowser:inspect-cancel",
   cobrowserInspectClear: "ovo:cobrowser:inspect-clear",
+  cobrowserLayout: "ovo:cobrowser:layout",
   cobrowserStatusChanged: "ovo:cobrowser:status-changed",
   cobrowserContextToChat: "ovo:cobrowser:context-to-chat",
   cobrowserElementPicked: "ovo:cobrowser:element-picked",

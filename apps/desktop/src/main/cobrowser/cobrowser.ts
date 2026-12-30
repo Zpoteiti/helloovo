@@ -43,10 +43,10 @@ import {
   type CondensedAxNode,
   type CobrowserAction,
 } from "./cdp-actions";
-import { buildSyncHostChromeScript } from "./chrome-scripts";
+import { IPC_CHANNELS } from "../../shared/ipc-contract";
 import { detectSensitivePage } from "./heuristics";
 import { clearInspect, inspectNodeToElement, startInspect } from "./inspector";
-import { computeCobrowserLayout, clampCobrowserWidthPercent, type CobrowserLayout } from "./layout";
+import { computeCobrowserLayout, clampCobrowserWidthPercent } from "./layout";
 import {
   buildClearOverlayExpression,
   buildExtractPageContextExpression,
@@ -217,13 +217,7 @@ export class CobrowserManager {
   private _inspectActive = false;
   private _inspectTabId: string | null = null;
   private inspectSequence = 0;
-  private insertedCssKey: string | null = null;
-  private layoutSync: Promise<void> = Promise.resolve();
-  private hostDidFinishLoadListener: (() => void) | null = null;
-
-  private readonly _onHostResize = (): void => {
-    this._relayout();
-  };
+  private readonly _onHostResize = (): void => this._relayout();
 
   constructor(options: CobrowserOptions = {}) {
     this.options = options;
@@ -240,21 +234,15 @@ export class CobrowserManager {
     }
   }
 
-  private _detachHostListeners(): void {
+  private _detachHostListeners(nextHost?: BrowserWindow): void {
     const win = this.hostWindow;
-    if (win && !win.isDestroyed()) {
-      win.removeListener("resize", this._onHostResize);
-      if (this.hostDidFinishLoadListener) {
-        try {
-          if (!win.webContents.isDestroyed()) {
-            win.webContents.removeListener("did-finish-load", this.hostDidFinishLoadListener);
-          }
-        } catch {
-          // webContents already destroyed
-        }
-      }
+    if (!win || win.isDestroyed()) return;
+    win.removeListener("resize", this._onHostResize);
+    if (!win.webContents.isDestroyed()) {
+      win.webContents.removeListener("did-finish-load", this._onHostResize);
+      win.webContents.removeListener("did-navigate-in-page", this._onHostResize);
+      if (win !== nextHost) win.webContents.send(IPC_CHANNELS.cobrowserLayout, null);
     }
-    this.hostDidFinishLoadListener = null;
   }
 
   attach(hostWindow: BrowserWindow): void {
@@ -268,7 +256,7 @@ export class CobrowserManager {
         this.toolbarAttached = false;
       }
     }
-    this._detachHostListeners();
+    this._detachHostListeners(hostWindow);
     if (this.toolbarView && !this._isViewAlive(this.toolbarView)) {
       this.toolbarView = null;
       this.toolbarAttached = false;
@@ -289,16 +277,13 @@ export class CobrowserManager {
     }
     this.hostWindow = hostWindow;
     hostWindow.on("resize", this._onHostResize);
-    this.hostDidFinishLoadListener = () => {
-      void this._syncHostChrome();
-    };
-    hostWindow.webContents.on("did-finish-load", this.hostDidFinishLoadListener);
+    hostWindow.webContents.on("did-finish-load", this._onHostResize);
+    hostWindow.webContents.on("did-navigate-in-page", this._onHostResize);
     this._ensureToolbarView();
     if (this.visible && this.activeTabId === null) {
       void this.newTab("about:blank").catch(() => undefined);
     } else {
       this._relayout();
-      void this._syncHostChrome();
     }
   }
 
@@ -385,35 +370,23 @@ export class CobrowserManager {
     this._relayout();
   }
 
-  private getLayout(): CobrowserLayout {
+  private _relayout(): void {
     const host = this.hostWindow;
-    if (!host || host.isDestroyed()) {
-      return computeCobrowserLayout({
-        windowWidth: 0,
-        windowHeight: 0,
-        widthPercent: this.widthPercent,
-        visible: false,
-      });
-    }
-    const [width, height] = host.getContentSize();
-    return computeCobrowserLayout({
-      windowWidth: width ?? 0,
-      windowHeight: height ?? 0,
+    if (!host || host.isDestroyed() || host.webContents.isDestroyed()) return;
+    const [windowWidth = 0, windowHeight = 0] = host.getContentSize();
+    const layout = computeCobrowserLayout({
+      windowWidth,
+      windowHeight,
       widthPercent: this.widthPercent,
       visible: this.visible,
       viewportBounds: this.viewportBounds,
     });
-  }
-
-  private _relayout(): void {
-    const host = this.hostWindow;
-    if (!host || host.isDestroyed()) return;
-    const layout = this.getLayout();
+    // Keep the host and native views on the same layout, including zero on collapse.
+    host.webContents.send(IPC_CHANNELS.cobrowserLayout, layout.reservedRightPx);
     const active = this._activeTab();
     if (!this.visible) {
       for (const tab of this.tabs) this._detachView(tab);
       this._detachToolbarView();
-      void this._syncHostChrome();
       return;
     }
     if (this._isViewAlive(this.toolbarView)) {
@@ -433,7 +406,6 @@ export class CobrowserManager {
     for (const tab of this.tabs) {
       if (tab !== active) this._detachView(tab);
     }
-    void this._syncHostChrome();
   }
 
   private toolbarAttached = false;
@@ -452,29 +424,6 @@ export class CobrowserManager {
       }
     }
     this.toolbarAttached = false;
-  }
-
-  /**
-   * Reserve space on the host renderer so the Co-Browser panel never covers
-   * the chat/content area, and show a small launcher pill while collapsed.
-   */
-  private async _syncHostChrome(): Promise<void> {
-    const host = this.hostWindow;
-    if (!host || host.isDestroyed()) return;
-    const layout = this.getLayout();
-    const reserved = layout.visible ? layout.panelWidthPx : 0;
-    this.layoutSync = this.layoutSync
-      .then(async () => {
-        if (!this.hostWindow || this.hostWindow.isDestroyed()) return;
-        const script = this._syncHostChromeScript(reserved, layout.visible);
-        await this.hostWindow.webContents.executeJavaScript(script, true).catch(() => undefined);
-      })
-      .catch(() => undefined);
-    await this.layoutSync;
-  }
-
-  private _syncHostChromeScript(reserved: number, visible: boolean): string {
-    return buildSyncHostChromeScript(reserved, visible);
   }
 
   private _ensureToolbarView(): void {

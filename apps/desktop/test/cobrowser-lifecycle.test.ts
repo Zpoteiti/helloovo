@@ -23,6 +23,7 @@ vi.mock("electron", async () => {
     }
     loadURL = vi.fn(async () => undefined);
     executeJavaScript = vi.fn(async () => true);
+    send = vi.fn();
     setWindowOpenHandler = vi.fn();
     getUserAgent = () => "Mozilla/5.0 Electron/36.4.0";
     setUserAgent = vi.fn();
@@ -104,6 +105,7 @@ vi.mock("electron", async () => {
 });
 
 import { BrowserWindow } from "electron";
+import { IPC_CHANNELS } from "../src/shared/ipc-contract";
 import { CobrowserManager } from "../src/main/cobrowser/cobrowser";
 
 function makeWindow() {
@@ -115,6 +117,46 @@ function makeWindow() {
 }
 
 describe("CobrowserManager host window lifecycle", () => {
+  it("reclaims the full host width on every collapse, retaining the active tab", () => {
+    const manager = new CobrowserManager();
+    const win = makeWindow();
+    manager.attach(win);
+    manager.setVisible(true);
+    const active = manager.getState().activeTabId;
+    expect(active).toBeTruthy();
+    for (const pct of [55, 80, 15]) {
+      manager.setWidthPercent(pct);
+      expect(win.webContents.send).toHaveBeenLastCalledWith(IPC_CHANNELS.cobrowserLayout, 1440 * pct / 100);
+      expect(win.children).toHaveLength(2);
+      manager.setVisible(false);
+      expect(win.children).toHaveLength(0);
+      expect(win.webContents.send).toHaveBeenLastCalledWith(IPC_CHANNELS.cobrowserLayout, 0);
+      manager.toggleVisible();
+      expect(manager.getState().activeTabId).toBe(active);
+    }
+    manager.detach();
+  });
+
+  it("replays the actual reserved width on reload and unhooks the previous host", () => {
+    const manager = new CobrowserManager();
+    const first = makeWindow();
+    manager.attach(first);
+    manager.setVisible(true);
+    manager.setViewportBounds({ x: 900, y: 50, width: 300, height: 500 });
+    const next = makeWindow();
+    manager.attach(next);
+    expect(first.webContents.send).toHaveBeenLastCalledWith(IPC_CHANNELS.cobrowserLayout, null);
+    vi.mocked(next.webContents.send).mockClear();
+    first.webContents.emit("did-finish-load");
+    expect(next.webContents.send).not.toHaveBeenCalled();
+    next.webContents.emit("did-finish-load");
+    expect(next.webContents.send).toHaveBeenCalledExactlyOnceWith(IPC_CHANNELS.cobrowserLayout, 540);
+    manager.detach();
+    expect(next.webContents.send).toHaveBeenLastCalledWith(IPC_CHANNELS.cobrowserLayout, null);
+    expect(next.webContents.listenerCount("did-finish-load")).toBe(0);
+    expect(next.webContents.listenerCount("did-navigate-in-page")).toBe(0);
+  });
+
   it("reattaches cleanly after the previous host window was destroyed without throwing", () => {
     createdViews.length = 0;
     const manager = new CobrowserManager();

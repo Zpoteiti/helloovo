@@ -5,9 +5,9 @@
  */
 
 import { contextBridge, ipcRenderer } from "electron";
+import { syncHostPanel } from "./host-panel";
 
 import {
-  CoBrowserBoundsSchema,
   CoBrowserNavigatePayloadSchema,
   CoBrowserSendContextPayloadSchema,
   CoBrowserSetBoundsPayloadSchema,
@@ -30,7 +30,6 @@ import {
   type CoBrowserStatusEvent,
   type DeviceAutoPairPayload,
   type DeviceConnectionStatus,
-  type DevicePairPayload,
   type DeviceProbeServerResult,
   type DeviceServerInfo,
   type DeviceState,
@@ -226,3 +225,10 @@ export type DesktopApi = typeof api;
 export type { CoBrowserBounds, DeviceConnectionStatus };
 
 contextBridge.exposeInMainWorld("ovoDesktop", api);
+
+// The guest has no preload. The toolbar and offline dialogs are data URLs.
+if (location.protocol === "https:" || location.protocol === "http:") {
+  ipcRenderer.on(IPC_CHANNELS.cobrowserLayout, (_event, width: number | null) => {
+    if (document.body) syncHostPanel(width, api);
+  });
+}

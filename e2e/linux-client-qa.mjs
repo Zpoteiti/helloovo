@@ -399,8 +399,11 @@ async function run() {
       await win.waitForTimeout(800);
       const browserBtn = win.getByRole("button", { name: /browser|浏览器/i }).first();
       if (await browserBtn.isVisible().catch(() => false)) {
+        const hostPadding = () => parseFloat(getComputedStyle(document.getElementById("root")).paddingRight);
+        const originalPadding = await win.evaluate(hostPadding);
         await browserBtn.click();
-        await win.waitForTimeout(1500);
+        await win.locator("#ovo-cobrowser-resizer").waitFor({ state: "visible" });
+        record("cobrowser-reserves-room", (await win.evaluate(hostPadding)) > originalPadding);
         await shot(win, "23-cobrowser-open");
         const navOk = await win.evaluate(async () => {
           try {
@@ -428,9 +431,10 @@ async function run() {
             return false;
           }
         });
-        await win.waitForTimeout(700);
+        await win.locator("#ovo-cobrowser-resizer").waitFor({ state: "detached" });
         await shot(win, "25-cobrowser-collapsed");
         record("cobrowser-collapse", collapsedOk);
+        record("cobrowser-reclaims-room", (await win.evaluate(hostPadding)) === originalPadding);
       } else {
         record("cobrowser-open-and-navigate", false, "Browser button not visible");
       }
