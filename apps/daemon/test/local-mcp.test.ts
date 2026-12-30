@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -175,7 +176,7 @@ async function startFakeMcpServer(options: {
       res.end(error instanceof Error ? error.message : "server error");
     });
   });
-  await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
+  await once(httpServer.listen(0, "127.0.0.1"), "listening");
   const address = httpServer.address();
   if (!address || typeof address === "string") throw new Error("fake server failed to bind");
   base = `http://127.0.0.1:${address.port}`;
