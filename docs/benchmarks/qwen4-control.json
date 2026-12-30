@@ -1,0 +1,14 @@
+[
+  {"name": "read_file", "arguments": {"path": "/workspaces/default/notes.md"}},
+  {"name": "glob", "arguments": {"path": "/workspaces/default", "pattern": "**/*.md"}},
+  {"name": "exec", "arguments": {"command": "grep -r \"exampleFlag\" /workspaces/default/"}},
+  {"name": "web_fetch", "arguments": {"url": "https://example.org/report"}},
+  {"name": "file_transfer", "arguments": {"src_device": "server", "src_path": "/workspaces/default/report.pdf", "dst_device": "Laptop", "dst_path": "/tmp/report.pdf"}},
+  {"name": "exec", "arguments": {"background": true, "command": "npm test", "cwd": "/workspaces/default"}},
+  {"name": "manage_task", "arguments": {"action": "status", "task_id": "task_123"}},
+  {"name": "memory_search", "arguments": {"query": "preferred unit of length"}},
+  {"name": "tool_search", "arguments": {"query": "Calendar"}},
+  {"name": "call_tool", "arguments": {"arguments": {}, "tool_name": "Calendar__list_events"}},
+  {"name": "read_file", "arguments": {"path": "skills/self-config/SKILL.md"}},
+  null
+]
