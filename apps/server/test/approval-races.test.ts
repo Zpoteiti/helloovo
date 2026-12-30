@@ -395,6 +395,9 @@ describe("durable approval races", () => {
   });
 
   it("persists a missing assistant call and its rejection as one batch, then resumes", async () => {
+    mocks.resume.mockImplementationOnce(async () => {
+      expect(eventBus.isDone("r")).toBe(false);
+    });
     expect(await processApprovalResume("a")).toBe("rejected");
     expect(mocks.loadMessages).toHaveBeenCalledTimes(1);
     expect(mocks.append).toHaveBeenCalledExactlyOnceWith("conv", [
@@ -406,6 +409,13 @@ describe("durable approval races", () => {
     expect(mocks.resume).toHaveBeenCalledTimes(1);
     expect(eventBus.getSince("r").events.map(event => event.type)).toEqual(["approval_resolved", "done"]);
     expect(eventBus.isDone("r")).toBe(true);
+  });
+
+  it("closes the committed approval stream even if enqueueing the continuation fails", async () => {
+    mocks.resume.mockRejectedValueOnce(new Error("enqueue failed"));
+    await expect(processApprovalResume("a")).rejects.toThrow("enqueue failed");
+    expect(mocks.committed).toHaveBeenCalledOnce();
+    expect(eventBus.getSince("r").events.map(event => event.type)).toEqual(["approval_resolved", "done"]);
   });
 
   it("renews only its own long-lived resume lease and stops after release", async () => {

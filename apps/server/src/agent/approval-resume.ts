@@ -15,7 +15,6 @@ import {
 import {
   appendMessagesAtomic,
   type AppendMessageInput,
-  findActiveRun,
   findConversationById,
   listMessages,
 } from "../db/conversation-repo.js";
@@ -407,16 +406,17 @@ export async function processApprovalResume(
     });
     const outcome = dispatched ? "executed" : "rejected";
     if (waiting) return outcome;
-    eventBus.appendDone(run.id, "completed");
-
-    const active = await findActiveRun(approval.conversationId);
-    if (!active) {
+    // The resume path checks for a newer run under the conversation lock.
+    // Make the successor visible to clients refreshing on the terminal event.
+    try {
       await startApprovalResumeRun({
         conversationId: approval.conversationId,
         userId: run.userId,
         model: (run.modelJson as ModelRef | null) ?? conversation.lastUsedModelJson,
         permissionMode: run.permissionMode ?? conversation.permissionMode,
       });
+    } finally {
+      eventBus.appendDone(run.id, "completed");
     }
     return outcome;
   } finally {

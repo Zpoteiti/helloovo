@@ -215,6 +215,8 @@ import {
   claimPendingMessages,
   dispatchUserMessage,
   sortPendingMessageRows,
+  startApprovalResumeRun,
+  startRestartResumeRun,
 } from "../src/agent/runtime.js";
 import { conversationRoutes } from "../src/routes/conversations.js";
 import { handleRouteError } from "../src/routes/helpers.js";
@@ -247,6 +249,17 @@ describe("pending messages queue & mid-run steering", () => {
     expect(state.appendedMessages).toMatchObject([{ role: "user", partsJson: [
       { type: "text", text: messages[results.findIndex(r => !r.queued)] },
     ] }]);
+  });
+
+  it("keeps a single successor if approval and restart recovery race", async () => {
+    const owner = { conversationId: "c1", userId: "u1" };
+    const [approval, restart] = await Promise.all([
+      startApprovalResumeRun(owner),
+      startRestartResumeRun({ ...owner, triggerSource: "web" }),
+    ]);
+    expect(approval).toBe(restart);
+    expect(state.activeRun?.id).toBe(approval);
+    expect(state.enqueuedRuns).toBe(1);
   });
 
   it("queues multiple messages separately without appending to messages yet", async () => {

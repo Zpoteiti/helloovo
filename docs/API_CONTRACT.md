@@ -22,7 +22,7 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `POST /api/conversations/side-quest` → `{ parentConversationId?, title? }` (for `/btw`, independent lease)
 - `GET /api/conversations/:id/messages` → `{ messages, pendingApprovals, activeRunId, lastUsedModel, permissionMode, allowOthersPersonalResources }`
 - `PATCH /api/conversations/:id` → `{ permissionMode?, allowOthersPersonalResources? }`
-- `POST /api/conversations/:id/messages` → `SendMessageInput` → `{ runId, messageId }` (rejects `channel_mirror` with `403 channel_mirror_readonly`; if `waiting_approval`, auto-cancels pending approval with synthetic `tool_result`)
+- `POST /api/conversations/:id/messages` → `SendMessageInput` → `{ runId, messageId, queued }`. When queued, `runId` identifies the current run and `messageId` identifies the pending message. A read-only channel mirror returns `403 channel_mirror_readonly`. A new message can supersede a pending approval before dispatch.
 - `POST /api/conversations/:id/commands` → `{ command: "/new" | "/compact" | "/undo" | "/help", args? }`
 - `POST /api/runs/:runId/cancel` → `{ ok: true }`
 - `GET /api/runs/:runId/stream?after_seq=<n>` → SSE stream of `RunStreamEvent` JSON payloads, in sequence order through the terminal `done` event.
