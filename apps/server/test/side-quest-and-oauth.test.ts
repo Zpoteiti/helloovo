@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { listConfiguredOAuthProviders } from "../src/auth/index.js";
-import { buildSideQuestClonedMessages } from "../src/routes/conversations.js";
+import { buildClonedMessages } from "../src/db/conversation-repo.js";
 
 describe("Discord OAuth removal & /btw prefix cloning", () => {
   it("never advertises Discord as an OAuth social login provider", () => {
@@ -47,7 +47,7 @@ describe("Discord OAuth removal & /btw prefix cloning", () => {
         updatedAt: now,
       },
     ];
-    const cloned = buildSideQuestClonedMessages(parent, "side-1");
+    const cloned = buildClonedMessages(parent, "side-1");
     expect(cloned).toHaveLength(3);
     expect(cloned.every((m) => m.conversationId === "side-1")).toBe(true);
     expect(cloned.map((m) => m.seq)).toEqual([1, 2, 3]);

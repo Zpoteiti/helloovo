@@ -149,22 +149,16 @@ export function getMemorySoftLimitWarning(content: string): string | null {
   return null;
 }
 
-export async function ensureMemoryDocuments(
+export async function getMemoryDocuments(
   userId: string,
   database: Database = db,
 ) {
-  for (const docKey of ["SOUL.md", "MEMORY.md"] as const) {
-    const [existing] = await database
-      .select()
-      .from(memoryDocuments)
-      .where(
-        and(
-          eq(memoryDocuments.userId, userId),
-          eq(memoryDocuments.docKey, docKey),
-        ),
-      )
-      .limit(1);
-    if (!existing) {
+  const read = () => database.select().from(memoryDocuments).where(eq(memoryDocuments.userId, userId));
+  let docs = await read();
+  const keys = ["SOUL.md", "MEMORY.md"] as const;
+  const missing = keys.filter((key) => !docs.some((doc) => doc.docKey === key));
+  if (missing.length) {
+    for (const docKey of missing) {
       const [inserted] = await database
         .insert(memoryDocuments)
         .values({
@@ -193,27 +187,28 @@ export async function ensureMemoryDocuments(
         }
       }
     }
+    // A concurrent initializer can win the insert.
+    docs = await read();
   }
-}
-
-export async function getMemoryDocuments(
-  userId: string,
-  database: Database = db,
-) {
-  await ensureMemoryDocuments(userId, database);
-  const docs = await database
-    .select()
-    .from(memoryDocuments)
-    .where(eq(memoryDocuments.userId, userId));
   const soul = docs.find((doc) => doc.docKey === "SOUL.md");
   const memory = docs.find((doc) => doc.docKey === "MEMORY.md");
-  const versions = await database
-    .select()
+  if (!soul || !memory) throw new Error("Memory document missing after initialization");
+  return { soul, memory };
+}
+
+export async function listMemoryVersions(userId: string, database: Database = db) {
+  return database
+    .select({
+      id: memoryDocumentVersions.id,
+      docKey: memoryDocumentVersions.docKey,
+      version: memoryDocumentVersions.version,
+      createdBy: memoryDocumentVersions.createdBy,
+      createdAt: memoryDocumentVersions.createdAt,
+    })
     .from(memoryDocumentVersions)
     .where(eq(memoryDocumentVersions.userId, userId))
     .orderBy(desc(memoryDocumentVersions.createdAt))
     .limit(50);
-  return { soul: soul!, memory: memory!, versions };
 }
 
 export async function updateMemoryDocument(input: {
@@ -222,7 +217,7 @@ export async function updateMemoryDocument(input: {
   content: string;
   createdBy: "user" | "agent";
 }, database: Database = db) {
-  await ensureMemoryDocuments(input.userId, database);
+  await getMemoryDocuments(input.userId, database);
   return database.transaction(async (tx) => {
     const [current] = await tx
       .select()
@@ -278,7 +273,6 @@ export async function rollbackMemoryDocument(input: {
   docKey: MemoryDocKey;
   version: number;
 }, database: Database = db) {
-  await ensureMemoryDocuments(input.userId, database);
   const [target] = await database
     .select({
       content: memoryDocumentVersions.content,
@@ -307,18 +301,8 @@ export async function appendToMemory(
   createdBy: "user" | "agent" = "agent",
   database: Database = db,
 ) {
-  await ensureMemoryDocuments(userId, database);
-  const [current] = await database
-    .select()
-    .from(memoryDocuments)
-    .where(
-      and(
-        eq(memoryDocuments.userId, userId),
-        eq(memoryDocuments.docKey, "MEMORY.md"),
-      ),
-    )
-    .limit(1);
-  const existing = current?.content ?? "";
+  const { memory } = await getMemoryDocuments(userId, database);
+  const existing = memory.content;
   const separator = existing.trim() ? "\n\n" : "";
   return updateMemoryDocument({
     userId,

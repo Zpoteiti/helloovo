@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, ne } from "drizzle-orm";
 import { z } from "zod";
 import {
   ErrorCodes,
@@ -20,6 +20,9 @@ import {
 } from "../db/schema.js";
 import {
   appendMessage,
+  appendMessagesAtomic,
+  type AppendMessageInput,
+  cloneConversationMessages,
   findActiveRun,
   findConversationForUser,
   getOrCreateMainConversation,
@@ -37,7 +40,7 @@ import {
 import { compactConversation } from "../agent/compaction.js";
 import { withLangfuseOperationSpan } from "../observability/langfuse.js";
 import { eventBus } from "../agent/event-bus.js";
-import { ensureMemoryDocuments, updateMemoryDocument } from "../memory/service.js";
+import { getMemoryDocuments, updateMemoryDocument } from "../memory/service.js";
 import {
   ApiHttpError,
   parseJsonBody,
@@ -105,14 +108,12 @@ export function assertConversationWritable(conversation: { kind: string }): void
 
 conversationRoutes.get("/api/conversations", async (c) => {
   const user = await requireUser(c);
-  await getOrCreateMainConversation(user.id);
-  const rows = await db.select().from(conversations).where(
-    eq(conversations.ownerUserId, user.id),
-  );
-  const sorted = [...rows].sort(
-    (a, b) => b.updatedAt.getTime() - a.updatedAt.getTime(),
-  );
-  const main = sorted.find((row) => row.kind === "main") ?? null;
+  const sorted = await db
+    .select()
+    .from(conversations)
+    .where(and(eq(conversations.ownerUserId, user.id), ne(conversations.kind, "subagent")))
+    .orderBy(desc(conversations.updatedAt));
+  const main = sorted.find((row) => row.kind === "main") ?? await getOrCreateMainConversation(user.id);
   const sideQuests = sorted.filter((row) => row.kind === "side_quest");
   const automations = sorted.filter((row) => row.kind === "automation");
   const channelMirrors = sorted.filter((row) => row.kind === "channel_mirror");
@@ -149,23 +150,6 @@ conversationRoutes.get("/api/conversations", async (c) => {
   });
 });
 
-export function buildSideQuestClonedMessages(
-  parentMessages: Array<typeof messages.$inferSelect>,
-  targetConversationId: string,
-) {
-  return parentMessages.map((msg) => ({
-    conversationId: targetConversationId,
-    seq: msg.seq,
-    role: msg.role,
-    partsJson: structuredClone(msg.partsJson),
-    supersededBySeq: msg.supersededBySeq,
-    isCompactedSummary: msg.isCompactedSummary,
-    userId: msg.userId,
-    createdAt: msg.createdAt,
-    updatedAt: msg.updatedAt,
-  }));
-}
-
 conversationRoutes.post("/api/conversations/side-quest", async (c) => {
   const user = await requireUser(c);
   const body = await parseJsonBody(c, sideQuestSchema);
@@ -193,15 +177,7 @@ conversationRoutes.post("/api/conversations/side-quest", async (c) => {
     if (parent && conv) {
       // Clone the exact parent prefix (including tool-call / tool-result) so /btw
       // hits the parent's prompt cache while remaining fully isolated.
-      const parentMessages = await tx
-        .select()
-        .from(messages)
-        .where(eq(messages.conversationId, parent.id))
-        .orderBy(asc(messages.seq));
-      if (parentMessages.length > 0) {
-        const cloned = buildSideQuestClonedMessages(parentMessages, conv.id);
-        await tx.insert(messages).values(cloned);
-      }
+      await cloneConversationMessages(parent.id, conv.id, tx);
     }
     return conv;
   });
@@ -215,22 +191,17 @@ conversationRoutes.get("/api/conversations/:id/messages", async (c) => {
   if (!conversation) {
     throw new ApiHttpError(404, "not_found", "Conversation not found");
   }
-  const rows = await listMessages(id);
-  const approvals = await db
-    .select()
-    .from(pendingApprovals)
-    .where(
-      and(
-        eq(pendingApprovals.conversationId, id),
-        eq(pendingApprovals.status, "pending"),
-      ),
-    );
-  const activeRun = await findActiveRun(id);
-  const [binding] = await db
-    .select()
-    .from(channelConversationBindings)
-    .where(eq(channelConversationBindings.conversationId, id))
-    .limit(1);
+  const [activeRun, rows, approvals, [binding]] = await Promise.all([
+    findActiveRun(id),
+    listMessages(id),
+    db.select().from(pendingApprovals).where(and(
+      eq(pendingApprovals.conversationId, id),
+      eq(pendingApprovals.status, "pending"),
+    )),
+    conversation.kind === "channel_mirror"
+      ? db.select().from(channelConversationBindings).where(eq(channelConversationBindings.conversationId, id)).limit(1)
+      : [],
+  ]);
   return c.json({
     messages: rows,
     pendingApprovals: approvals.map(sanitizeApproval),
@@ -305,25 +276,25 @@ conversationRoutes.post("/api/conversations/:id/messages", async (c) => {
 conversationRoutes.get("/api/conversations/:id/pending-messages", async (c) => {
   const user = await requireUser(c);
   const id = c.req.param("id");
-  const conversation = await findConversationForUser(id, user.id);
-  if (!conversation) {
-    throw new ApiHttpError(404, "not_found", "Conversation not found");
-  }
-  if (conversation.kind === "channel_mirror") {
-    return c.json({ items: [] });
-  }
+  // An owned conversation with an empty queue still produces one row.
   const rows = await db
-    .select()
-    .from(pendingMessages)
-    .where(
+    .select({ item: pendingMessages })
+    .from(conversations)
+    .leftJoin(
+      pendingMessages,
       and(
-        eq(pendingMessages.conversationId, id),
+        eq(pendingMessages.conversationId, conversations.id),
+        ne(conversations.kind, "channel_mirror"),
         eq(pendingMessages.userId, user.id),
         eq(pendingMessages.status, "pending"),
       ),
     )
+    .where(and(eq(conversations.id, id), eq(conversations.ownerUserId, user.id)))
     .orderBy(asc(pendingMessages.createdAt), asc(pendingMessages.id));
-  return c.json({ items: rows.map(toPendingMessageItem) });
+  if (!rows.length) {
+    throw new ApiHttpError(404, "not_found", "Conversation not found");
+  }
+  return c.json({ items: rows.flatMap(({ item }) => item ? [toPendingMessageItem(item)] : []) });
 });
 
 conversationRoutes.patch(
@@ -537,7 +508,7 @@ conversationRoutes.post("/api/conversations/:id/onboarding", async (c) => {
   }
   const body = await parseJsonBody(c, onboardingSchema);
   const isZh = body.language === "zh";
-  await ensureMemoryDocuments(user.id);
+  await getMemoryDocuments(user.id);
 
   if (body.action === "seed") {
     const existing = await listMessages(id, { limit: 1 });
@@ -551,30 +522,23 @@ conversationRoutes.post("/api/conversations/:id/onboarding", async (c) => {
     const greeting2 = isZh
       ? "你想叫我什么名字，或者希望我是什么风格？随时可以在 设置 → 记忆 里改我的人设噢。"
       : "What would you like to call me, or how should I sound? You can always update my persona later in Settings → Memory.";
-    const m1 = await appendMessage({
-      conversationId: id,
+    const messages = await appendMessagesAtomic(id, [greeting1, greeting2].map((text) => ({
       role: "assistant",
-      partsJson: [{ type: "text", text: greeting1 }],
+      partsJson: [{ type: "text", text }],
       userId: user.id,
-    });
-    const m2 = await appendMessage({
-      conversationId: id,
-      role: "assistant",
-      partsJson: [{ type: "text", text: greeting2 }],
-      userId: user.id,
-    });
-    return c.json({ seeded: true, messages: [m1, m2] });
+    })));
+    return c.json({ seeded: true, messages });
   }
 
-  const existingAll = await listMessages(id);
-  if (existingAll.length > 2) {
+  const existing = await listMessages(id, { limit: 3 });
+  if (existing.length > 2) {
     return c.json({ ok: true, soulSaved: false, messages: [] });
   }
 
   const nickname = (body.nickname ?? "").trim();
   const note = (body.note ?? "").trim();
   const skipped = Boolean(body.skipped) || (!nickname && !note);
-  const created: Array<Awaited<ReturnType<typeof appendMessage>>> = [];
+  const replies: AppendMessageInput[] = [];
 
   if (!skipped) {
     const soulLines: string[] = [];
@@ -591,14 +555,11 @@ conversationRoutes.post("/api/conversations/:id/onboarding", async (c) => {
       userParts.push(isZh ? `以后叫你「${nickname}」。` : `You can call yourself ${nickname}.`);
     }
     if (note) userParts.push(note);
-    created.push(
-      await appendMessage({
-        conversationId: id,
-        role: "user",
-        partsJson: [{ type: "text", text: userParts.join("\n") }],
-        userId: user.id,
-      }),
-    );
+    replies.push({
+      role: "user",
+      partsJson: [{ type: "text", text: userParts.join("\n") }],
+      userId: user.id,
+    });
   }
 
   const ackText = skipped
@@ -612,23 +573,10 @@ conversationRoutes.post("/api/conversations/:id/onboarding", async (c) => {
     ? "我想让你知道我能帮你不少忙呢：我有自己的云端工作区，所以你电脑关机了我也可以帮忙；另外经过你的同意，我还能连接并控制你的电脑做不少事。\n\n想先试试看连接 Gmail 或 Google 日历吗？通过 Composio 可以连接很多应用，或者也可以先配对一台设备。"
     : "A quick intro: I have my own cloud workspace, so I can keep helping even when your computer is off. With your permission, I can also connect to and operate your paired devices.\n\nWant to start by connecting Gmail or Google Calendar via Composio, or pairing a device?";
 
-  created.push(
-    await appendMessage({
-      conversationId: id,
-      role: "assistant",
-      partsJson: [{ type: "text", text: ackText }],
-      userId: user.id,
-    }),
-  );
-  created.push(
-    await appendMessage({
-      conversationId: id,
-      role: "assistant",
-      partsJson: [{ type: "text", text: introText }],
-      userId: user.id,
-    }),
-  );
-
+  for (const text of [ackText, introText]) {
+    replies.push({ role: "assistant", partsJson: [{ type: "text", text }], userId: user.id });
+  }
+  const created = await appendMessagesAtomic(id, replies);
   return c.json({ ok: true, soulSaved: !skipped, messages: created });
 });
 
@@ -695,12 +643,21 @@ conversationRoutes.get("/api/runs/:runId/stream", async (c) => {
       );
       if (stream.aborted) break;
       if (!batch || batch.events.length === 0) {
-        if (await eventBus.isDoneAsync(runId)) break;
+        if (await eventBus.isDoneAsync(runId)) {
+          // A timeout can race the final Redis append. Flush the tail before closing.
+          const remaining = await eventBus.getSinceAsync(runId, lastSeq);
+          if (!await writeEvents(remaining.events)) {
+            const status = await eventBus.getDoneStatusAsync(runId);
+            if (status) await writeEvents([{ runId, seq: lastSeq + 1, type: "done", status }]);
+          }
+          break;
+        }
         await stream.write(": ping\n\n");
         continue;
       }
+      // The writer may already be done while this batch only contains the
+      // first token of its last burst. Keep draining up to the actual done event.
       if (await writeEvents(batch.events)) break;
-      if (await eventBus.isDoneAsync(runId)) break;
     }
     await stream.close();
   });

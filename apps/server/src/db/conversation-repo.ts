@@ -1,10 +1,9 @@
-import { and, asc, eq, inArray, max, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, max, sql } from "drizzle-orm";
 import { db, type Database } from "../db/index.js";
 import {
   agentRuns,
   conversations,
   messages,
-  pendingApprovals,
   type Conversation,
   type MessageRow,
 } from "../db/schema.js";
@@ -78,7 +77,7 @@ export interface AppendMessageInput {
 export async function appendMessagesAtomic(
   conversationId: string,
   items: AppendMessageInput[],
-  database: Database = db,
+  database: Pick<Database, "transaction"> = db,
 ): Promise<MessageRow[]> {
   if (items.length === 0) return [];
   return database.transaction(async (tx) => {
@@ -89,25 +88,20 @@ export async function appendMessagesAtomic(
       .select({ maxSeq: max(messages.seq) })
       .from(messages)
       .where(eq(messages.conversationId, conversationId));
-    let seq = (row?.maxSeq ?? 0) + 1;
-    const inserted: MessageRow[] = [];
-    for (const item of items) {
-      const [created] = await tx
-        .insert(messages)
-        .values({
-          conversationId,
-          seq,
-          role: item.role,
-          partsJson: item.partsJson,
-          userId: item.userId ?? null,
-          supersededBySeq: item.supersededBySeq ?? null,
-          isCompactedSummary: item.isCompactedSummary ?? false,
-        })
-        .returning();
-      inserted.push(created!);
-      seq += 1;
-    }
-    return inserted;
+    const firstSeq = (row?.maxSeq ?? 0) + 1;
+    const inserted = await tx
+      .insert(messages)
+      .values(items.map((item, index) => ({
+        conversationId,
+        seq: firstSeq + index,
+        role: item.role,
+        partsJson: item.partsJson,
+        userId: item.userId ?? null,
+        supersededBySeq: item.supersededBySeq ?? null,
+        isCompactedSummary: item.isCompactedSummary ?? false,
+      })))
+      .returning();
+    return inserted.sort((a, b) => a.seq - b.seq);
   });
 }
 
@@ -136,19 +130,16 @@ export async function listMessages(
   opts: { afterSeq?: number; minSeq?: number; limit?: number } = {},
   database: Database = db,
 ): Promise<MessageRow[]> {
-  const rows = await database
+  const query = database
     .select()
     .from(messages)
-    .where(eq(messages.conversationId, conversationId))
+    .where(and(
+      eq(messages.conversationId, conversationId),
+      opts.minSeq !== undefined && opts.minSeq > 0 ? gte(messages.seq, opts.minSeq) : undefined,
+      opts.afterSeq !== undefined ? gt(messages.seq, opts.afterSeq) : undefined,
+    ))
     .orderBy(asc(messages.seq));
-  let filtered = rows;
-  if (opts.minSeq !== undefined && opts.minSeq > 0) {
-    filtered = filtered.filter((row) => row.seq >= opts.minSeq!);
-  }
-  if (opts.afterSeq !== undefined) {
-    filtered = filtered.filter((row) => row.seq > opts.afterSeq!);
-  }
-  return opts.limit ? filtered.slice(0, opts.limit) : filtered;
+  return opts.limit ? query.limit(opts.limit) : query;
 }
 
 export async function findActiveRun(
@@ -169,19 +160,18 @@ export async function findActiveRun(
   return row ?? null;
 }
 
-export async function listPendingApprovalsForConversation(
-  conversationId: string,
-  database: Database = db,
-) {
-  return database
-    .select()
-    .from(pendingApprovals)
-    .where(
-      and(
-        eq(pendingApprovals.conversationId, conversationId),
-        eq(pendingApprovals.status, "pending"),
-      ),
-    );
+export function buildClonedMessages(sourceRows: MessageRow[], targetConversationId: string) {
+  return sourceRows.map((msg) => ({
+    conversationId: targetConversationId,
+    seq: msg.seq,
+    role: msg.role,
+    partsJson: structuredClone(msg.partsJson),
+    supersededBySeq: msg.supersededBySeq,
+    isCompactedSummary: msg.isCompactedSummary,
+    userId: msg.userId,
+    createdAt: msg.createdAt,
+    updatedAt: msg.updatedAt,
+  }));
 }
 
 /**
@@ -199,17 +189,7 @@ export async function cloneConversationMessages(
     .where(eq(messages.conversationId, sourceConversationId))
     .orderBy(asc(messages.seq));
   if (sourceRows.length === 0) return 0;
-  const cloned = sourceRows.map((msg) => ({
-    conversationId: targetConversationId,
-    seq: msg.seq,
-    role: msg.role,
-    partsJson: structuredClone(msg.partsJson),
-    supersededBySeq: msg.supersededBySeq,
-    isCompactedSummary: msg.isCompactedSummary,
-    userId: msg.userId,
-    createdAt: msg.createdAt,
-    updatedAt: msg.updatedAt,
-  }));
+  const cloned = buildClonedMessages(sourceRows, targetConversationId);
   await database.insert(messages).values(cloned);
   return cloned.length;
 }

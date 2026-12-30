@@ -166,25 +166,18 @@ function slugify(name: string): string {
 
 organizationRoutes.get("/api/organizations", async (c) => {
   const user = await requireUser(c);
-  const memberships = await db
-    .select({ orgId: members.organizationId, role: members.role })
-    .from(members)
-    .where(eq(members.userId, user.id));
-  if (memberships.length === 0) return c.json({ organizations: [] });
-  const roleMap = new Map(memberships.map((m) => [m.orgId, m.role]));
   const rows = await db
-    .select()
-    .from(organizations)
-    .where(inArray(organizations.id, memberships.map((m) => m.orgId)));
-  return c.json({
-    organizations: rows.map((org) => ({
-      id: org.id,
-      name: org.name,
-      slug: org.slug,
-      role: roleMap.get(org.id) ?? "member",
-      createdAt: org.createdAt.toISOString(),
-    })),
-  });
+    .select({
+      id: organizations.id,
+      name: organizations.name,
+      slug: organizations.slug,
+      role: members.role,
+      createdAt: organizations.createdAt,
+    })
+    .from(members)
+    .innerJoin(organizations, eq(organizations.id, members.organizationId))
+    .where(eq(members.userId, user.id));
+  return c.json({ organizations: rows });
 });
 
 organizationRoutes.post("/api/organizations", async (c) => {
@@ -192,29 +185,26 @@ organizationRoutes.post("/api/organizations", async (c) => {
   const body = await parseJsonBody(c, createOrgSchema);
   const orgId = crypto.randomUUID();
   const now = new Date();
-  const [created] = await db
-    .insert(organizations)
-    .values({
-      id: orgId,
-      name: body.name,
-      slug: slugify(body.name),
+  const created = await db.transaction(async (tx) => {
+    const [org] = await tx.insert(organizations)
+      .values({ id: orgId, name: body.name, slug: slugify(body.name), createdAt: now })
+      .returning();
+    await tx.insert(members).values({
+      id: crypto.randomUUID(),
+      organizationId: orgId,
+      userId: user.id,
+      role: "owner",
       createdAt: now,
-    })
-    .returning();
-  await db.insert(members).values({
-    id: crypto.randomUUID(),
-    organizationId: orgId,
-    userId: user.id,
-    role: "owner",
-    createdAt: now,
+    });
+    return org!;
   });
   return c.json(
     {
-      id: created!.id,
-      name: created!.name,
-      slug: created!.slug,
+      id: created.id,
+      name: created.name,
+      slug: created.slug,
       role: "owner",
-      createdAt: created!.createdAt.toISOString(),
+      createdAt: created.createdAt.toISOString(),
     },
     201,
   );

@@ -240,11 +240,11 @@ describe("voice-meta stripping, atomic message pairing, and active call registry
         }),
       })),
       insert: vi.fn(() => ({
-        values: (vals: Record<string, unknown>) => ({
+        values: (values: Array<Record<string, unknown>>) => ({
           returning: async () => {
-            const row = { id: `msg-${vals.seq}`, ...vals };
-            insertedRows.push(row);
-            return [row];
+            const rows = values.map(vals => ({ id: `msg-${vals.seq}`, ...vals }));
+            insertedRows.push(...rows);
+            return rows.reverse();
           },
         }),
       })),
@@ -277,7 +277,9 @@ describe("voice-meta stripping, atomic message pairing, and active call registry
 
     expect(fakeDb.transaction).toHaveBeenCalledTimes(1);
     expect(tx.execute).toHaveBeenCalledTimes(1);
+    expect(tx.insert).toHaveBeenCalledOnce();
     expect(out).toHaveLength(2);
+    expect(out.map(row => row.seq)).toEqual([6, 7]);
     expect(insertedRows[0]?.seq).toBe(6);
     expect(insertedRows[0]?.role).toBe("assistant");
     expect(insertedRows[1]?.seq).toBe(7);
