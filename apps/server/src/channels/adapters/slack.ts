@@ -110,10 +110,7 @@ function parseMessageEvent(
   };
 }
 
-function parseSlashCommand(
-  payload: Record<string, unknown>,
-  credentials: Record<string, unknown>,
-): ChannelInboundEvent | null {
+function parseSlashCommand(payload: Record<string, unknown>): ChannelInboundEvent | null {
   const command = asString(payload.command);
   const channelId = asString(payload.channel_id);
   if (!command || !channelId) return null;
@@ -161,7 +158,7 @@ export class SlackAdapter implements ChannelAdapter {
         }
         return null;
       }
-      return parseSlashCommand(inner, credentials);
+      return parseSlashCommand(inner);
     }
     if (rootType === "block_actions") {
       return parseBlockActions(root);
@@ -175,7 +172,7 @@ export class SlackAdapter implements ChannelAdapter {
       return parseMessageEvent(root, root, credentials);
     }
     if (asString(root.command)) {
-      return parseSlashCommand(root, credentials);
+      return parseSlashCommand(root);
     }
     return null;
   }

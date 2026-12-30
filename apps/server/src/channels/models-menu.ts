@@ -75,6 +75,7 @@ interface MenuState {
   frame: MenuFrame;
   backStack: MenuFrame[];
   expiresAt: number;
+  busy?: boolean;
 }
 
 export interface MenuResult {
@@ -90,7 +91,7 @@ export interface ModelsMenuDeps {
     userId: string,
     activeOrgId?: string | null,
   ) => Promise<ModelCandidate[]>;
-  setDefaultModel: (userId: string, model: ModelRef) => Promise<void>;
+  setDefaultModel: (userId: string, model: ModelRef, conversationId?: string) => Promise<void>;
   getLastUsedModel?: (userId: string) => Promise<ModelRef | null>;
   channelKind?: ChannelKind;
   now?: () => number;
@@ -261,13 +262,40 @@ function currentModelLabel(
       candidate.modelId === lastUsed.modelId,
   );
   if (match) {
-    return `${match.modelId} (${match.credentialLabel} · ${match.sourceLabel})`;
+    return modelLabel(match);
   }
   return lastUsed.modelId;
 }
 
-function pageCount(total: number, pageSize: number): number {
-  return Math.max(1, Math.ceil(total / pageSize));
+interface MenuInput {
+  key: string;
+  userId: string;
+  text: string;
+  conversationId?: string;
+  activeOrgId?: string | null;
+}
+
+interface MenuCatalog {
+  candidates: ModelCandidate[];
+  tree: ModelTree;
+  current: string;
+}
+
+function modelLabel(item: ModelCandidate) {
+  return `${item.modelId} (${item.credentialLabel} · ${item.sourceLabel})`;
+}
+
+function modelList(catalog: MenuCatalog, frame: MenuFrame) {
+  if (frame.level === "search") {
+    const query = frame.query ?? "";
+    return { items: filterCandidates(catalog.candidates, query), title: `🔍 Search "${query}"` };
+  }
+  const source = findSource(catalog.tree, frame.sourceId);
+  const provider = source && findProvider(source, frame.providerId);
+  return {
+    items: provider?.models ?? [],
+    title: provider ? `🔌 ${provider.providerLabel} (${source.sourceLabel})` : null,
+  };
 }
 
 interface MenuButtonOption {
@@ -357,244 +385,112 @@ export class ModelsMenuService {
     this.states.set(state.key, state);
   }
 
-  private async renderFrame(input: {
-    key: string;
-    userId: string;
-    frame: MenuFrame;
-    backStack: MenuFrame[];
-    candidates: ModelCandidate[];
-    lastUsed: ModelRef | null;
-    activeOrgId?: string | null;
-    store: boolean;
-  }): Promise<MenuResult> {
-    const { frame, candidates, lastUsed } = input;
-    if (candidates.length === 0) {
-      this.states.delete(input.key);
-      return { handled: true, reply: NO_MODEL_VISIBLE_MESSAGE };
-    }
-    const tree = buildModelTree(candidates, input.activeOrgId);
-    const current = currentModelLabel(candidates, lastUsed);
-    const lines: string[] = [`Current model: ${current}`];
-    let replyMarkup: Record<string, unknown> | undefined;
-    let components: unknown[] | undefined;
+  private async load(input: MenuInput): Promise<MenuCatalog | null> {
+    const candidates = await this.deps.listCandidates(input.userId, input.activeOrgId);
+    if (!candidates.length) return null;
+    const last = await this.deps.getLastUsedModel?.(input.userId);
+    return {
+      candidates,
+      tree: buildModelTree(candidates, input.activeOrgId),
+      current: currentModelLabel(candidates, last ?? null),
+    };
+  }
 
-    if (frame.level === "root") {
-      const favorites = tree.favorites;
-      const sources = tree.sources;
-      let index = 1;
-      const optionRefs: Array<
-        { kind: "favorite"; candidate: ModelCandidate } | { kind: "source"; source: SourceBucket }
-      > = [];
-      if (favorites.length > 0) {
-        lines.push("", "⭐ Favorites (reply a number to switch):");
-        for (const candidate of favorites) {
-          lines.push(
-            `${index}. ${candidate.modelId} (${candidate.credentialLabel} · ${candidate.sourceLabel})`,
-          );
-          optionRefs.push({ kind: "favorite", candidate });
-          index += 1;
-        }
-      }
-      lines.push("", "📂 Sources (reply a number to browse):");
-      for (const source of sources) {
-        lines.push(
-          `${index}. ${source.sourceLabel} (${source.providers.length} providers · ${source.modelCount} models)`,
-        );
-        optionRefs.push({ kind: "source", source });
-        index += 1;
-      }
-      lines.push("", "Tip: reply a number, or search directly with /models <query>.");
-      const controls = buildMenuControls(
-        this.deps.channelKind,
-        optionRefs.map((ref, i) => ({
-          buttonText:
-            ref.kind === "favorite"
-              ? `⭐ ${ref.candidate.modelId} (${ref.candidate.sourceLabel})`
-              : `📂 ${ref.source.sourceLabel} (${ref.source.modelCount})`,
-          discordLabel:
-            ref.kind === "favorite"
-              ? ref.candidate.modelId
-              : ref.source.sourceLabel,
-          discordDescription:
-            ref.kind === "favorite"
-              ? `${ref.candidate.credentialLabel} · ${ref.candidate.sourceLabel}`
-              : `${ref.source.providers.length} providers · ${ref.source.modelCount} models`,
-          callbackData: `ovo:menu:${i + 1}`,
-        })),
-        [],
-        "Choose a favorite or source",
-      );
-      replyMarkup = controls.replyMarkup;
-      components = controls.components;
-      if (input.store) {
-        this.touch({
-          key: input.key,
-          userId: input.userId,
-          frame: { level: "root" },
-          backStack: input.backStack,
-          expiresAt: this.now() + this.ttlMs,
-        });
-      }
+  private render(
+    input: MenuInput,
+    catalog: MenuCatalog,
+    frame: MenuFrame,
+    backStack: MenuFrame[],
+  ): MenuResult {
+    const { key, userId } = input;
+    const lines = [`Current model: ${catalog.current}`];
+    const options: MenuButtonOption[] = [];
+    const nav: Array<{ text: string; callbackData: string }> = [];
+    const add = (label: string, button: Omit<MenuButtonOption, "callbackData">) => {
+      const number = options.length + 1;
+      lines.push(`${number}. ${label}`);
+      options.push({ ...button, callbackData: `ovo:menu:${number}` });
+    };
+    const finish = (visibleFrame: MenuFrame, placeholder?: string): MenuResult => {
+      this.states.set(key, {
+        key, userId, frame: visibleFrame, backStack, expiresAt: this.now() + this.ttlMs,
+      });
+      if (options.length && backStack.length) nav.push({ text: "← Back", callbackData: "ovo:menu:0" });
       return {
         handled: true,
         reply: lines.join("\n"),
-        ...(replyMarkup ? { replyMarkup } : {}),
-        ...(components ? { components } : {}),
+        ...buildMenuControls(this.deps.channelKind, options, nav, placeholder),
       };
-    }
+    };
 
-    if (frame.level === "providers") {
-      const source = findSource(tree, frame.sourceId);
-      if (!source) {
-        return this.renderFrame({
-          ...input,
-          frame: { level: "root" },
-          backStack: [],
+    const { tree } = catalog;
+    const source = findSource(tree, frame.sourceId);
+    if ((frame.level === "providers" || frame.level === "models") && !source) {
+      return this.render(input, catalog, { level: "root" }, []);
+    }
+    if (frame.level === "root" || frame.level === "providers") {
+      if (tree.favorites.length) lines.push("", "⭐ Favorites (reply a number to switch):");
+      for (const fav of tree.favorites) {
+        add(modelLabel(fav), {
+          buttonText: `⭐ ${fav.modelId}${frame.level === "root" ? ` (${fav.sourceLabel})` : ""}`,
+          discordLabel: fav.modelId,
+          discordDescription: `${fav.credentialLabel} · ${fav.sourceLabel}`,
         });
       }
-      const favorites = tree.favorites;
-      let index = 1;
-      const optionRefs: Array<
-        { kind: "favorite"; candidate: ModelCandidate } | { kind: "provider"; provider: ProviderBucket }
-      > = [];
-      if (favorites.length > 0) {
-        lines.push("", "⭐ Favorites (reply a number to switch):");
-        for (const candidate of favorites) {
-          lines.push(
-            `${index}. ${candidate.modelId} (${candidate.credentialLabel} · ${candidate.sourceLabel})`,
-          );
-          optionRefs.push({ kind: "favorite", candidate });
-          index += 1;
+      if (frame.level === "root" || !source) {
+        lines.push("", "📂 Sources (reply a number to browse):");
+        for (const item of tree.sources) {
+          const detail = `${item.providers.length} providers · ${item.modelCount} models`;
+          add(`${item.sourceLabel} (${detail})`, {
+            buttonText: `📂 ${item.sourceLabel} (${item.modelCount})`,
+            discordLabel: item.sourceLabel,
+            discordDescription: detail,
+          });
         }
+        lines.push("", "Tip: reply a number, or search directly with /models <query>.");
+        return finish({ level: "root" }, "Choose a favorite or source");
       }
       lines.push("", `📂 ${source.sourceLabel} — choose a provider:`);
       for (const provider of source.providers) {
-        lines.push(`${index}. ${provider.providerLabel} (${provider.models.length} models)`);
-        optionRefs.push({ kind: "provider", provider });
-        index += 1;
-      }
-      lines.push(
-        "",
-        input.backStack.length > 0
-          ? "Reply a number to continue, or 0 to go back."
-          : "Reply a number to continue, or search directly with /models <query>.",
-      );
-      const controls = buildMenuControls(
-        this.deps.channelKind,
-        optionRefs.map((ref, i) => ({
-          buttonText:
-            ref.kind === "favorite"
-              ? `⭐ ${ref.candidate.modelId}`
-              : `🔌 ${ref.provider.providerLabel} (${ref.provider.models.length})`,
-          callbackData: `ovo:menu:${i + 1}`,
-        })),
-        input.backStack.length > 0
-          ? [{ text: "← Back", callbackData: "ovo:menu:0" }]
-          : [],
-      );
-      replyMarkup = controls.replyMarkup;
-      if (input.store) {
-        this.touch({
-          key: input.key,
-          userId: input.userId,
-          frame,
-          backStack: input.backStack,
-          expiresAt: this.now() + this.ttlMs,
+        add(`${provider.providerLabel} (${provider.models.length} models)`, {
+          buttonText: `🔌 ${provider.providerLabel} (${provider.models.length})`,
         });
       }
-      return {
-        handled: true,
-        reply: lines.join("\n"),
-        ...(replyMarkup ? { replyMarkup } : {}),
-      };
+      lines.push("", backStack.length
+        ? "Reply a number to continue, or 0 to go back."
+        : "Reply a number to continue, or search directly with /models <query>.");
+      return finish(frame);
     }
 
-    // models or search
-    let items: ModelCandidate[];
-    let title: string;
-    if (frame.level === "search") {
-      items = filterCandidates(candidates, frame.query ?? "");
-      title = `🔍 Search "${frame.query ?? ""}"`;
-    } else {
-      const source = findSource(tree, frame.sourceId);
-      if (!source) {
-        return this.renderFrame({
-          ...input,
-          frame: { level: "root" },
-          backStack: [],
-        });
-      }
-      const provider = findProvider(source, frame.providerId);
-      if (!provider) {
-        return this.renderFrame({
-          ...input,
-          frame: { level: "providers", sourceId: source.sourceId },
-          backStack: input.backStack,
-        });
-      }
-      items = provider.models;
-      title = `🔌 ${provider.providerLabel} (${source.sourceLabel})`;
+    const { items, title } = modelList(catalog, frame);
+    if (!title) {
+      return this.render(input, catalog, { level: "providers", sourceId: frame.sourceId }, backStack);
     }
-    if (items.length === 0) {
-      lines.push("", `${title}: no matching models.`);
-      lines.push("Reply 0 to go back or send /models to start over.");
-      if (input.store) {
-        this.touch({
-          key: input.key,
-          userId: input.userId,
-          frame,
-          backStack: input.backStack,
-          expiresAt: this.now() + this.ttlMs,
-        });
-      }
-      return { handled: true, reply: lines.join("\n") };
+    if (!items.length) {
+      lines.push("", `${title}: no matching models.`, "Reply 0 to go back or send /models to start over.");
+      return finish(frame);
     }
-    const totalPages = pageCount(items.length, this.pageSize);
-    const page = Math.max(0, Math.min(frame.page ?? 0, totalPages - 1));
-    const pageItems = items.slice(page * this.pageSize, (page + 1) * this.pageSize);
-    const suffix =
-      totalPages > 1
-        ? ` — page ${page + 1}/${totalPages} (${items.length} total)`
-        : ` (${items.length} total)`;
-    lines.push("", `${title}${suffix}:`);
-    pageItems.forEach((candidate, i) => {
-      const star = candidate.favorite ? "⭐ " : "";
-      lines.push(
-        `${i + 1}. ${star}${candidate.modelId} (${candidate.credentialLabel} · ${candidate.sourceLabel})`,
-      );
-    });
+    const { page, totalPages, pageItems } = this.page(items, frame.page);
+    const suffix = totalPages > 1 ? ` — page ${page + 1}/${totalPages}` : "";
+    lines.push("", `${title}${suffix} (${items.length} total):`);
+    for (const item of pageItems) {
+      const star = item.favorite ? "⭐ " : "";
+      add(star + modelLabel(item), { buttonText: star + item.modelId });
+    }
     const hints = ["reply a number to switch (e.g. 1 high)"];
     if (page + 1 < totalPages) hints.push("n next");
     if (page > 0) hints.push("p previous");
-    if (input.backStack.length > 0) hints.push("0 back");
+    if (backStack.length) hints.push("0 back");
     lines.push("", `${hints.join(", ")}.`);
-    const navButtons: Array<{ text: string; callbackData: string }> = [];
-    if (page > 0) navButtons.push({ text: "‹ Prev", callbackData: "ovo:menu:p" });
-    if (page + 1 < totalPages) navButtons.push({ text: "Next ›", callbackData: "ovo:menu:n" });
-    if (input.backStack.length > 0) navButtons.push({ text: "← Back", callbackData: "ovo:menu:0" });
-    const controls = buildMenuControls(
-      this.deps.channelKind,
-      pageItems.map((candidate, i) => ({
-        buttonText: `${candidate.favorite ? "⭐ " : ""}${candidate.modelId}`,
-        callbackData: `ovo:menu:${i + 1}`,
-      })),
-      navButtons,
-    );
-    replyMarkup = controls.replyMarkup;
-    if (input.store) {
-      this.touch({
-        key: input.key,
-        userId: input.userId,
-        frame: { ...frame, page },
-        backStack: input.backStack,
-        expiresAt: this.now() + this.ttlMs,
-      });
-    }
-    return {
-      handled: true,
-      reply: lines.join("\n"),
-      ...(replyMarkup ? { replyMarkup } : {}),
-    };
+    if (page > 0) nav.push({ text: "‹ Prev", callbackData: "ovo:menu:p" });
+    if (page + 1 < totalPages) nav.push({ text: "Next ›", callbackData: "ovo:menu:n" });
+    return finish({ ...frame, page });
+  }
+
+  private page(items: ModelCandidate[], requested = 0) {
+    const totalPages = Math.max(1, Math.ceil(items.length / this.pageSize));
+    const page = Math.max(0, Math.min(requested, totalPages - 1));
+    return { page, totalPages, pageItems: items.slice(page * this.pageSize, (page + 1) * this.pageSize) };
   }
 
   private validateRequestedReasoning(
@@ -627,260 +523,120 @@ export class ModelsMenuService {
     return { ok: true, reasoning: parsed.data };
   }
 
-  private async selectCandidate(
-    key: string,
-    userId: string,
-    candidate: ModelCandidate,
-    reasoning: ReasoningTier = "provider-default",
-  ): Promise<MenuResult> {
-    const model: ModelRef = {
-      credentialId: candidate.credentialId,
-      modelId: candidate.modelId,
-      reasoning,
-    };
-    await this.deps.setDefaultModel(userId, model);
-    this.states.delete(key);
-    const reasoningSuffix =
-      reasoning !== "provider-default" ? ` · reasoning: ${reasoning}` : "";
-    return {
-      handled: true,
-      reply: `✅ Switched model to ${candidate.modelId} (${candidate.credentialLabel} · ${candidate.sourceLabel})${reasoningSuffix}`,
-      selectedModel: model,
-    };
-  }
-
-  async handleSlashCommand(input: {
-    key: string;
-    userId: string;
-    text: string;
-    activeOrgId?: string | null;
-  }): Promise<MenuResult | null> {
+  async handleSlashCommand(input: MenuInput): Promise<MenuResult | null> {
     this.pruneExpired();
-    const match = input.text.trim().match(/^\/(?:models?|model)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$/i);
+    const match = input.text.trim().match(/^\/models?(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$/i);
     if (!match) return null;
     const query = (match[1] ?? "").trim();
-    const candidates = await this.deps.listCandidates(input.userId, input.activeOrgId);
-    if (candidates.length === 0) {
-      this.states.delete(input.key);
-      return { handled: true, reply: NO_MODEL_VISIBLE_MESSAGE };
+    // Reserve the slot before I/O so cancellation or a newer search wins.
+    const { key, userId } = input;
+    const opening: MenuState = {
+      key, userId, frame: { level: "root" }, backStack: [], busy: true, expiresAt: this.now() + this.ttlMs,
+    };
+    this.states.set(key, opening);
+    try {
+      const catalog = await this.load(input);
+      if (this.states.get(key) !== opening) return { handled: true, reply: "" };
+      if (!catalog) return { handled: true, reply: NO_MODEL_VISIBLE_MESSAGE };
+      const initial = resolveInitialFrame(catalog.tree);
+      return query
+        ? this.render(input, catalog, { level: "search", query, page: 0 }, [initial])
+        : this.render(input, catalog, initial, []);
+    } finally {
+      if (this.states.get(key) === opening) this.clearPending(key);
     }
-    const lastUsed = (await this.deps.getLastUsedModel?.(input.userId)) ?? null;
-    const initialTree = buildModelTree(candidates, input.activeOrgId);
-    const initialFrame = resolveInitialFrame(initialTree);
-    const frame: MenuFrame = query
-      ? { level: "search", query, page: 0 }
-      : initialFrame;
-    const backStack: MenuFrame[] = query ? [initialFrame] : [];
-    return this.renderFrame({
-      key: input.key,
-      userId: input.userId,
-      frame,
-      backStack,
-      candidates,
-      lastUsed,
-      activeOrgId: input.activeOrgId,
-      store: true,
-    });
   }
 
-  async handlePendingInput(input: {
-    key: string;
-    userId: string;
-    text: string;
-    activeOrgId?: string | null;
-  }): Promise<MenuResult | null> {
+  async handlePendingInput(input: MenuInput): Promise<MenuResult | null> {
     this.pruneExpired();
-    const state = this.states.get(input.key);
-    if (!state) return null;
-    if (state.userId !== input.userId) return null;
+    const { key, userId, conversationId } = input;
+    const state = this.states.get(key);
+    if (!state || state.userId !== userId) return null;
     const raw = input.text.trim();
-    if (raw.startsWith("/")) {
-      this.states.delete(input.key);
+    const word = raw.toLowerCase();
+    const numeric = raw.match(NUMERIC_RE);
+    const { frame, backStack } = state;
+    const listing = frame.level === "models" || frame.level === "search";
+    const paging = listing && (NEXT_WORDS.has(word) || PREV_WORDS.has(word));
+    if (!numeric && !paging && !BACK_WORDS.has(word)) {
+      this.clearPending(key);
       return null;
     }
-    const lowered = raw.toLowerCase();
-    if (!raw) {
-      this.states.delete(input.key);
-      return null;
-    }
-    const candidates = await this.deps.listCandidates(input.userId, input.activeOrgId);
-    if (candidates.length === 0) {
-      this.states.delete(input.key);
+    // An old reply must not advance a replacement menu or escape into regular chat.
+    const stale: MenuResult = { handled: true, reply: "" };
+    if (state.busy) return stale;
+    const catalog = await this.load(input);
+    if (this.states.get(key) !== state || state.busy) return stale;
+    if (!catalog) {
+      this.clearPending(key);
       return { handled: true, reply: NO_MODEL_VISIBLE_MESSAGE };
     }
-    const lastUsed = (await this.deps.getLastUsedModel?.(input.userId)) ?? null;
-    const tree = buildModelTree(candidates, input.activeOrgId);
-    const frame = state.frame;
-    const backStack = [...state.backStack];
-
-    if (BACK_WORDS.has(lowered)) {
-      if (backStack.length === 0) {
-        this.states.delete(input.key);
-        return { handled: true, reply: "Model selection cancelled. Send /models to start over." };
-      }
-      const prev = backStack.pop()!;
-      return this.renderFrame({
-        key: input.key,
-        userId: input.userId,
-        frame: prev,
-        backStack,
-        candidates,
-        lastUsed,
-        activeOrgId: input.activeOrgId,
-        store: true,
-      });
+    if (BACK_WORDS.has(word)) {
+      const prev = backStack.at(-1);
+      if (prev) return this.render(input, catalog, prev, backStack.slice(0, -1));
+      this.clearPending(key);
+      return { handled: true, reply: "Model selection cancelled. Send /models to start over." };
     }
 
-    if (
-      (frame.level === "models" || frame.level === "search") &&
-      (NEXT_WORDS.has(lowered) || PREV_WORDS.has(lowered))
-    ) {
-      let items: ModelCandidate[];
-      if (frame.level === "search") {
-        items = filterCandidates(candidates, frame.query ?? "");
-      } else {
-        const source = findSource(tree, frame.sourceId);
-        const provider = source ? findProvider(source, frame.providerId) : null;
-        items = provider?.models ?? [];
-      }
-      const totalPages = pageCount(items.length, this.pageSize);
-      const currentPage = Math.max(0, Math.min(frame.page ?? 0, totalPages - 1));
-      const targetPage = NEXT_WORDS.has(lowered)
-        ? Math.min(totalPages - 1, currentPage + 1)
-        : Math.max(0, currentPage - 1);
-      return this.renderFrame({
-        key: input.key,
-        userId: input.userId,
-        frame: { ...frame, page: targetPage },
-        backStack,
-        candidates,
-        lastUsed,
-        activeOrgId: input.activeOrgId,
-        store: true,
-      });
-    }
-
-    const numeric = raw.match(NUMERIC_RE);
-    if (!numeric) {
-      // Ordinary chat message exits the menu silently.
-      this.states.delete(input.key);
-      return null;
-    }
-    const index = Number(numeric[1]) - 1;
-    const requestedReasoning = numeric[2];
-
-    if (frame.level === "root") {
-      const optionCount = tree.favorites.length + tree.sources.length;
-      if (index < 0 || index >= optionCount) {
-        this.touch(state);
-        return {
-          handled: true,
-          reply: "Number out of range. Reply a listed number, or send /models to start over.",
-        };
-      }
-      if (index < tree.favorites.length) {
-        const fav = tree.favorites[index]!;
-        const validated = this.validateRequestedReasoning(fav, requestedReasoning);
-        if (!validated.ok) {
-          this.touch(state);
-          return { handled: true, reply: validated.reply };
-        }
-        return this.selectCandidate(input.key, input.userId, fav, validated.reasoning);
-      }
-      const source = tree.sources[index - tree.favorites.length]!;
-      return this.renderFrame({
-        key: input.key,
-        userId: input.userId,
-        frame: { level: "providers", sourceId: source.sourceId },
-        backStack: [...backStack, { level: "root" }],
-        candidates,
-        lastUsed,
-        activeOrgId: input.activeOrgId,
-        store: true,
-      });
-    }
-
-    if (frame.level === "providers") {
-      const source = findSource(tree, frame.sourceId);
-      if (!source) {
-        this.touch(state);
-        return {
-          handled: true,
-          reply: "Number out of range. Reply a listed number, or send /models to start over.",
-        };
-      }
-      const optionCount = tree.favorites.length + source.providers.length;
-      if (index < 0 || index >= optionCount) {
-        this.touch(state);
-        return {
-          handled: true,
-          reply:
-            backStack.length > 0
-              ? "Number out of range. Reply a listed number, or 0 to go back."
-              : "Number out of range. Reply a listed number, or send /models to start over.",
-        };
-      }
-      if (index < tree.favorites.length) {
-        const fav = tree.favorites[index]!;
-        const validated = this.validateRequestedReasoning(fav, requestedReasoning);
-        if (!validated.ok) {
-          this.touch(state);
-          return { handled: true, reply: validated.reply };
-        }
-        return this.selectCandidate(input.key, input.userId, fav, validated.reasoning);
-      }
-      const provider = source.providers[index - tree.favorites.length]!;
-      return this.renderFrame({
-        key: input.key,
-        userId: input.userId,
-        frame: {
-          level: "models",
-          sourceId: source.sourceId,
-          providerId: provider.providerId,
-          page: 0,
-        },
-        backStack: [
-          ...backStack,
-          { level: "providers", sourceId: source.sourceId },
-        ],
-        candidates,
-        lastUsed,
-        activeOrgId: input.activeOrgId,
-        store: true,
-      });
-    }
-
-    // models / search
-    let items: ModelCandidate[];
-    if (frame.level === "search") {
-      items = filterCandidates(candidates, frame.query ?? "");
-    } else {
-      const source = findSource(tree, frame.sourceId);
-      const provider = source ? findProvider(source, frame.providerId) : null;
-      items = provider?.models ?? [];
-    }
-    const totalPages = pageCount(items.length, this.pageSize);
-    const page = Math.max(0, Math.min(frame.page ?? 0, totalPages - 1));
-    const pageItems = items.slice(page * this.pageSize, (page + 1) * this.pageSize);
-    const candidate = pageItems[index];
-    if (!candidate) {
+    const invalid = (back: boolean): MenuResult => {
       this.touch(state);
       return {
         handled: true,
-        reply: "Number out of range. Reply a listed number, or 0 to go back.",
+        reply: back
+          ? "Number out of range. Reply a listed number, or 0 to go back."
+          : "Number out of range. Reply a listed number, or send /models to start over.",
       };
+    };
+    const index = Number(numeric?.[1]) - 1;
+    const { tree } = catalog;
+    let candidate: ModelCandidate | undefined;
+    if (listing) {
+      const { items } = modelList(catalog, frame);
+      const { page, pageItems } = this.page(items, frame.page);
+      if (paging) {
+        const next = page + (NEXT_WORDS.has(word) ? 1 : -1);
+        return this.render(input, catalog, { ...frame, page: next }, backStack);
+      }
+      candidate = pageItems[index];
+      if (!candidate) return invalid(true);
+    } else {
+      const source = findSource(tree, frame.sourceId);
+      if (frame.level === "providers" && !source) return invalid(false);
+      candidate = tree.favorites[index];
+      if (!candidate) {
+        const offset = index - tree.favorites.length;
+        const stack = [...backStack, frame];
+        if (!source) {
+          const next = tree.sources[offset];
+          if (!next) return invalid(false);
+          return this.render(input, catalog, { level: "providers", sourceId: next.sourceId }, stack);
+        }
+        const provider = source.providers[offset];
+        if (!provider) return invalid(backStack.length > 0);
+        return this.render(input, catalog, {
+          level: "models", sourceId: source.sourceId, providerId: provider.providerId, page: 0,
+        }, stack);
+      }
     }
-    const validated = this.validateRequestedReasoning(candidate, requestedReasoning);
+
+    const validated = this.validateRequestedReasoning(candidate, numeric?.[2]);
     if (!validated.ok) {
       this.touch(state);
       return { handled: true, reply: validated.reply };
     }
-    return this.selectCandidate(
-      input.key,
-      input.userId,
-      candidate,
-      validated.reasoning,
-    );
+    const model: ModelRef = {
+      credentialId: candidate.credentialId, modelId: candidate.modelId, reasoning: validated.reasoning,
+    };
+    state.busy = true;
+    try {
+      if (conversationId) await this.deps.setDefaultModel(userId, model, conversationId);
+      else await this.deps.setDefaultModel(userId, model);
+      if (this.states.get(key) === state) this.clearPending(key);
+    } finally {
+      state.busy = false;
+    }
+    const suffix = model.reasoning !== "provider-default" ? ` · reasoning: ${model.reasoning}` : "";
+    return { handled: true, reply: `✅ Switched model to ${modelLabel(candidate)}${suffix}`, selectedModel: model };
   }
 }
 
@@ -1055,19 +811,20 @@ export async function setUserDefaultModel(
   options: { database?: Database; conversationId?: string } = {},
 ): Promise<void> {
   const database = options.database ?? db;
-  await database
-    .insert(userPreferences)
-    .values({ userId, lastUsedModelJson: model })
-    .onConflictDoUpdate({
-      target: userPreferences.userId,
-      set: { lastUsedModelJson: model, updatedAt: new Date() },
-    });
-  if (options.conversationId) {
-    await database
-      .update(conversations)
-      .set({ lastUsedModelJson: model, updatedAt: new Date() })
-      .where(eq(conversations.id, options.conversationId));
-  }
+  const updatedAt = new Date();
+  await database.transaction(async (tx) => {
+    await tx.insert(userPreferences)
+      .values({ userId, lastUsedModelJson: model })
+      .onConflictDoUpdate({
+        target: userPreferences.userId,
+        set: { lastUsedModelJson: model, updatedAt },
+      });
+    if (options.conversationId) {
+      await tx.update(conversations)
+        .set({ lastUsedModelJson: model, updatedAt })
+        .where(eq(conversations.id, options.conversationId));
+    }
+  });
 }
 
 export async function getLastUsedModelForUser(
@@ -1094,8 +851,8 @@ export function buildModelsMenuService(input: {
     listCandidates: (userId, activeOrgId) =>
       listCallableModelsForUser(userId, { activeOrgId }),
     getLastUsedModel: (userId) => getLastUsedModelForUser(userId),
-    setDefaultModel: async (userId, model) => {
-      await setUserDefaultModel(userId, model);
+    setDefaultModel: async (userId, model, conversationId) => {
+      await setUserDefaultModel(userId, model, { conversationId });
       await input.onModelSelected?.(userId, model);
     },
   });
