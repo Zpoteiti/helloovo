@@ -98,16 +98,20 @@ interface RpcReplyEnvelope {
 interface PendingRpc {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
 }
 
-const RELEASE_LOCK_LUA = `
+const DELETE_IF_MATCH_LUA = `
 if redis.call("get", KEYS[1]) == ARGV[1] then
   return redis.call("del", KEYS[1])
 else
   return 0
 end
 `;
+
+/** Compare and delete in one Redis operation so a newer owner is never cleared. */
+export async function deleteRedisKeyIfMatch(key: string, value: string, client = getRedisClient()): Promise<boolean> {
+  return Number(await client.eval(DELETE_IF_MATCH_LUA, 1, key, value)) === 1;
+}
 
 let cmdClient: RedisLikeClient | null = null;
 let subClient: RedisSubLikeClient | null = null;
@@ -151,8 +155,6 @@ function handleSubMessage(channel: string, raw: string): void {
     if (!reply.correlationId) return;
     const pending = pendingRpcs.get(reply.correlationId);
     if (!pending) return;
-    pendingRpcs.delete(reply.correlationId);
-    clearTimeout(pending.timer);
     if (reply.ok) {
       pending.resolve(reply.result);
     } else {
@@ -325,7 +327,6 @@ export function setRedisClientsForTests(
   channelListeners.clear();
   rpcHandlers.clear();
   for (const pending of pendingRpcs.values()) {
-    clearTimeout(pending.timer);
     pending.reject(new Error("Redis reset for tests"));
   }
   pendingRpcs.clear();
@@ -344,7 +345,6 @@ export async function closeRedis(): Promise<void> {
     heartbeatTimer = null;
   }
   for (const pending of pendingRpcs.values()) {
-    clearTimeout(pending.timer);
     pending.reject(new Error("Redis closed"));
   }
   pendingRpcs.clear();
@@ -446,9 +446,11 @@ export async function sendRpcToChannel<TReq, TRes>(
   }
   const correlationId = crypto.randomUUID();
   const replyTo = rpcReplyChannel(REPLICA_ID);
-  const resultPromise = new Promise<TRes>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      pendingRpcs.delete(correlationId);
+  // The reply, timeout or shutdown can win while PUBLISH is still in flight.
+  // Observe the same promise immediately regardless of acknowledgement order.
+  let timer: ReturnType<typeof setTimeout>;
+  return new Promise<TRes>((resolve, reject) => {
+    timer = setTimeout(() => {
       reject(
         Object.assign(new Error(`Cluster RPC timeout on ${channel}`), {
           code: "rpc_timeout",
@@ -459,25 +461,18 @@ export async function sendRpcToChannel<TReq, TRes>(
     pendingRpcs.set(correlationId, {
       resolve: resolve as (v: unknown) => void,
       reject,
-      timer,
     });
+    void publishJson(channel, { correlationId, replyTo, payload } satisfies RpcRequestEnvelope).then((receivers) => {
+      if (receivers === 0) {
+        reject(Object.assign(new Error(`No active listener on ${channel}`), {
+          code: "rpc_no_listener",
+        }));
+      }
+    });
+  }).finally(() => {
+    clearTimeout(timer);
+    pendingRpcs.delete(correlationId);
   });
-  const receivers = await publishJson(channel, {
-    correlationId,
-    replyTo,
-    payload,
-  } satisfies RpcRequestEnvelope);
-  if (receivers === 0) {
-    const pending = pendingRpcs.get(correlationId);
-    if (pending) {
-      clearTimeout(pending.timer);
-      pendingRpcs.delete(correlationId);
-    }
-    throw Object.assign(new Error(`No active listener on ${channel}`), {
-      code: "rpc_no_listener",
-    });
-  }
-  return resultPromise;
 }
 
 export async function sendRpcToReplica<TReq, TRes>(
@@ -569,6 +564,6 @@ export async function withRedisLock<T>(
   try {
     return await fn();
   } finally {
-    await client.eval(RELEASE_LOCK_LUA, 1, lockKey, token).catch(() => undefined);
+    await deleteRedisKeyIfMatch(lockKey, token, client).catch((err) => console.warn(`[redis] unlock failed key=${lockKey}`, err));
   }
 }

@@ -212,7 +212,7 @@ describe("workspace base tarball + ETag delta patch", () => {
     const rmCalls = env.execCalls.filter((c) => c.startsWith("rm -f -- "));
     expect(rmCalls).toHaveLength(1);
     const rmCmd = rmCalls[0]!;
-    expect(spawnSync("sh", ["-n"], { input: rmCmd, encoding: "utf8" }).status).toBe(0);
+    expect(spawnSync("sh", ["-n", "-c", rmCmd], { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" }).status).toBe(0);
     expect(rmCmd).toContain("'/workspaces/default/dir/old '\\''quoted'\\'' file.md'");
     expect(rmCmd).not.toContain("/etc/passwd");
     expect(rmCmd).not.toContain("/etc/shadow");

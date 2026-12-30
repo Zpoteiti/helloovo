@@ -114,7 +114,7 @@ describe("per-workspace archive sync & presigned R2 transfer", () => {
     expect(curlCmd).toContain("--connect-timeout 8");
     expect(curlCmd).toContain("--speed-limit 10240 --speed-time 15");
     expect(curlCmd).toContain('-K "$cfg"');
-    const syntax = spawnSync("sh", ["-n"], { input: curlCmd, encoding: "utf8" });
+    const syntax = spawnSync("sh", ["-n", "-c", curlCmd], { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" });
     expect(syntax.status).toBe(0);
     // URL appears inside single-quoted heredoc config, never on the curl invocation line.
     const curlInvocationLine = curlCmd.split("\n").find((l) => l.startsWith("curl "))!;

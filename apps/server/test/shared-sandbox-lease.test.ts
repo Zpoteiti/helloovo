@@ -179,7 +179,7 @@ describe("shared warm sandbox leases, safe reconnect, and idle archive packing",
     const prefix = "users/u-idle/workspace";
     const uploadedTarballs: string[] = [];
     const uploadedManifests: string[] = [];
-    const { storage } = createFakeStorage({
+    const { storage, store } = createFakeStorage({
       initial: { [`${prefix}/doc.txt`]: "hello" },
       presign: true,
       includeEtagInList: true,
@@ -196,6 +196,12 @@ describe("shared warm sandbox leases, safe reconnect, and idle archive packing",
     const { sandbox } = createFakeSandbox({
       id: "sbx-idle-pack",
       initial: { "/workspaces/default/doc.txt": "hello" },
+      extraExec(cmd, fs) {
+        if (!cmd.includes("create-dirs")) return;
+        // This download must copy the actual remote bytes for idle verification.
+        fs.set("/workspaces/default/doc.txt", Buffer.from(store.get(`${prefix}/doc.txt`)!));
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
     });
     const plans = [makeTestMountPlan({ id: "ws-idle", storagePrefix: prefix, ownerUserId: "u-idle" })];
 
