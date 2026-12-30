@@ -20,7 +20,6 @@ type Listener = (event: RunStreamEvent) => void;
 
 interface RunChannel {
   events: RunStreamEvent[];
-  nextSeq: number;
   lastSeq: number;
   done: boolean;
   listeners: Set<Listener>;
@@ -87,8 +86,20 @@ export class RunEventBus {
   private clusterUnsubscribe: (() => void) | null = null;
   private readonly capacity: number;
 
-  constructor(capacity = DEFAULT_CAPACITY) {
+  constructor(capacity = DEFAULT_CAPACITY, private readonly replicaId = REPLICA_ID) {
     this.capacity = capacity;
+  }
+
+  /** Called once after taking ownership, before the first synchronous append. */
+  async restoreRun(runId: string): Promise<void> {
+    await this.writeChains.get(runId);
+    const history = await this.readStream(runId, 0);
+    if (history.latestSeq <= (this.runs.get(runId)?.lastSeq ?? 0)) return;
+    const channel = this.channel(runId);
+    channel.events = history.events.slice(-this.capacity);
+    channel.lastSeq = history.latestSeq;
+    channel.done = channel.events.at(-1)?.type === "done";
+    this.scheduleCleanup(runId, channel);
   }
 
   private channel(runId: string): RunChannel {
@@ -96,7 +107,6 @@ export class RunEventBus {
     if (!channel) {
       channel = {
         events: [],
-        nextSeq: 1,
         lastSeq: 0,
         done: false,
         listeners: new Set(),
@@ -118,7 +128,10 @@ export class RunEventBus {
       (payload: unknown) => {
         const msg = payload as RedisRunEventPayload | null;
         if (!msg || typeof msg.runId !== "string" || !msg.event) return;
-        if (msg.originReplicaId === REPLICA_ID) return;
+        if (msg.originReplicaId === this.replicaId) return;
+        // A newer writer took over. The old prefix must not mask the Redis stream.
+        const local = this.runs.get(msg.runId);
+        if (local?.events.length && msg.event.seq > local.lastSeq) this.clear(msg.runId);
         const listeners = this.remoteListeners.get(msg.runId);
         if (!listeners || listeners.size === 0) return;
         for (const listener of listeners) {
@@ -164,7 +177,7 @@ export class RunEventBus {
         }
         await publishJson(REDIS_CHANNELS.RUN_EVENTS, {
           runId,
-          originReplicaId: REPLICA_ID,
+          originReplicaId: this.replicaId,
           event,
         });
       })
@@ -179,12 +192,13 @@ export class RunEventBus {
 
   append(runId: string, payload: RunEventInput): RunStreamEvent {
     const channel = this.channel(runId);
+    const previous = channel.events.at(-1);
+    if (previous?.type === "done") return previous;
     const event = {
       ...payload,
       runId,
-      seq: channel.nextSeq,
+      seq: channel.lastSeq + 1,
     } as RunStreamEvent;
-    channel.nextSeq += 1;
     channel.lastSeq = event.seq;
     channel.events.push(event);
     if (channel.events.length > this.capacity) {
@@ -198,6 +212,7 @@ export class RunEventBus {
       }
     }
     if (event.type === "done") channel.done = true;
+    if (channel.done || channel.cleanupTimer) this.scheduleCleanup(runId, channel);
     this.enqueueRedisAppend(runId, event);
     return event;
   }
@@ -218,14 +233,23 @@ export class RunEventBus {
   }
 
   async getSinceAsync(runId: string, afterSeq = 0): Promise<BufferedEvents> {
-    if (this.hasLocalState(runId)) {
-      return this.getSince(runId, afterSeq);
+    if (!this.hasLocalState(runId)) return this.readStream(runId, afterSeq);
+    // A reconnect can follow a missed takeover broadcast. Refresh only on
+    // replay or at a remote terminal marker, never on every streamed token.
+    if (!this.isDone(runId) && !this.writeChains.has(runId) &&
+        (!afterSeq || await this.isDoneAsync(runId))) {
+      await this.restoreRun(runId);
     }
+    return this.getSince(runId, afterSeq);
+  }
+
+  private async readStream(runId: string, afterSeq: number): Promise<BufferedEvents> {
     try {
       const client = getRedisClient();
       const entries = await client.xrange(runEventsKey(runId), "-", "+");
       return parseStreamEntries(entries, afterSeq);
-    } catch {
+    } catch (error) {
+      console.warn(`[event-bus] stream read failed run=${runId}`, error);
       return this.getSince(runId, afterSeq);
     }
   }
@@ -295,7 +319,12 @@ export class RunEventBus {
     timeoutMs = 15_000,
     signal?: AbortSignal,
   ): Promise<BufferedEvents | null> {
-    const existing = await this.getSinceAsync(runId, afterSeq);
+    // The hot path is a listener caught up with the local writer. The
+    // terminal-marker check below also covers a missed remote handoff.
+    const current = () => afterSeq > 0 && this.runs.get(runId)?.lastSeq === afterSeq
+      ? this.getSince(runId, afterSeq)
+      : this.getSinceAsync(runId, afterSeq);
+    const existing = await current();
     if (existing.events.length > 0) {
       return existing;
     }
@@ -359,7 +388,7 @@ export class RunEventBus {
         return;
       }
       void Promise.all([
-        this.getSinceAsync(runId, afterSeq),
+        current(),
         this.isDoneAsync(runId),
       ])
         .then(([refresh, done]) => {
@@ -377,16 +406,14 @@ export class RunEventBus {
   }
 
   appendDone(runId: string, status: RunStatus): RunStreamEvent {
-    const event = this.append(runId, { type: "done", status });
-    const channel = this.runs.get(runId);
-    if (channel) {
-      if (channel.cleanupTimer) clearTimeout(channel.cleanupTimer);
-      channel.cleanupTimer = setTimeout(() => {
-        this.clear(runId);
-      }, DONE_RETENTION_MS);
-      channel.cleanupTimer.unref?.();
-    }
-    return event;
+    return this.append(runId, { type: "done", status });
+  }
+
+  private scheduleCleanup(runId: string, channel: RunChannel) {
+    if (channel.cleanupTimer) clearTimeout(channel.cleanupTimer);
+    const ttl = channel.done ? DONE_RETENTION_MS : ACTIVE_STREAM_TTL_SECONDS * 1000;
+    channel.cleanupTimer = setTimeout(() => this.clear(runId), ttl);
+    channel.cleanupTimer.unref?.();
   }
 
   clear(runId: string): void {

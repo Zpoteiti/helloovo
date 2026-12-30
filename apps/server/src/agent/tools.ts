@@ -1,8 +1,15 @@
 import { isUtf8 } from "node:buffer";
 import path from "node:path";
-import { jsonSchema, tool, type ToolSet } from "ai";
+import { setTimeout as delay } from "node:timers/promises";
+import { isSandboxNotFoundError } from "./execution-helpers.js";
+import { jsonSchema, tool, type ToolResultPart, type ToolSet } from "ai";
 import { applySmartEdit, withFileMutationLock } from "./edit-format.js";
-import { formatKeepEndsPreview } from "./tool-output-persistence.js";
+import {
+  describeToolMedia,
+  extractCobrowserScreenshot,
+  formatKeepEndsPreview,
+  type ExtractedScreenshot,
+} from "./tool-output-persistence.js";
 import {
   DOC_EXTENSIONS,
   MAX_READ_IMAGE_BYTES,
@@ -105,6 +112,7 @@ import {
 import { getSelfConfigSecretFields } from "./self-tools.js";
 import { asRecord } from "../lib/value.js";
 
+export { extractCobrowserScreenshot, type ExtractedScreenshot };
 export { READ_CHANNEL_ATTACHMENT_TOOL } from "../channels/attachments.js";
 
 export const OFFLOAD_THRESHOLD_BYTES = 48 * 1024;
@@ -306,8 +314,8 @@ export interface ToolContext {
   isGroupChannel?: boolean;
   /** True for scheduled Dream runs: permits memory_update_doc (never Soul). */
   isDreamRun?: boolean;
-  /** Tool call IDs already approved (used by durable approval resume). */
-  preApprovedToolCallIds?: Set<string>;
+  /** Verify the signed target after canonical resolution, even if current policy would allow it. */
+  resumingApproval?: boolean;
 }
 
 function errorResult(code: string, message: string) {
@@ -323,82 +331,23 @@ function isOkResult(result: unknown): boolean {
   return true;
 }
 
-export interface ExtractedScreenshot {
-  data: string;
-  mime: string;
-  format: "jpeg" | "png";
-  metadata: Record<string, unknown>;
-}
-
-/**
- * Extract a Co-Browser screenshot payload from either a direct action result
- * or an MCP `callTool` wrapper (`{ ok: true, result: { content: [{ text }] } }`).
- */
-export function extractCobrowserScreenshot(output: unknown): ExtractedScreenshot | null {
-  if (!output || typeof output !== "object") return null;
-  const outer = output as Record<string, unknown>;
-  if (outer.ok === false) return null;
-
-  let candidate: Record<string, unknown> | null = null;
-  const inner = outer.result;
-  if (inner && typeof inner === "object") {
-    const innerObj = inner as Record<string, unknown>;
-    if (innerObj.action === "screenshot" && typeof innerObj.data === "string") {
-      candidate = innerObj;
-    } else if (innerObj.result && typeof innerObj.result === "object") {
-      const nested = innerObj.result as Record<string, unknown>;
-      if (nested.action === "screenshot" && typeof nested.data === "string") {
-        candidate = nested;
-      }
-    } else if (Array.isArray(innerObj.content)) {
-      for (const item of innerObj.content) {
-        if (!item || typeof item !== "object") continue;
-        const part = item as Record<string, unknown>;
-        if (part.type !== "text" || typeof part.text !== "string") continue;
-        try {
-          const parsed = JSON.parse(part.text) as Record<string, unknown>;
-          const parsedResult =
-            parsed && typeof parsed.result === "object" && parsed.result
-              ? (parsed.result as Record<string, unknown>)
-              : parsed;
-          if (
-            parsed.ok !== false &&
-            parsedResult.action === "screenshot" &&
-            typeof parsedResult.data === "string"
-          ) {
-            candidate = parsedResult;
-            break;
-          }
-        } catch {
-          // non-JSON text part
-        }
-      }
-    }
-  } else if (outer.action === "screenshot" && typeof outer.data === "string") {
-    candidate = outer;
-  }
-
-  if (!candidate) return null;
-  const data = typeof candidate.data === "string" ? candidate.data : "";
-  const mime = typeof candidate.mime === "string" ? candidate.mime : "";
-  if (!data || !mime.startsWith("image/")) return null;
-  const format = candidate.format === "png" || mime === "image/png" ? "png" : "jpeg";
-  const metadata: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(candidate)) {
-    if (key === "data" || key === "base64") continue;
-    metadata[key] = value;
-  }
-  return { data, mime, format, metadata };
-}
-
 export async function offloadToolResult(
   ctx: Pick<ToolContext, "workspacePrefix" | "storage">,
   toolCallId: string,
   toolName: string,
   result: unknown,
 ): Promise<unknown> {
+  if (describeToolMedia(result)) return result;
+  return offloadPlainResult(ctx, toolCallId, toolName, result);
+}
+
+async function offloadPlainResult(
+  ctx: Pick<ToolContext, "workspacePrefix" | "storage">,
+  toolCallId: string,
+  toolName: string,
+  result: unknown,
+): Promise<unknown> {
   if (toolName === "read_file" || toolName === "skill" || toolName === "todowrite") return result;
-  if (extractCobrowserScreenshot(result) || extractReadImage(result) || extractReadPdf(result)) return result;
   const serialized =
     typeof result === "string" ? result : JSON.stringify(result ?? null);
   const bytes = Buffer.byteLength(serialized, "utf8");
@@ -417,37 +366,9 @@ export async function offloadToolResult(
 
 function summaryOf(result: unknown): string {
   try {
-    const shot = extractCobrowserScreenshot(result);
-    if (shot) {
-      return JSON.stringify({ ok: true, result: { ...shot.metadata, dataOmitted: true } }).slice(0, 1600);
-    }
-    const readImg = extractReadImage(result);
-    if (readImg) {
-      return JSON.stringify({
-        ok: true,
-        type: "image",
-        path: readImg.path,
-        mime: readImg.mime,
-        sizeBytes: readImg.sizeBytes,
-        dataOmitted: true,
-      }).slice(0, 1600);
-    }
-    const readPdf = extractReadPdf(result);
-    if (readPdf) {
-      return JSON.stringify({
-        ok: true,
-        type: "pdf",
-        path: readPdf.path,
-        mime: readPdf.mime,
-        sizeBytes: readPdf.sizeBytes,
-        dataOmitted: true,
-      }).slice(0, 1600);
-    }
-    if (result && typeof result === "object") {
-      const rec = result as Record<string, unknown>;
-      if (rec.ok === true && Array.isArray(rec.todos) && typeof rec.summary === "string") {
-        return rec.summary.slice(0, 1600);
-      }
+    const rec = asRecord(result);
+    if (rec.ok === true && Array.isArray(rec.todos) && typeof rec.summary === "string") {
+      return rec.summary.slice(0, 1600);
     }
     const text = typeof result === "string" ? result : JSON.stringify(result);
     return text.slice(0, 1600);
@@ -631,31 +552,27 @@ async function persistScreenshotImage(
   }
 }
 
-function finalizeAndEmit(
+async function finalizeAndEmit(
   ctx: ToolContext,
   toolCallId: string,
   toolName: string,
   result: unknown,
   startedAt: number,
 ): Promise<unknown> {
-  return (async () => {
-    const shot = extractCobrowserScreenshot(result);
-    const images = shot ? await persistScreenshotImage(ctx, toolCallId, shot) : undefined;
-    if (images && images.length > 0) {
-      ctx.recordToolImages?.(toolCallId, images);
-    }
-    const offloaded = await offloadToolResult(ctx, toolCallId, toolName, result);
-    ctx.emit({
-      type: "tool_result",
-      toolCallId,
-      toolName,
-      ok: isOkResult(result),
-      durationMs: Date.now() - startedAt,
-      summary: summaryOf(offloaded),
-      ...(images && images.length > 0 ? { images } : {}),
-    });
-    return offloaded;
-  })();
+  const media = describeToolMedia(result);
+  const images = media?.shot ? await persistScreenshotImage(ctx, toolCallId, media.shot) : undefined;
+  if (images?.length) ctx.recordToolImages?.(toolCallId, images);
+  const offloaded = media ? result : await offloadPlainResult(ctx, toolCallId, toolName, result);
+  ctx.emit({
+    type: "tool_result",
+    toolCallId,
+    toolName,
+    ok: isOkResult(result),
+    durationMs: Date.now() - startedAt,
+    summary: summaryOf(media?.value ?? offloaded),
+    ...(images?.length ? { images } : {}),
+  });
+  return offloaded;
 }
 
 async function executeWithPolicy(
@@ -674,51 +591,30 @@ async function executeWithPolicy(
   } = {},
 ): Promise<unknown> {
   const started = Date.now();
+  const fail = (code: string, message: string) =>
+    finalizeAndEmit(ctx, toolCallId, toolName, errorResult(code, message), started);
   const policyName = opts.unwrappedName ?? toolName;
   const rawPolicyArgs = opts.unwrappedArgs ?? args;
   const extracted = extractOvoTargetDevice(rawPolicyArgs);
   const policyArgs = extracted.args;
-  const explicitTarget =
-    opts.targetDevice !== undefined
-      ? opts.targetDevice && !isReservedCloudTarget(opts.targetDevice)
-        ? opts.targetDevice.trim()
-        : null
-      : null;
-  const targetDevice =
-    opts.targetDevice !== undefined ? explicitTarget : extracted.targetDevice;
+  const targetDevice = opts.targetDevice === undefined
+    ? extracted.targetDevice
+    : opts.targetDevice && !isReservedCloudTarget(opts.targetDevice) ? opts.targetDevice.trim() : null;
   if (policyName === "exec" && !targetDevice) {
     if (!ctx.sandboxProvider.enabled) {
-      return finalizeAndEmit(
-        ctx,
-        toolCallId,
-        toolName,
-        errorResult(
-          "sandbox_disabled",
-          "Cloud sandbox is not configured; pass ovo_target_device for a paired device.",
-        ),
-        started,
-      );
+      return fail("sandbox_disabled", "Cloud sandbox is not configured; pass ovo_target_device for a paired device.");
     }
     if (ctx.sandboxProvider.ensureReachable) {
       try {
         await ctx.sandboxProvider.ensureReachable();
       } catch (error) {
-        const code =
-          error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
-            ? (error as { code: string }).code
-            : "sandbox_offline";
-        if (code === "sandbox_offline") {
-          return finalizeAndEmit(
-            ctx,
-            toolCallId,
-            toolName,
-            errorResult(
-              "sandbox_offline",
-              error instanceof Error
-                ? error.message
-                : "Cloud sandbox is offline or unreachable; continue without cloud exec or route to an online device via ovo_target_device.",
-            ),
-            started,
+        const { code } = asRecord(error);
+        if (typeof code !== "string" || code === "sandbox_offline") {
+          return fail(
+            "sandbox_offline",
+            error instanceof Error
+              ? error.message
+              : "Cloud sandbox is offline or unreachable; continue without cloud exec or route to an online device via ovo_target_device.",
           );
         }
         throw error;
@@ -736,28 +632,13 @@ async function executeWithPolicy(
     managedRules: ctx.managedRules,
     savedApprovals: ctx.savedApprovals,
   });
-  if (decision.verdict === "deny") {
-    return finalizeAndEmit(
-      ctx,
-      toolCallId,
-      toolName,
-      errorResult("forbidden", decision.reason),
-      started,
-    );
-  }
+  if (decision.verdict === "deny") return fail("forbidden", decision.reason);
   const requiresSecret = opts.requiresSecret === true && (opts.secretFields?.length ?? 0) > 0;
   if (requiresSecret && ctx.unattended) {
-    return finalizeAndEmit(
-      ctx,
-      toolCallId,
-      toolName,
-      errorResult("forbidden", "Secret input requires an interactive approval"),
-      started,
-    );
+    return fail("forbidden", "Secret input requires an interactive approval");
   }
-  const preApproved = ctx.preApprovedToolCallIds?.has(toolCallId) === true;
   let secretValues: Record<string, string> | undefined;
-  if ((decision.verdict === "ask" || requiresSecret) && !(preApproved && !requiresSecret)) {
+  if (decision.verdict === "ask" || requiresSecret || ctx.resumingApproval) {
     const approval = await ctx.requestApproval({
       toolCallId,
       toolName: policyName,
@@ -765,15 +646,7 @@ async function executeWithPolicy(
       args: policyArgs,
       ...(requiresSecret ? { requiresSecret: true, secretFields: opts.secretFields } : {}),
     });
-    if (!approval.approved) {
-      return finalizeAndEmit(
-        ctx,
-        toolCallId,
-        toolName,
-        errorResult("approval_denied", approval.reason ?? "Rejected by user"),
-        started,
-      );
-    }
+    if (!approval.approved) return fail("approval_denied", approval.reason ?? "Rejected by user");
     secretValues = approval.secretValues;
   }
   try {
@@ -784,18 +657,8 @@ async function executeWithPolicy(
     });
     return finalizeAndEmit(ctx, toolCallId, toolName, result, started);
   } catch (error) {
-    const code =
-      error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
-        ? (error as { code: string }).code
-        : "tool_error";
-    const message = error instanceof Error ? error.message : String(error);
-    return finalizeAndEmit(
-      ctx,
-      toolCallId,
-      toolName,
-      errorResult(code, message),
-      started,
-    );
+    const { code } = asRecord(error);
+    return fail(typeof code === "string" ? code : "tool_error", error instanceof Error ? error.message : String(error));
   }
 }
 
@@ -861,6 +724,99 @@ async function afterCloudFileWrite(
     await invalidateSkillsIndex(ctx.userId, ctx.storage, target.storagePrefix);
   }
   await ctx.onCloudFileWrite?.(relPath, content, target.storagePrefix).catch((err) => console.warn(`[tools] mirror cloud write failed path=${relPath}`, err));
+}
+
+function unsupportedPdf(path: string, sizeBytes: number) {
+  return {
+    ok: true,
+    type: "pdf_unsupported",
+    path,
+    mime: "application/pdf",
+    sizeBytes,
+    note: `This model/endpoint does not support native PDF input (${path}). Use exec in the cloud sandbox with Python (pypdf / pymupdf to extract text, or render pages to PNG and inspect with read_file on a vision model).`,
+  };
+}
+
+function encryptedPdf(path: string) {
+  return errorResult("pdf_encrypted", `This PDF is password-protected or encrypted (${path}). Please provide an unencrypted copy.`);
+}
+
+function inlineFile(
+  file: { mime: string; data: string },
+  filename: string,
+  text: string,
+): ToolResultPart["output"] {
+  return {
+    type: "content",
+    value: [
+      { type: "text", text },
+      { type: "file", mediaType: file.mime, data: { type: "data", data: file.data }, filename },
+    ],
+  };
+}
+
+type ExecRequest = Parameters<NonNullable<ToolContext["runBackgroundExec"]>>[0];
+
+async function runCloudCommand(ctx: ToolContext, request: ExecRequest) {
+  const { command, cwd, timeoutSeconds } = request;
+  const options = { workingDirectory: cwd ?? SANDBOX_DEFAULT_MOUNT_PATH, timeoutSeconds };
+  const acquire = async () => {
+    const sandbox = await ctx.getSandbox();
+    await sandbox.renew(Math.max(600, Math.ceil(timeoutSeconds) + 120));
+    return sandbox;
+  };
+  const replaceExpired = async (err: unknown) => {
+    if (!ctx.invalidateSandbox || !isSandboxNotFoundError(err)) throw err;
+    await ctx.invalidateSandbox().catch((cause) => console.warn("[tools] sandbox invalidate failed", cause));
+    return acquire();
+  };
+  const finish = async (result: SandboxExecResult) => {
+    await ctx.afterSandboxExec?.().catch((err) => console.warn("[tools] post-exec sandbox sync failed", err));
+    const error = classifyExecWorkdirError(result, cwd);
+    return error ? { ...result, ok: false, error } : result;
+  };
+
+  const waitMs = Math.max(0, ctx.autoBackgroundMs ?? EXEC_AUTO_BACKGROUND_MS);
+  const start = async (sandbox: SandboxInstance) => {
+    if (!ctx.runBackgroundExec) return sandbox.exec(command, options);
+
+    const live = createLiveOutputTail();
+    const abort = new AbortController();
+    const promise = sandbox.exec(command, {
+      ...options,
+      signal: abort.signal,
+      onStdout: live.appendStdout,
+      onStderr: live.appendStderr,
+    });
+    const timer = new AbortController();
+    try {
+      const result = await Promise.race([promise, delay(waitMs, undefined, { signal: timer.signal })]);
+      return result ?? { promise, abort, getOutput: live.joined };
+    } finally {
+      timer.abort();
+    }
+  };
+
+  const sandbox = await acquire().catch(replaceExpired);
+  let outcome;
+  try {
+    // Retry only an expired handle, never an arbitrary command or failed adoption.
+    outcome = await start(sandbox).catch(async (err) => start(await replaceExpired(err)));
+  } catch (error) {
+    const workdir = classifyExecWorkdirError(error, cwd);
+    if (workdir) return errorResult(workdir.code, workdir.message);
+    throw error;
+  }
+  if ("exitCode" in outcome) return finish(outcome);
+
+  // Transfer the exact promise. If the slot was refused, keep waiting inline.
+  const adopted = await ctx.runBackgroundExec!({ ...request, adopted: outcome });
+  if (!adopted.ok) return finish(await outcome.promise);
+  return {
+    ...adopted,
+    autoBackgrounded: true,
+    note: `Command still running after ${Math.round(waitMs / 1000)}s; automatically moved to background. Do NOT sleep/poll — continue with other work or end this turn to wait for automatic wakeup. Use manage_task only to inspect output or kill it.`,
+  };
 }
 
 export function createFrozenTools(ctx: ToolContext): ToolSet {
@@ -972,28 +928,14 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
 
     const ext = path.posix.extname(effectivePath.toLowerCase());
     if (ext === ".pdf") {
-      if (isPdfEncrypted(data)) {
-        return errorResult(
-          "pdf_encrypted",
-          `This PDF is password-protected or encrypted (${effectivePath}). Please provide an unencrypted copy.`,
-        );
-      }
+      if (isPdfEncrypted(data)) return encryptedPdf(effectivePath);
       if (data.byteLength > MAX_READ_PDF_BYTES) {
         return errorResult(
           "media_too_large",
           `PDF exceeds ${Math.round(MAX_READ_PDF_BYTES / (1024 * 1024))} MB native limit: ${effectivePath}. Use exec in the cloud sandbox with Python (pypdf / pymupdf) to inspect or split specific pages.`,
         );
       }
-      if (ctx.supportsPdf !== true) {
-        return {
-          ok: true,
-          type: "pdf_unsupported",
-          path: effectivePath,
-          mime: "application/pdf",
-          sizeBytes: data.byteLength,
-          note: `This model/endpoint does not support native PDF input (${effectivePath}). Use exec in the cloud sandbox with Python (pypdf / pymupdf to extract text, or render pages to PNG and inspect with read_file on a vision model).`,
-        };
-      }
+      if (ctx.supportsPdf !== true) return unsupportedPdf(effectivePath, data.byteLength);
       return {
         ok: true,
         type: "pdf",
@@ -1067,80 +1009,33 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     },
     toModelOutput: ({ output }) => {
       const pdf = extractReadPdf(output);
+      const file = pdf ?? extractReadImage(output);
+      if (!file) return { type: "json", value: (output ?? null) as never };
       if (pdf) {
         if (ctx.supportsPdf !== true) {
-          return {
-            type: "text",
-            value: JSON.stringify({
-              ok: true,
-              type: "pdf_unsupported",
-              path: pdf.path,
-              mime: pdf.mime,
-              sizeBytes: pdf.sizeBytes,
-              note: `This model/endpoint does not support native PDF input (${pdf.path}). Use exec in the cloud sandbox with Python (pypdf / pymupdf to extract text, or render pages to PNG and inspect with read_file on a vision model).`,
-            }),
-          };
+          return { type: "text", value: JSON.stringify(unsupportedPdf(pdf.path, pdf.sizeBytes)) };
         }
         if (isPdfEncrypted(Buffer.from(pdf.data, "base64"))) {
-          return {
-            type: "text",
-            value: JSON.stringify({
-              ok: false,
-              error: {
-                code: "pdf_encrypted",
-                message: `This PDF is password-protected or encrypted (${pdf.path}). Please provide an unencrypted copy.`,
-              },
-            }),
-          };
+          return { type: "text", value: JSON.stringify(encryptedPdf(pdf.path)) };
         }
-        return {
-          type: "content",
-          value: [
-            {
-              type: "text",
-              text: `PDF read successfully: ${pdf.path} [${pdf.mime}, ${pdf.sizeBytes} bytes]`,
-            },
-            {
-              type: "file",
-              mediaType: pdf.mime,
-              data: { type: "data", data: pdf.data },
-              filename: path.posix.basename(pdf.path),
-            },
-          ],
-        };
-      }
-      const img = extractReadImage(output);
-      if (!img) {
-        return { type: "json", value: (output ?? null) as never };
-      }
-      if (ctx.isVisionModel === false) {
+      } else if (ctx.isVisionModel === false) {
         return {
           type: "text",
           value: JSON.stringify({
             ok: true,
             type: "image",
-            path: img.path,
-            mime: img.mime,
-            sizeBytes: img.sizeBytes,
+            path: file.path,
+            mime: file.mime,
+            sizeBytes: file.sizeBytes,
             note: "Image file read, but this model does not support inline vision.",
           }),
         };
       }
-      return {
-        type: "content",
-        value: [
-          {
-            type: "text",
-            text: `Image read successfully: ${img.path} [${img.mime}, ${img.sizeBytes} bytes]`,
-          },
-          {
-            type: "file",
-            mediaType: img.mime,
-            data: { type: "data", data: img.data },
-            filename: path.posix.basename(img.path),
-          },
-        ],
-      };
+      return inlineFile(
+        file,
+        path.posix.basename(file.path),
+        `${pdf ? "PDF" : "Image"} read successfully: ${file.path} [${file.mime}, ${file.sizeBytes} bytes]`,
+      );
     },
   });
 
@@ -1621,158 +1516,16 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         Number.isFinite(args.notify_after_seconds)
           ? args.notify_after_seconds
           : undefined;
-      if (isBackground && ctx.runBackgroundExec) {
-        return ctx.runBackgroundExec({
-          command,
-          cwd,
-          timeoutSeconds,
-          ...(notifyAfterSeconds !== undefined ? { notifyAfterSeconds } : {}),
-          targetDevice,
-          toolCallId: opts.toolCallId,
-        });
-      }
-      if (isCloudTarget) {
-        if (!ctx.sandboxProvider.enabled) {
-          return errorResult(
-            "sandbox_disabled",
-            "Cloud sandbox is not configured; pass ovo_target_device for a paired device.",
-          );
-        }
-        const isSandboxGone = (err: unknown): boolean => {
-          const msg = err instanceof Error ? err.message : String(err ?? "");
-          return /sandbox\s+\S+\s+not found|sandbox not found/i.test(msg);
-        };
-        const acquireAndRenew = async () => {
-          const sbx = await ctx.getSandbox();
-          await sbx.renew(Math.max(600, Math.ceil(timeoutSeconds) + 120));
-          return sbx;
-        };
-        let sandbox: SandboxInstance;
-        try {
-          sandbox = await acquireAndRenew();
-        } catch (err) {
-          if (ctx.invalidateSandbox && isSandboxGone(err)) {
-            await ctx.invalidateSandbox().catch((e) => console.warn("[tools] sandbox invalidate failed", e));
-            sandbox = await acquireAndRenew();
-          } else {
-            throw err;
-          }
-        }
-        const workDir = cwd ?? SANDBOX_DEFAULT_MOUNT_PATH;
-        if (!ctx.runBackgroundExec) {
-          const runDirectExec = async (sbx: SandboxInstance) => {
-            const result = await sbx.exec(command, {
-              workingDirectory: workDir,
-              timeoutSeconds,
-            });
-            await ctx.afterSandboxExec?.().catch((err) => console.warn("[tools] post-exec sandbox sync failed", err));
-            const workdirErr = classifyExecWorkdirError(result, cwd);
-            if (workdirErr) {
-              return { ...result, ok: false, error: workdirErr };
-            }
-            return result;
-          };
-          try {
-            return await runDirectExec(sandbox);
-          } catch (error) {
-            if (ctx.invalidateSandbox && isSandboxGone(error)) {
-              await ctx.invalidateSandbox().catch((e) => console.warn("[tools] sandbox invalidate failed", e));
-              const fresh = await acquireAndRenew();
-              return await runDirectExec(fresh);
-            }
-            const workdirErr = classifyExecWorkdirError(error, cwd);
-            if (workdirErr) {
-              return errorResult(workdirErr.code, workdirErr.message);
-            }
-            throw error;
-          }
-        }
-        const taskAbort = new AbortController();
-        let liveOutput = createLiveOutputTail();
-        const startExec = (sbx: SandboxInstance) => {
-          liveOutput = createLiveOutputTail();
-          return sbx.exec(command, {
-            workingDirectory: workDir,
-            timeoutSeconds,
-            signal: taskAbort.signal,
-            onStdout: liveOutput.appendStdout,
-            onStderr: liveOutput.appendStderr,
-          });
-        };
-        let execPromise = startExec(sandbox);
-        const waitMs = Math.max(0, ctx.autoBackgroundMs ?? EXEC_AUTO_BACKGROUND_MS);
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        type RaceOutcome =
-          | { state: "ok"; result: SandboxExecResult }
-          | { state: "err"; error: unknown }
-          | { state: "background" };
-        const raceExec = async (promise: Promise<SandboxExecResult>): Promise<RaceOutcome> => {
-          const res = await Promise.race([
-            promise.then(
-              (result): RaceOutcome => ({ state: "ok", result }),
-              (error): RaceOutcome => ({ state: "err", error }),
-            ),
-            new Promise<RaceOutcome>((resolve) => {
-              timer = setTimeout(() => resolve({ state: "background" }), waitMs);
-            }),
-          ]);
-          if (timer) {
-            clearTimeout(timer);
-            timer = undefined;
-          }
-          return res;
-        };
-        let outcome = await raceExec(execPromise);
-        if (outcome.state === "err" && ctx.invalidateSandbox && isSandboxGone(outcome.error)) {
-          await ctx.invalidateSandbox().catch((e) => console.warn("[tools] sandbox invalidate failed", e));
-          sandbox = await acquireAndRenew();
-          execPromise = startExec(sandbox);
-          outcome = await raceExec(execPromise);
-        }
-        if (outcome.state === "ok") {
-          await ctx.afterSandboxExec?.().catch((err) => console.warn("[tools] post-exec sandbox sync failed", err));
-          const workdirErr = classifyExecWorkdirError(outcome.result, cwd);
-          if (workdirErr) {
-            return { ...outcome.result, ok: false, error: workdirErr };
-          }
-          return outcome.result;
-        }
-        if (outcome.state === "err") {
-          const workdirErr = classifyExecWorkdirError(outcome.error, cwd);
-          if (workdirErr) {
-            return errorResult(workdirErr.code, workdirErr.message);
-          }
-          throw outcome.error;
-        }
-        const adoptedRes = await ctx.runBackgroundExec({
-          command,
-          cwd,
-          timeoutSeconds,
-          ...(notifyAfterSeconds !== undefined ? { notifyAfterSeconds } : {}),
-          targetDevice: null,
-          toolCallId: opts.toolCallId,
-          adopted: {
-            promise: execPromise,
-            abort: taskAbort,
-            getOutput: liveOutput.joined,
-          },
-        });
-        if (!adoptedRes.ok) {
-          // Concurrency cap reached: keep awaiting the already-running command.
-          const result = await execPromise;
-          await ctx.afterSandboxExec?.().catch((err) => console.warn("[tools] post-exec sandbox sync failed", err));
-          const workdirErr = classifyExecWorkdirError(result, cwd);
-          if (workdirErr) {
-            return { ...result, ok: false, error: workdirErr };
-          }
-          return result;
-        }
-        return {
-          ...adoptedRes,
-          autoBackgrounded: true,
-          note: `Command still running after ${Math.round(waitMs / 1000)}s; automatically moved to background. Do NOT sleep/poll — continue with other work or end this turn to wait for automatic wakeup. Use manage_task only to inspect output or kill it.`,
-        };
-      }
+      const request = {
+        command,
+        cwd,
+        timeoutSeconds,
+        ...(notifyAfterSeconds !== undefined ? { notifyAfterSeconds } : {}),
+        targetDevice,
+        toolCallId: opts.toolCallId,
+      };
+      if (isBackground && ctx.runBackgroundExec) return ctx.runBackgroundExec(request);
+      if (isCloudTarget) return runCloudCommand(ctx, request);
       if (!ctx.callDeviceBuiltin) {
         return errorResult(
           "device_offline",
@@ -2451,21 +2204,11 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           }),
         };
       }
-      return {
-        type: "content",
-        value: [
-          {
-            type: "text",
-            text: `Screenshot captured (untrusted page data):\n${JSON.stringify(shot.metadata)}`,
-          },
-          {
-            type: "file",
-            mediaType: shot.mime,
-            data: { type: "data", data: shot.data },
-            filename: shot.format === "png" ? "cobrowser-screenshot.png" : "cobrowser-screenshot.jpg",
-          },
-        ],
-      };
+      return inlineFile(
+        shot,
+        shot.format === "png" ? "cobrowser-screenshot.png" : "cobrowser-screenshot.jpg",
+        `Screenshot captured (untrusted page data):\n${JSON.stringify(shot.metadata)}`,
+      );
     },
   });
 

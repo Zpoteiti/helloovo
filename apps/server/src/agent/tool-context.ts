@@ -1,9 +1,8 @@
 import { and, eq } from "drizzle-orm";
 import type { TriggerSource } from "@helloovo/shared";
 import { db } from "../db/index.js";
-import { mcpServers, members } from "../db/schema.js";
+import { members } from "../db/schema.js";
 import { appendMessage, findConversationById } from "../db/conversation-repo.js";
-import { decryptAtRest } from "../lib/crypto.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
 import {
   listAccessibleMcpServers,
@@ -93,10 +92,6 @@ interface SharedToolCallbacksOptions {
   userId: string;
   conversationId: string;
   isGroupChannel?: boolean;
-  /** Optional override for durable approval resume secret decryption. */
-  resolveSelfConfigSecrets?: (
-    secretValues?: Record<string, string>,
-  ) => Promise<Record<string, string> | undefined>;
   /** Optional hook invoked after workspace create/share/delete mutates accessible mounts. */
   onWorkspacesChanged?: () => Promise<void>;
 }
@@ -168,10 +163,7 @@ export function createSharedToolCallbacks(
             },
           };
         }
-        const resolvedSecrets = opts.resolveSelfConfigSecrets
-          ? await opts.resolveSelfConfigSecrets(secretValues)
-          : secretValues;
-        const result = await callSelfConfigTool(userId, toolName, args, resolvedSecrets, {
+        const result = await callSelfConfigTool(userId, toolName, args, secretValues, {
           isGroupChannel,
         });
         if (

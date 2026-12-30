@@ -153,17 +153,6 @@ async function listUserOrgIds(userId: string): Promise<string[]> {
   return rows.map((row) => row.orgId);
 }
 
-async function requireOwnedOrOrgAdmin(
-  userId: string,
-  ownerUserId: string | null,
-  orgId: string | null,
-  message: string,
-): Promise<{ ok: true } | ReturnType<typeof fail>> {
-  if (ownerUserId === userId) return { ok: true };
-  if (orgId && (await requireOrgAdminRole(userId, orgId))) return { ok: true };
-  return fail("forbidden", message);
-}
-
 async function requireOptionalOrgAdmin(
   userId: string,
   orgId?: string,

@@ -16,16 +16,15 @@ import {
 } from "../db/schema.js";
 import {
   appendMessagesAtomic,
+  type AppendMessageInput,
   cloneConversationMessages,
   listMessages,
   repairDanglingToolCalls,
 } from "../db/conversation-repo.js";
 import {
   BACKGROUND_SUBAGENT_TIMEOUT_MS,
-  clearSubagentSteers,
   countSubagentSteers,
   drainSubagentSteers,
-  enqueueRunWakeup,
   extractUtf8Tail,
   getActiveBackgroundTaskLogTailAsync,
   getBackgroundTaskForUser,
@@ -36,11 +35,10 @@ import {
   reserveBackgroundTaskSlot,
   reserveSubagentResumeSlot,
   sendSteerToBackgroundTaskAsync,
+  subagentTurnToken,
   unregisterBackgroundTask,
-  type BackgroundTaskNotice,
-  type BackgroundTaskStatus,
 } from "./background-tasks.js";
-import { hasActiveRunHandle } from "./active-runs.js";
+import { settleTask, type TaskOutcome } from "./task-completion.js";
 import { partsToModelMessages } from "./message-mapping.js";
 import { normalizeMessagesForProvider, resolveReasoningOption } from "./message-normalizer.js";
 import { createLanguageModel } from "../models/registry.js";
@@ -66,9 +64,9 @@ import {
   resolvePdfSupport,
   resolveVisionSupport,
   unwrapMcpPayload,
+  type ChatModelCapabilities,
   type ManagedSandbox,
 } from "./execution-helpers.js";
-import { hasActiveVoiceCallAsync } from "../voice/registry.js";
 
 export { resolveVisionSupport, resolvePdfSupport, unwrapMcpPayload };
 
@@ -107,11 +105,7 @@ export interface SubagentSessionContext {
   isGroupChannel: boolean;
   userDefaultSubagentModel?: ModelRef | null;
   fallbackModelRef?: ModelRef | null;
-  parent?: {
-    credential: typeof providerCredentials.$inferSelect;
-    modelId: string;
-    reasoning?: Exclude<ReasoningTier, "provider-default">;
-  } | null;
+  parent?: ResolvedSubagentModelInfo | null;
   parentAbortSignal?: AbortSignal;
   getSandbox?: () => Promise<SandboxInstance>;
   onCloudFileWrite?: ToolContext["onCloudFileWrite"];
@@ -184,83 +178,65 @@ export function formatSubagentTurnSummary(
   };
 }
 
-export interface ManageTasksHandlerInput {
-  action: "list" | "status" | "kill" | "send" | "fork";
-  taskId?: string;
-  message?: string;
-  model?: string;
-  reasoning?: string;
-  background?: boolean;
-  quiet?: boolean;
+export type ManageTasksHandlerInput = Parameters<NonNullable<ToolContext["manageTasks"]>>[0];
+type TaskRow = typeof backgroundTasks.$inferSelect;
+
+function subagentError(error: unknown, fallbackCode: string) {
+  return {
+    code: error && typeof error === "object" && "code" in error && typeof error.code === "string"
+      ? error.code
+      : fallbackCode,
+    message: error instanceof Error ? error.message : String(error),
+  };
 }
 
-async function resolveSavedOrOverrideSubagentModel(input: {
-  ctx: SubagentSessionContext;
-  savedCredentialId?: string | null;
-  savedModelId?: string | null;
-  savedReasoning?: string | null;
-  requestedModel?: string | null;
-  requestedReasoning?: string | null;
-}): Promise<ResolvedSubagentModelInfo> {
-  const requestedModel = normalizeOptionalString(input.requestedModel);
-  const requestedReasoning = normalizeOptionalString(input.requestedReasoning);
-  const savedReasoning = normalizeOptionalString(input.savedReasoning);
-  if (requestedModel) {
-    return resolveSubagentModel({
-      userId: input.ctx.userId,
-      requestedModel,
-      requestedReasoning,
-      userDefault: input.ctx.userDefaultSubagentModel ?? null,
-      fallbackModelRef: input.ctx.fallbackModelRef ?? null,
-      parent: input.ctx.parent ?? null,
-    });
-  }
-
-  if (input.savedCredentialId && input.savedModelId) {
-    const [cred] = await db
+async function resolveTurnModel(
+  ctx: SubagentSessionContext,
+  request: Pick<ManageTasksHandlerInput, "model" | "reasoning">,
+  source?: TaskRow,
+): Promise<ResolvedSubagentModelInfo> {
+  const requestedModel = normalizeOptionalString(request.model);
+  // An explicit model switch never inherits a different model's reasoning tier.
+  const requestedReasoning = normalizeOptionalString(request.reasoning)
+    ?? (requestedModel ? undefined : normalizeOptionalString(source?.reasoning));
+  if (!requestedModel && source?.credentialId && source.modelId) {
+    const [credential] = await db
       .select()
       .from(providerCredentials)
-      .where(eq(providerCredentials.id, input.savedCredentialId))
+      .where(eq(providerCredentials.id, source.credentialId))
       .limit(1);
-    if (
-      cred &&
-      cred.capability === "chat" &&
-      (await canAccessModelCredential(input.ctx.userId, cred))
-    ) {
+    if (credential?.capability === "chat" && await canAccessModelCredential(ctx.userId, credential)) {
       return {
-        credential: cred,
-        modelId: input.savedModelId,
-        reasoning: validateReasoningForModel(
-          input.savedModelId,
-          requestedReasoning ?? savedReasoning,
-        ),
+        credential,
+        modelId: source.modelId,
+        reasoning: validateReasoningForModel(source.modelId, requestedReasoning),
       };
     }
   }
-
   return resolveSubagentModel({
-    userId: input.ctx.userId,
-    requestedReasoning: requestedReasoning ?? savedReasoning,
-    userDefault: input.ctx.userDefaultSubagentModel ?? null,
-    fallbackModelRef: input.ctx.fallbackModelRef ?? null,
-    parent: input.ctx.parent ?? null,
+    userId: ctx.userId,
+    requestedModel,
+    requestedReasoning,
+    userDefault: ctx.userDefaultSubagentModel ?? null,
+    fallbackModelRef: ctx.fallbackModelRef ?? null,
+    parent: ctx.parent ?? null,
   });
 }
 
-async function createHiddenSubagentConversation(input: {
-  ownerUserId: string;
-  parentConversationId: string;
-  title: string;
-  permissionMode: PermissionMode;
-}): Promise<string> {
-  const [created] = await db
+async function createHiddenSubagentConversation(
+  ctx: SubagentSessionContext,
+  title: string,
+  permissionMode: PermissionMode,
+  database: Pick<typeof db, "insert"> = db,
+): Promise<string> {
+  const [created] = await database
     .insert(conversations)
     .values({
-      ownerUserId: input.ownerUserId,
+      ownerUserId: ctx.userId,
       kind: "subagent",
-      parentConversationId: input.parentConversationId,
-      title: input.title.slice(0, 200) || "Subagent",
-      permissionMode: input.permissionMode,
+      parentConversationId: ctx.conversationId,
+      title: title.slice(0, 200) || "Subagent",
+      permissionMode,
       allowOthersPersonalResources: false,
     })
     .returning({ id: conversations.id });
@@ -278,50 +254,54 @@ export function appendDrainedSteers(
   ];
 }
 
+interface SubagentTurn extends SubagentSessionContext {
+  taskId: string;
+  subagentConversationId: string;
+  turnStartedAt: Date;
+  taskAbort: AbortController;
+}
+
+function runningTurn(ctx: SubagentTurn) {
+  return and(
+    eq(backgroundTasks.id, ctx.taskId),
+    eq(backgroundTasks.startedAt, ctx.turnStartedAt),
+    eq(backgroundTasks.status, "running"),
+  );
+}
+
+/** Take the message lock first. A lost turn rolls back the whole batch before commit. */
+async function appendTurnMessages(ctx: SubagentTurn, batch: AppendMessageInput[]) {
+  ctx.taskAbort.signal.throwIfAborted();
+  await db.transaction(async (tx) => {
+    await appendMessagesAtomic(ctx.subagentConversationId, batch, tx);
+    const [active] = await tx.select({ id: backgroundTasks.id }).from(backgroundTasks)
+      .where(runningTurn(ctx)).for("share");
+    if (!active) ctx.taskAbort.abort(new Error("superseded"));
+    ctx.taskAbort.signal.throwIfAborted();
+  });
+}
+
 async function markSubagentSetupFailed(
-  taskId: string,
+  ctx: SubagentTurn,
   roleLabel: string,
   error: unknown,
 ) {
-  unregisterBackgroundTask(taskId);
-  clearSubagentSteers(taskId);
-  const code =
-    error &&
-    typeof error === "object" &&
-    "code" in error &&
-    typeof (error as { code?: unknown }).code === "string"
-      ? (error as { code: string }).code
-      : "subagent_setup_error";
-  const message = error instanceof Error ? error.message : String(error);
-  await db
-    .update(backgroundTasks)
-    .set({
-      status: "failed",
-      errorCode: code,
-      errorMessage: message,
-      wakePending: false,
-      finishedAt: new Date(),
-      updatedAt: new Date(),
-    })
-    .where(
-      and(
-        eq(backgroundTasks.id, taskId),
-        eq(backgroundTasks.status, "running"),
-      ),
-    )
-    .catch((err) => console.warn(`[subagent] failed to mark task failed task=${taskId}`, err));
-  return {
-    ok: false as const,
-    taskId,
-    role: roleLabel,
-    error: { code, message },
-  };
+  const { taskId, taskAbort } = ctx;
+  unregisterBackgroundTask(taskId, taskAbort);
+  if (taskAbort.signal.aborted) {
+    return { ok: false as const, taskId, role: roleLabel, error: { code: "cancelled", message: "Subagent run was cancelled." } };
+  }
+  const failure = subagentError(error, "subagent_setup_error");
+  await settleTask(ctx, taskId, {
+    status: "failed",
+    errorCode: failure.code,
+    errorMessage: failure.message,
+  }).catch((err) => console.warn(`[subagent] failed to mark task failed task=${taskId}`, err));
+  return { ok: false as const, taskId, role: roleLabel, error: failure };
 }
 
 async function executeSubagentTurn(input: {
-  ctx: SubagentSessionContext;
-  taskId: string;
-  subagentConversationId: string;
+  ctx: SubagentTurn;
   roleLabel: string;
   subagentMode: PermissionMode;
   resolved: ResolvedSubagentModelInfo;
@@ -336,52 +316,36 @@ async function executeSubagentTurn(input: {
   sourceTaskId?: string;
   abortSignal?: AbortSignal;
 }) {
-  const { ctx, taskId, subagentConversationId, roleLabel, subagentMode, resolved } = input;
-  const subCred = resolved.credential;
-  const subModelId = resolved.modelId;
-  const subReasoning = resolved.reasoning;
+  const { ctx, roleLabel, subagentMode, resolved } = input;
+  const { taskAbort, taskId } = ctx;
+  const { credential: subCred, modelId: subModelId, reasoning: subReasoning } = resolved;
+  const ownerTag = ctx.runId ?? ctx.voiceCallId ?? ctx.conversationId;
   const subReasoningOption = resolveReasoningOption(subReasoning);
-  let subSupportsVision = false;
-  let subSupportsPdf = false;
+  let caps: ChatModelCapabilities;
   let subLanguageModel: ReturnType<typeof createLanguageModel>;
-  let subOverride: Awaited<ReturnType<typeof resolveChatModelCapabilities>>["pricingOverride"];
-  let subCatalog: Awaited<ReturnType<typeof resolveChatModelCapabilities>>["catalogEntry"];
-  let subTools: Record<string, ReturnType<typeof createFrozenTools>[string]> = {};
-  let managedSandbox: ManagedSandbox | null = null;
+  const subTools: ReturnType<typeof createFrozenTools> = {};
+  let managedSandbox: ManagedSandbox | undefined;
   const cleanupOwnedSandbox = async () => {
-    if (managedSandbox) {
-      await managedSandbox.cleanup();
-      managedSandbox = null;
+    try {
+      await managedSandbox?.cleanup();
+    } catch (err) {
+      console.warn(`[subagent] sandbox cleanup failed task=${taskId}`, err);
     }
   };
 
   try {
-    const caps = await resolveChatModelCapabilities({
+    caps = await resolveChatModelCapabilities({
       credential: subCred,
       modelId: subModelId,
       userId: ctx.userId,
     });
-    subCatalog = caps.catalogEntry;
-    subSupportsVision = caps.supportsVision;
-    subSupportsPdf = caps.supportsPdf;
-    subOverride = caps.pricingOverride;
-    subLanguageModel = createLanguageModel(
-      {
-        id: subCred.id,
-        provider: subCred.provider,
-        capability: subCred.capability,
-        baseUrl: subCred.baseUrl,
-        encryptedApiKey: subCred.encryptedApiKey,
-      },
-      subModelId,
-      { capability: "chat" },
-    );
+    const [active] = await db.select({ id: backgroundTasks.id }).from(backgroundTasks).where(runningTurn(ctx)).limit(1);
+    if (!active) taskAbort.abort(new Error("superseded"));
+    taskAbort.signal.throwIfAborted();
+    subLanguageModel = createLanguageModel(subCred, subModelId, { capability: "chat" });
 
-    // Background subagents outlive their parent chat run, so they MUST manage
-    // their own lazy sandbox lifecycle instead of reusing a parent closure that
-    // may already be killed or cleaned up mid-exec.
-    const reuseParentSandbox = !input.isBackground && Boolean(ctx.getSandbox);
-    if (!reuseParentSandbox) {
+    // A background turn outlives its parent's sandbox lease.
+    if (input.isBackground || !ctx.getSandbox) {
       managedSandbox = createManagedSandbox({
         userId: ctx.userId,
         workspaceId: ctx.workspaceId,
@@ -393,17 +357,7 @@ async function executeSubagentTurn(input: {
         logPrefix: "[subagent-sandbox]",
       });
     }
-    const getSandbox = reuseParentSandbox ? ctx.getSandbox! : managedSandbox!.getSandbox;
-    const onCloudFileWrite =
-      reuseParentSandbox && ctx.onCloudFileWrite
-        ? ctx.onCloudFileWrite
-        : managedSandbox!.onCloudFileWrite;
-    const afterSandboxExec =
-      reuseParentSandbox && ctx.afterSandboxExec
-        ? ctx.afterSandboxExec
-        : managedSandbox!.afterSandboxExec;
-
-    const ownerTag = ctx.runId ?? ctx.voiceCallId ?? ctx.conversationId;
+    const sandbox = managedSandbox ?? ctx;
     const subCtx: ToolContext = {
       runId: ownerTag,
       conversationId: ctx.conversationId,
@@ -416,13 +370,13 @@ async function executeSubagentTurn(input: {
       mountedWorkspaces: ctx.mountedWorkspaces,
       storage: ctx.storage,
       sandboxProvider: ctx.sandboxProvider,
-      getSandbox,
-      onCloudFileWrite,
-      afterSandboxExec,
+      getSandbox: sandbox.getSandbox!,
+      onCloudFileWrite: sandbox.onCloudFileWrite,
+      afterSandboxExec: sandbox.afterSandboxExec,
       callDeviceBuiltin: ctx.callDeviceBuiltin,
       savedApprovals: ctx.savedApprovals,
-      isVisionModel: subSupportsVision,
-      supportsPdf: subSupportsPdf,
+      isVisionModel: caps.supportsVision,
+      supportsPdf: caps.supportsPdf,
       isGroupChannel: ctx.isGroupChannel,
       // Keep subagent internal tool events isolated from parent flat trace.
       emit: (payload) =>
@@ -439,7 +393,6 @@ async function executeSubagentTurn(input: {
     };
 
     const allSubCandidates = createFrozenTools(subCtx);
-    subTools = {};
     for (const name of SUBAGENT_TOOL_NAMES) {
       if (name === "memory_search" && ctx.isGroupChannel) continue;
       const entry = allSubCandidates[name];
@@ -447,16 +400,15 @@ async function executeSubagentTurn(input: {
     }
   } catch (error) {
     await cleanupOwnedSandbox();
-    return markSubagentSetupFailed(taskId, roleLabel, error);
+    return markSubagentSetupFailed(ctx, roleLabel, error);
   }
 
-  const ownerTag = ctx.runId ?? ctx.voiceCallId ?? ctx.conversationId;
   let totalSteps = input.initialSteps;
   let totalToolCalls = input.initialToolCalls;
   let persistChain: Promise<void> = Promise.resolve();
-  const queuePersist = (fn: () => Promise<void>) => {
-    persistChain = persistChain.then(fn).catch((err) => {
-      console.warn("[subagent-session] persist failed", err);
+  const queuePersist = (batch: AppendMessageInput[]) => {
+    persistChain = persistChain.then(() => appendTurnMessages(ctx, batch)).catch((err) => {
+      if (!taskAbort.signal.aborted) console.warn("[subagent-session] persist failed", err);
     });
     return persistChain;
   };
@@ -471,8 +423,8 @@ async function executeSubagentTurn(input: {
       const { metrics, batch: itemsToPersist } = prepareCompletedStep({
         step,
         modelId: subModelId,
-        catalogEntry: subCatalog,
-        pricingOverride: subOverride,
+        catalogEntry: caps.catalogEntry,
+        pricingOverride: caps.pricingOverride,
         sourceProvider: subCred.provider,
         userId: ctx.userId,
       });
@@ -481,11 +433,7 @@ async function executeSubagentTurn(input: {
 
       // Persist completed step assistant + paired tool messages atomically
       // so kill/timeout/crash preserves prior steps without orphan tool-calls.
-      if (itemsToPersist.length > 0) {
-        await queuePersist(async () => {
-          await appendMessagesAtomic(subagentConversationId, itemsToPersist);
-        });
-      }
+      if (itemsToPersist.length > 0) await queuePersist(itemsToPersist);
 
       await recordCompletedStepUsage({
         userId: ctx.userId,
@@ -501,18 +449,14 @@ async function executeSubagentTurn(input: {
       });
     },
     prepareStep: async ({ messages: stepMessages }) => {
+      taskAbort.signal.throwIfAborted();
       const freshSteers = drainSubagentSteers(taskId);
       if (freshSteers.length > 0) {
-        await queuePersist(async () => {
-          await appendMessagesAtomic(
-            subagentConversationId,
-            freshSteers.map((text) => ({
-              role: "user" as const,
-              partsJson: [{ type: "text", text }],
-              userId: ctx.userId,
-            })),
-          );
-        });
+        await queuePersist(freshSteers.map((text) => ({
+          role: "user",
+          partsJson: [{ type: "text", text }],
+          userId: ctx.userId,
+        })));
       }
       // AI SDK carries returned step messages into subsequent steps, so append
       // only the steers drained in THIS prepareStep call to prevent duplication.
@@ -521,8 +465,8 @@ async function executeSubagentTurn(input: {
         messages: normalizeMessagesForProvider(combinedMessages, {
           targetProvider: subCred.provider,
           sourceProvider: undefined,
-          supportsVision: subSupportsVision,
-          supportsPdf: subSupportsPdf,
+          supportsVision: caps.supportsVision,
+          supportsPdf: caps.supportsPdf,
           chatCompletions: subCred.provider === "openai_compatible",
           reasoning: subReasoning,
         }),
@@ -532,7 +476,6 @@ async function executeSubagentTurn(input: {
   });
 
   const parentSignal = ctx.parentAbortSignal;
-  const taskAbort = new AbortController();
   const onParentAbort = () => {
     if (
       parentSignal?.reason instanceof Error &&
@@ -548,179 +491,88 @@ async function executeSubagentTurn(input: {
       parentSignal.addEventListener("abort", onParentAbort, { once: true });
     }
   }
-  registerBackgroundTask({
-    taskId,
-    conversationId: ctx.conversationId,
-    parentRunId: ctx.runId,
-    userId: ctx.userId,
-    abort: taskAbort,
-  });
-
-  if (input.isBackground && taskAbort.signal.aborted) {
+  const cleanup = async () => {
+    await persistChain;
     parentSignal?.removeEventListener("abort", onParentAbort);
-    unregisterBackgroundTask(taskId);
-    await db
-      .update(backgroundTasks)
-      .set({
+    await cleanupOwnedSandbox();
+    return unregisterBackgroundTask(taskId, taskAbort);
+  };
+  if (input.isBackground && taskAbort.signal.aborted) {
+    const code = "parent_run_cancelled";
+    if (await cleanup()) {
+      await settleTask(ctx, taskId, {
         status: "cancelled",
-        errorCode: "parent_run_cancelled",
+        errorCode: code,
         errorMessage: "Cancelled because parent run was cancelled",
-        wakePending: false,
-        finishedAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(
-        and(eq(backgroundTasks.id, taskId), eq(backgroundTasks.status, "running")),
-      )
-      .catch((err) => console.warn(`[subagent] failed to mark task cancelled task=${taskId}`, err));
+      }).catch((err) => console.warn(`[subagent] failed to mark task cancelled task=${taskId}`, err));
+    }
     return {
       ok: false,
       taskId,
       role: roleLabel,
-      error: {
-        code: "parent_run_cancelled",
-        message: "Parent run was cancelled before background subagent started.",
-      },
+      error: { code, message: "Parent run was cancelled before background subagent started." },
     };
   }
 
-  const runTurn = async (signal: AbortSignal, timeoutSignal: AbortSignal) => {
-    let finalStatus: BackgroundTaskStatus = "completed";
+  const runTurn = async () => {
+    const timeout = AbortSignal.timeout(BACKGROUND_SUBAGENT_TIMEOUT_MS);
+    const signals = [taskAbort.signal, timeout];
+    if (!input.isBackground) {
+      if (parentSignal) signals.push(parentSignal);
+      if (input.abortSignal && input.abortSignal !== parentSignal) signals.push(input.abortSignal);
+    }
+    const signal = AbortSignal.any(signals);
+    let status: TaskOutcome["status"] = "completed";
     let summary = "";
-    let errorCode: string | null = null;
-    let errorMessage: string | null = null;
+    let ownsTurn: boolean;
+    let failure: { code: string; message: string } | undefined;
     try {
-      const out = await subagent.generate({
-        messages: input.history,
-        abortSignal: signal,
-      });
-      summary = formatSubagentTurnSummary(
-        out as {
-          text?: string | null;
-          stoppedBy?: string | null;
-          finishReason?: string | null;
-          steps?: ReadonlyArray<unknown> | null;
-        },
-        input.maxSteps,
-        taskId,
-      ).summary;
+      const out = await subagent.generate({ messages: input.history, abortSignal: signal });
+      summary = formatSubagentTurnSummary(out, input.maxSteps, taskId).summary;
     } catch (error) {
-      if (timeoutSignal.aborted && !taskAbort.signal.aborted) {
-        finalStatus = "failed";
-        errorCode = "timeout";
-        errorMessage = `Subagent timed out after ${Math.round(BACKGROUND_SUBAGENT_TIMEOUT_MS / 60_000)} minutes.`;
-      } else if (
-        taskAbort.signal.aborted ||
-        signal.aborted ||
-        (error as { name?: string })?.name === "AbortError"
-      ) {
-        finalStatus = "cancelled";
-        errorCode = "cancelled";
-        errorMessage = "Subagent run was cancelled.";
+      if (timeout.aborted && !taskAbort.signal.aborted) {
+        status = "failed";
+        failure = {
+          code: "timeout",
+          message: `Subagent timed out after ${Math.round(BACKGROUND_SUBAGENT_TIMEOUT_MS / 60_000)} minutes.`,
+        };
+      } else if (signal.aborted || (error as { name?: string })?.name === "AbortError") {
+        status = "cancelled";
+        failure = { code: "cancelled", message: "Subagent run was cancelled." };
       } else {
-        finalStatus = "failed";
-        errorCode =
-          error &&
-          typeof error === "object" &&
-          "code" in error &&
-          typeof (error as { code?: unknown }).code === "string"
-            ? (error as { code: string }).code
-            : "subagent_error";
-        errorMessage = error instanceof Error ? error.message : String(error);
+        status = "failed";
+        failure = subagentError(error, "subagent_error");
       }
     } finally {
-      await persistChain;
-      parentSignal?.removeEventListener("abort", onParentAbort);
-      unregisterBackgroundTask(taskId);
-      clearSubagentSteers(taskId);
-      await cleanupOwnedSandbox();
+      ownsTurn = await cleanup();
     }
-    return { finalStatus, summary, errorCode, errorMessage };
+    // A concurrent kill may already have finalized this turn and admitted its replacement.
+    if (!ownsTurn) return { status, summary, failure };
+    await settleTask(ctx, taskId, {
+      status,
+      errorCode: failure?.code ?? null,
+      errorMessage: failure?.message ?? null,
+      // A cancelled background turn keeps the last saved summary for resumption.
+      ...(input.isBackground && status === "cancelled" ? {} : { resultSummary: summary || null }),
+      steps: totalSteps,
+      toolCallCount: totalToolCalls,
+    }, input.isBackground ? { kind: "subagent", role: roleLabel, modelId: subModelId } : undefined)
+      .catch((err) => console.warn(`[subagent] failed to persist task outcome task=${taskId}`, err));
+    return { status, summary, failure };
   };
 
+  const identity = { taskId, role: roleLabel, model: subModelId, provider: subCred.provider };
+  const success = {
+    ok: true,
+    ...identity,
+    mode: input.mode,
+    ...(input.sourceTaskId ? { source_task_id: input.sourceTaskId } : {}),
+    ...(subReasoning ? { reasoning: subReasoning } : {}),
+  };
   if (input.isBackground) {
-    const timeoutSignal = AbortSignal.timeout(BACKGROUND_SUBAGENT_TIMEOUT_MS);
-    const taskSignal = AbortSignal.any([taskAbort.signal, timeoutSignal]);
-    const convId = ctx.conversationId;
-    void (async () => {
-      const outcome = await runTurn(taskSignal, timeoutSignal);
-      if (outcome.finalStatus === "cancelled") {
-        await db
-          .update(backgroundTasks)
-          .set({
-            status: "cancelled",
-            errorCode: outcome.errorCode,
-            errorMessage: outcome.errorMessage,
-            steps: totalSteps,
-            toolCallCount: totalToolCalls,
-            wakePending: false,
-            notifyAt: null,
-            finishedAt: new Date(),
-            updatedAt: new Date(),
-          })
-          .where(
-            and(
-              eq(backgroundTasks.id, taskId),
-              eq(backgroundTasks.status, "running"),
-            ),
-          )
-          .catch((err) => console.warn(`[subagent] failed to mark bg task cancelled task=${taskId}`, err));
-        return;
-      }
-      const [settled] = await db
-        .update(backgroundTasks)
-        .set({
-          status: outcome.finalStatus,
-          resultSummary: outcome.summary || null,
-          errorCode: outcome.errorCode,
-          errorMessage: outcome.errorMessage,
-          steps: totalSteps,
-          toolCallCount: totalToolCalls,
-          wakePending: true,
-          notifyAt: null,
-          finishedAt: new Date(),
-          updatedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(backgroundTasks.id, taskId),
-            eq(backgroundTasks.status, "running"),
-          ),
-        )
-        .returning({ id: backgroundTasks.id });
-      if (!settled) return;
-      const notice: BackgroundTaskNotice = {
-        taskId,
-        kind: "subagent",
-        role: roleLabel,
-        modelId: subModelId,
-        status: outcome.finalStatus,
-        steps: totalSteps,
-        toolCallCount: totalToolCalls,
-        summary: outcome.summary,
-        errorCode: outcome.errorCode,
-        errorMessage: outcome.errorMessage,
-      };
-      if (ctx.runId && hasActiveRunHandle(ctx.runId)) {
-        enqueueRunWakeup(ctx.runId, notice);
-      } else if (await hasActiveVoiceCallAsync(convId)) {
-        // Leave wakePending=true so the active voice call claims and announces it once.
-      } else if (ctx.onBackgroundWakeup) {
-        await ctx.onBackgroundWakeup(convId).catch((err) => {
-          console.warn("[tasks] wakeup run failed", err);
-        });
-      }
-    })();
-
+    void runTurn().catch((err) => console.warn(`[subagent] background turn failed task=${taskId}`, err));
     return {
-      ok: true,
-      taskId,
-      mode: input.mode,
-      ...(input.sourceTaskId ? { source_task_id: input.sourceTaskId } : {}),
-      role: roleLabel,
-      model: subModelId,
-      provider: subCred.provider,
-      ...(subReasoning ? { reasoning: subReasoning } : {}),
+      ...success,
       status: "running" as const,
       note:
         input.mode === "resumed"
@@ -731,108 +583,42 @@ async function executeSubagentTurn(input: {
     };
   }
 
-  const timeoutSignal = AbortSignal.timeout(BACKGROUND_SUBAGENT_TIMEOUT_MS);
-  const signalParts: AbortSignal[] = [taskAbort.signal, timeoutSignal];
-  if (parentSignal) signalParts.push(parentSignal);
-  if (input.abortSignal && input.abortSignal !== parentSignal) {
-    signalParts.push(input.abortSignal);
-  }
-  const combinedSignal = AbortSignal.any(signalParts);
-  const outcome = await runTurn(combinedSignal, timeoutSignal);
-  await db
-    .update(backgroundTasks)
-    .set({
-      status: outcome.finalStatus,
-      resultSummary: outcome.summary || null,
-      errorCode: outcome.errorCode,
-      errorMessage: outcome.errorMessage,
-      steps: totalSteps,
-      toolCallCount: totalToolCalls,
-      wakePending: false,
-      finishedAt: new Date(),
-      updatedAt: new Date(),
-    })
-    .where(
-      and(eq(backgroundTasks.id, taskId), eq(backgroundTasks.status, "running")),
-    )
-    .catch((err) => console.warn(`[subagent] failed to persist task outcome task=${taskId}`, err));
-
-  if (outcome.finalStatus === "completed") {
-    return {
-      ok: true,
-      taskId,
-      mode: input.mode,
-      ...(input.sourceTaskId ? { source_task_id: input.sourceTaskId } : {}),
-      role: roleLabel,
-      model: subModelId,
-      provider: subCred.provider,
-      ...(subReasoning ? { reasoning: subReasoning } : {}),
-      summary: outcome.summary || "(subagent returned no text summary)",
-      steps: totalSteps,
-      toolCallCount: totalToolCalls,
-    };
-  }
-  if (outcome.finalStatus === "cancelled") {
+  const { status, summary, failure } = await runTurn();
+  if (status === "cancelled") {
     return {
       ok: false,
-      taskId,
-      role: roleLabel,
-      model: subModelId,
-      provider: subCred.provider,
+      ...identity,
       aborted: true,
-      error: {
-        code: "aborted",
-        message: "Subagent run was cancelled.",
-      },
+      error: { code: "aborted", message: "Subagent run was cancelled." },
     };
   }
-  return {
-    ok: false,
-    taskId,
-    role: roleLabel,
-    model: subModelId,
-    provider: subCred.provider,
-    error: {
-      code: outcome.errorCode ?? "subagent_error",
-      message: outcome.errorMessage ?? "Subagent failed",
-    },
-  };
+  if (failure) return { ok: false, ...identity, error: failure };
+  return { ...success, summary, steps: totalSteps, toolCallCount: totalToolCalls };
 }
 
-async function reserveOrDeleteSubagentConversation(input: {
-  slot: Parameters<typeof reserveBackgroundTaskSlot>[0];
-  subagentConversationId: string;
-}): Promise<Awaited<ReturnType<typeof reserveBackgroundTaskSlot>>> {
+async function reserveOrDeleteSubagentConversation(
+  slot: Parameters<typeof reserveBackgroundTaskSlot>[0] & { subagentConversationId: string },
+) {
+  let reserved = false;
   try {
-    const reserved = await reserveBackgroundTaskSlot(input.slot);
-    if (!reserved.ok) {
+    const result = await reserveBackgroundTaskSlot(slot);
+    reserved = result.ok;
+    return result;
+  } finally {
+    if (!reserved) {
       await db
         .delete(conversations)
-        .where(eq(conversations.id, input.subagentConversationId))
-        .catch((err) => console.warn(`[subagent] failed to delete orphan conversation conv=${input.subagentConversationId}`, err));
+        .where(eq(conversations.id, slot.subagentConversationId))
+        .catch((err) => console.warn(`[subagent] failed to delete orphan conversation conv=${slot.subagentConversationId}`, err));
     }
-    return reserved;
-  } catch (error) {
-    await db
-      .delete(conversations)
-      .where(eq(conversations.id, input.subagentConversationId))
-      .catch((err) => console.warn(`[subagent] failed to delete orphan conversation conv=${input.subagentConversationId}`, err));
-    throw error;
   }
 }
 
-async function prepareContinuationHistory(
-  subagentConversationId: string,
-  userId: string,
-  userMessage: string,
-): Promise<ModelMessage[]> {
-  const rawHistory = await listMessages(subagentConversationId);
+async function prepareTurnHistory(ctx: SubagentTurn, userMessage: string, created: boolean): Promise<ModelMessage[]> {
+  const { userId, subagentConversationId } = ctx;
+  const rawHistory = created ? [] : await listMessages(subagentConversationId);
   const repaired = repairDanglingToolCalls(rawHistory);
-  const toPersist: Array<{
-    role: "tool" | "user";
-    partsJson: unknown[];
-    userId: string;
-  }> = [];
+  const toPersist: AppendMessageInput[] = [];
   if (repaired.tailSyntheticToolResults.length > 0) {
     toPersist.push({
       role: "tool",
@@ -854,214 +640,224 @@ async function prepareContinuationHistory(
     partsJson: [{ type: "text", text: userMessage }],
     userId,
   });
-  await appendMessagesAtomic(subagentConversationId, toPersist);
+  await appendTurnMessages(ctx, toPersist);
   return [
     ...partsToModelMessages(repaired.messages as typeof rawHistory),
     { role: "user", content: userMessage },
   ];
 }
 
-async function resolveBranchModelOrError(input: {
-  ctx: SubagentSessionContext;
-  savedCredentialId?: string | null;
-  savedModelId?: string | null;
-  savedReasoning?: string | null;
-  requestedModel?: string | null;
-  requestedReasoning?: string | null;
-}): Promise<
-  | { ok: true; resolved: ResolvedSubagentModelInfo }
-  | { ok: false; error: { code: string; message: string } }
-> {
+type StartTurn =
+  | { mode: "created"; request: Parameters<NonNullable<ToolContext["runSubagent"]>>[0] }
+  | {
+      mode: "resumed" | "forked";
+      request: ManageTasksHandlerInput;
+      source: TaskRow;
+      sourceConversationId: string;
+    };
+
+/** Chat and voice share model selection, slot ownership, and history setup. */
+async function startTurn(ctx: SubagentSessionContext, turn: StartTurn) {
+  const source = turn.mode === "created" ? undefined : turn.source;
+  const roleLabel = turn.mode === "created"
+    ? normalizeOptionalString(turn.request.role) ?? "Subagent"
+    : turn.source.role ?? "Subagent";
+  // Clamp again on every continuation, including after a parent downgrade.
+  const subagentMode = clampSubagentMode(
+    ctx.permissionMode,
+    turn.mode === "created" ? turn.request.mode : turn.source.permissionMode,
+  );
+  const errorRole = turn.mode === "created" ? { role: roleLabel } : {};
+  let resolved: ResolvedSubagentModelInfo;
   try {
-    return {
-      ok: true,
-      resolved: await resolveSavedOrOverrideSubagentModel(input),
-    };
+    resolved = await resolveTurnModel(ctx, turn.request, source);
   } catch (error) {
-    const code =
-      error &&
-      typeof error === "object" &&
-      "code" in error &&
-      typeof (error as { code?: unknown }).code === "string"
-        ? (error as { code: string }).code
-        : "model_error";
-    return {
-      ok: false,
-      error: {
-        code,
-        message: error instanceof Error ? error.message : String(error),
-      },
-    };
+    return { ok: false, ...errorRole, error: subagentError(error, "model_error") };
   }
+
+  const instructions = source?.systemInstructions ?? buildSubagentInstructions({
+    roleLabel,
+    permissionMode: subagentMode,
+    isGroupChannel: ctx.isGroupChannel,
+  });
+  const taskId = turn.mode === "resumed" ? turn.source.id : crypto.randomUUID();
+  const message = turn.mode === "created" ? turn.request.task : turn.request.message?.trim() ?? "";
+  const slot = {
+    conversationId: ctx.conversationId,
+    parentRunId: ctx.runId,
+    userId: ctx.userId,
+    kind: "subagent",
+    role: roleLabel,
+    modelId: resolved.modelId,
+    provider: resolved.credential.provider,
+    credentialId: resolved.credential.id,
+    reasoning: resolved.reasoning ?? null,
+    systemInstructions: instructions,
+    permissionMode: subagentMode,
+    triggerSource: ctx.triggerSource,
+  };
+  let subagentConversationId: string;
+  if (turn.mode === "resumed") {
+    subagentConversationId = turn.sourceConversationId;
+  } else if (turn.mode === "forked") {
+    subagentConversationId = await db.transaction(async (tx) => {
+      const id = await createHiddenSubagentConversation(ctx, `${roleLabel} (fork)`, subagentMode, tx);
+      await cloneConversationMessages(turn.sourceConversationId, id, tx);
+      // An idle fork consumes no slot. Save its task and cloned history atomically.
+      if (!message) {
+        await tx.insert(backgroundTasks).values({
+          ...slot,
+          id: taskId,
+          subagentConversationId: id,
+          label: `${turn.source.label} (fork)`.slice(0, 140),
+          status: "completed",
+          resultSummary: turn.source.resultSummary,
+          steps: turn.source.steps,
+          toolCallCount: turn.source.toolCallCount,
+          wakePending: false,
+          finishedAt: new Date(),
+        });
+      }
+      return id;
+    });
+    if (!message) {
+      return {
+        ok: true,
+        mode: "forked",
+        task_id: taskId,
+        source_task_id: turn.source.id,
+        model: resolved.modelId,
+        provider: resolved.credential.provider,
+        ...(resolved.reasoning ? { reasoning: resolved.reasoning } : {}),
+        status: "completed" as const,
+        note: "Cloned subagent session at 0 tokens (original untouched). Call manage_task(action='send') with this task_id to continue this branch.",
+      };
+    }
+  } else {
+    subagentConversationId = await createHiddenSubagentConversation(ctx, roleLabel, subagentMode);
+  }
+
+  const reserved = turn.mode === "resumed"
+    ? await reserveSubagentResumeSlot({ ...slot, taskId })
+    : await reserveOrDeleteSubagentConversation({
+        ...slot,
+        taskId,
+        subagentConversationId,
+        label: message.trim().replace(/\s+/g, " ").slice(0, 140),
+      });
+  if (!reserved.ok) {
+    const { code, message } = reserved;
+    return { ok: false, ...errorRole, error: { code, message } };
+  }
+  const turnStartedAt = "task" in reserved ? reserved.task.startedAt : reserved.startedAt;
+  const owner = { ...ctx, taskId, subagentConversationId, turnStartedAt, taskAbort: new AbortController() };
+  registerBackgroundTask({
+    taskId,
+    conversationId: ctx.conversationId,
+    parentRunId: ctx.runId,
+    userId: ctx.userId,
+    abort: owner.taskAbort,
+    turnToken: String(turnStartedAt.getTime()),
+  });
+  const created = turn.mode === "created";
+  let history: ModelMessage[];
+  try {
+    history = await prepareTurnHistory(owner, message, created);
+  } catch (error) {
+    return markSubagentSetupFailed(owner, roleLabel, error);
+  }
+
+  return executeSubagentTurn({
+    ctx: owner,
+    roleLabel,
+    subagentMode,
+    resolved,
+    instructions,
+    history,
+    mode: turn.mode,
+    maxSteps: created ? Math.min(25, Math.max(1, turn.request.maxSteps ?? 15)) : 15,
+    isBackground: ctx.forceBackground === true
+      || (created ? Boolean(turn.request.background) : turn.request.background !== false),
+    initialSteps: source?.steps ?? 0,
+    initialToolCalls: source?.toolCallCount ?? 0,
+    turnTag: created ? turn.request.toolCallId : `${turn.mode === "resumed" ? "resume" : "fork"}-${crypto.randomUUID().slice(0, 8)}`,
+    sourceTaskId: turn.mode === "forked" ? turn.source.id : undefined,
+    abortSignal: created ? turn.request.abortSignal : undefined,
+  });
 }
 
-/**
- * Shared subagent execution & background-task scheduling handler used by BOTH
- * `executeRun` (chat turns) and Realtime Voice tool calls.
- */
 export function createRunSubagentHandler(
   ctx: CreateRunSubagentHandlerInput,
 ): NonNullable<ToolContext["runSubagent"]> {
-  return async (subInput) => {
-    const subagentMode: PermissionMode = clampSubagentMode(
-      ctx.permissionMode,
-      subInput.mode,
-    );
-    const roleLabel = normalizeOptionalString(subInput.role) ?? "Subagent";
-    const requestedModel = normalizeOptionalString(subInput.model);
-    const requestedReasoning = normalizeOptionalString(subInput.reasoning);
-    const maxSteps = Math.min(25, Math.max(1, subInput.maxSteps ?? 15));
-    const isBackground = ctx.forceBackground === true ? true : Boolean(subInput.background);
+  return (request) => startTurn(ctx, { mode: "created", request });
+}
 
-    let resolved: ResolvedSubagentModelInfo;
-    try {
-      resolved = await resolveSubagentModel({
-        userId: ctx.userId,
-        requestedModel,
-        requestedReasoning,
-        userDefault: ctx.userDefaultSubagentModel ?? null,
-        fallbackModelRef: ctx.fallbackModelRef ?? null,
-        parent: ctx.parent ?? null,
-      });
-    } catch (error) {
-      const code =
-        error &&
-        typeof error === "object" &&
-        "code" in error &&
-        typeof (error as { code?: unknown }).code === "string"
-          ? (error as { code: string }).code
-          : "model_error";
-      return {
-        ok: false,
-        role: roleLabel,
-        error: {
-          code,
-          message: error instanceof Error ? error.message : String(error),
-        },
-      };
-    }
-
-    const taskId = crypto.randomUUID();
-    const label = subInput.task.trim().replace(/\s+/g, " ").slice(0, 140);
-    const instructions = buildSubagentInstructions({
-      roleLabel,
-      permissionMode: subagentMode,
-      isGroupChannel: ctx.isGroupChannel,
-    });
-    const subagentConversationId = await createHiddenSubagentConversation({
-      ownerUserId: ctx.userId,
-      parentConversationId: ctx.conversationId,
-      title: roleLabel || label,
-      permissionMode: subagentMode,
-    });
-
-    const reserved = await reserveOrDeleteSubagentConversation({
-      subagentConversationId,
-      slot: {
-        taskId,
-        conversationId: ctx.conversationId,
-        parentRunId: ctx.runId,
-        userId: ctx.userId,
-        kind: "subagent",
-        role: roleLabel,
-        label,
-        modelId: resolved.modelId,
-        provider: resolved.credential.provider,
-        subagentConversationId,
-        credentialId: resolved.credential.id,
-        reasoning: resolved.reasoning ?? null,
-        systemInstructions: instructions,
-        permissionMode: subagentMode,
-        triggerSource: ctx.triggerSource,
-      },
-    });
-    if (!reserved.ok) {
-      return {
-        ok: false,
-        role: roleLabel,
-        error: {
-          code: reserved.code,
-          message: reserved.message,
-        },
-      };
-    }
-
-    try {
-      await appendMessagesAtomic(subagentConversationId, [
-        {
-          role: "user",
-          partsJson: [{ type: "text", text: subInput.task }],
-          userId: ctx.userId,
-        },
-      ]);
-    } catch (error) {
-      return markSubagentSetupFailed(taskId, roleLabel, error);
-    }
-
-    return executeSubagentTurn({
-      ctx,
-      taskId,
-      subagentConversationId,
-      roleLabel,
-      subagentMode,
-      resolved,
-      instructions,
-      history: [{ role: "user", content: subInput.task }],
-      maxSteps,
-      isBackground,
-      initialSteps: 0,
-      initialToolCalls: 0,
-      turnTag: subInput.toolCallId,
-      mode: "created",
-      abortSignal: subInput.abortSignal,
-    });
+function taskSummary(row: TaskRow) {
+  return {
+    taskId: row.id,
+    kind: row.kind,
+    role: row.role,
+    label: row.label,
+    model: row.modelId,
+    reasoning: row.reasoning ?? null,
+    status: row.status,
+    hasSession: Boolean(row.subagentConversationId),
+    queuedSteers: countSubagentSteers(row.id),
+    steps: row.steps,
+    toolCallCount: row.toolCallCount,
+    logPath: row.logPath ?? null,
+    notifyAt: row.notifyAt ?? null,
+    summary: row.resultSummary?.slice(0, 400) ?? null,
+    errorMessage: row.errorMessage ?? null,
+    startedAt: row.startedAt,
+    finishedAt: row.finishedAt,
   };
 }
 
 export function createManageTasksHandler(
   ctx: CreateManageTasksHandlerInput,
-): (input: ManageTasksHandlerInput) => Promise<unknown> {
-  return async ({ action, taskId, message, model, reasoning, background, quiet }) => {
-    const normalizedModel = normalizeOptionalString(model);
-    const normalizedReasoning = normalizeOptionalString(reasoning);
+): NonNullable<ToolContext["manageTasks"]> {
+  return async (request) => {
+    const { action, taskId, message, quiet } = request;
     if (action === "list") {
-      const rows = await listBackgroundTasksForConversation(
-        ctx.conversationId,
-        ctx.userId,
-        20,
-      );
+      const rows = await listBackgroundTasksForConversation(ctx.conversationId, ctx.userId, 20);
+      return { ok: true, tasks: rows.map(taskSummary) };
+    }
+    if (!taskId || !["send", "fork", "status", "kill"].includes(action)) {
+      return { ok: false, error: { code: "validation_error", message: "Invalid manage_task request" } };
+    }
+    const trimmedMessage = message?.trim() ?? "";
+    if (action === "send" && !trimmedMessage) {
       return {
-        ok: true,
-        tasks: rows.map((row) => ({
-          taskId: row.id,
-          kind: row.kind,
-          role: row.role,
-          label: row.label,
-          model: row.modelId,
-          reasoning: row.reasoning ?? null,
-          status: row.status,
-          hasSession: Boolean(row.subagentConversationId),
-          queuedSteers: countSubagentSteers(row.id),
-          steps: row.steps,
-          toolCallCount: row.toolCallCount,
-          logPath: row.logPath ?? null,
-          notifyAt: row.notifyAt ?? null,
-          summary: row.resultSummary?.slice(0, 400) ?? null,
-          errorMessage: row.errorMessage ?? null,
-          startedAt: row.startedAt,
-          finishedAt: row.finishedAt,
-        })),
+        ok: false,
+        error: { code: "validation_error", message: "message is required for action 'send'" },
       };
     }
 
-    if (action === "status" && taskId) {
-      const row = await getBackgroundTaskForUser(taskId, ctx.userId);
-      if (!row || row.conversationId !== ctx.conversationId) {
-        return {
-          ok: false,
-          error: { code: "not_found", message: `Task not found: ${taskId}` },
-        };
+    const row = await getBackgroundTaskForUser(taskId, ctx.userId);
+    if (action === "kill") {
+      const killResult = await killBackgroundTask(taskId, ctx.userId, ctx.conversationId, {
+        quiet: quiet ?? true,
+      });
+      if (
+        killResult.outcome === "cancelled" &&
+        row?.kind === "exec" &&
+        row.targetDevice &&
+        !isReservedCloudTarget(row.targetDevice) &&
+        row.remoteJobId &&
+        ctx.callDeviceBuiltin
+      ) {
+        await ctx
+          .callDeviceBuiltin(row.targetDevice, "exec_kill", { jobId: row.remoteJobId })
+          .catch((err) => console.warn(`[subagent] device exec kill failed task=${taskId}`, err));
       }
+      return killResult;
+    }
+    if (!row || row.conversationId !== ctx.conversationId) {
+      return { ok: false, error: { code: "not_found", message: `Task not found: ${taskId}` } };
+    }
+
+    if (action === "status") {
       let liveOutput: string | undefined;
       if (row.kind === "exec" && row.status === "running") {
         const localTail = await getActiveBackgroundTaskLogTailAsync(row.id);
@@ -1082,8 +878,8 @@ export function createManageTasksHandler(
             const poll = unwrapMcpPayload(pollRaw) as { stdout?: string; stderr?: string };
             const joined = [poll.stdout, poll.stderr].filter(Boolean).join("\n");
             liveOutput = joined ? extractUtf8Tail(joined, 2000) : undefined;
-          } catch {
-            // ignore transient poll error
+          } catch (err) {
+            console.warn(`[subagent] live output unavailable task=${taskId}`, err);
           }
         }
       }
@@ -1093,67 +889,19 @@ export function createManageTasksHandler(
       return {
         ok: true,
         task: {
-          taskId: row.id,
-          kind: row.kind,
-          role: row.role,
-          label: row.label,
-          model: row.modelId,
+          ...taskSummary(row),
           modelId: row.modelId,
           provider: row.provider,
-          reasoning: row.reasoning ?? null,
           targetDevice: row.targetDevice,
-          status: row.status,
-          hasSession: Boolean(row.subagentConversationId),
-          queuedSteers: countSubagentSteers(row.id),
-          steps: row.steps,
-          toolCallCount: row.toolCallCount,
-          logPath: row.logPath ?? null,
-          notifyAt: row.notifyAt ?? null,
           logTail,
           summary: row.resultSummary ?? liveOutput ?? null,
           errorCode: row.errorCode,
           errorMessage: row.errorMessage,
-          startedAt: row.startedAt,
-          finishedAt: row.finishedAt,
         },
       };
     }
 
-    if (action === "kill" && taskId) {
-      const row = await getBackgroundTaskForUser(taskId, ctx.userId);
-      const killResult = await killBackgroundTask(taskId, ctx.userId, ctx.conversationId, {
-        quiet: quiet ?? true,
-      });
-      if (
-        killResult.outcome === "cancelled" &&
-        row?.kind === "exec" &&
-        row.targetDevice &&
-        !isReservedCloudTarget(row.targetDevice) &&
-        row.remoteJobId &&
-        ctx.callDeviceBuiltin
-      ) {
-        await ctx
-          .callDeviceBuiltin(row.targetDevice, "exec_kill", { jobId: row.remoteJobId })
-          .catch(() => undefined);
-      }
-      return killResult;
-    }
-
-    if (action === "send" && taskId) {
-      const trimmedMessage = message?.trim() ?? "";
-      if (!trimmedMessage) {
-        return {
-          ok: false,
-          error: { code: "validation_error", message: "message is required for action 'send'" },
-        };
-      }
-      const row = await getBackgroundTaskForUser(taskId, ctx.userId);
-      if (!row || row.conversationId !== ctx.conversationId) {
-        return {
-          ok: false,
-          error: { code: "not_found", message: `Task not found: ${taskId}` },
-        };
-      }
+    if (action === "send") {
       if (row.kind !== "subagent") {
         return {
           ok: false,
@@ -1164,7 +912,8 @@ export function createManageTasksHandler(
         };
       }
       if (row.status === "running") {
-        if (!(await hasActiveBackgroundTaskAsync(taskId))) {
+        const turnToken = subagentTurnToken(row);
+        if (!(await hasActiveBackgroundTaskAsync(taskId, turnToken))) {
           return {
             ok: false,
             error: {
@@ -1173,8 +922,8 @@ export function createManageTasksHandler(
             },
           };
         }
-        const queuedSteers = await sendSteerToBackgroundTaskAsync(taskId, trimmedMessage);
-        const note = normalizedModel
+        const queuedSteers = await sendSteerToBackgroundTaskAsync(taskId, trimmedMessage, turnToken);
+        const note = normalizeOptionalString(request.model)
           ? "Steer message queued for the next step of the running subagent. Model switching applies once the current turn finishes; send again after completion to switch models."
           : "Steer message queued for the next step of the running subagent.";
         return {
@@ -1185,249 +934,23 @@ export function createManageTasksHandler(
           note,
         };
       }
-
-      if (!row.subagentConversationId) {
-        return {
-          ok: false,
-          error: {
-            code: "no_session",
-            message: `Subagent ${taskId} has no saved session history to resume.`,
-          },
-        };
-      }
-
-      // Double-clamp so a downgraded conversation never re-escalates a resumed subagent.
-      const effectiveMode = clampSubagentMode(ctx.permissionMode, row.permissionMode);
-      const modelRes = await resolveBranchModelOrError({
-        ctx,
-        savedCredentialId: row.credentialId,
-        savedModelId: row.modelId,
-        savedReasoning: row.reasoning,
-        requestedModel: normalizedModel,
-        requestedReasoning: normalizedReasoning,
-      });
-      if (!modelRes.ok) {
-        return { ok: false, error: modelRes.error };
-      }
-      const resolved = modelRes.resolved;
-
-      const slot = await reserveSubagentResumeSlot({
-        taskId,
-        userId: ctx.userId,
-        conversationId: ctx.conversationId,
-        parentRunId: ctx.runId,
-        permissionMode: effectiveMode,
-        triggerSource: ctx.triggerSource,
-        modelId: resolved.modelId,
-        provider: resolved.credential.provider,
-        credentialId: resolved.credential.id,
-        reasoning: resolved.reasoning ?? null,
-      });
-      if (!slot.ok) {
-        return {
-          ok: false,
-          error: { code: slot.code, message: slot.message },
-        };
-      }
-
-      let history: ModelMessage[];
-      try {
-        history = await prepareContinuationHistory(
-          row.subagentConversationId,
-          ctx.userId,
-          trimmedMessage,
-        );
-      } catch (error) {
-        return markSubagentSetupFailed(taskId, row.role ?? "Subagent", error);
-      }
-      const instructions =
-        row.systemInstructions ??
-        buildSubagentInstructions({
-          roleLabel: row.role ?? "Subagent",
-          permissionMode: effectiveMode,
-          isGroupChannel: ctx.isGroupChannel,
-        });
-      const isBackground = ctx.forceBackground === true ? true : background !== false;
-
-      return executeSubagentTurn({
-        ctx,
-        taskId,
-        subagentConversationId: row.subagentConversationId,
-        roleLabel: row.role ?? "Subagent",
-        subagentMode: effectiveMode,
-        resolved,
-        instructions,
-        history,
-        maxSteps: 15,
-        isBackground,
-        initialSteps: row.steps,
-        initialToolCalls: row.toolCallCount,
-        turnTag: `resume-${crypto.randomUUID().slice(0, 8)}`,
-        mode: "resumed",
-      });
     }
-
-    if (action === "fork" && taskId) {
-      const source = await getBackgroundTaskForUser(taskId, ctx.userId);
-      if (!source || source.conversationId !== ctx.conversationId) {
-        return {
-          ok: false,
-          error: { code: "not_found", message: `Task not found: ${taskId}` },
-        };
-      }
-      if (source.kind !== "subagent" || !source.subagentConversationId) {
-        return {
-          ok: false,
-          error: {
-            code: "no_session",
-            message: `Task ${taskId} has no saved subagent history to fork.`,
-          },
-        };
-      }
-
-      const effectiveMode = clampSubagentMode(
-        ctx.permissionMode,
-        source.permissionMode,
-      );
-      const modelRes = await resolveBranchModelOrError({
-        ctx,
-        savedCredentialId: source.credentialId,
-        savedModelId: source.modelId,
-        savedReasoning: source.reasoning,
-        requestedModel: normalizedModel,
-        requestedReasoning: normalizedReasoning,
-      });
-      if (!modelRes.ok) {
-        return { ok: false, error: modelRes.error };
-      }
-      const resolved = modelRes.resolved;
-
-      const roleLabel = source.role ?? "Subagent";
-      const instructions =
-        source.systemInstructions ??
-        buildSubagentInstructions({
-          roleLabel,
-          permissionMode: effectiveMode,
-          isGroupChannel: ctx.isGroupChannel,
-        });
-      const newTaskId = crypto.randomUUID();
-      const trimmedMessage = message?.trim() || "";
-
-      const newConvId = await db.transaction(async (tx) => {
-        const [conv] = await tx
-          .insert(conversations)
-          .values({
-            ownerUserId: ctx.userId,
-            kind: "subagent",
-            parentConversationId: ctx.conversationId,
-            title: `${roleLabel} (fork)`.slice(0, 200),
-            permissionMode: effectiveMode,
-            allowOthersPersonalResources: false,
-          })
-          .returning({ id: conversations.id });
-        await cloneConversationMessages(source.subagentConversationId!, conv!.id, tx);
-        return conv!.id;
-      });
-
-      if (!trimmedMessage) {
-        const now = new Date();
-        await db.insert(backgroundTasks).values({
-          id: newTaskId,
-          conversationId: ctx.conversationId,
-          parentRunId: ctx.runId,
-          userId: ctx.userId,
-          kind: "subagent",
-          role: roleLabel,
-          label: `${source.label} (fork)`.slice(0, 140),
-          modelId: resolved.modelId,
-          provider: resolved.credential.provider,
-          subagentConversationId: newConvId,
-          credentialId: resolved.credential.id,
-          reasoning: resolved.reasoning ?? null,
-          systemInstructions: instructions,
-          permissionMode: effectiveMode,
-          triggerSource: ctx.triggerSource,
-          status: "completed",
-          resultSummary: source.resultSummary,
-          steps: source.steps,
-          toolCallCount: source.toolCallCount,
-          wakePending: false,
-          finishedAt: now,
-        });
-        return {
-          ok: true,
-          mode: "forked",
-          task_id: newTaskId,
-          source_task_id: taskId,
-          model: resolved.modelId,
-          provider: resolved.credential.provider,
-          ...(resolved.reasoning ? { reasoning: resolved.reasoning } : {}),
-          status: "completed",
-          note: "Cloned subagent session at 0 tokens (original untouched). Call manage_task(action='send') with this task_id to continue this branch.",
-        };
-      }
-
-      const reserved = await reserveOrDeleteSubagentConversation({
-        subagentConversationId: newConvId,
-        slot: {
-          taskId: newTaskId,
-          conversationId: ctx.conversationId,
-          parentRunId: ctx.runId,
-          userId: ctx.userId,
-          kind: "subagent",
-          role: roleLabel,
-          label: trimmedMessage.replace(/\s+/g, " ").slice(0, 140),
-          modelId: resolved.modelId,
-          provider: resolved.credential.provider,
-          subagentConversationId: newConvId,
-          credentialId: resolved.credential.id,
-          reasoning: resolved.reasoning ?? null,
-          systemInstructions: instructions,
-          permissionMode: effectiveMode,
-          triggerSource: ctx.triggerSource,
+    if (row.kind !== "subagent" || !row.subagentConversationId) {
+      return {
+        ok: false,
+        error: {
+          code: "no_session",
+          message: action === "fork"
+            ? `Task ${taskId} has no saved subagent history to fork.`
+            : `Subagent ${taskId} has no saved session history to resume.`,
         },
-      });
-      if (!reserved.ok) {
-        return {
-          ok: false,
-          error: { code: reserved.code, message: reserved.message },
-        };
-      }
-
-      let history: ModelMessage[];
-      try {
-        history = await prepareContinuationHistory(
-          newConvId,
-          ctx.userId,
-          trimmedMessage,
-        );
-      } catch (error) {
-        return markSubagentSetupFailed(newTaskId, roleLabel, error);
-      }
-      const isBackground = ctx.forceBackground === true ? true : background !== false;
-
-      return executeSubagentTurn({
-        ctx,
-        taskId: newTaskId,
-        subagentConversationId: newConvId,
-        roleLabel,
-        subagentMode: effectiveMode,
-        resolved,
-        instructions,
-        history,
-        maxSteps: 15,
-        isBackground,
-        initialSteps: source.steps,
-        initialToolCalls: source.toolCallCount,
-        turnTag: `fork-${crypto.randomUUID().slice(0, 8)}`,
-        mode: "forked",
-        sourceTaskId: taskId,
-      });
+      };
     }
-
-    return {
-      ok: false,
-      error: { code: "validation_error", message: "Invalid manage_task request" },
-    };
+    return startTurn(ctx, {
+      mode: action === "fork" ? "forked" : "resumed",
+      request,
+      source: row,
+      sourceConversationId: row.subagentConversationId,
+    });
   };
 }

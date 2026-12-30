@@ -77,11 +77,11 @@ vi.mock("../src/db/index.js", async (importOriginal) => {
         const chunks = obj.queryChunks;
         for (let i = 0; i < chunks.length; i += 1) {
           const ch = chunks[i] as { name?: string; value?: unknown };
-          if (ch?.name === "conversation_id" || ch?.name === "user_id" || ch?.name === "id" || ch?.name === "status" || ch?.name === "steer") {
+          if (ch?.name === "conversation_id" || ch?.name === "user_id" || ch?.name === "owner_user_id" || ch?.name === "id" || ch?.name === "status" || ch?.name === "steer") {
             const param = chunks[i + 2] as { value?: unknown } | undefined;
             if (param && "value" in param) {
               if (ch.name === "conversation_id") out.convId = String(param.value);
-              if (ch.name === "user_id") out.userId = String(param.value);
+              if (ch.name === "user_id" || ch.name === "owner_user_id") out.userId = String(param.value);
               if (ch.name === "id") out.id = String(param.value);
               if (ch.name === "status") out.status = String(param.value);
               if (ch.name === "steer") out.steer = Boolean(param.value);
@@ -102,19 +102,20 @@ vi.mock("../src/db/index.js", async (importOriginal) => {
       ...actual.db,
       select: () => ({
         from: () => ({
-          where: (cond: unknown) => ({
-            orderBy: async () => {
-              const f = extractEqFilters(cond);
-              return state.pending
-                .filter((row) => {
-                  if (f.convId !== undefined && row.conversationId !== f.convId) return false;
-                  if (f.userId !== undefined && row.userId !== f.userId) return false;
-                  if (f.status !== undefined && row.status !== f.status) return false;
-                  if (f.steer !== undefined && row.steer !== f.steer) return false;
-                  return true;
-                })
-                .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
-            },
+          leftJoin: (_table: unknown, on: unknown) => ({
+            where: (cond: unknown) => ({
+              orderBy: async () => {
+                const { id, userId } = extractEqFilters(cond);
+                const conv = id && state.conversations.get(id);
+                if (!conv || conv.ownerUserId !== userId) return [];
+                const filter = extractEqFilters(on);
+                const items = state.pending
+                  .filter(row => conv.kind !== "channel_mirror" && row.conversationId === id &&
+                    row.userId === filter.userId && row.status === filter.status)
+                  .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
+                return items.length ? items.map(item => ({ item })) : [{ item: null }];
+              },
+            }),
           }),
         }),
       }),
@@ -123,7 +124,8 @@ vi.mock("../src/db/index.js", async (importOriginal) => {
           const tblName = String((table as { [Symbol.toStringTag]?: string; _: { name?: string } })?._?.name ?? "");
           if (tblName === "agent_runs" || "triggerSource" in vals) {
             state.enqueuedRuns += 1;
-            const id = `run-${state.enqueuedRuns}`;
+            const id = String(vals.id);
+            state.activeRun = { id, status: "queued" };
             return {
               returning: async () => [{ id }],
               onConflictDoUpdate: async () => undefined,
@@ -214,6 +216,8 @@ import {
   claimPendingMessages,
   dispatchUserMessage,
   sortPendingMessageRows,
+  startApprovalResumeRun,
+  startRestartResumeRun,
 } from "../src/agent/runtime.js";
 import { conversationRoutes } from "../src/routes/conversations.js";
 import { handleRouteError } from "../src/routes/helpers.js";
@@ -233,6 +237,30 @@ describe("pending messages queue & mid-run steering", () => {
     state.appendedMessages = [];
     state.enqueuedRuns = 0;
     state.idSeq = 0;
+  });
+
+  it("starts only one run when two sends reach the same idle conversation together", async () => {
+    const messages = ["first", "second"];
+    const results = await Promise.all(messages.map(content =>
+      dispatchUserMessage({ conversationId: "c1", userId: "u1", content })));
+    expect(state.enqueuedRuns).toBe(1);
+    expect(results.map(r => r.queued).sort()).toEqual([false, true]);
+    expect(results[0]!.runId).toBe(results[1]!.runId);
+    expect(state.pending).toMatchObject([{ runId: results[0]!.runId, content: messages[results.findIndex(r => r.queued)] }]);
+    expect(state.appendedMessages).toMatchObject([{ role: "user", partsJson: [
+      { type: "text", text: messages[results.findIndex(r => !r.queued)] },
+    ] }]);
+  });
+
+  it("keeps a single successor if approval and restart recovery race", async () => {
+    const owner = { conversationId: "c1", userId: "u1" };
+    const [approval, restart] = await Promise.all([
+      startApprovalResumeRun(owner),
+      startRestartResumeRun({ ...owner, triggerSource: "web" }),
+    ]);
+    expect(approval).toBe(restart);
+    expect(state.activeRun?.id).toBe(approval);
+    expect(state.enqueuedRuns).toBe(1);
   });
 
   it("queues multiple messages separately without appending to messages yet", async () => {
@@ -256,6 +284,15 @@ describe("pending messages queue & mid-run steering", () => {
       "Second follow-up",
     ]);
     expect(state.appendedMessages).toHaveLength(0);
+  });
+
+  it("distinguishes an empty queue from a conversation owned by another user", async () => {
+    const url = "/api/conversations/c1/pending-messages";
+    const empty = await app.request(url);
+    expect(empty.status).toBe(200);
+    expect(await empty.json()).toEqual({ items: [] });
+    state.conversations.get("c1")!.ownerUserId = "u2";
+    expect((await app.request(url)).status).toBe(404);
   });
 
   it("supports GET, PATCH (edit & steer), DELETE routes and enforces validation/404", async () => {

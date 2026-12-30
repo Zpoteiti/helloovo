@@ -22,10 +22,11 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `POST /api/conversations/side-quest` → `{ parentConversationId?, title? }` (for `/btw`, independent lease)
 - `GET /api/conversations/:id/messages` → `{ messages, pendingApprovals, activeRunId, lastUsedModel, permissionMode, allowOthersPersonalResources }`
 - `PATCH /api/conversations/:id` → `{ permissionMode?, allowOthersPersonalResources? }`
-- `POST /api/conversations/:id/messages` → `SendMessageInput` → `{ runId, messageId }` (rejects `channel_mirror` with `403 channel_mirror_readonly`; if `waiting_approval`, auto-cancels pending approval with synthetic `tool_result`)
+- `POST /api/conversations/:id/messages` → `SendMessageInput` → `{ runId, messageId, queued }`. When queued, `runId` identifies the current run and `messageId` identifies the pending message. A read-only channel mirror returns `403 channel_mirror_readonly`. A new message can supersede a pending approval before dispatch.
 - `POST /api/conversations/:id/commands` → `{ command: "/new" | "/compact" | "/undo" | "/help", args? }`
 - `POST /api/runs/:runId/cancel` → `{ ok: true }`
-- `GET /api/runs/:runId/stream?after_seq=<n>` → SSE stream of `RunStreamEvent` JSON payloads
+- `GET /api/runs/:runId/stream?after_seq=<n>` → SSE stream of `RunStreamEvent` JSON payloads, in sequence order through the terminal `done` event.
+- `POST /api/conversations/:id/questions/:questionId/answer` takes `{ answers: string[][] }`. The matching `/dismiss` endpoint takes `{ reason?: string }`. Both return success after the owner accepts the decision, `409 conflict` for an already resolved question, or `503 question_unavailable` if delivery cannot be confirmed. Retry the same decision after a 503.
 
 ## Approvals (HITL)
 - `GET /api/approvals` → pending approvals visible to current user
@@ -43,7 +44,7 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `GET /api/models/pricing-overrides` → `{ overrides: [...] }` (global catalog pricing overrides)
 - `PUT /api/models/pricing-overrides` → upsert override scoped to last editor
 - `DELETE /api/models/pricing-overrides/:id` → delete own override
-- `GET /api/usage?days=30&orgId=` → `{ totals, dailyHeatmap, byModel, byUser }`
+- `GET /api/usage?days=30&orgId=&bucket=day` → `{ bucket, totals, dailyHeatmap, series, byModel, bySource, byUser }`. UTC dates use Monday as the start of each week. The daily heatmap includes request counts for each date. Only an explicit organization scope returns a member breakdown.
 
 ## Devices & Pairing (WSS auth via header/first-frame ONLY — no `?token=`)
 - `GET /api/devices` → `{ devices: [...], serverUrl, serverFingerprint, capabilitiesAvailable: { voiceRealtime, fastDecision } }`

@@ -6,6 +6,7 @@ export const ErrorCodes = {
   NOT_FOUND: "not_found",
   VALIDATION_ERROR: "validation_error",
   CONFLICT: "conflict",
+  QUESTION_UNAVAILABLE: "question_unavailable",
   RATE_LIMITED: "rate_limited",
   TURNSTILE_FAILED: "turnstile_failed",
   INVALID_INVITE_CODE: "invalid_invite_code",

@@ -1,6 +1,5 @@
-import type { Conversation } from "../db/schema.js";
-import type { ModelMessage, UserContent } from "ai";
-import type { listMessages } from "../db/conversation-repo.js";
+import type { Conversation, MessageRow } from "../db/schema.js";
+import type { AssistantContent, ModelMessage, ToolContent, UserContent } from "ai";
 import type { WorkspaceStorage } from "../storage/index.js";
 
 export const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -24,12 +23,6 @@ function isImageRefPart(part: unknown): part is ImageRefPart {
   );
 }
 
-/**
- * Hydrate persisted conversation rows into AI SDK ModelMessages.
- * Dual-writes image attachments: the text path note is always preserved, while
- * raw bytes (<= 10 MiB) are lazily read from object storage ONLY when the
- * target model supports vision and the key passes access control.
- */
 export function attachmentWorkspacePath(
   storageKey: string | null | undefined,
   fallbackFilename: string,
@@ -43,8 +36,33 @@ export function attachmentWorkspacePath(
   return `/workspaces/default/attachments/${clean}`;
 }
 
+// Both replay paths accept the same persisted SDK parts and ignore UI-only events.
+function appendHistory(out: ModelMessage[], role: Exclude<MessageRow["role"], "user">, parts: unknown[]) {
+  const tagged = parts.filter((p): p is { type: string; text?: unknown } =>
+    !!p && typeof p === "object" && "type" in p && typeof p.type === "string",
+  );
+  if (role === "assistant") {
+    const content = tagged.filter(p => ["text", "reasoning", "reasoning-file", "tool-call", "file"].includes(p.type));
+    if (content.length) out.push({ role, content: content as AssistantContent });
+  } else if (role === "tool") {
+    const content = tagged.filter(p => p.type === "tool-result" || p.type === "tool-approval-response");
+    if (content.length) out.push({ role, content: content as ToolContent });
+  } else if (role === "system_divider") {
+    const notices = tagged.filter(p =>
+      (p.type === "background-task-notice" || p.type === "restart-resume-notice") && typeof p.text === "string",
+    );
+    if (notices.length) out.push({ role: "user", content: notices.map(n => n.text).filter(Boolean).join("\n\n") });
+  }
+}
+
+/**
+ * Hydrate persisted conversation rows into AI SDK ModelMessages.
+ * Dual-writes image attachments: the text path note is always preserved, while
+ * raw bytes (<= 10 MiB) are lazily read from object storage ONLY when the
+ * target model supports vision and the key passes access control.
+ */
 export async function hydrateModelMessages(
-  rows: Awaited<ReturnType<typeof listMessages>>,
+  rows: MessageRow[],
   options: {
     storage: Pick<WorkspaceStorage, "read">;
     supportsVision: boolean;
@@ -59,7 +77,6 @@ export async function hydrateModelMessages(
     const parts = Array.isArray(row.partsJson) ? row.partsJson : [];
     if (row.role === "user") {
       const content: Exclude<UserContent, string> = [];
-      let textCount = 0;
       for (const p of parts) {
         if (!p || typeof p !== "object") continue;
         const partType = (p as { type?: string }).type;
@@ -69,7 +86,6 @@ export async function hydrateModelMessages(
             : "";
           if (text) {
             content.push({ type: "text", text });
-            textCount += 1;
           }
           continue;
         }
@@ -81,7 +97,6 @@ export async function hydrateModelMessages(
             type: "text",
             text: `[Image attachment at ${attachmentWorkspacePath(p.storageKey, p.filename)} (${p.mimeType}); this model does not support inline vision.]`,
           });
-          textCount += 1;
           continue;
         }
         if (typeof p.sizeBytes === "number" && p.sizeBytes > maxBytes) {
@@ -89,7 +104,6 @@ export async function hydrateModelMessages(
             type: "text",
             text: `[Image attachment at ${attachmentWorkspacePath(p.storageKey, p.filename)} (${p.mimeType}) exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB inline limit.]`,
           });
-          textCount += 1;
           continue;
         }
         const bytes = await options.storage.read(p.storageKey).catch((err) => { console.warn(`[message-mapping] image read failed key=${p.storageKey}`, err); return null; });
@@ -98,7 +112,6 @@ export async function hydrateModelMessages(
             type: "text",
             text: `[Image attachment at ${attachmentWorkspacePath(p.storageKey, p.filename)} (${p.mimeType}) could not be inlined.]`,
           });
-          textCount += 1;
           continue;
         }
         content.push({
@@ -110,48 +123,13 @@ export async function hydrateModelMessages(
       }
       if (content.length === 0) {
         out.push({ role: "user", content: "(empty message)" });
-      } else if (content.length === 1 && textCount === 1 && content[0]!.type === "text") {
+      } else if (content.length === 1 && content[0]?.type === "text") {
         out.push({ role: "user", content: content[0]!.text });
       } else {
         out.push({ role: "user", content });
       }
-    } else if (row.role === "assistant") {
-      const content = parts.filter(
-        (p) =>
-          !!p &&
-          typeof p === "object" &&
-          ["text", "reasoning", "reasoning-file", "tool-call", "file"].includes(
-            (p as { type?: string }).type ?? "",
-          ),
-      );
-      if (content.length === 0) continue;
-      out.push({ role: "assistant", content: content as never });
-    } else if (row.role === "tool") {
-      const content = parts.filter(
-        (p) =>
-          !!p &&
-          typeof p === "object" &&
-          ["tool-result", "tool-approval-response"].includes(
-            (p as { type?: string }).type ?? "",
-          ),
-      );
-      if (content.length === 0) continue;
-      out.push({ role: "tool", content: content as never });
-    } else if (row.role === "system_divider") {
-      const notices = parts.filter(
-        (p): p is { type: string; text?: string } =>
-          !!p &&
-          typeof p === "object" &&
-          ((p as { type?: string }).type === "background-task-notice" ||
-            (p as { type?: string }).type === "restart-resume-notice") &&
-          typeof (p as { text?: unknown }).text === "string",
-      );
-      if (notices.length > 0) {
-        out.push({
-          role: "user",
-          content: notices.map((n) => n.text ?? "").filter(Boolean).join("\n\n"),
-        });
-      }
+    } else {
+      appendHistory(out, row.role, parts);
     }
   }
   return out;
@@ -168,7 +146,7 @@ export interface SystemInstructionContext {
 }
 
 export function partsToModelMessages(
-  rows: Awaited<ReturnType<typeof listMessages>>,
+  rows: MessageRow[],
 ): ModelMessage[] {
   const out: ModelMessage[] = [];
   for (const row of rows) {
@@ -185,43 +163,8 @@ export function partsToModelMessages(
         .map((p) => p.text ?? "")
         .join("\n");
       out.push({ role: "user", content: text || "(empty message)" });
-    } else if (row.role === "assistant") {
-      const content = parts.filter(
-        (p) =>
-          !!p &&
-          typeof p === "object" &&
-          ["text", "reasoning", "reasoning-file", "tool-call", "file"].includes(
-            (p as { type?: string }).type ?? "",
-          ),
-      );
-      if (content.length === 0) continue;
-      out.push({ role: "assistant", content: content as never });
-    } else if (row.role === "tool") {
-      const content = parts.filter(
-        (p) =>
-          !!p &&
-          typeof p === "object" &&
-          ["tool-result", "tool-approval-response"].includes(
-            (p as { type?: string }).type ?? "",
-          ),
-      );
-      if (content.length === 0) continue;
-      out.push({ role: "tool", content: content as never });
-    } else if (row.role === "system_divider") {
-      const notices = parts.filter(
-        (p): p is { type: string; text?: string } =>
-          !!p &&
-          typeof p === "object" &&
-          ((p as { type?: string }).type === "background-task-notice" ||
-            (p as { type?: string }).type === "restart-resume-notice") &&
-          typeof (p as { text?: unknown }).text === "string",
-      );
-      if (notices.length > 0) {
-        out.push({
-          role: "user",
-          content: notices.map((n) => n.text ?? "").filter(Boolean).join("\n\n"),
-        });
-      }
+    } else {
+      appendHistory(out, row.role, parts);
     }
   }
   return out;
@@ -238,34 +181,16 @@ export function appendTrailingUserContext(
 ): ModelMessage[] {
   const block = context?.trim();
   if (!block) return messages;
-  let index = -1;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]!.role === "user") {
-      index = i;
-      break;
-    }
-  }
-  if (index === -1) return messages;
-  const message = messages[index]!;
-  if (typeof message.content === "string") {
-    const next = [...messages];
-    next[index] = {
-      ...message,
-      content: message.content.trim()
-        ? `${message.content}\n\n${block}`
-        : block,
-    } as ModelMessage;
-    return next;
-  }
-  if (Array.isArray(message.content)) {
-    const next = [...messages];
-    next[index] = {
-      ...message,
-      content: [...message.content, { type: "text", text: block }],
-    } as ModelMessage;
-    return next;
-  }
-  return messages;
+  const index = messages.findLastIndex(message => message.role === "user");
+  const message = messages[index];
+  if (message?.role !== "user") return messages;
+  const { content } = message;
+  return messages.with(index, {
+    ...message,
+    content: typeof content === "string"
+      ? content.trim() ? `${content}\n\n${block}` : block
+      : [...content, { type: "text", text: block }],
+  });
 }
 
 export function buildSystemInstructions(
