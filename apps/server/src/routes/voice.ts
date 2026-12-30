@@ -169,6 +169,7 @@ voiceRoutes.get("/api/voice/models", async (c) => {
   const { personal, orgs, shared, orgNameById } =
     await listAccessibleProviderCredentials(user.id, {
       capability: "voice_realtime",
+      includeGlobal: false,
     });
 
   const models: VoiceModelOption[] = [];

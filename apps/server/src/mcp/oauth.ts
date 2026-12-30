@@ -490,7 +490,7 @@ export async function listAccessibleMcpServers(
   userId: string,
 ): Promise<Array<typeof mcpServers.$inferSelect>> {
   const accessCtx = await loadAccessContext(userId);
-  const sharedRoles = await listSharedResourceIds(userId, "mcp_server");
+  const sharedRoles = await listSharedResourceIds(accessCtx, "mcp_server");
   const sharedIds = [...sharedRoles.keys()];
   const conds = [eq(mcpServers.ownerUserId, userId)];
   if (accessCtx.orgIds.length > 0) {

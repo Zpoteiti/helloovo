@@ -56,7 +56,6 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
 
 export interface FakeStorageOptions {
   initial?: Record<string, string | Buffer>;
-  kind?: "s3" | "local";
   presign?: boolean;
   presignGetUrl?: (key: string) => string;
   presignPutUrl?: (key: string) => string;
@@ -116,7 +115,7 @@ export function createFakeStorage(opts: FakeStorageOptions = {}) {
   );
 
   const storage: WorkspaceStorage = {
-    kind: opts.kind ?? "s3",
+    kind: "s3",
     async list(prefix: string) {
       listCalls.push(prefix);
       const p =
@@ -137,17 +136,6 @@ export function createFakeStorage(opts: FakeStorageOptions = {}) {
     read,
     write,
     delete: del,
-    async deletePrefix(prefix: string) {
-      let count = 0;
-      for (const k of [...store.keys()]) {
-        if (k.startsWith(prefix)) {
-          store.delete(k);
-          etags.delete(k);
-          count += 1;
-        }
-      }
-      return count;
-    },
     async exists(key: string) {
       return store.has(key);
     },

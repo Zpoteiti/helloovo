@@ -1,3 +1,4 @@
+import { isEnter } from "../../lib/keyboard";
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -26,7 +27,7 @@ import { PushNotificationsCard } from "./PushNotificationsCard";
 
 export function SettingsAccount() {
   const { t } = useI18n();
-  const { me, setMe, logout } = useAuth();
+  const { me, updateMe, logout } = useAuth();
   const queryClient = useQueryClient();
 
   const [name, setName] = useState(me?.user?.name ?? "");
@@ -50,15 +51,8 @@ export function SettingsAccount() {
     setTelemetryError(null);
     setTelemetryNotice(null);
     try {
-      const updated = await api.patchMe({ telemetryOptIn: next });
-      if (me) {
-        setMe({
-          ...me,
-          ...updated,
-          telemetryOptIn: next,
-        });
-      }
-      await queryClient.invalidateQueries({ queryKey: ["me"] });
+      const { telemetryOptIn } = await api.patchMe({ telemetryOptIn: next });
+      updateMe((current) => ({ ...current, telemetryOptIn }));
       setTelemetryNotice(t("settings.telemetrySaved"));
       window.setTimeout(() => setTelemetryNotice(null), 2500);
     } catch (err) {
@@ -77,15 +71,8 @@ export function SettingsAccount() {
     setProfileError(null);
     setProfileNotice(null);
     try {
-      const updated = await api.patchMe({ name: name.trim() });
-      if (me) {
-        setMe({
-          ...me,
-          ...updated,
-          user: updated?.user ?? { ...me.user, name: name.trim() },
-        });
-      }
-      await queryClient.invalidateQueries({ queryKey: ["me"] });
+      const { user } = await api.patchMe({ name: name.trim() });
+      updateMe((current) => ({ ...current, user: { ...current.user, name: user.name } }));
       setProfileNotice(t("settings.nameSaved"));
       window.setTimeout(() => setProfileNotice(null), 2500);
     } catch (err) {
@@ -104,10 +91,7 @@ export function SettingsAccount() {
     setProfileNotice(null);
     try {
       const nextImage = await action();
-      if (me) {
-        setMe({ ...me, user: { ...me.user, image: nextImage } });
-      }
-      await queryClient.invalidateQueries({ queryKey: ["me"] });
+      updateMe((current) => ({ ...current, user: { ...current.user, image: nextImage } }));
       setProfileNotice(t("settings.avatarUpdated"));
       window.setTimeout(() => setProfileNotice(null), 2500);
     } catch (err) {
@@ -375,7 +359,7 @@ export function SettingsAccount() {
               placeholder={t("settings.deleteAccountPlaceholder")}
               autoComplete="off"
               onKeyDown={(event) => {
-                if (event.key === "Enter" && emailMatches && !deleting) {
+                if (isEnter(event) && emailMatches && !deleting) {
                   void handleDeleteAccount();
                 }
               }}

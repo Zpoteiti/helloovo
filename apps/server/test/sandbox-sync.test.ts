@@ -1,12 +1,34 @@
-import { describe, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
 import {
+  SANDBOX_FALLBACK_MAX_FILE_BYTES,
   SandboxSyncSession,
+  packDirtyWorkspacesOnIdle,
   parseNulScanOutput,
   resolveSandboxMountPlans,
 } from "../src/agent/sandbox-sync.js";
 import type { AccessibleWorkspaceInfo } from "../src/security/access.js";
 import { createFakeStorage, sha256Hex as sha } from "./helpers/memory-storage.js";
-import { createFakeSandbox } from "./helpers/fake-sandbox.js";
+import { createFakeSandbox, installArchiveLuaSupport, makeTestMountPlan } from "./helpers/fake-sandbox.js";
+import { getRedisClient } from "../src/infra/redis.js";
+import {
+  archiveKeyForGen, getWorkspaceArchiveGen, getWorkspaceArchivePointer, invalidateWorkspaceArchive,
+  manifestKeyForGen, setWorkspaceArchivePointer,
+} from "../src/agent/workspace-archive-cache.js";
+
+// Keep quota accounting on the fixture's storage without contacting PostgreSQL.
+vi.mock("../src/db/index.js", async () => {
+  const { createPgMockDb } = await import("./helpers/mock-db.js");
+  const rows = [
+    ...["users/u1/workspace", "workspaces/empty", "workspaces/partial", "workspaces/concurrent",
+      "workspaces/relay"].map((storagePrefix) => ({ ownerUserId: "u1", storagePrefix })),
+    ...["workspaces/ws-rw", "workspaces/team"].map((storagePrefix) => ({ ownerUserId: "u-owner", storagePrefix })),
+  ];
+  return { db: createPgMockDb({ rowsForTable: () => rows }) };
+});
 
 function makeFakeStorage(initial: Record<string, string>) {
   return createFakeStorage({ initial });
@@ -237,6 +259,13 @@ describe("sandbox workspace sync", () => {
     expect(store.get("workspaces/team/gone.md")?.toString()).toBe("v2-must-not-delete");
     expect(pushed.warnings.length).toBeGreaterThanOrEqual(2);
 
+    // The final push on sandbox cleanup must make the same conflict decision.
+    const retry = await session.pushAll();
+    expect(retry).toMatchObject({ pushedFiles: 0, deletedFiles: 0 });
+    expect(retry.warnings).toEqual(pushed.warnings);
+    expect(store.get("workspaces/team/shared.md")?.toString()).toBe("v2-from-other-run");
+    expect(store.get("workspaces/team/gone.md")?.toString()).toBe("v2-must-not-delete");
+
     // Simulate python3 O_NOFOLLOW rejecting a symlink (exit 42) and oversize file (exit 44).
     const execOrig = sandbox.exec.bind(sandbox);
     sandbox.exec = async (cmd, opts) => {
@@ -259,6 +288,230 @@ describe("sandbox workspace sync", () => {
     expect(secPush.skippedFiles).toBeGreaterThanOrEqual(2);
     expect(store.has("workspaces/team/evil-link")).toBe(false);
     expect(store.has("workspaces/team/big.bin")).toBe(false);
+  });
+
+  it.each([true, false])("distinguishes a remote deletion from an empty file with HEAD=%s", async (hasHead) => {
+    const prefix = "workspaces/empty";
+    const plans = [makeTestMountPlan({ storagePrefix: prefix })];
+    const { store, storage, deletedKeys, writtenKeys } = createFakeStorage({
+      initial: { [`${prefix}/empty`]: "", [`${prefix}/removed`]: "before", [`${prefix}/both`]: "before" },
+    });
+    const { fs, sandbox } = createFakeSandbox();
+    const session = new SandboxSyncSession(sandbox, hasHead ? storage : { ...storage, head: undefined }, plans);
+    await session.pullAll();
+    fs.delete("/workspaces/default/empty");
+    fs.delete("/workspaces/default/both");
+    fs.set("/workspaces/default/removed", Buffer.from("local edit"));
+    store.delete(`${prefix}/both`);
+    store.delete(`${prefix}/removed`);
+
+    expect(await session.pushAll()).toMatchObject({ pushedFiles: 0, deletedFiles: 1 });
+    expect(await session.pushAll()).toMatchObject({ pushedFiles: 0, deletedFiles: 0 });
+    expect(deletedKeys).toEqual([`${prefix}/empty`]);
+    expect(writtenKeys).toEqual([]);
+    expect(store.size).toBe(0);
+  });
+
+  it("invalidates a mixed push without marking the conflicted sandbox synced or archiving it", async () => {
+    installArchiveLuaSupport();
+    const prefix = "workspaces/partial";
+    const plans = [makeTestMountPlan({ storagePrefix: prefix })];
+    const { fs, sandbox } = createFakeSandbox();
+    const key = `ovo:sandbox:gen:${sandbox.id}:${sha(prefix).slice(0, 16)}`;
+    const { storage, store, presignGet, presignPut } = createFakeStorage({
+      initial: { [`${prefix}/shared`]: "base", [`${prefix}/external`]: "base" },
+      includeEtagInList: true,
+    });
+    const session = new SandboxSyncSession(sandbox, storage, plans);
+    await session.pullAll();
+    expect(await getRedisClient().get(key)).toBe("0");
+    fs.set("/workspaces/default/shared", Buffer.from("ours"));
+    fs.set("/workspaces/default/new", Buffer.from("created"));
+    store.set(`${prefix}/shared`, Buffer.from("peer"));
+    store.set(`${prefix}/external`, Buffer.from("remote"));
+    await invalidateWorkspaceArchive(prefix);
+    expect(await session.pushAll()).toMatchObject({ pushedFiles: 1, skippedFiles: 1 });
+    expect(await getWorkspaceArchiveGen(prefix)).toBe(2);
+    expect(await getRedisClient().get(key)).toBeNull();
+    await session.refreshFromRemote();
+    expect(fs.get("/workspaces/default/external")?.toString()).toBe("remote");
+    expect(fs.get("/workspaces/default/shared")?.toString()).toBe("ours");
+    expect(await getRedisClient().get(key)).toBeNull();
+    expect(await session.pushAll()).toMatchObject({ pushedFiles: 0, skippedFiles: 1 });
+    expect(store.get(`${prefix}/shared`)?.toString()).toBe("peer");
+    expect(await packDirtyWorkspacesOnIdle(sandbox, { ...storage, presignGet, presignPut }, plans)).toBe(0);
+    expect(presignPut).not.toHaveBeenCalled();
+    expect(await getWorkspaceArchivePointer(prefix)).toBeNull();
+  });
+
+  it("refreshes unrelated remote changes after a successful local push", async () => {
+    const prefix = "workspaces/concurrent";
+    const plans = [makeTestMountPlan({ storagePrefix: prefix })];
+    const { fs, sandbox } = createFakeSandbox();
+    const { storage, store } = createFakeStorage({
+      initial: { [`${prefix}/external`]: "before" }, includeEtagInList: true,
+    });
+    const session = new SandboxSyncSession(sandbox, storage, plans);
+    await session.pullAll();
+    store.set(`${prefix}/external`, Buffer.from("after"));
+    await invalidateWorkspaceArchive(prefix);
+    fs.set("/workspaces/default/new", Buffer.from("local"));
+    expect(await session.pushAll()).toMatchObject({ pushedFiles: 1, skippedFiles: 0 });
+    expect((await session.refreshFromRemote()).pulledFiles).toBe(1);
+    expect(fs.get("/workspaces/default/external")?.toString()).toBe("after");
+    expect(store.get(`${prefix}/new`)?.toString()).toBe("local");
+  });
+
+  it.each(["before", "after"])("rejects a mismatched relay ETag when a peer writes %s the read", async (timing) => {
+    const prefix = "workspaces/relay";
+    const key = `${prefix}/doc`;
+    const { sandbox, fs } = createFakeSandbox();
+    const { storage, store, read, writtenKeys } = createFakeStorage({
+      initial: { [key]: "base" }, includeEtagInList: true,
+    });
+    storage.read = async (path) => {
+      if (timing === "before") store.set(key, Buffer.from("peer"));
+      const bytes = await read(path);
+      if (timing === "after") store.set(key, Buffer.from("peer"));
+      return bytes;
+    };
+    const session = new SandboxSyncSession(sandbox, storage, [makeTestMountPlan({ storagePrefix: prefix })]);
+    await session.pullAll();
+    storage.read = read;
+    expect(await getRedisClient().get(`ovo:sandbox:gen:${sandbox.id}:${sha(prefix).slice(0, 16)}`)).toBeNull();
+    expect(fs.get("/workspaces/default/doc")?.toString()).toBe(timing === "before" ? "peer" : "base");
+    // Reverting to the old list ETag is also a change from the bytes we pulled.
+    if (timing === "before") store.set(key, Buffer.from("base"));
+    fs.set("/workspaces/default/doc", Buffer.from("ours"));
+    expect(await session.pushAll()).toMatchObject({ pushedFiles: 0, skippedFiles: 1 });
+    expect(writtenKeys).toEqual([]);
+    expect(store.get(key)?.toString()).toBe(timing === "before" ? "base" : "peer");
+  });
+
+  it("confirms actual deletions on disk when scans omit oversized files, symlinks or an absent mount", async () => {
+    const prefix = "workspaces/disappeared";
+    const dir = mkdtempSync(join(tmpdir(), "ovo-delete-"));
+    const { storage, deletedKeys } = createFakeStorage({
+      initial: { [`${prefix}/big`]: "ok", [`${prefix}/link`]: "ok", [`${prefix}/gone`]: "ok" },
+    });
+    try {
+      const { sandbox } = createFakeSandbox({
+        extraExec(cmd) {
+          if (!cmd.includes(dir)) return;
+          const { status, stdout, stderr } = spawnSync("sh", ["-c", cmd], { encoding: "utf8" });
+          return { exitCode: status ?? 1, stdout, stderr };
+        },
+      });
+      sandbox.writeFile = async (path, bytes) => writeFileSync(path, bytes);
+      const session = new SandboxSyncSession(sandbox, storage, [
+        { ...makeTestMountPlan({ storagePrefix: prefix }), mountPath: dir },
+      ]);
+      await session.pullAll();
+      truncateSync(join(dir, "big"), SANDBOX_FALLBACK_MAX_FILE_BYTES + 1);
+      rmSync(join(dir, "gone"));
+      rmSync(join(dir, "link"));
+      symlinkSync("gone", join(dir, "link"));
+      expect(await session.pushAll()).toMatchObject({ deletedFiles: 1, skippedFiles: 2 });
+      rmSync(dir, { recursive: true });
+      expect((await session.pushAll()).deletedFiles).toBe(0);
+      expect(deletedKeys).toEqual([`${prefix}/gone`]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("allows only one simultaneous packer to publish each generation", async () => {
+    installArchiveLuaSupport();
+    const prefix = "workspaces/racing";
+    const plans = [makeTestMountPlan({ storagePrefix: prefix })];
+    const { storage, presignPut, deletedKeys, store } = createFakeStorage({
+      initial: { [`${prefix}/one`]: "downloaded" }, presign: true, includeEtagInList: true,
+    });
+    await Promise.all(["first", "second"].map(async (id) => {
+      const { sandbox } = createFakeSandbox({ id });
+      await new SandboxSyncSession(sandbox, storage, plans).pullAll();
+    }));
+    expect(presignPut).toHaveBeenCalledTimes(1);
+    expect(deletedKeys).toEqual([]);
+    expect((await getWorkspaceArchivePointer(prefix))?.gen).toBe(0);
+    expect(store.has(manifestKeyForGen(prefix, 0))).toBe(true);
+  });
+
+  it.each(["write", "cas"])("keeps a newly published same-generation archive after losing the %s race", async (failure) => {
+    installArchiveLuaSupport();
+    const prefix = "workspaces/winner";
+    const manifestKey = manifestKeyForGen(prefix, 0);
+    const archiveKey = archiveKeyForGen(prefix, 0);
+    const { sandbox } = createFakeSandbox();
+    const { storage, write, deletedKeys, store } = createFakeStorage({
+      initial: { [`${prefix}/one`]: "downloaded" }, presign: true, includeEtagInList: true,
+    });
+    storage.write = async (key, data) => {
+      await write(key, data);
+      // A sibling published after our lease expired, before we could commit.
+      store.set(archiveKey, Buffer.from("peer tarball"));
+      await setWorkspaceArchivePointer(prefix, { gen: 0, archiveKey, manifestKey }, 0);
+      if (failure === "write") throw new Error("lost acknowledgement");
+    };
+    const session = new SandboxSyncSession(sandbox, storage, [makeTestMountPlan({ storagePrefix: prefix })]);
+    await session.pullAll();
+    expect(deletedKeys).toEqual([]);
+    expect(store.has(manifestKey)).toBe(true);
+    expect(store.get(archiveKey)?.toString()).toBe("peer tarball");
+  });
+
+  it.each(["edit", "delete", "extra", "list-error", "over-budget", "over-bytes"])(
+    "rejects an unverified idle snapshot even with a current generation (%s)", async (difference) => {
+      installArchiveLuaSupport();
+      const prefix = "workspaces/unverified";
+      const plans = [makeTestMountPlan({ storagePrefix: prefix })];
+      const { fs, sandbox, setScanOverride } = createFakeSandbox();
+      const { storage, read, presignGet, presignPut } = createFakeStorage({
+        initial: Object.fromEntries(Array.from({ length: difference === "over-budget" ? 21 : 2 },
+          (_, i) => [`${prefix}/doc${i}`, "peer"])),
+        includeEtagInList: true,
+      });
+      await new SandboxSyncSession(sandbox, storage, plans).pullAll();
+      read.mockClear();
+      if (difference === "edit") fs.set("/workspaces/default/doc0", Buffer.from("ours"));
+      if (difference === "delete") fs.delete("/workspaces/default/doc0");
+      if (difference === "extra") fs.set("/workspaces/default/extra", Buffer.from("ours"));
+      if (difference === "list-error") storage.list = async () => { throw new Error("R2 unavailable"); };
+      if (difference === "over-bytes") {
+        const size = SANDBOX_FALLBACK_MAX_FILE_BYTES + 1;
+        storage.list = async () => [{ key: `${prefix}/doc0`, size }];
+        setScanOverride((cmd) => cmd.includes("__OVO_SIZES__")
+          ? [sha("peer"), String(size), "doc0", ""].join("\0") : null);
+      }
+      expect(await packDirtyWorkspacesOnIdle(sandbox, { ...storage, presignGet, presignPut }, plans)).toBe(0);
+      expect(presignPut).not.toHaveBeenCalled();
+      if (difference.startsWith("over-")) expect(read).not.toHaveBeenCalled();
+    },
+  );
+
+  it("reuses matching ETags from the previous manifest and verifies only changed bytes on idle", async () => {
+    installArchiveLuaSupport();
+    const prefix = "workspaces/verified";
+    const plans = [makeTestMountPlan({ storagePrefix: prefix })];
+    const { sandbox } = createFakeSandbox();
+    const manifestKey = manifestKeyForGen(prefix, 0);
+    const stable = { hash: sha("stable"), size: 6, etag: `etag-${sha("stable").slice(0, 8)}` };
+    const { storage, read, presignGet, presignPut, store } = createFakeStorage({
+      initial: {
+        [`${prefix}/kept`]: "stable", [`${prefix}/new`]: "new",
+        [manifestKey]: JSON.stringify({ gen: 0, files: { kept: stable } }),
+      },
+      includeEtagInList: true,
+    });
+    await setWorkspaceArchivePointer(prefix, { gen: 0, archiveKey: archiveKeyForGen(prefix, 0), manifestKey }, 0);
+    await invalidateWorkspaceArchive(prefix);
+    await new SandboxSyncSession(sandbox, storage, plans).pullAll();
+    read.mockClear();
+    expect(await packDirtyWorkspacesOnIdle(sandbox, { ...storage, presignGet, presignPut }, plans)).toBe(1);
+    expect(read.mock.calls).toEqual([[manifestKey], [`${prefix}/new`]]);
+    expect(JSON.parse(store.get(manifestKeyForGen(prefix, 1))!.toString())).toMatchObject({
+      gen: 1, files: { kept: stable, new: { hash: sha("new"), size: 3 } },
+    });
   });
 
   it("uploads changed files concurrently and re-probes direct transfer after tools are installed", async () => {
@@ -299,7 +552,7 @@ describe("sandbox workspace sync", () => {
         name: "Default",
         storagePrefix: "users/u1/workspace",
         ownerUserId: "u1",
-        role: "owner",
+        role: "admin",
         writable: true,
         isDefault: true,
       },

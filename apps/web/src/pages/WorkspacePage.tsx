@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { isEnter } from "../lib/keyboard";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DragEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -25,7 +26,7 @@ import { useAuth } from "../lib/auth";
 import { formatBytes } from "../lib/format";
 import { useClickOutside } from "../lib/hooks";
 import { useI18n } from "../lib/i18n";
-import type { FileEntry } from "../lib/types";
+import type { FileEntry, Workspace } from "../lib/types";
 import {
   Badge,
   Button,
@@ -103,27 +104,9 @@ export function WorkspacePage() {
     sortMenuOpen,
   );
 
-  useEffect(() => {
-    if (workspaces.length === 0) {
-      setWorkspaceId(null);
-      return;
-    }
-    if (!workspaceId || !workspaces.some((item) => item.id === workspaceId)) {
-      setWorkspaceId(workspaces[0]?.id ?? null);
-    }
-  }, [workspaces, workspaceId]);
-
-  const workspace = workspaces.find((item) => item.id === workspaceId) ?? null;
-  const readOnly = Boolean(workspace?.readOnly || workspace?.role === "viewer");
-  const canTransferWorkspace = Boolean(
-    workspace &&
-      !workspace.isDefault &&
-      !readOnly &&
-      !isSharedWorkspace(workspace, currentUserId) &&
-      (!workspace.ownerUserId || workspace.ownerUserId === currentUserId),
-  );
-
-  useEffect(() => {
+  const selectWorkspace = useCallback((id: string | null) => {
+    if (id === workspaceId) return;
+    setWorkspaceId(id);
     setPath("");
     setFilter("");
     setSelectedFile(null);
@@ -139,9 +122,25 @@ export function WorkspacePage() {
     }
   }, [workspaceId]);
 
+  useEffect(() => {
+    if (!workspaces.some((item) => item.id === workspaceId)) {
+      selectWorkspace(workspaces[0]?.id ?? null);
+    }
+  }, [workspaces, workspaceId, selectWorkspace]);
+
+  const workspace = workspaces.find((item) => item.id === workspaceId) ?? null;
+  const readOnly = Boolean(workspace?.readOnly || workspace?.role === "viewer");
+  const canTransferWorkspace = Boolean(
+    workspace &&
+      !workspace.isDefault &&
+      !readOnly &&
+      !isSharedWorkspace(workspace, currentUserId) &&
+      (!workspace.ownerUserId || workspace.ownerUserId === currentUserId),
+  );
+
   const filesQuery = useQuery({
     queryKey: ["files", workspaceId, path],
-    queryFn: () => api.listFiles(workspaceId as string, path),
+    queryFn: ({ signal }) => api.listFiles(workspaceId as string, path, "", signal),
     enabled: Boolean(workspaceId),
     staleTime: 8_000,
     retry: false,
@@ -180,9 +179,12 @@ export function WorkspacePage() {
     setSortMenuOpen(false);
   };
 
-  const refreshFiles = () => {
-    if (!workspaceId) return;
+  const refreshDirectory = () => {
     void queryClient.invalidateQueries({ queryKey: ["files", workspaceId, path] });
+  };
+
+  const refreshFiles = () => {
+    refreshDirectory();
     void queryClient.invalidateQueries({ queryKey: ["workspaces"] });
   };
 
@@ -202,13 +204,14 @@ export function WorkspacePage() {
           file,
           file.type || "application/octet-stream",
         );
+        void queryClient.invalidateQueries({ queryKey: ["fileContent", workspaceId, target] });
       }
       setNotice(t("workspace.uploaded"));
-      refreshFiles();
     } catch (err) {
       setError(errorText(err, t("workspace.uploadFailed")));
     } finally {
       setUploading(false);
+      refreshDirectory();
     }
   };
 
@@ -223,7 +226,7 @@ export function WorkspacePage() {
       await api.putFileContent(workspaceId, `${base}/.keep`, "", "text/plain");
       setFolderName("");
       setFolderOpen(false);
-      refreshFiles();
+      refreshDirectory();
     } catch (err) {
       setError(errorText(err, t("common.error")));
     }
@@ -236,8 +239,11 @@ export function WorkspacePage() {
     setError(null);
     try {
       const created = await api.createWorkspace({ name });
-      await queryClient.invalidateQueries({ queryKey: ["workspaces"] });
-      if (created?.id) setWorkspaceId(created.id);
+      queryClient.setQueryData<Workspace[]>(["workspaces"], (rows) =>
+        rows && [...rows.filter((row) => row.id !== created.id), created],
+      );
+      selectWorkspace(created.id);
+      void queryClient.invalidateQueries({ queryKey: ["workspaces"] });
       setNewWsName("");
       setNewWsOpen(false);
     } catch (err) {
@@ -254,11 +260,12 @@ export function WorkspacePage() {
     setNotice(null);
     try {
       await api.deleteFile(workspaceId, entry.path);
+      queryClient.removeQueries({ queryKey: ["fileContent", workspaceId, entry.path] });
       if (selectedFile?.path === entry.path) setSelectedFile(null);
       setConfirmPath(null);
       setDeleteTarget(null);
       setNotice(t("workspace.deleteSuccess"));
-      refreshFiles();
+      refreshDirectory();
     } catch (err) {
       setError(errorText(err, t("common.error")));
     } finally {
@@ -292,9 +299,12 @@ export function WorkspacePage() {
     try {
       await api.deleteWorkspace(workspace.id);
       setDeleteWsOpen(false);
-      setWorkspaceId(null);
+      queryClient.setQueryData<Workspace[]>(["workspaces"], (rows) =>
+        rows?.filter((row) => row.id !== workspace.id),
+      );
+      selectWorkspace(workspaces.find((row) => row.id !== workspace.id)?.id ?? null);
       setNotice(t("workspace.deleted"));
-      await queryClient.invalidateQueries({ queryKey: ["workspaces"] });
+      void queryClient.invalidateQueries({ queryKey: ["workspaces"] });
     } catch (err) {
       setError(errorText(err, t("common.error")));
     } finally {
@@ -393,7 +403,7 @@ export function WorkspacePage() {
                       <button
                         key={item.id}
                         type="button"
-                        onClick={() => setWorkspaceId(item.id)}
+                        onClick={() => selectWorkspace(item.id)}
                         className={cn(
                           "inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-xs font-medium whitespace-nowrap transition-colors",
                           active
@@ -464,7 +474,7 @@ export function WorkspacePage() {
           <div className="hidden flex-wrap items-center gap-2 border-b border-border bg-surface/40 px-4 py-2.5 md:flex">
             <Select
               value={workspaceId ?? ""}
-              onChange={(event) => setWorkspaceId(event.target.value || null)}
+              onChange={(event) => selectWorkspace(event.target.value || null)}
               disabled={workspaces.length === 0}
               className="h-8 w-auto min-w-[160px] max-w-[230px] text-xs"
               aria-label={t("workspace.selectWorkspace")}
@@ -793,6 +803,7 @@ export function WorkspacePage() {
         ) : null}
 
         <WorkspaceMiniChat
+          key={workspace?.id}
           workspace={workspace}
           activeFile={selectedFile}
           collapsed={!miniOpen}
@@ -901,7 +912,7 @@ export function WorkspacePage() {
             placeholder={t("workspace.folderName")}
             autoFocus
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              if (isEnter(event)) {
                 void createFolder();
               }
             }}

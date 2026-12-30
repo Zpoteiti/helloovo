@@ -42,7 +42,7 @@ export function ResourceShareDialog({
   const zh = lang === "zh";
   const roles = ROLE_OPTIONS_BY_TYPE[resourceType];
 
-  const [draft, setDraft] = useState<ResourceShareEntry[]>([]);
+  const [edits, setEdits] = useState<ResourceShareEntry[]>();
   const [targetType, setTargetType] = useState<"org" | "org_group" | "user">("org");
   const [targetId, setTargetId] = useState("");
   const [role, setRole] = useState<"viewer" | "editor" | "operator" | "admin">(roles[0]!);
@@ -63,9 +63,11 @@ export function ResourceShareDialog({
     retry: false,
   });
 
+  const draft = edits ?? sharesQuery.data ?? [];
+  const ready = sharesQuery.isSuccess && !sharesQuery.isFetching;
   useEffect(() => {
-    if (sharesQuery.data) setDraft(sharesQuery.data);
-  }, [sharesQuery.data]);
+    setEdits(undefined);
+  }, [open, resourceType, resourceId]);
 
   useEffect(() => {
     if (!open) {
@@ -99,33 +101,23 @@ export function ResourceShareDialog({
   const addEntry = () => {
     if (!targetId) return;
     const option = options.find((o) => o.id === targetId);
-    setDraft((prev) => {
-      const next = prev.filter(
-        (item) => !(item.targetType === targetType && item.targetId === targetId),
-      );
-      next.push({
-        targetType,
-        targetId,
-        role,
-        targetLabel: option?.label ?? targetId,
-      });
-      return next;
-    });
+    setEdits([
+      ...draft.filter((item) => item.targetType !== targetType || item.targetId !== targetId),
+      { targetType, targetId, role, targetLabel: option?.label ?? targetId },
+    ]);
   };
 
   const removeEntry = (entry: ResourceShareEntry) => {
-    setDraft((prev) =>
-      prev.filter(
-        (item) => !(item.targetType === entry.targetType && item.targetId === entry.targetId),
-      ),
-    );
+    setEdits(draft.filter(
+      (item) => item.targetType !== entry.targetType || item.targetId !== entry.targetId,
+    ));
   };
 
   const handleSave = async () => {
     setSaving(true);
     setError(null);
     try {
-      await api.putResourceShares(
+      const { shares } = await api.putResourceShares(
         resourceType,
         resourceId,
         draft.map((item) => ({
@@ -134,11 +126,9 @@ export function ResourceShareDialog({
           role: item.role,
         })),
       );
-      await queryClient.invalidateQueries({ queryKey: ["shares", resourceType, resourceId] });
-      await queryClient.invalidateQueries({ queryKey: ["devices"] });
-      await queryClient.invalidateQueries({ queryKey: ["workspaces"] });
-      await queryClient.invalidateQueries({ queryKey: ["credentials"] });
-      await queryClient.invalidateQueries({ queryKey: ["voice-models"] });
+      const queryKey = ["shares", resourceType, resourceId];
+      await queryClient.cancelQueries({ queryKey });
+      queryClient.setQueryData(queryKey, shares);
       onSaved?.();
       onClose();
     } catch (err) {
@@ -169,7 +159,7 @@ export function ResourceShareDialog({
           <Button variant="ghost" onClick={onClose} disabled={saving}>
             {zh ? "取消" : "Cancel"}
           </Button>
-          <Button variant="primary" onClick={() => void handleSave()} disabled={saving}>
+          <Button variant="primary" onClick={() => void handleSave()} disabled={saving || !ready}>
             {saving ? <Spinner className="h-3.5 w-3.5" /> : <Share2 className="h-3.5 w-3.5" />}
             {zh ? "保存" : "Save"}
           </Button>
@@ -232,13 +222,15 @@ export function ResourceShareDialog({
               ))}
             </Select>
           </Field>
-          <Button size="sm" variant="secondary" onClick={addEntry} disabled={!targetId}>
+          <Button size="sm" variant="secondary" onClick={addEntry} disabled={saving || !ready || !targetId}>
             <Plus className="h-3.5 w-3.5" />
             {zh ? "添加" : "Add"}
           </Button>
         </div>
 
-        {sharesQuery.isLoading || targetsQuery.isLoading ? (
+        {sharesQuery.isError || targetsQuery.isError ? (
+          <InlineAlert tone="error">{t("common.networkError")}</InlineAlert>
+        ) : sharesQuery.isLoading || targetsQuery.isLoading ? (
           <div className="flex items-center gap-2 py-4 text-xs text-muted">
             <Spinner className="h-3.5 w-3.5" />
             {zh ? "加载中..." : "Loading..."}
@@ -263,10 +255,11 @@ export function ResourceShareDialog({
                 <div className="flex shrink-0 items-center gap-2">
                   <Select
                     value={entry.role}
+                    disabled={saving || !ready}
                     onChange={(event) => {
                       const nextRole = event.target.value as ResourceShareEntry["role"];
-                      setDraft((prev) =>
-                        prev.map((item) =>
+                      setEdits(
+                        draft.map((item) =>
                           item.targetType === entry.targetType && item.targetId === entry.targetId
                             ? { ...item, role: nextRole }
                             : item,
@@ -284,6 +277,7 @@ export function ResourceShareDialog({
                   <Button
                     size="iconSm"
                     variant="ghost"
+                    disabled={saving || !ready}
                     onClick={() => removeEntry(entry)}
                     title={zh ? "撤销共享" : "Revoke"}
                   >

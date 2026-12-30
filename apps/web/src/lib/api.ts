@@ -62,7 +62,7 @@ import type {
   Workspace,
 } from "./types";
 
-import { ApiError, asArray, fetchResponse, getList, normalizeConversation, normalizeMessage, normalizeMessagesWithToolResults, request } from "./api-core";
+import { asArray, fetchResponse, getList, normalizeConversation, normalizeMessage, normalizeMessagesWithToolResults, request } from "./api-core";
 export { ApiError, attachmentRawUrl, errorText } from "./api-core";
 
 export const api = {
@@ -176,9 +176,10 @@ export const api = {
       method: "POST",
       body: input,
     }),
-  getMessages: async (conversationId: string): Promise<MessagesResponse> => {
+  getMessages: async (conversationId: string, signal?: AbortSignal): Promise<MessagesResponse> => {
     const raw = await request<Partial<MessagesResponse>>(
       `/api/conversations/${encodeURIComponent(conversationId)}/messages`,
+      { signal },
     );
     return {
       messages: normalizeMessagesWithToolResults(asArray(raw.messages)),
@@ -200,13 +201,14 @@ export const api = {
       body: patch,
     }),
   sendMessage: (conversationId: string, input: SendMessageInput) =>
-    request<{ runId: string; messageId?: string; queued?: boolean }>(
+    request<{ runId: string; messageId: string; queued: boolean }>(
       `/api/conversations/${encodeURIComponent(conversationId)}/messages`,
       { method: "POST", body: input },
     ),
-  getPendingMessages: async (conversationId: string): Promise<PendingMessageItem[]> => {
+  getPendingMessages: async (conversationId: string, signal?: AbortSignal): Promise<PendingMessageItem[]> => {
     const raw = await request<{ items?: PendingMessageItem[] }>(
       `/api/conversations/${encodeURIComponent(conversationId)}/pending-messages`,
+      { signal },
     );
     return asArray<PendingMessageItem>(raw.items);
   },
@@ -425,10 +427,11 @@ export const api = {
     days = 30,
     orgId?: string,
     bucket: "day" | "week" | "month" = "day",
+    signal?: AbortSignal,
   ): Promise<UsageResponse> => {
     const params = new URLSearchParams({ days: String(days), bucket });
     if (orgId) params.set("orgId", orgId);
-    const raw = await request<Partial<UsageResponse>>(`/api/usage?${params.toString()}`);
+    const raw = await request<Partial<UsageResponse>>(`/api/usage?${params.toString()}`, { signal });
     return {
       bucket: raw.bucket ?? bucket,
       totals: raw.totals ?? {},
@@ -525,7 +528,7 @@ export const api = {
     request<{ ok: boolean }>(`/api/workspaces/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
-  listFiles: (workspaceId: string, path = "", q = "") => {
+  listFiles: (workspaceId: string, path = "", q = "", signal?: AbortSignal) => {
     const params = new URLSearchParams();
     if (path) params.set("path", path);
     if (q) params.set("q", q);
@@ -533,13 +536,15 @@ export const api = {
     return getList<FileEntry>(
       `/api/workspaces/${encodeURIComponent(workspaceId)}/files${suffix}`,
       ["entries", "files", "items"],
+      signal,
     );
   },
   getFileRawUrl: (workspaceId: string, path: string, download = false): string =>
     `/api/workspaces/${encodeURIComponent(workspaceId)}/files/raw?path=${encodeURIComponent(path)}${download ? "&download=1" : ""}`,
-  getFileContent: async (workspaceId: string, path: string): Promise<FileContentResponse> => {
+  getFileContent: async (workspaceId: string, path: string, signal?: AbortSignal): Promise<FileContentResponse> => {
     const res = await fetchResponse(
       `/api/workspaces/${encodeURIComponent(workspaceId)}/files/content?path=${encodeURIComponent(path)}`,
+      { signal },
     );
     const contentType = res.headers.get("content-type") ?? "";
     if (contentType.includes("application/json")) {

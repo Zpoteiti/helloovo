@@ -46,7 +46,6 @@ import {
   buildModelsMenuService,
   getLastUsedModelForUser,
   listCallableModelsForUser,
-  setUserDefaultModel,
   type ModelsMenuService,
 } from "./models-menu.js";
 import {
@@ -174,7 +173,6 @@ function extractTextFromParts(parts: unknown[]): string {
 function attachmentResolver(
   connection: ChannelConnectionLike,
   credentials: Record<string, unknown>,
-  event: ChannelInboundEvent,
 ): ((attachment: InboundAttachment) => Promise<{
   url: string;
   filename?: string;
@@ -225,10 +223,7 @@ export class ChannelIngressService {
     return `${connection.id}:${event.externalChatId}:${event.externalUserId}`;
   }
 
-  private getMenu(
-    connection: ChannelConnectionLike,
-    event: ChannelInboundEvent,
-  ): ModelsMenuService {
+  private getMenu(connection: ChannelConnectionLike): ModelsMenuService {
     const kind = connection.channelType;
     let menu = this.menus.get(kind);
     if (!menu) {
@@ -240,7 +235,6 @@ export class ChannelIngressService {
     }
     // Page size override is fixed at service creation; channel kind instances
     // are cached per kind to keep pending menu state consistent.
-    void event;
     return menu;
   }
 
@@ -599,13 +593,7 @@ export class ChannelIngressService {
           minSeq: conversation.topicStartSeq,
         });
         const active = rows.filter((row) => row.supersededBySeq === null);
-        let lastUserIndex = -1;
-        for (let i = active.length - 1; i >= 0; i -= 1) {
-          if (active[i]!.role === "user") {
-            lastUserIndex = i;
-            break;
-          }
-        }
+        const lastUserIndex = active.findLastIndex((row) => row.role === "user");
         const target = active[lastUserIndex];
         if (!target) return "↩️ Nothing to undo.";
         const nextSeq = (rows[rows.length - 1]?.seq ?? 0) + 1;
@@ -732,82 +720,40 @@ export class ChannelIngressService {
       const linkedUserId = identity.userId;
       const text = event.text ?? "";
 
-      // 1) Interactive model menu callbacks (approvals are always confirmed on web/PWA).
-      if (event.callbackData) {
-        if (
-          linkedUserId &&
-          event.callbackData.startsWith("ovo:menu:") &&
-          !event.isGroup
-        ) {
-          const menuText = event.callbackData.slice("ovo:menu:".length);
-          const menu = this.getMenu(connection, event);
-          const result = await menu.handlePendingInput({
-            key: this.menuKey(connection, event),
-            userId: linkedUserId,
-            text: menuText,
-            activeOrgId: connection.orgId,
-          });
-          if (result) {
-            if (result.selectedModel) {
-              await setUserDefaultModel(linkedUserId, result.selectedModel, {
-                conversationId: conversation.id,
-              });
-            }
-            await this.sendText(connection, credentials, event, result.reply, {
-              replyMarkup: result.replyMarkup,
-              components: result.components,
-            });
-            return {
-              handled: true,
-              reason: "model_menu",
-              conversationId: conversation.id,
-              linkedUserId,
-              reply: result.reply,
-            };
-          }
-        }
-        return {
-          handled: true,
-          reason: "callback_ignored",
-          conversationId: conversation.id,
-          linkedUserId,
+      const menuKey = this.menuKey(connection, event);
+      const handleMenu = async (userId: string, value: string, callback = false): Promise<ChannelOutcome | null> => {
+        const menu = this.getMenu(connection);
+        const input = {
+          key: menuKey, userId, text: value, activeOrgId: connection.orgId, conversationId: conversation.id,
         };
+        const result = await menu.handlePendingInput(input)
+          ?? (callback ? null : await menu.handleSlashCommand(input));
+        if (!result) return null;
+        await this.sendText(connection, credentials, event, result.reply, result);
+        return {
+          handled: true, reason: "model_menu", conversationId: conversation.id, linkedUserId: userId, reply: result.reply,
+        };
+      };
+
+      // Only direct messages may activate menu callbacks. Approvals stay in the web UI.
+      if (event.callbackData) {
+        if (linkedUserId && !event.isGroup && event.callbackData.startsWith("ovo:menu:")) {
+          const outcome = await handleMenu(linkedUserId, event.callbackData.slice("ovo:menu:".length), true);
+          if (outcome) return outcome;
+        }
+        return { handled: true, reason: "callback_ignored", conversationId: conversation.id, linkedUserId };
       }
 
       // 2) DM /bind and unlinked org-bot DMs.
       if (!event.isGroup) {
         const dmCmd = text.trim().toLowerCase();
-        if (dmCmd === "/bind" || dmCmd === "bind") {
-          if (linkedUserId) {
-            const msg = "Your account is already linked to HelloOvO.";
-            await this.sendText(connection, credentials, event, msg);
-            return {
-              handled: true,
-              reason: "already_linked",
-              conversationId: conversation.id,
-              linkedUserId,
-              reply: msg,
-            };
-          }
-          const token = createBindToken({
-            connectionId: connection.id,
-            platformUserId: event.externalUserId,
-            orgId: connection.orgId,
-            channelType: connection.channelType,
-            displayName: event.displayName,
-          });
-          const url = buildBindUrl(config.publicBaseUrl, token);
-          const msg = `Hi ${event.displayName}! Open this link to connect your HelloOvO account (expires in 15 minutes): ${url}`;
-          await this.sendText(connection, credentials, event, msg);
-          return {
-            handled: true,
-            reason: "bind_link_sent",
-            conversationId: conversation.id,
-            linkedUserId: null,
-            reply: msg,
-          };
+        const bindingRequested = dmCmd === "/bind" || dmCmd === "bind";
+        if (bindingRequested && linkedUserId) {
+          const reply = "Your account is already linked to HelloOvO.";
+          await this.sendText(connection, credentials, event, reply);
+          return { handled: true, reason: "already_linked", conversationId: conversation.id, linkedUserId, reply };
         }
-        if (!isPersonal && connection.orgId && !linkedUserId) {
+        if (!linkedUserId && (bindingRequested || (!isPersonal && connection.orgId))) {
           const token = createBindToken({
             connectionId: connection.id,
             platformUserId: event.externalUserId,
@@ -816,15 +762,12 @@ export class ChannelIngressService {
             displayName: event.displayName,
           });
           const url = buildBindUrl(config.publicBaseUrl, token);
-          const msg = `Hi ${event.displayName}! To use this bot, link your HelloOvO account first (expires in 15 minutes): ${url}`;
-          await this.sendText(connection, credentials, event, msg);
-          return {
-            handled: true,
-            reason: "bind_link_sent",
-            conversationId: conversation.id,
-            linkedUserId: null,
-            reply: msg,
-          };
+          const prompt = bindingRequested
+            ? "Open this link to connect your HelloOvO account"
+            : "To use this bot, link your HelloOvO account first";
+          const reply = `Hi ${event.displayName}! ${prompt} (expires in 15 minutes): ${url}`;
+          await this.sendText(connection, credentials, event, reply);
+          return { handled: true, reason: "bind_link_sent", conversationId: conversation.id, linkedUserId: null, reply };
         }
       }
 
@@ -845,104 +788,34 @@ export class ChannelIngressService {
         }
       }
 
-      // 4) Unlinked strangers in group chats: background context only, no runs/tools.
-      if (event.isGroup && !linkedUserId) {
+      // Unlinked and non-member group speakers may contribute context, never a run.
+      const nonMember = event.isGroup && linkedUserId && binding.orgId
+        && !(await requireOrgMember(linkedUserId, binding.orgId, db));
+      if (!linkedUserId || nonMember) {
+        const origin = { conversationId: conversation.id, linkedUserId: null };
+        if (!event.isGroup) return { ...origin, handled: false, reason: "unlinked_ignored" };
         const wrapped = wrapUntrustedExternalSpeaker(event.displayName, text);
-        const stored = await this.appendContextMessage(
-          conversation.id,
-          null,
-          wrapped,
-          event,
-          true,
-        );
+        const stored = await this.appendContextMessage(conversation.id, null, wrapped, event, true);
         if (event.mentionedBot) {
-          const hintKey = `${connection.id}:${event.externalChatId}:${event.externalUserId}`;
-          const cooldownMs =
-            getNumber(connection.configJson, "bindHintCooldownSeconds", 300) *
-            1000;
-          if (this.unlinkedHintCooldown.tryAcquire(hintKey, now, cooldownMs)) {
-            await this.sendText(
-              connection,
-              credentials,
-              event,
-              STATIC_UNLINKED_GROUP_HINT,
-              { replyToMessageId: event.platformMessageId },
-            );
+          const cooldownMs = getNumber(connection.configJson, "bindHintCooldownSeconds", 300) * 1000;
+          if (this.unlinkedHintCooldown.tryAcquire(menuKey, now, cooldownMs)) {
+            await this.sendText(connection, credentials, event, STATIC_UNLINKED_GROUP_HINT, {
+              replyToMessageId: event.platformMessageId,
+            });
           }
-          return {
-            handled: true,
-            reason: "unlinked_hint",
-            conversationId: conversation.id,
-            linkedUserId: null,
-            messageId: stored.id,
-          };
         }
+        const speaker = nonMember ? "non_org_member" : "unlinked";
         return {
-          handled: false,
-          reason: "unlinked_context_only",
-          conversationId: conversation.id,
-          linkedUserId: null,
+          ...origin,
+          handled: event.mentionedBot,
+          reason: `${speaker}_${event.mentionedBot ? "hint" : "context_only"}`,
           messageId: stored.id,
         };
       }
 
-      if (!linkedUserId) {
-        return {
-          handled: false,
-          reason: "unlinked_ignored",
-          conversationId: conversation.id,
-          linkedUserId: null,
-        };
-      }
-
-      // 4b) Org-bound group chats require active membership in that organization.
-      if (event.isGroup && binding.orgId) {
-        const isOrgMember = await requireOrgMember(linkedUserId, binding.orgId, db);
-        if (!isOrgMember) {
-          const wrapped = wrapUntrustedExternalSpeaker(event.displayName, text);
-          const stored = await this.appendContextMessage(
-            conversation.id,
-            null,
-            wrapped,
-            event,
-            true,
-          );
-          if (event.mentionedBot) {
-            const hintKey = `${connection.id}:${event.externalChatId}:${event.externalUserId}`;
-            const cooldownMs =
-              getNumber(connection.configJson, "bindHintCooldownSeconds", 300) *
-              1000;
-            if (this.unlinkedHintCooldown.tryAcquire(hintKey, now, cooldownMs)) {
-              await this.sendText(
-                connection,
-                credentials,
-                event,
-                STATIC_UNLINKED_GROUP_HINT,
-                { replyToMessageId: event.platformMessageId },
-              );
-            }
-            return {
-              handled: true,
-              reason: "non_org_member_hint",
-              conversationId: conversation.id,
-              linkedUserId: null,
-              messageId: stored.id,
-            };
-          }
-          return {
-            handled: false,
-            reason: "non_org_member_context_only",
-            conversationId: conversation.id,
-            linkedUserId: null,
-            messageId: stored.id,
-          };
-        }
-      }
-
       // 5) Group gating for linked speakers (mention-only).
       if (event.isGroup) {
-        const menu = this.getMenu(connection, event);
-        const menuKey = this.menuKey(connection, event);
+        const menu = this.getMenu(connection);
         const bypassForMenu =
           menu.hasPending(menuKey) && isMenuNavigationText(text);
         if (!event.mentionedBot && !bypassForMenu) {
@@ -964,56 +837,8 @@ export class ChannelIngressService {
 
       // 6) Commands and stateful /models menu for linked users.
       {
-        const menu = this.getMenu(connection, event);
-        const menuKey = this.menuKey(connection, event);
-        const pendingResult = await menu.handlePendingInput({
-          key: menuKey,
-          userId: linkedUserId,
-          text,
-          activeOrgId: connection.orgId,
-        });
-        if (pendingResult) {
-          if (pendingResult.selectedModel) {
-            await setUserDefaultModel(linkedUserId, pendingResult.selectedModel, {
-              conversationId: conversation.id,
-            });
-          }
-          await this.sendText(connection, credentials, event, pendingResult.reply, {
-            replyMarkup: pendingResult.replyMarkup,
-            components: pendingResult.components,
-          });
-          return {
-            handled: true,
-            reason: "model_menu",
-            conversationId: conversation.id,
-            linkedUserId,
-            reply: pendingResult.reply,
-          };
-        }
-        const modelsResult = await menu.handleSlashCommand({
-          key: menuKey,
-          userId: linkedUserId,
-          text: text.trim(),
-          activeOrgId: connection.orgId,
-        });
-        if (modelsResult) {
-          if (modelsResult.selectedModel) {
-            await setUserDefaultModel(linkedUserId, modelsResult.selectedModel, {
-              conversationId: conversation.id,
-            });
-          }
-          await this.sendText(connection, credentials, event, modelsResult.reply, {
-            replyMarkup: modelsResult.replyMarkup,
-            components: modelsResult.components,
-          });
-          return {
-            handled: true,
-            reason: "model_menu",
-            conversationId: conversation.id,
-            linkedUserId,
-            reply: modelsResult.reply,
-          };
-        }
+        const outcome = await handleMenu(linkedUserId, text);
+        if (outcome) return outcome;
         const commandMatch = text
           .trim()
           .match(/^\/([a-zA-Z]+)(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]*))?$/);
@@ -1049,7 +874,7 @@ export class ChannelIngressService {
         channelType: connection.channelType,
         connectionId: connection.id,
         fetchImpl: this.fetchImpl,
-        resolveAttachmentUrl: attachmentResolver(connection, credentials, event),
+        resolveAttachmentUrl: attachmentResolver(connection, credentials),
       });
       let parts: unknown[] = [];
       const speakerPrefix = event.isGroup ? `[${event.displayName}]: ` : "";

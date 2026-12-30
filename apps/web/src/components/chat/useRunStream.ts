@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { streamRun } from "../../lib/sse";
+import { followRun } from "../../lib/sse";
 import type {
   AskQuestionPrompt,
   AskQuestionRequestedEvent,
@@ -31,23 +31,6 @@ interface RunStreamOptions {
   onDisconnect?: (runId: string) => void;
 }
 
-const STREAM_RETRY_DELAYS_MS = [400, 800, 1500, 2500, 4000] as const;
-
-function waitWithSignal(ms: number, signal: AbortSignal): Promise<boolean> {
-  if (signal.aborted) return Promise.resolve(false);
-  return new Promise((resolve) => {
-    const timer = window.setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve(true);
-    }, ms);
-    const onAbort = () => {
-      window.clearTimeout(timer);
-      resolve(false);
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
 export function useRunStream(options: RunStreamOptions) {
   const optionsRef = useRef(options);
   optionsRef.current = options;
@@ -56,7 +39,6 @@ export function useRunStream(options: RunStreamOptions) {
   const [streaming, setStreaming] = useState(false);
   const liveRef = useRef<LiveRun | null>(null);
   const abortRef = useRef<AbortController | null>(null);
-  const seqRef = useRef(0);
   const questionMetaRef = useRef(
     new Map<string, { toolCallId: string; questions: AskQuestionPrompt[] }>(),
   );
@@ -79,9 +61,6 @@ export function useRunStream(options: RunStreamOptions) {
 
   const handleEvent = useCallback(
     (event: RunStreamEvent) => {
-      if (typeof event.seq === "number") {
-        seqRef.current = Math.max(seqRef.current, event.seq);
-      }
       const incoming = event as IncomingRunEvent;
       switch (incoming.type) {
         case "step_start":
@@ -157,62 +136,26 @@ export function useRunStream(options: RunStreamOptions) {
       questionMetaRef.current.clear();
       const controller = new AbortController();
       abortRef.current = controller;
-      seqRef.current = afterSeq;
       const initial = createInitialLiveRun(runId);
       liveRef.current = initial;
       setLiveState(initial);
       setStreaming(true);
-      let sawDone = false;
-      let sawHttpError = false;
-      const onStreamEvent = (event: RunStreamEvent) => {
-        if (event.type === "done") sawDone = true;
-        if (event.type === "error" && event.code?.startsWith("http_")) {
-          sawHttpError = true;
-        }
-        handleEvent(event);
-      };
-      void (async () => {
-        let lastError: unknown = null;
-        for (let attempt = 0; attempt <= STREAM_RETRY_DELAYS_MS.length; attempt += 1) {
-          if (controller.signal.aborted) return;
-          try {
-            lastError = null;
-            await streamRun(runId, seqRef.current, onStreamEvent, controller.signal);
-            if (controller.signal.aborted || sawDone || sawHttpError) {
-              if (!controller.signal.aborted) setStreaming(false);
-              return;
-            }
-          } catch (error) {
-            if (controller.signal.aborted) return;
-            lastError = error;
-          }
-          const delay = STREAM_RETRY_DELAYS_MS[attempt];
-          if (delay === undefined) break;
-          const keepGoing = await waitWithSignal(delay, controller.signal);
-          if (!keepGoing) return;
-        }
+      void followRun(runId, afterSeq, handleEvent, controller.signal).then(() => {
+        if (!controller.signal.aborted) setStreaming(false);
+      }).catch((error) => {
         if (controller.signal.aborted) return;
         setStreaming(false);
-        if (optionsRef.current.onDisconnect) {
-          optionsRef.current.onDisconnect(runId);
-        }
-        updateLive((prev) =>
-          prev.status !== "running"
-            ? prev
-            : {
-                ...prev,
-                failed: true,
-                thinkingActive: false,
-                error: {
-                  code: "stream_error",
-                  message:
-                    lastError instanceof Error
-                      ? lastError.message
-                      : "Stream disconnected",
-                },
-              },
-        );
-      })();
+        optionsRef.current.onDisconnect?.(runId);
+        updateLive((prev) => prev.status !== "running" ? prev : {
+          ...prev,
+          failed: true,
+          thinkingActive: false,
+          error: {
+            code: "stream_error",
+            message: error instanceof Error ? error.message : "Stream disconnected",
+          },
+        });
+      });
     },
     [handleEvent, updateLive],
   );

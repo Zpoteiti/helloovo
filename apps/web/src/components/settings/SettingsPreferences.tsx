@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Globe, Languages, Moon, Palette, Sun } from "lucide-react";
 import { api } from "../../lib/api";
-import { useAuth } from "../../lib/auth";
+import { sessionQuery, useAuth } from "../../lib/auth";
 import { getBrowserTimezone } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import type { Language } from "../../lib/i18n";
@@ -60,8 +60,8 @@ const COMMON_TIMEZONES = [
 export function SettingsPreferences() {
   const { t, lang, setLang } = useI18n();
   const { theme, setTheme } = useTheme();
-  const { me, setMe } = useAuth();
-  const queryClient = useQueryClient();
+  const { me, updateMe } = useAuth();
+  const client = useQueryClient();
   const detected = useMemo(() => getBrowserTimezone(), []);
   const [timezone, setTimezone] = useState(me?.timezone || detected);
   const [savingTz, setSavingTz] = useState(false);
@@ -86,26 +86,33 @@ export function SettingsPreferences() {
     setNotice(null);
     try {
       const updated = await api.patchMe({ timezone: next });
-      if (me) setMe({ ...me, ...updated, timezone: updated?.timezone ?? next });
-      await queryClient.invalidateQueries({ queryKey: ["me"] });
+      updateMe((current) => ({ ...current, timezone: updated.timezone }));
       setNotice(t("common.saved"));
       window.setTimeout(() => setNotice(null), 2200);
     } catch (err) {
+      setTimezone(me?.timezone || detected);
       setError(err instanceof Error ? err.message : t("common.error"));
     } finally {
       setSavingTz(false);
     }
   };
 
+  const language = useMutation({
+    scope: { id: `language:${me?.user.id}` },
+    mutationFn: async (next: Language) => {
+      if (me && client.getQueryData(sessionQuery.queryKey)?.user.id === me.user.id) {
+        const updated = await api.patchMe({ language: next });
+        updateMe((current) => ({ ...current, language: updated.language }));
+      }
+    },
+    onError: (err) => setError(err.message),
+  });
+
   const handleLanguage = (next: Language) => {
     setLang(next);
     setError(null);
     setNotice(null);
-    if (me) setMe({ ...me, language: next });
-    void api
-      .patchMe({ language: next })
-      .then(() => queryClient.invalidateQueries({ queryKey: ["me"] }))
-      .catch(() => undefined);
+    language.mutate(next);
   };
 
   return (

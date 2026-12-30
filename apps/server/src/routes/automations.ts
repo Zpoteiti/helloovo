@@ -98,33 +98,35 @@ function sanitizeWebhook(row: typeof inboundWebhooks.$inferSelect) {
 
 automationRoutes.get("/api/automations", async (c) => {
   const user = await requireUser(c);
-  const [prefs] = await db
-    .select()
-    .from(userPreferences)
-    .where(eq(userPreferences.userId, user.id))
-    .limit(1);
-  const crons = await db
-    .select()
-    .from(automationJobs)
-    .where(and(eq(automationJobs.userId, user.id), eq(automationJobs.kind, "cron")))
-    .orderBy(desc(automationJobs.createdAt));
-  const webhooks = await db
-    .select()
-    .from(inboundWebhooks)
-    .where(eq(inboundWebhooks.userId, user.id))
-    .orderBy(desc(inboundWebhooks.createdAt));
-  const runRows = await db
-    .select({ run: agentRuns })
-    .from(agentRuns)
-    .innerJoin(conversations, eq(conversations.id, agentRuns.conversationId))
-    .where(
-      and(
-        eq(conversations.ownerUserId, user.id),
-        eq(conversations.kind, "automation"),
-      ),
-    )
-    .orderBy(desc(agentRuns.createdAt))
-    .limit(50);
+  const [[prefs], crons, webhooks, runRows] = await Promise.all([
+    db
+      .select({ heartbeatJson: userPreferences.heartbeatJson, dreamJson: userPreferences.dreamJson })
+      .from(userPreferences)
+      .where(eq(userPreferences.userId, user.id))
+      .limit(1),
+    db
+      .select()
+      .from(automationJobs)
+      .where(and(eq(automationJobs.userId, user.id), eq(automationJobs.kind, "cron")))
+      .orderBy(desc(automationJobs.createdAt)),
+    db
+      .select()
+      .from(inboundWebhooks)
+      .where(eq(inboundWebhooks.userId, user.id))
+      .orderBy(desc(inboundWebhooks.createdAt)),
+    db
+      .select({ run: agentRuns })
+      .from(agentRuns)
+      .innerJoin(conversations, eq(conversations.id, agentRuns.conversationId))
+      .where(
+        and(
+          eq(conversations.ownerUserId, user.id),
+          eq(conversations.kind, "automation"),
+        ),
+      )
+      .orderBy(desc(agentRuns.createdAt))
+      .limit(50),
+  ]);
   const decorated = decorateCronJobsForModel(crons, new Date());
   return c.json({
     now: decorated.now,

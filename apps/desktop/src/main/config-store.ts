@@ -13,7 +13,6 @@
 
 import { writeFileAtomic } from "@helloovo/daemon/security";
 import { readFile } from "node:fs/promises";
-import path from "node:path";
 
 export interface SafeStorageLike {
   isEncryptionAvailable(): boolean;

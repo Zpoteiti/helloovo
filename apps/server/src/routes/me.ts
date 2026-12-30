@@ -1,8 +1,9 @@
 import { Hono } from "hono";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, exists, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { APIError } from "better-auth/api";
 import { ErrorCodes, ModelRefSchema } from "@helloovo/shared";
+import type { AuthUser } from "../auth/context.js";
 import { auth } from "../auth/index.js";
 import { config } from "../config.js";
 import { db } from "../db/index.js";
@@ -24,10 +25,7 @@ import { channelManager } from "../channels/manager.js";
 import { closeDeviceConnection } from "../mcp/device-gateway.js";
 import { workspaceStorage } from "../storage/index.js";
 import { deleteWorkspaceArchiveCache } from "../agent/workspace-archive-cache.js";
-import {
-  canAccessModelCredential,
-  listAccessibleProviderCredentials,
-} from "../security/access.js";
+import { canAccessModelCredential } from "../security/access.js";
 import { getServerFingerprint } from "../security/server-identity.js";
 import {
   isSystemFreeCredentialId,
@@ -35,6 +33,7 @@ import {
 } from "../models/system-free.js";
 import {
   getMemoryDocuments,
+  listMemoryVersions,
   rollbackMemoryDocument,
   updateMemoryDocument,
 } from "../memory/service.js";
@@ -217,56 +216,56 @@ const deleteMeSchema = z.object({
   confirmEmail: z.string().email(),
 });
 
-async function hasAnyAccessibleChatModel(userId: string): Promise<boolean> {
-  const { all } = await listAccessibleProviderCredentials(userId, {
-    capability: "chat",
-    includeShared: false,
-    includeGlobal: false,
-  });
-  return all.length > 0;
-}
+const userFields = { id: users.id, email: users.email, name: users.name, image: users.image };
+const preferenceFields = {
+  timezone: userPreferences.timezone,
+  language: userPreferences.language,
+  lastUsedModelJson: userPreferences.lastUsedModelJson,
+  subagentModelJson: userPreferences.subagentModelJson,
+  favoriteModelsJson: userPreferences.favoriteModelsJson,
+  telemetryOptIn: userPreferences.telemetryOptIn,
+};
 
-meRoutes.get("/api/me", async (c) => {
-  const user = await requireUser(c);
-  const [userRow] = await db
-    .select()
-    .from(users)
-    .where(eq(users.id, user.id))
-    .limit(1);
-  if (!userRow) {
-    throw new ApiHttpError(401, "unauthorized", "User not found");
-  }
-  const [prefs] = await db
-    .select()
-    .from(userPreferences)
-    .where(eq(userPreferences.userId, user.id))
-    .limit(1);
-  const memberRows = await db
-    .select({ orgId: members.organizationId })
-    .from(members)
-    .where(eq(members.userId, user.id));
-  const hasAnyOrg = memberRows.length > 0;
-  const hasAnyModel = await hasAnyAccessibleChatModel(user.id);
-  const hasSelectedFreeModel =
-    isSystemFreeModelEnabled() &&
-    isSystemFreeCredentialId(
-      (prefs?.lastUsedModelJson as { credentialId?: string } | null)?.credentialId,
-    );
-  return c.json({
-    user: {
-      id: userRow.id,
-      email: userRow.email,
-      name: userRow.name,
-      image: userRow.image,
-    },
+function profileResponse(
+  user: AuthUser,
+  prefs: Pick<typeof userPreferences.$inferSelect, keyof typeof preferenceFields> | null,
+) {
+  return {
+    user,
     timezone: prefs?.timezone ?? "UTC",
     language: prefs?.language ?? "en",
     lastUsedModel: prefs?.lastUsedModelJson ?? null,
     subagentModel: prefs?.subagentModelJson ?? null,
-    favoriteModels: Array.isArray(prefs?.favoriteModelsJson)
-      ? prefs.favoriteModelsJson
-      : [],
+    favoriteModels: Array.isArray(prefs?.favoriteModelsJson) ? prefs.favoriteModelsJson : [],
     telemetryOptIn: Boolean(prefs?.telemetryOptIn),
+  };
+}
+
+meRoutes.get("/api/me", async (c) => {
+  const user = await requireUser(c);
+  const orgIds = db.select({ id: members.organizationId }).from(members).where(eq(members.userId, user.id));
+  // Setup counts personal and joined-organization chat credentials only.
+  const chatModels = db.select({ id: providerCredentials.id }).from(providerCredentials).where(and(
+    eq(providerCredentials.capability, "chat"),
+    or(eq(providerCredentials.userId, user.id), inArray(providerCredentials.orgId, orgIds)),
+  ));
+  const [profile] = await db
+    .select({
+      user: userFields,
+      prefs: preferenceFields,
+      hasAnyOrg: exists(orgIds),
+      hasAnyModel: exists(chatModels),
+    })
+    .from(users)
+    .leftJoin(userPreferences, eq(userPreferences.userId, users.id))
+    .where(eq(users.id, user.id))
+    .limit(1);
+  if (!profile) throw new ApiHttpError(401, "unauthorized", "User not found");
+  const { prefs, hasAnyOrg, hasAnyModel } = profile;
+  const hasSelectedFreeModel =
+    isSystemFreeModelEnabled() && isSystemFreeCredentialId(prefs?.lastUsedModelJson?.credentialId);
+  return c.json({
+    ...profileResponse(profile.user, prefs),
     hasAnyModel,
     hasAnyOrg,
     needsSetup: !hasAnyModel && !hasAnyOrg && !hasSelectedFreeModel,
@@ -277,12 +276,6 @@ meRoutes.get("/api/me", async (c) => {
 meRoutes.patch("/api/me", async (c) => {
   const user = await requireUser(c);
   const body = await parseJsonBody(c, patchMeSchema);
-  if (body.name) {
-    await db
-      .update(users)
-      .set({ name: body.name, updatedAt: new Date() })
-      .where(eq(users.id, user.id));
-  }
   const validateChatModelCredential = async (
     credentialId: string,
     label: string,
@@ -341,7 +334,10 @@ meRoutes.patch("/api/me", async (c) => {
   if (body.subagentModel !== undefined) update.subagentModelJson = body.subagentModel;
   if (dedupedFavorites !== undefined) update.favoriteModelsJson = dedupedFavorites;
   if (body.telemetryOptIn !== undefined) update.telemetryOptIn = body.telemetryOptIn;
-  await db
+  const [userRow] = body.name
+    ? await db.update(users).set({ name: body.name, updatedAt: new Date() }).where(eq(users.id, user.id)).returning(userFields)
+    : await db.select(userFields).from(users).where(eq(users.id, user.id)).limit(1);
+  const [prefs] = await db
     .insert(userPreferences)
     .values({
       userId: user.id,
@@ -355,50 +351,23 @@ meRoutes.patch("/api/me", async (c) => {
     .onConflictDoUpdate({
       target: userPreferences.userId,
       set: update,
-    });
+    })
+    .returning(preferenceFields);
   if (body.timezone) {
     await resyncDreamForUserTimezone(user.id, body.timezone).catch((err) => {
       console.warn(`[me] dream timezone resync failed user=${user.id}`, err);
     });
   }
-  const [prefs] = await db
-    .select()
-    .from(userPreferences)
-    .where(eq(userPreferences.userId, user.id))
-    .limit(1);
-  const [userRow] = await db
-    .select()
-    .from(users)
-    .where(eq(users.id, user.id))
-    .limit(1);
-  return c.json({
-    user: userRow
-      ? { id: userRow.id, email: userRow.email, name: userRow.name, image: userRow.image }
-      : user,
-    timezone: prefs?.timezone ?? "UTC",
-    language: prefs?.language ?? "en",
-    lastUsedModel: prefs?.lastUsedModelJson ?? null,
-    subagentModel: prefs?.subagentModelJson ?? null,
-    favoriteModels: Array.isArray(prefs?.favoriteModelsJson)
-      ? prefs.favoriteModelsJson
-      : [],
-    telemetryOptIn: Boolean(prefs?.telemetryOptIn),
-  });
+  return c.json(profileResponse(userRow ?? user, prefs!));
 });
 
 meRoutes.get("/api/me/memory", async (c) => {
   const user = await requireUser(c);
-  const docs = await getMemoryDocuments(user.id);
+  const [docs, versions] = await Promise.all([getMemoryDocuments(user.id), listMemoryVersions(user.id)]);
   return c.json({
     soul: { content: docs.soul.content, version: docs.soul.version },
     memory: { content: docs.memory.content, version: docs.memory.version },
-    versions: docs.versions.map((row) => ({
-      id: row.id,
-      docKey: row.docKey,
-      version: row.version,
-      createdBy: row.createdBy,
-      createdAt: row.createdAt,
-    })),
+    versions,
   });
 });
 

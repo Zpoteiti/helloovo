@@ -3,7 +3,7 @@ import { useNavigate, useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ExternalLink, Eye, EyeOff, KeyRound, Mail, ShieldCheck } from "lucide-react";
 import { api, errorText } from "../lib/api";
-import { useAuth } from "../lib/auth";
+import { loadSignedInSession, useAuth } from "../lib/auth";
 import { useI18n } from "../lib/i18n";
 import { OvOLogo } from "../components/Logo";
 import { TurnstileWidget } from "../components/TurnstileWidget";
@@ -111,8 +111,7 @@ export function AuthPage() {
 
   const finishLogin = async () => {
     try {
-      const nextMe = await api.getMe();
-      queryClient.setQueryData(["me"], nextMe);
+      const nextMe = await loadSignedInSession(queryClient);
       if (nextPath?.startsWith("/api/")) {
         window.location.assign(nextPath);
         return;

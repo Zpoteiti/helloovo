@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { Hono } from "hono";
-import { and, eq, gte, inArray, isNull, or } from "drizzle-orm";
+import { and, count, eq, gte, inArray, isNull, or, sql, sum } from "drizzle-orm";
 import { z } from "zod";
 import {
   CreateProviderCredentialSchema,
@@ -11,11 +11,13 @@ import {
   findProviderPresetForCredential,
   type ConcreteReasoningTier,
   type ModelEndpointConfig,
+  type UsageBucket,
+  type UsageMetrics,
+  usageSeries,
 } from "@helloovo/shared";
 import { config } from "../config.js";
 import { db } from "../db/index.js";
 import {
-  members,
   modelEndpoints,
   modelPricingOverrides,
   organizations,
@@ -31,10 +33,9 @@ import {
   requireOrgAdminRole as requireOrgAdmin,
   requireOrgMember,
 } from "../security/access.js";
-import { findCatalogEntry, getModelCatalog, getCatalogUpdatedAt } from "../models/catalog.js";
+import { getModelCatalog, getCatalogUpdatedAt } from "../models/catalog.js";
 import {
   getGlobalFreeQuotaMetadata,
-  isGlobalProviderCredential,
   isSystemFreeCredentialId,
 } from "../models/system-free.js";
 import {
@@ -615,19 +616,6 @@ modelRoutes.post("/api/models/test-connection", async (c) => {
   return c.json(result);
 });
 
-export type UsageBucket = "day" | "week" | "month";
-
-export function bucketDateKey(date: Date, bucket: UsageBucket): string {
-  if (bucket === "month") return date.toISOString().slice(0, 7);
-  if (bucket === "week") {
-    const utc = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
-    const day = utc.getUTCDay() || 7; // Mon=1..Sun=7
-    utc.setUTCDate(utc.getUTCDate() - (day - 1));
-    return utc.toISOString().slice(0, 10);
-  }
-  return date.toISOString().slice(0, 10);
-}
-
 modelRoutes.get("/api/usage", async (c) => {
   const user = await requireUser(c);
   const days = Math.min(365, Math.max(1, parseQueryInt(c.req.query("days"), 30)));
@@ -653,7 +641,25 @@ modelRoutes.get("/api/usage", async (c) => {
           isNull(usageLedger.orgId),
         )
       : and(gte(usageLedger.createdAt, since), eq(usageLedger.userId, user.id));
-  const rows = await db.select().from(usageLedger).where(whereClause);
+  // Aggregate once at the finest granularity needed by all five breakdowns.
+  const day = sql<string>`to_char(${usageLedger.createdAt} at time zone 'UTC', 'YYYY-MM-DD')`;
+  const rows = await db
+    .select({
+      date: day,
+      userId: usageLedger.userId,
+      orgId: usageLedger.orgId,
+      provider: usageLedger.provider,
+      modelId: usageLedger.modelId,
+      inputTokens: sum(usageLedger.inputTokens).mapWith(Number),
+      outputTokens: sum(usageLedger.outputTokens).mapWith(Number),
+      cacheReadTokens: sum(usageLedger.cacheReadTokens).mapWith(Number),
+      cacheWriteTokens: sum(usageLedger.cacheWriteTokens).mapWith(Number),
+      costUsd: sum(usageLedger.costUsd).mapWith(Number),
+      requests: count(),
+    })
+    .from(usageLedger)
+    .where(whereClause)
+    .groupBy(day, usageLedger.userId, usageLedger.orgId, usageLedger.provider, usageLedger.modelId);
 
   const orgIdsInRows = Array.from(
     new Set(rows.map((row) => row.orgId).filter((id): id is string => Boolean(id))),
@@ -679,136 +685,57 @@ modelRoutes.get("/api/usage", async (c) => {
     }
   }
 
-  const totals = {
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-    costUsd: 0,
-    requests: rows.length,
-  };
-  const daily = new Map<string, { date: string; inputTokens: number; outputTokens: number; costUsd: number; requests: number }>();
-  const seriesMap = new Map<string, { period: string; inputTokens: number; outputTokens: number; costUsd: number; requests: number }>();
-  const byModelMap = new Map<string, { modelId: string; provider: string; inputTokens: number; outputTokens: number; costUsd: number; requests: number }>();
-  const bySourceMap = new Map<
-    string,
-    {
-      sourceKey: string;
-      sourceType: "byok" | "org";
-      orgId: string | null;
-      orgName: string | null;
-      inputTokens: number;
-      outputTokens: number;
-      costUsd: number;
-      requests: number;
+  type Row = typeof rows[number];
+  function breakdown<T extends object>(keyOf: (row: Row) => string, label: (row: Row) => T) {
+    const groups = new Map<string, T & UsageMetrics>();
+    for (const row of rows) {
+      const key = keyOf(row);
+      const current = groups.get(key);
+      if (current) {
+        current.inputTokens += row.inputTokens;
+        current.outputTokens += row.outputTokens;
+        current.costUsd += row.costUsd;
+        current.requests += row.requests;
+      } else {
+        const { inputTokens, outputTokens, costUsd, requests } = row;
+        groups.set(key, { ...label(row), inputTokens, outputTokens, costUsd, requests });
+      }
     }
-  >();
-  const byUserMap = new Map<
-    string,
-    {
-      userId: string;
-      name: string | null;
-      email: string | null;
-      inputTokens: number;
-      outputTokens: number;
-      costUsd: number;
-      requests: number;
-    }
-  >();
+    return [...groups.values()];
+  }
 
+  const totals = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0, requests: 0 };
   for (const row of rows) {
     totals.inputTokens += row.inputTokens;
     totals.outputTokens += row.outputTokens;
     totals.cacheReadTokens += row.cacheReadTokens;
     totals.cacheWriteTokens += row.cacheWriteTokens;
     totals.costUsd += row.costUsd;
-
-    const day = row.createdAt.toISOString().slice(0, 10);
-    const dayEntry = daily.get(day) ?? {
-      date: day,
-      inputTokens: 0,
-      outputTokens: 0,
-      costUsd: 0,
-      requests: 0,
-    };
-    dayEntry.inputTokens += row.inputTokens;
-    dayEntry.outputTokens += row.outputTokens;
-    dayEntry.costUsd += row.costUsd;
-    dayEntry.requests += 1;
-    daily.set(day, dayEntry);
-
-    const period = bucketDateKey(row.createdAt, bucket);
-    const periodEntry = seriesMap.get(period) ?? {
-      period,
-      inputTokens: 0,
-      outputTokens: 0,
-      costUsd: 0,
-      requests: 0,
-    };
-    periodEntry.inputTokens += row.inputTokens;
-    periodEntry.outputTokens += row.outputTokens;
-    periodEntry.costUsd += row.costUsd;
-    periodEntry.requests += 1;
-    seriesMap.set(period, periodEntry);
-
-    const modelKey = `${row.provider}:${row.modelId}`;
-    const modelEntry = byModelMap.get(modelKey) ?? {
-      modelId: row.modelId,
-      provider: row.provider,
-      inputTokens: 0,
-      outputTokens: 0,
-      costUsd: 0,
-      requests: 0,
-    };
-    modelEntry.inputTokens += row.inputTokens;
-    modelEntry.outputTokens += row.outputTokens;
-    modelEntry.costUsd += row.costUsd;
-    modelEntry.requests += 1;
-    byModelMap.set(modelKey, modelEntry);
-
-    const sourceKey = row.orgId ? `org:${row.orgId}` : "byok";
-    const sourceEntry = bySourceMap.get(sourceKey) ?? {
-      sourceKey,
-      sourceType: row.orgId ? ("org" as const) : ("byok" as const),
-      orgId: row.orgId ?? null,
-      orgName: row.orgId ? (orgNameMap.get(row.orgId) ?? row.orgId) : null,
-      inputTokens: 0,
-      outputTokens: 0,
-      costUsd: 0,
-      requests: 0,
-    };
-    sourceEntry.inputTokens += row.inputTokens;
-    sourceEntry.outputTokens += row.outputTokens;
-    sourceEntry.costUsd += row.costUsd;
-    sourceEntry.requests += 1;
-    bySourceMap.set(sourceKey, sourceEntry);
-
-    if (orgId) {
-      const userMeta = userNameMap.get(row.userId);
-      const userEntry = byUserMap.get(row.userId) ?? {
-        userId: row.userId,
-        name: userMeta?.name ?? null,
-        email: userMeta?.email ?? null,
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        requests: 0,
-      };
-      userEntry.inputTokens += row.inputTokens;
-      userEntry.outputTokens += row.outputTokens;
-      userEntry.costUsd += row.costUsd;
-      userEntry.requests += 1;
-      byUserMap.set(row.userId, userEntry);
-    }
+    totals.requests += row.requests;
   }
 
+  const dailyHeatmap = breakdown((r) => r.date, ({ date }) => ({ date }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+  const byCost = (a: UsageMetrics, b: UsageMetrics) => b.costUsd - a.costUsd;
   return c.json({
     bucket,
     totals,
-    dailyHeatmap: [...daily.values()].sort((a, b) => a.date.localeCompare(b.date)),
-    series: [...seriesMap.values()].sort((a, b) => a.period.localeCompare(b.period)),
-    byModel: [...byModelMap.values()].sort((a, b) => b.costUsd - a.costUsd),
-    bySource: [...bySourceMap.values()].sort((a, b) => b.costUsd - a.costUsd),
-    byUser: orgId ? [...byUserMap.values()].sort((a, b) => b.costUsd - a.costUsd) : [],
+    dailyHeatmap,
+    series: usageSeries(dailyHeatmap, bucket),
+    byModel: breakdown(
+      (r) => JSON.stringify([r.provider, r.modelId]),
+      ({ provider, modelId }) => ({ provider, modelId }),
+    ).sort(byCost),
+    bySource: breakdown((r) => r.orgId ?? "", ({ orgId }) => ({
+      sourceKey: orgId ? `org:${orgId}` : "byok",
+      sourceType: orgId ? "org" : "byok",
+      orgId,
+      orgName: orgId ? orgNameMap.get(orgId) ?? orgId : null,
+    })).sort(byCost),
+    byUser: orgId ? breakdown((r) => r.userId, ({ userId }) => ({
+      userId,
+      name: userNameMap.get(userId)?.name ?? null,
+      email: userNameMap.get(userId)?.email ?? null,
+    })).sort(byCost) : [],
   });
 });

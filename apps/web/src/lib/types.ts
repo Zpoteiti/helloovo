@@ -22,6 +22,9 @@ import type {
   TodoItem,
   ToolResultImage,
   UpdateProviderCredentialInput,
+  UsageBucket,
+  UsageDay,
+  UsageSeriesPoint,
   VoiceCallStatus,
   VoiceProtocol,
 } from "@helloovo/shared";
@@ -163,6 +166,7 @@ export interface AskQuestionSummary {
 
 export interface ToolCallRecord {
   toolCallId: string;
+  approvalId?: string;
   toolName: string;
   targetDevice?: string | null;
   args?: unknown;
@@ -621,16 +625,6 @@ export interface UsageTotals {
   runs?: number;
 }
 
-export interface HeatmapDay {
-  date: string;
-  tokens?: number;
-  costUsd?: number;
-  inputTokens?: number;
-  outputTokens?: number;
-  count?: number;
-  value?: number;
-}
-
 export interface UsageByModel {
   model?: string;
   modelId?: string;
@@ -665,18 +659,10 @@ export interface UsageBySource {
   requests?: number;
 }
 
-export interface UsageSeriesPoint {
-  period: string;
-  inputTokens: number;
-  outputTokens: number;
-  costUsd: number;
-  requests: number;
-}
-
 export interface UsageResponse {
-  bucket?: "day" | "week" | "month";
+  bucket?: UsageBucket;
   totals?: UsageTotals;
-  dailyHeatmap?: HeatmapDay[];
+  dailyHeatmap?: UsageDay[];
   series?: UsageSeriesPoint[];
   byModel?: UsageByModel[];
   bySource?: UsageBySource[];

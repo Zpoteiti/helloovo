@@ -24,7 +24,7 @@ import type { WorkspaceStorage } from "../src/storage/index.js";
 import { createFakeStorage } from "./helpers/memory-storage.js";
 
 function fakeStorage(): WorkspaceStorage {
-  return createFakeStorage({ kind: "local" }).storage;
+  return createFakeStorage().storage;
 }
 
 describe("channel ingress safety", () => {
@@ -74,7 +74,7 @@ describe("channel ingress safety", () => {
       unread: false,
       createdAt: new Date(),
       updatedAt: new Date(),
-    } as never;
+    } as const;
     expect(isGroupChannelConversation(conversation)).toBe(true);
     const instructions = buildSystemInstructions(conversation, {
       userName: "Alice",
@@ -114,7 +114,7 @@ describe("channel ingress safety", () => {
     const previousRows = [
       {
         id: "m1",
-        role: "user",
+        role: "user" as const,
         partsJson: [
           { type: "text", text: "look at this" },
           imageRef,

@@ -2,7 +2,6 @@ import { and, desc, eq, inArray, isNull, or } from "drizzle-orm";
 import { db } from "../db/index.js";
 import {
   members,
-  mcpServers,
   modelEndpoints,
   modelPricingOverrides,
   providerCredentials,
@@ -22,7 +21,6 @@ import {
   isSystemFreeCredentialId,
   isSystemFreeModelEnabled,
 } from "../models/system-free.js";
-import { decryptAtRest } from "../lib/crypto.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
 import {
   listAccessibleMcpServers,

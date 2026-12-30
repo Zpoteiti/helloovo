@@ -51,7 +51,7 @@ export function WorkspacePreview({
   const downloadUrl = api.getFileRawUrl(workspaceId, file.path, true);
   const previewQuery = useQuery({
     queryKey: ["fileContent", workspaceId, file.path],
-    queryFn: () => api.getFileContent(workspaceId, file.path),
+    queryFn: ({ signal }) => api.getFileContent(workspaceId, file.path, signal),
     enabled: !isInlineImage && !isPdf,
     retry: false,
   });

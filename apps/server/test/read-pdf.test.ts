@@ -5,7 +5,8 @@ import {
   MAX_READ_PDF_BYTES,
 } from "../src/agent/read-format.js";
 import { resolvePdfSupport } from "../src/agent/runtime.js";
-import { executeFrozenTool, type ToolContext } from "../src/agent/tools.js";
+import { createFrozenTools, executeFrozenTool, extractCobrowserScreenshot, type ToolContext } from "../src/agent/tools.js";
+import { serializeToolOutputForPersistence } from "../src/agent/tool-output-persistence.js";
 import { parseLitellmCatalog } from "../src/models/catalog.js";
 import { InMemoryWorkspaceStorage } from "./helpers/memory-storage.js";
 
@@ -47,6 +48,64 @@ function makeCtx(
 }
 
 describe("OpenCode-aligned PDF / document reading", () => {
+  it.each(["image", "pdf"] as const)("preserves native %s output and hides bytes when unsupported", async (type) => {
+    const storage = new InMemoryWorkspaceStorage();
+    const mime = type === "pdf" ? "application/pdf" : "image/png";
+    const filename = type === "pdf" ? "document.pdf" : "photo.png";
+    const data = Buffer.from(type === "pdf" ? "%PDF-1.4\nreport" : "photo").toString("base64");
+    const output = { type, path: `device/${filename}`, mime, sizeBytes: 12, data };
+    const convert = (supported: boolean) => {
+      const tools = createFrozenTools(makeCtx(storage, { isVisionModel: supported, supportsPdf: supported }));
+      return tools.read_file!.toModelOutput!({ toolCallId: "read", input: {}, output });
+    };
+    expect(await convert(true)).toEqual({
+      type: "content",
+      value: [
+        { type: "text", text: `${type === "pdf" ? "PDF" : "Image"} read successfully: device/${filename} [${mime}, 12 bytes]` },
+        { type: "file", mediaType: mime, filename, data: { type: "data", data } },
+      ],
+    });
+    const unsupported = await convert(false);
+    expect(unsupported).toMatchObject({ type: "text" });
+    expect(JSON.stringify(unsupported)).not.toContain(data);
+  });
+
+  it("keeps screenshot bytes only in native vision output for direct, nested and MCP results", async () => {
+    const storage = new InMemoryWorkspaceStorage();
+    const metadata = { action: "screenshot", mime: "image/png", width: 24, height: 24 };
+    const shot = { ...metadata, data: "aW1hZ2U=", base64: "also-omitted" };
+    const result = { content: [
+      { type: "text", text: "not JSON" },
+      { type: "text", text: JSON.stringify({ result: shot }) },
+    ] };
+    for (const output of [shot, { result: shot }, { result: { result: shot } }, { ok: true, result }]) {
+      expect(extractCobrowserScreenshot(output)).toEqual({
+        metadata, format: "png", mime: shot.mime, data: shot.data,
+      });
+      expect(serializeToolOutputForPersistence(output)).toEqual({
+        type: "json", value: { ok: true, result: { ...metadata, dataOmitted: true } },
+      });
+    }
+    expect(extractCobrowserScreenshot({ ok: false, result: shot })).toBeNull();
+    const events: Array<{ type?: string; summary?: string }> = [];
+    const ctx = makeCtx(storage, { events });
+    ctx.permissionMode = "unrestricted";
+    ctx.mcpCallTool = async () => result;
+    const output = await executeFrozenTool(ctx, "call_tool", { tool_name: "browser__capture" }, "capture");
+    const event = events.find((item) => item.type === "tool_result");
+    expect(JSON.parse(event!.summary!)).toEqual({ ok: true, result: { ...metadata, dataOmitted: true } });
+    const convert = (isVisionModel: boolean) => createFrozenTools({ ...ctx, isVisionModel }).call_tool!
+      .toModelOutput!({ input: {}, toolCallId: "capture", output });
+    expect(await convert(true)).toMatchObject({
+      type: "content",
+      value: [
+        { type: "text", text: expect.stringContaining("untrusted page data") },
+        { type: "file", filename: "cobrowser-screenshot.png", data: { data: shot.data } },
+      ],
+    });
+    expect(JSON.stringify(await convert(false))).not.toContain(shot.data);
+  });
+
   it("returns native multimodal PDF payload <= 20 MiB and omits base64 from event summaries", async () => {
     const storage = new InMemoryWorkspaceStorage();
     const events: Array<{ type?: string; summary?: string }> = [];
