@@ -77,6 +77,10 @@ async function check(width, desktop = false) {
     await button("New terminal").click();
     await expect(tab("Terminal 2")).toHaveAttribute("aria-selected", "true");
     await expect(page.locator(".xterm-helper-textarea:visible")).toBeFocused();
+    // Returning to an already selected tab should focus its input, even after clicking a toolbar control.
+    await button("New tab").click();
+    await tab("Terminal 2").click();
+    await expect(page.locator(".xterm-helper-textarea:visible")).toBeFocused();
     await page.keyboard.type("two");
     await expect.poll(() => fixture.sessions.size).toBe(2);
     await shot("two");
@@ -141,6 +145,23 @@ async function check(width, desktop = false) {
     await tab("Terminal 2").click();
     await expect(page.locator(".xterm-helper-textarea:visible")).toBeFocused();
     assert.deepEqual(connections, ["new", "new", second]);
+    await tab("Terminal 1").click();
+    await expect(page.locator(".xterm-helper-textarea:visible")).toBeFocused();
+    page.once("dialog", dialog => dialog.accept());
+    await button("End session").click();
+    await expect(tab("Terminal 1")).toHaveCount(0);
+    await expect(tab("Terminal 2")).toHaveAttribute("aria-selected", "true");
+    await tab("Terminal 2").click();
+    await expect(page.locator(".xterm-helper-textarea:visible")).toBeFocused();
+    assert.deepEqual(connections, ["new", "new", second, first]);
+    await button("Close Terminal 2").click();
+    assert.deepEqual([...fixture.sessions.keys()], [second]);
+    await button("New tab").click();
+    const resume = page.getByRole("button", { name: /^Reconnect ·/ });
+    await expect(resume).toHaveCount(1);
+    await resume.click();
+    await expect(page.locator(".xterm-helper-textarea:visible")).toBeFocused();
+    assert.deepEqual(connections, ["new", "new", second, first, second]);
     await dismiss();
     if (width >= 1040) {
       await button("Subagents").click();
@@ -191,7 +212,7 @@ async function check(width, desktop = false) {
     await fits();
     assert.deepEqual(errors, []);
     assert.deepEqual(fixture.unknown, []);
-    console.log("Passed", { width, desktop, terminals: fixture.sessions.size });
+    console.log("Passed", { width, desktop, shellsCreated: connections.filter(id => id === "new").length });
   } catch (error) {
     await shot("error");
     console.error({ width, desktop, errors, unknown: fixture.unknown });

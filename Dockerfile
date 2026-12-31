@@ -18,6 +18,8 @@ ENV NODE_ENV=development
 RUN npm ci --ignore-scripts
 
 FROM deps AS build
+# Keep the installed build tools, but bundle the production React runtime.
+ENV NODE_ENV=production
 COPY . .
 RUN npm run build:packages && npm run build --workspace @helloovo/daemon --workspace @helloovo/server --workspace @helloovo/web && npm run build:bundle --workspace @helloovo/daemon
 

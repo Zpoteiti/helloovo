@@ -135,7 +135,7 @@ function NewTab({ open, setOpen, tabs }: { open: boolean; setOpen: (next: boolea
       <button className={row} onClick={() => show({ kind: "tasks" })}><Activity className="size-4" />{t("computer.background")}</button>
       {pending.length > 0 && <div className="mt-1 border-t border-border pt-1">
         {pending.map(s => <button key={s.id} className={row} onClick={() => show({ kind: "terminal", session: s.id })}>
-          <SquareTerminal className="size-4" />{t("terminal.resume", { time: new Date(s.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) })}{s.controller === "agent" && <Badge>OvO</Badge>}
+          <SquareTerminal className="size-4" />{t("terminal.resume", { time: new Date(s.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }) })}{s.controller === "agent" && <Badge>OvO</Badge>}
         </button>)}
       </div>}
     </div>}
@@ -155,6 +155,7 @@ export function ComputerPanel({ userId, children }: { userId?: string; children:
   const serial = useRef(0);
   const { pathname } = useLocation();
   const chat = pathname === "/" || pathname.startsWith("/c/");
+  const shell = useRef<{ focus: () => void }>(null);
   const recentTerminal = useRef<string | null>(null);
   const selected = tabs.find(tab => tab.key === active);
   const status = useQuery({
@@ -168,6 +169,10 @@ export function ComputerPanel({ userId, children }: { userId?: string; children:
     setTabs(list => list.map(tab => tab.kind === "terminal" && tab.session ? { ...tab, detached: true } : tab));
   };
   useEffect(() => { if (!chat) hide(); }, [pathname, chat]);
+  const select = (key: string) => {
+    if (key === active) shell.current?.focus();
+    else setActive(key);
+  };
   const show = (tool: Tool) => {
     if (tool.kind === "tasks") void status.refetch({ cancelRefetch: false });
     const found = tabs.find(tab => {
@@ -177,7 +182,7 @@ export function ComputerPanel({ userId, children }: { userId?: string; children:
       if (tab.kind === "subagent" && tool.kind === "subagent") return tab.thread.id === tool.thread.id;
       return tab.kind === tool.kind;
     });
-    if (found) { setActive(found.key); return; }
+    if (found) { select(found.key); return; }
     const tab = { ...tool, key: crypto.randomUUID(), number: tool.kind === "terminal" ? ++serial.current : undefined };
     setTabs(list => [...list, tab]); setActive(tab.key);
   };
@@ -269,11 +274,11 @@ export function ComputerPanel({ userId, children }: { userId?: string; children:
               return <div key={tab.key} className={cn("flex shrink-0 items-center gap-1 rounded-lg pr-1 text-xs",
                 active === tab.key ? "bg-surface2 text-text" : "text-muted hover:bg-surface2/60")}>
                 <button type="button" role="tab" id={"tab-" + tab.key} aria-controls={"content-" + tab.key}
-                  onKeyDown={e => tabKeys(e, index)} tabIndex={active === tab.key ? 0 : -1} aria-selected={active === tab.key} onClick={() => setActive(tab.key)}
+                  onKeyDown={e => tabKeys(e, index)} tabIndex={active === tab.key ? 0 : -1} aria-selected={active === tab.key} onClick={() => select(tab.key)}
                   title={label(tab)} className="flex h-8 max-w-44 cursor-pointer items-center gap-2 pr-1 pl-2">
                   <Icon className="size-3.5 shrink-0" /><span className="truncate">{label(tab)}</span>
                 </button>
-                <button type="button" aria-label={t("panel.closeTab", { name: label(tab) })} title={t("common.close")}
+                <button type="button" aria-label={t("panel.closeTab", { name: label(tab) })} title={t(tab.kind === "terminal" ? "terminal.detach" : "common.close")}
                   className="grid size-5 cursor-pointer place-items-center rounded-md hover:bg-border" onClick={() => close(tab.key)}><X className="size-3" /></button>
               </div>;
             })}
@@ -289,7 +294,9 @@ export function ComputerPanel({ userId, children }: { userId?: string; children:
           <Suspense fallback={<PanelLoading />}>
             {tab.kind === "terminal" ? !status.data ? <PanelLoading failed={status.isError} /> :
               status.data.state === "disabled" || !status.data.idleSeconds ? <InlineAlert tone="warning">{t("terminal.disabled")}</InlineAlert> :
-              ((selected && !tab.detached) || !tab.session || active === tab.key) && <Shell active={active === tab.key} compute={status.data.compute} target={tab.session ?? "new"} onEnd={() => close(tab.key)} onReady={id =>
+              ((selected && !tab.detached) || !tab.session || active === tab.key) && <Shell ref={active === tab.key ? shell : undefined}
+                active={active === tab.key} compute={status.data.compute} target={tab.session ?? "new"}
+                onEnd={() => close(tab.key)} onReady={id =>
                 setTabs(list => list.map(other => other.key === tab.key ? { ...other, session: id, detached: !selected } : other))} />
               : tab.kind === "files" ? <Files userId={userId!} compact active={active === tab.key} /> :
               active !== tab.key ? null : tab.kind === "browser" ? <BrowserSlot covered={menu} /> :
