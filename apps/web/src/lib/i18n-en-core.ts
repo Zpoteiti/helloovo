@@ -392,7 +392,7 @@ export const enCore = {
 
   // Workspace
   "workspace.title": "My computer",
-  "workspace.subtitle": "Files, shared folders and terminals",
+  "workspace.subtitle": "Files and shared folders",
   "workspace.newWorkspace": "New drive",
   "workspace.workspaceName": "Drive name",
   "workspace.create": "Create drive",

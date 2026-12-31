@@ -392,7 +392,7 @@ export const zhCore = {
 
   // Workspace
   "workspace.title": "我的电脑",
-  "workspace.subtitle": "文件、共享文件夹和终端",
+  "workspace.subtitle": "文件与共享文件夹",
   "workspace.newWorkspace": "新建云盘",
   "workspace.workspaceName": "云盘名称",
   "workspace.create": "创建云盘",

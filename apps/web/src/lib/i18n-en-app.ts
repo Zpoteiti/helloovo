@@ -660,6 +660,7 @@ export const enApp = {
   "devices.desktopTab": "Desktop",
   "workspace.viewList": "List view",
   "workspace.viewGrid": "Grid view",
+  "workspace.singleItem": "{count} item",
   "workspace.itemsSummary": "{count} items",
   "usage.reqsShort": "{count} req",
 } as const;
