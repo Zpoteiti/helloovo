@@ -14,8 +14,11 @@ import {
   slugifySkillId,
 } from "../skills/registry.js";
 import { workspaceStorage } from "../storage/index.js";
+import { assertFolderWrite } from "../workspaces/folder-access.js";
+import { assertWorkspaceQuota, withWorkspaceMutation } from "../storage/quota.js";
 import { invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
 import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
+import { purgeStoragePrefix } from "../workspaces/service.js";
 import { ApiHttpError, parseJsonBody, requireUser } from "./helpers.js";
 
 export { BUILTIN_SKILLS, type BuiltinSkill };
@@ -119,40 +122,51 @@ skillRoutes.get("/api/skills/:id", async (c) => {
   });
 });
 
+async function writeSkill(ownerUserId: string, storagePrefix: string, id: string, markdown: string) {
+  const path = SKILLS_DIR + "/" + id + "/SKILL.md";
+  const key = storagePrefix + "/" + path;
+  await assertFolderWrite(ownerUserId, { ownerUserId, storagePrefix }, path);
+  await assertWorkspaceQuota({
+    ownerUserId, storage: workspaceStorage, existingKey: key, newBytes: Buffer.byteLength(markdown),
+  });
+  await workspaceStorage.write(key, markdown, "text/markdown");
+  await Promise.all([invalidateWorkspaceArchive(storagePrefix), invalidateSkillsIndex(ownerUserId, workspaceStorage, storagePrefix)]);
+}
+
 skillRoutes.post("/api/skills", async (c) => {
   const user = await requireUser(c);
   const body = await parseJsonBody(c, createSkillSchema);
   const id = slugifySkillId(body.id ?? body.name);
   const defaultWs = await getOrCreateDefaultWorkspace(user.id);
-  const key = `${defaultWs.storagePrefix}/${SKILLS_DIR}/${id}/SKILL.md`;
-  if (await workspaceStorage.exists(key)) {
-    return c.json(
-      { error: { code: ErrorCodes.CONFLICT, message: "A skill with that ID already exists" } },
-      409,
-    );
-  }
-  const markdown = formatSkillDoc({
-    name: body.name,
-    description: body.description,
-    category: body.category || "Custom",
-    body: body.content,
-  });
-  await workspaceStorage.write(key, markdown, "text/markdown");
-  await invalidateWorkspaceArchive(defaultWs.storagePrefix).catch(() => undefined);
-  await invalidateSkillsIndex(user.id, workspaceStorage, defaultWs.storagePrefix);
-  return c.json(
-    {
-      id,
+  return withWorkspaceMutation(user.id, async () => {
+    const key = `${defaultWs.storagePrefix}/${SKILLS_DIR}/${id}/SKILL.md`;
+    if (await workspaceStorage.exists(key)) {
+      return c.json(
+        { error: { code: ErrorCodes.CONFLICT, message: "A skill with that ID already exists" } },
+        409,
+      );
+    }
+    const markdown = formatSkillDoc({
       name: body.name,
       description: body.description,
       category: body.category || "Custom",
-      path: `${SKILLS_DIR}/${id}/SKILL.md`,
-      source: "user",
-      enabled: true,
-      content: markdown,
-    },
-    201,
-  );
+      body: body.content,
+    });
+    await writeSkill(user.id, defaultWs.storagePrefix, id, markdown);
+    return c.json(
+      {
+        id,
+        name: body.name,
+        description: body.description,
+        category: body.category || "Custom",
+        path: `${SKILLS_DIR}/${id}/SKILL.md`,
+        source: "user",
+        enabled: true,
+        content: markdown,
+      },
+      201,
+    );
+  });
 });
 
 skillRoutes.patch("/api/skills/:id", async (c) => {
@@ -162,31 +176,31 @@ skillRoutes.patch("/api/skills/:id", async (c) => {
     throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, "Invalid skill ID");
   }
   const defaultWs = await getOrCreateDefaultWorkspace(user.id);
-  const key = `${defaultWs.storagePrefix}/${SKILLS_DIR}/${id}/SKILL.md`;
-  const buf = await workspaceStorage.read(key);
-  if (!buf) {
-    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Skill not found");
-  }
   const body = await parseJsonBody(c, patchSkillSchema);
-  const current = parseSkillFrontmatter(buf.toString("utf8"), id);
-  const nextMarkdown = formatSkillDoc({
-    name: body.name ?? current.name,
-    description: body.description ?? current.description,
-    category: body.category ?? current.category,
-    disabled: body.enabled !== undefined ? !body.enabled : current.disabled,
-    body: body.content !== undefined ? body.content : current.body,
-  });
-  await workspaceStorage.write(key, nextMarkdown, "text/markdown");
-  await invalidateWorkspaceArchive(defaultWs.storagePrefix).catch(() => undefined);
-  await invalidateSkillsIndex(user.id, workspaceStorage, defaultWs.storagePrefix);
-  return c.json({
-    id,
-    name: body.name ?? current.name,
-    description: body.description ?? current.description,
-    category: body.category ?? current.category,
-    path: `${SKILLS_DIR}/${id}/SKILL.md`,
-    enabled: body.enabled !== undefined ? body.enabled : !current.disabled,
-    content: nextMarkdown,
+  return withWorkspaceMutation(user.id, async () => {
+    const key = `${defaultWs.storagePrefix}/${SKILLS_DIR}/${id}/SKILL.md`;
+    const buf = await workspaceStorage.read(key);
+    if (!buf) {
+      throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Skill not found");
+    }
+    const current = parseSkillFrontmatter(buf.toString("utf8"), id);
+    const nextMarkdown = formatSkillDoc({
+      name: body.name ?? current.name,
+      description: body.description ?? current.description,
+      category: body.category ?? current.category,
+      disabled: body.enabled !== undefined ? !body.enabled : current.disabled,
+      body: body.content !== undefined ? body.content : current.body,
+    });
+    await writeSkill(user.id, defaultWs.storagePrefix, id, nextMarkdown);
+    return c.json({
+      id,
+      name: body.name ?? current.name,
+      description: body.description ?? current.description,
+      category: body.category ?? current.category,
+      path: `${SKILLS_DIR}/${id}/SKILL.md`,
+      enabled: body.enabled !== undefined ? body.enabled : !current.disabled,
+      content: nextMarkdown,
+    });
   });
 });
 
@@ -197,18 +211,23 @@ skillRoutes.delete("/api/skills/:id", async (c) => {
     throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, "Invalid skill ID");
   }
   const defaultWs = await getOrCreateDefaultWorkspace(user.id);
-  const objects = await workspaceStorage.list(`${defaultWs.storagePrefix}/${SKILLS_DIR}/${id}`, {
-    limit: 1000,
+  const prefix = `${defaultWs.storagePrefix}/${SKILLS_DIR}/${id}`;
+  await withWorkspaceMutation(user.id, async () => {
+    const entry = prefix + "/SKILL.md";
+    if (!await workspaceStorage.exists(entry)) throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Skill not found");
+    try {
+      const { deleted, failed } = await purgeStoragePrefix(prefix, workspaceStorage, entry);
+      if (failed) throw new ApiHttpError(500, ErrorCodes.INTERNAL_ERROR, "Some skill files could not be deleted. Retry deletion.");
+      if (!deleted) throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Skill not found");
+      await markBuiltinSkillDeleted(id, workspaceStorage, defaultWs.storagePrefix);
+    } finally {
+      // A partial deletion must invalidate both the archive and the preview.
+      await Promise.all([
+        invalidateWorkspaceArchive(defaultWs.storagePrefix),
+        invalidateSkillsIndex(user.id, workspaceStorage, defaultWs.storagePrefix),
+      ]);
+    }
   });
-  if (objects.length === 0) {
-    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Skill not found");
-  }
-  for (const obj of objects) {
-    await workspaceStorage.delete(obj.key);
-  }
-  await markBuiltinSkillDeleted(id, workspaceStorage, defaultWs.storagePrefix);
-  await invalidateWorkspaceArchive(defaultWs.storagePrefix).catch(() => undefined);
-  await invalidateSkillsIndex(user.id, workspaceStorage, defaultWs.storagePrefix);
   return c.json({ ok: true });
 });
 

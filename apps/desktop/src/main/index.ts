@@ -53,7 +53,6 @@ import {
   writeConfigStoreToFile,
   type ConfigStore,
   type DeviceProfile,
-  type SafeStorageLike,
 } from "./config-store";
 import {
   DIALOG_APPROVE_URL,
@@ -142,21 +141,8 @@ function configFilePath(): string {
   return path.join(app.getPath("userData"), "helloovo-desktop-config.json");
 }
 
-function getSafeStorage(): SafeStorageLike | null {
-  try {
-    if (!safeStorage.isEncryptionAvailable()) return null;
-    return {
-      isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
-      encryptString: (value) => safeStorage.encryptString(value),
-      decryptString: (buffer) => safeStorage.decryptString(buffer),
-    };
-  } catch {
-    return null;
-  }
-}
-
 async function loadStore(): Promise<void> {
-  store = await loadConfigStoreFromFile(configFilePath(), getSafeStorage());
+  store = await loadConfigStoreFromFile(configFilePath(), safeStorage);
   const persistedActive = store.activeServerOrigin
     ? validateServerUrl(store.activeServerOrigin)
     : null;
@@ -164,8 +150,12 @@ async function loadStore(): Promise<void> {
     persistedActive && persistedActive.ok ? persistedActive.normalizedUrl : DEFAULT_SERVER_URL;
 }
 
-async function persistStore(): Promise<void> {
-  await writeConfigStoreToFile(configFilePath(), store, getSafeStorage());
+let saving = Promise.resolve();
+function persistStore(): Promise<void> {
+  const snapshot = store;
+  const next = saving.then(() => writeConfigStoreToFile(configFilePath(), snapshot, safeStorage));
+  saving = next.catch(() => console.warn("[desktop] could not persist device profiles"));
+  return next;
 }
 
 function profileToDaemonConfig(profile: DeviceProfile): DeviceConfig {

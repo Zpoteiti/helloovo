@@ -8,6 +8,8 @@ import {
   type ProviderKind,
   type ReasoningTier,
 } from "@helloovo/shared";
+import { getRedisClient } from "../infra/redis.js";
+import { decryptAtRest, encryptAtRest, sha256Hex } from "../lib/crypto.js";
 import { db, type Database } from "../db/index.js";
 import {
   conversations,
@@ -76,6 +78,8 @@ interface MenuState {
   backStack: MenuFrame[];
   expiresAt: number;
   busy?: boolean;
+  catalogId?: string;
+  messageId?: string;
 }
 
 export interface MenuResult {
@@ -276,6 +280,7 @@ interface MenuInput {
 }
 
 interface MenuCatalog {
+  id: string;
   candidates: ModelCandidate[];
   tree: ModelTree;
   current: string;
@@ -390,6 +395,7 @@ export class ModelsMenuService {
     if (!candidates.length) return null;
     const last = await this.deps.getLastUsedModel?.(input.userId);
     return {
+      id: sha256Hex(JSON.stringify(candidates.map(c => [c.credentialId, c.modelId, c.favorite, c.sourceId, c.providerLabel]))),
       candidates,
       tree: buildModelTree(candidates, input.activeOrgId),
       current: currentModelLabel(candidates, last ?? null),
@@ -413,7 +419,7 @@ export class ModelsMenuService {
     };
     const finish = (visibleFrame: MenuFrame, placeholder?: string): MenuResult => {
       this.states.set(key, {
-        key, userId, frame: visibleFrame, backStack, expiresAt: this.now() + this.ttlMs,
+        key, userId, frame: visibleFrame, backStack, expiresAt: this.now() + this.ttlMs, catalogId: catalog.id,
       });
       if (options.length && backStack.length) nav.push({ text: "← Back", callbackData: "ovo:menu:0" });
       return {
@@ -523,6 +529,37 @@ export class ModelsMenuService {
     return { ok: true, reasoning: parsed.data };
   }
 
+  // The inbox serializes one chat. Only the active turn uses the local
+  // renderer. Persist its navigation frame so the next replica can continue.
+  async handleChannelInput(
+    input: MenuInput, callbackMessageId: string | undefined,
+    send: (result: MenuResult) => Promise<string | undefined>,
+  ): Promise<MenuResult | null> {
+    const redis = getRedisClient();
+    const key = "ovo:channels:menu:" + sha256Hex(JSON.stringify([input.userId, input.conversationId, input.key]));
+    const value = await redis.get(key);
+    if (value) {
+      const state = JSON.parse(decryptAtRest(value)) as MenuState;
+      if (callbackMessageId !== undefined && state.messageId && state.messageId !== callbackMessageId) return null;
+      await redis.del(key);
+      if (state.userId === input.userId && state.key === input.key) this.states.set(input.key, state);
+    }
+    try {
+      const result = await this.handlePendingInput(input)
+        ?? (callbackMessageId === undefined ? await this.handleSlashCommand(input) : null);
+      if (!result) return null;
+      const messageId = await send(result);
+      const next = this.states.get(input.key);
+      if (next) {
+        const raw = JSON.stringify({ ...next, messageId, expiresAt: this.now() + this.ttlMs });
+        await redis.set(key, encryptAtRest(raw), "PX", this.ttlMs);
+      }
+      return result;
+    } finally {
+      this.clearPending(input.key);
+    }
+  }
+
   async handleSlashCommand(input: MenuInput): Promise<MenuResult | null> {
     this.pruneExpired();
     const match = input.text.trim().match(/^\/models?(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$/i);
@@ -570,6 +607,10 @@ export class ModelsMenuService {
     if (!catalog) {
       this.clearPending(key);
       return { handled: true, reply: NO_MODEL_VISIBLE_MESSAGE };
+    }
+    if (state.catalogId !== catalog.id) {
+      this.clearPending(key);
+      return { handled: true, reply: "Available models changed. Send /models to see the latest choices." };
     }
     if (BACK_WORDS.has(word)) {
       const prev = backStack.at(-1);

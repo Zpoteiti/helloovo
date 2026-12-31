@@ -30,9 +30,12 @@ export const REAPABLE_RUN_STATUSES = ["queued", "running"] as const;
 
 export function isRestartResumeEligible(run: {
   triggerSource: string;
+  sourceRef?: string | null;
   cancelRequested?: boolean | null;
 }): boolean {
-  if (run.cancelRequested) return false;
+  // The durable inbox owns retries. A detached successor could repeat an
+  // already dispatched command or send a reply without its delivery key.
+  if (run.cancelRequested || run.sourceRef?.startsWith("channel:")) return false;
   return RESTART_RESUME_ELIGIBLE_TRIGGERS.has(run.triggerSource);
 }
 

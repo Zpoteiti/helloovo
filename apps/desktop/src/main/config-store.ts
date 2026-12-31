@@ -15,12 +15,17 @@ import { writeFileAtomic } from "@helloovo/daemon/security";
 import { readFile } from "node:fs/promises";
 
 export interface SafeStorageLike {
-  isEncryptionAvailable(): boolean;
-  encryptString(s: string): Buffer;
-  decryptString(b: Buffer): string;
+  isAsyncEncryptionAvailable(): Promise<boolean>;
+  encryptStringAsync(value: string): Promise<Buffer>;
+  decryptStringAsync(data: Buffer): Promise<{ result: string; shouldReEncrypt: boolean }>;
 }
 
+// Keep an unreadable keyring entry intact across unrelated preferences saves.
+// A Symbol cannot be serialized into renderer IPC or JSON accidentally.
+const lockedToken = Symbol("lockedToken");
+
 export interface DeviceProfile {
+  [lockedToken]?: { ciphertext: string; value: string | null };
   serverUrl: string;
   deviceId: string | null;
   deviceToken: string | null;
@@ -73,10 +78,10 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
 
-function serializeProfile(
+async function serializeProfile(
   profile: DeviceProfile,
   safeStorage: SafeStorageLike | null,
-): StoredProfile {
+): Promise<StoredProfile> {
   const stored: StoredProfile = {
     serverUrl: profile.serverUrl,
     deviceId: profile.deviceId ?? null,
@@ -86,39 +91,43 @@ function serializeProfile(
     ...(profile.localMcpConfigPath ? { localMcpConfigPath: profile.localMcpConfigPath } : {}),
   };
   if (isNonEmptyString(profile.deviceToken)) {
-    if (safeStorage && safeStorage.isEncryptionAvailable()) {
-      stored.tokenEncrypted = safeStorage.encryptString(profile.deviceToken).toString("base64");
+    if (safeStorage && await safeStorage.isAsyncEncryptionAvailable()) {
+      stored.tokenEncrypted = (await safeStorage.encryptStringAsync(profile.deviceToken)).toString("base64");
+    } else if (profile[lockedToken]?.value === profile.deviceToken) {
+      stored.tokenEncrypted = profile[lockedToken].ciphertext;
     } else {
       console.warn("[helloovo-desktop] safeStorage unavailable — device token stored in a 0600 plaintext file");
       stored.deviceToken = profile.deviceToken;
     }
+  } else if (profile[lockedToken]?.value === null) {
+    stored.tokenEncrypted = profile[lockedToken].ciphertext;
   } else {
-    stored.deviceToken = profile.deviceToken ?? null;
+    stored.deviceToken = null;
   }
   return stored;
 }
 
-function resolveToken(stored: StoredProfile, safeStorage: SafeStorageLike | null): string | null {
+async function resolveToken(stored: StoredProfile, safeStorage: SafeStorageLike | null): Promise<string | null> {
   if (isNonEmptyString(stored.tokenEncrypted)) {
-    if (safeStorage && safeStorage.isEncryptionAvailable()) {
+    if (safeStorage && await safeStorage.isAsyncEncryptionAvailable()) {
       try {
-        return safeStorage.decryptString(Buffer.from(stored.tokenEncrypted, "base64"));
+        return (await safeStorage.decryptStringAsync(Buffer.from(stored.tokenEncrypted, "base64"))).result;
       } catch {
         console.warn("[helloovo-desktop] stored device token could not be decrypted");
       }
     } else {
       console.warn("[helloovo-desktop] safeStorage unavailable — cannot decrypt stored device token");
     }
-    return isString(stored.deviceToken) && stored.deviceToken.length > 0 ? stored.deviceToken : null;
+    return null;
   }
   if (isString(stored.deviceToken) && stored.deviceToken.length > 0) return stored.deviceToken;
   if (isString(stored.token) && stored.token.length > 0) return stored.token;
   return null;
 }
 
-function parseProfile(stored: StoredProfile, safeStorage: SafeStorageLike | null): DeviceProfile | null {
+async function parseProfile(stored: StoredProfile, safeStorage: SafeStorageLike | null): Promise<DeviceProfile | null> {
   if (!isString(stored.serverUrl) || !stored.serverUrl.trim()) return null;
-  const token = resolveToken(stored, safeStorage);
+  const token = await resolveToken(stored, safeStorage);
   const workspaceRoots = Array.isArray(stored.workspaceRoots)
     ? stored.workspaceRoots.filter((item): item is string => isString(item) && item.length > 0)
     : undefined;
@@ -126,6 +135,7 @@ function parseProfile(stored: StoredProfile, safeStorage: SafeStorageLike | null
     serverUrl: stored.serverUrl,
     deviceId: isString(stored.deviceId) ? stored.deviceId : null,
     deviceToken: token,
+    ...(isNonEmptyString(stored.tokenEncrypted) ? { [lockedToken]: { ciphertext: stored.tokenEncrypted, value: token } } : {}),
     deviceName: isString(stored.deviceName) && stored.deviceName ? stored.deviceName : "helloovo-desktop",
     serverFingerprint: isString(stored.serverFingerprint) ? stored.serverFingerprint : null,
     ...(workspaceRoots && workspaceRoots.length > 0 ? { workspaceRoots } : {}),
@@ -149,7 +159,7 @@ function isVersion2Store(parsed: unknown): parsed is {
   );
 }
 
-export function loadConfigStore(raw: string, safeStorage: SafeStorageLike | null): ConfigStore {
+export async function loadConfigStore(raw: string, safeStorage: SafeStorageLike | null): Promise<ConfigStore> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -158,7 +168,7 @@ export function loadConfigStore(raw: string, safeStorage: SafeStorageLike | null
   }
   if (!parsed || typeof parsed !== "object") return emptyConfigStore();
   if (!isVersion2Store(parsed)) {
-    const profile = parseProfile(parsed as StoredProfile, safeStorage);
+    const profile = await parseProfile(parsed as StoredProfile, safeStorage);
     if (!profile) return emptyConfigStore();
     const origin = normalizeServerOrigin(profile.serverUrl);
     return { version: 2, activeServerOrigin: origin, profiles: { [origin]: profile } };
@@ -166,7 +176,7 @@ export function loadConfigStore(raw: string, safeStorage: SafeStorageLike | null
   const store = emptyConfigStore();
   for (const value of Object.values(parsed.profiles)) {
     if (!value || typeof value !== "object") continue;
-    const profile = parseProfile(value as StoredProfile, safeStorage);
+    const profile = await parseProfile(value as StoredProfile, safeStorage);
     if (!profile) continue;
     store.profiles[normalizeServerOrigin(profile.serverUrl)] = profile;
   }
@@ -177,10 +187,10 @@ export function loadConfigStore(raw: string, safeStorage: SafeStorageLike | null
   return store;
 }
 
-export function serializeConfigStore(store: ConfigStore, safeStorage: SafeStorageLike | null): string {
+export async function serializeConfigStore(store: ConfigStore, safeStorage: SafeStorageLike | null): Promise<string> {
   const profiles: Record<string, StoredProfile> = {};
   for (const [origin, profile] of Object.entries(store.profiles)) {
-    profiles[normalizeServerOrigin(origin)] = serializeProfile(profile, safeStorage);
+    profiles[normalizeServerOrigin(origin)] = await serializeProfile(profile, safeStorage);
   }
   return JSON.stringify(
     {
@@ -204,10 +214,12 @@ export function getActiveProfile(store: ConfigStore): DeviceProfile | null {
 
 export function upsertServerProfile(store: ConfigStore, profile: DeviceProfile): ConfigStore {
   const origin = normalizeServerOrigin(profile.serverUrl);
+  const prior = store.profiles[origin]?.[lockedToken];
+  const next = prior && prior.value === profile.deviceToken ? { ...profile, [lockedToken]: prior } : profile;
   return {
     version: 2,
     activeServerOrigin: origin,
-    profiles: { ...store.profiles, [origin]: profile },
+    profiles: { ...store.profiles, [origin]: next },
   };
 }
 
@@ -243,7 +255,7 @@ export async function loadConfigStoreFromFile(
     return loadConfigStore(raw, safeStorage);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return emptyConfigStore();
-    return emptyConfigStore();
+    throw error;
   }
 }
 
@@ -252,6 +264,6 @@ export async function writeConfigStoreToFile(
   store: ConfigStore,
   safeStorage: SafeStorageLike | null,
 ): Promise<void> {
-  const payload = `${serializeConfigStore(store, safeStorage)}\n`;
+  const payload = `${await serializeConfigStore(store, safeStorage)}\n`;
   await writeFileAtomic(filePath, payload, { mode: 0o600, dirMode: 0o700 });
 }

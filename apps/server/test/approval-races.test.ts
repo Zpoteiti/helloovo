@@ -8,6 +8,7 @@ import { REPLICA_ID, approvalRpcChannel, sendRpcToChannel } from "../src/infra/r
 import { processApprovalResume, recoverWaitingApprovals } from "../src/agent/approval-resume.js";
 import { eventBus } from "../src/agent/event-bus.js";
 import { reapStaleRuns } from "../src/agent/reaper.js";
+import { workspaceStorage } from "../src/storage/index.js";
 
 const mocks = vi.hoisted(() => ({
   query: vi.fn<(sql: string, params: unknown[]) => { rows: unknown[][] }>(),
@@ -58,7 +59,7 @@ vi.mock("../src/agent/tool-context.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../src/agent/tool-context.js")>(),
   createSharedToolCallbacks: () => ({ resolveMcpTool: mocks.resolve, mcpCallTool: mocks.call }),
 }));
-vi.mock("../src/agent/runtime.js", () => ({ startApprovalResumeRun: mocks.resume }));
+vi.mock("../src/agent/runtime.js", () => ({ startApprovalResumeRun: mocks.resume, triggerBackgroundWakeupRun: vi.fn(async () => undefined) }));
 vi.mock("../src/workspaces/default.js", () => ({ getOrCreateDefaultWorkspace: mocks.workspace }));
 
 function row(table: Table, values: Record<string, unknown>) {
@@ -72,6 +73,7 @@ function scenario(opts: {
   lostCompletion?: boolean;
   sibling?: string;
   secret?: Record<string, string>;
+  fileTarget?: string;
   busy?: boolean;
   lostDispatch?: boolean;
 } = {}) {
@@ -79,6 +81,9 @@ function scenario(opts: {
     id: "a", conversationId: "conv", runId: "r", toolCallId: "tc", toolName: "exec",
     requiredApproverUserId: "owner", decidedByUserId: opts.decidedBy ?? "owner",
     status: opts.status ?? "rejected", argumentsJson: {}, expiresAt: new Date(2000), createdAt: new Date(1000),
+    ...(opts.fileTarget && {
+      toolName: "read_file", argumentsJson: { path: ".env" }, targetDevice: opts.fileTarget,
+    }),
     ...(opts.secret && {
       toolName: "ovo_model_add_credential",
       argumentsJson: { label: "Example", requiresSecret: true, secretFields: ["apiKey"] },
@@ -257,6 +262,28 @@ describe("durable approval races", () => {
     scenario();
   });
   afterEach(() => { eventBus.reset(); });
+
+  it("refuses old implicit cloud approvals after a restart", async () => {
+    scenario({ status: "approved" });
+    expect(await processApprovalResume("a")).toBe("rejected");
+    expect(mocks.call).not.toHaveBeenCalled();
+    expect(JSON.stringify(mocks.append.mock.calls)).toContain("ovo_target_device");
+    expect(mocks.query.mock.calls.some(([sql, params]) =>
+      sql.startsWith('update "agent_runs" set "status"') && params[0] === "running",
+    )).toBe(false);
+  });
+
+  it("restores the signed cloud destination for dispatch and reconstructed history", async () => {
+    scenario({ status: "approved", fileTarget: "cloud" });
+    const read = vi.spyOn(workspaceStorage, "read").mockResolvedValue(Buffer.from("example"));
+    try {
+      expect(await processApprovalResume("a")).toBe("executed");
+      expect(read).toHaveBeenCalledExactlyOnceWith("workspaces/ws/.env");
+      expect(JSON.stringify(mocks.append.mock.calls)).toContain('"ovo_target_device":"cloud"');
+    } finally {
+      read.mockRestore();
+    }
+  });
 
   it("queues an abandoned wait again after the initial claim hits a live lease", async () => {
     scenario({ busy: true });

@@ -6,10 +6,10 @@ import { useMobileMenu } from "../Layout";
 import { OvOLogo } from "../Logo";
 import { Badge, Switch } from "../ui";
 import { DevicesPopover } from "./DevicesPopover";
-import { BackgroundTasksPopover } from "./BackgroundTasksPopover";
+import { ComputerActions } from "../computer/Overview";
 import { TodoHeaderTrigger } from "./TodoPanel";
 import { VoiceCallButton, type VoiceButtonStatus } from "./VoiceCallButton";
-import type { BackgroundTask, TodoItem, VoiceModelOption } from "../../lib/types";
+import type { TodoItem, VoiceModelOption } from "../../lib/types";
 
 export function ChatHeader({
   streaming,
@@ -20,8 +20,6 @@ export function ChatHeader({
   onAllowOthers,
   devices,
   devicesLoading,
-  backgroundTasks = [],
-  onKillTask,
   voiceModels = [],
   voiceOpen = false,
   voiceStatus = "idle",
@@ -40,8 +38,6 @@ export function ChatHeader({
   onAllowOthers: (next: boolean) => void;
   devices: Device[];
   devicesLoading: boolean;
-  backgroundTasks?: BackgroundTask[];
-  onKillTask?: (taskId: string) => Promise<void>;
   voiceModels?: VoiceModelOption[];
   voiceOpen?: boolean;
   voiceStatus?: VoiceButtonStatus;
@@ -59,7 +55,7 @@ export function ChatHeader({
 
   return (
     <>
-      <header className="ovo-chat-header flex min-h-12 shrink-0 items-center justify-between gap-1.5 border-b border-border bg-bg/85 px-2.5 pt-[max(0.25rem,env(safe-area-inset-top))] pb-1 backdrop-blur sm:h-14 sm:min-h-0 sm:gap-3 sm:px-4 sm:py-0">
+      <header className="ovo-chat-header relative z-30 flex min-h-12 shrink-0 items-center justify-between gap-1.5 border-b border-border bg-bg/85 px-2.5 pt-[max(0.25rem,env(safe-area-inset-top))] pb-1 backdrop-blur sm:h-14 sm:min-h-0 sm:gap-3 sm:px-4 sm:py-0">
         <div className="flex min-w-0 items-center gap-1.5 sm:gap-2.5">
           {isMobile ? (
             <button
@@ -126,12 +122,10 @@ export function ChatHeader({
               controlsId={todoDrawerId}
             />
           ) : null}
-          {onKillTask && backgroundTasks.length > 0 ? (
-            <BackgroundTasksPopover tasks={backgroundTasks} onKill={onKillTask} />
-          ) : null}
           <div className="ovo-header-devices">
             <DevicesPopover devices={devices} loading={devicesLoading} />
           </div>
+          <ComputerActions todos={todos} />
         </div>
       </header>
 

@@ -1,4 +1,6 @@
 import type {
+  AutomationRunSummary,
+  SubagentThread,
   AskQuestionAnswers,
   AskQuestionOption,
   AskQuestionPrompt,
@@ -18,6 +20,7 @@ import type {
   RunStreamEvent,
   SendMessageInput,
   ShareTargetType,
+  SkillSummary,
   TestConnectionInput,
   TodoItem,
   ToolResultImage,
@@ -105,6 +108,8 @@ export interface UpdateAccountPasswordResult {
 
 export interface Conversation {
   id: string;
+  parentConversationId?: string | null;
+  status?: string | null;
   kind?: string;
   title?: string | null;
   preview?: string | null;
@@ -121,6 +126,7 @@ export interface Conversation {
 export interface ConversationsResponse {
   main: Conversation | null;
   sideQuests?: Conversation[];
+  subagents?: SubagentThread[];
   automations?: Conversation[];
   channelMirrors?: Conversation[];
   unreadAutomations?: number;
@@ -258,6 +264,8 @@ export interface ProviderCredentialEndpoint {
   supportsVision: boolean;
   contextWindow: number | null;
   reasoningLevels: ConcreteReasoningTier[] | null;
+  dailyTokenLimit?: number;
+  dailyTokensUsed?: number;
 }
 
 export interface ProviderCredential {
@@ -276,8 +284,6 @@ export interface ProviderCredential {
   shareRole?: string;
   isGlobal?: boolean;
   isSystemFree?: boolean;
-  dailyTokenLimit?: number;
-  dailyTokensUsed?: number;
   createdAt?: string | null;
 }
 
@@ -368,6 +374,8 @@ export interface PairingCodeResponse {
 export interface Workspace {
   id: string;
   name: string;
+  mountPath?: string | null;
+  folder?: import("@helloovo/shared").FolderMount;
   ownerUserId?: string | null;
   ownerName?: string | null;
   role?: string | null;
@@ -380,6 +388,8 @@ export interface Workspace {
 
 export interface FileEntry {
   name: string;
+  folderId?: string;
+  etag?: string;
   path: string;
   type: "file" | "folder" | string;
   size?: number | null;
@@ -389,6 +399,7 @@ export interface FileEntry {
 
 export interface FileContentResponse {
   content: string;
+  etag?: string;
   mimeType?: string | null;
   binary?: boolean;
   truncated?: boolean;
@@ -431,18 +442,7 @@ export interface WebhookTask {
   updatedAt?: string | null;
 }
 
-export interface AutomationRun {
-  id: string;
-  conversationId?: string | null;
-  kind?: string | null;
-  title?: string | null;
-  status?: string | null;
-  triggerSource?: string | null;
-  createdAt?: string | null;
-  updatedAt?: string | null;
-  unread?: boolean;
-  preview?: string | null;
-}
+export type AutomationRun = AutomationRunSummary;
 
 export interface AutomationsResponse {
   heartbeat?: HeartbeatConfig | null;
@@ -466,7 +466,7 @@ export interface McpServer {
   createdAt?: string | null;
 }
 
-export interface Skill {
+export interface Skill extends Pick<SkillSummary, "builtinStatus" | "supportingFiles" | "supportingFileCount"> {
   id?: string;
   name: string;
   description?: string | null;
@@ -475,8 +475,6 @@ export interface Skill {
   source?: "builtin" | "user" | "agent" | string | null;
   content?: string | null;
   enabled?: boolean;
-  builtinStatus?: "official" | "customized" | "customized_outdated" | "deleted";
-  supportingFiles?: string[];
 }
 
 export interface OrgMember {

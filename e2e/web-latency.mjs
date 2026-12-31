@@ -42,9 +42,17 @@ async function measure(width, latency) {
     }
     const key = req.method + " " + pathname.slice(5);
     calls.push(key + search);
-    await delay(latency);
+    // Consume the upload before the artificial response delay. A navigation
+    // can cancel an in-flight request as soon as another view is selected.
     let body = "";
-    for await (const part of req) body += part;
+    try {
+      for await (const part of req) body += part;
+    } catch (error) {
+      if (req.destroyed && error.code === "ECONNRESET") return;
+      throw error;
+    }
+    await delay(latency);
+    if (res.destroyed) return;
     const routes = {
       "GET me": { user: { id: "tester", name: "Tester" }, hasAnyModel: true, timezone: "Asia/Shanghai" },
       "GET conversations": { main },
@@ -60,8 +68,12 @@ async function measure(width, latency) {
       "GET shares/workspace/two": { shares: [shared] },
       "GET approvals/saved": { savedApprovals: [] },
       "PATCH me": { user: { id: "tester", name: "Tester" }, timezone: "Asia/Tokyo" },
-      "GET workspaces": { workspaces: [{ id: "one", name: "One" }, { id: "two", name: "Two" }] },
-      "GET workspaces/one/files": { entries: search
+      "GET computer": { state: "sleeping", idleSeconds: 300, tasks: [], terminals: [] },
+      "GET workspaces": { workspaces: [
+        { id: "one", name: "One", isDefault: true, ownerUserId: "tester" },
+        { id: "two", name: "Two", isDefault: false, ownerUserId: "tester" },
+      ] },
+      "GET workspaces/one/files": { entries: new URLSearchParams(search).get("path") === "nested"
         ? [{ name: "leaf.txt", path: "nested/leaf.txt", type: "file" }]
         : [{ name: "nested", path: "nested", type: "folder" }] },
       "GET workspaces/two/files": { entries: [{ name: "other.txt", path: "other.txt", type: "file" }] },
@@ -198,14 +210,17 @@ async function measure(width, latency) {
       assert.equal(calls.filter(c => c === "GET conversations/main/messages").length, 2);
     }
     await page.goto(origin + "/workspace");
+    await expect(page.getByRole("heading", { name: "My computer", exact: true })).toBeVisible();
     await page.getByText("nested", { exact: true }).first().click();
     await expect(page.getByText("leaf.txt", { exact: true }).first()).toBeVisible();
-    if (width >= 640) await page.locator("select:visible").selectOption("two");
-    else await page.getByText("Two", { exact: true }).last().click();
+    const location = page.getByRole("navigation", { name: "File location" });
+    const second = location.getByRole("button", { name: "Two", exact: true });
+    await second.click();
+    await expect(second).toHaveAttribute("aria-pressed", "true");
     await expect(page.getByText("other.txt", { exact: true }).first()).toBeVisible();
-    assert.deepEqual(calls.filter(call => call.startsWith("GET workspaces/two/")), ["GET workspaces/two/files"]);
+    assert.deepEqual(calls.filter(call => call.startsWith("GET workspaces/two/")), ["GET workspaces/two/files?compact=1"]);
     if (width === 1440 && latency === 200) {
-      await page.getByRole("button", { name: "Share workspace" }).click();
+      await page.getByRole("button", { name: "Share drive" }).click();
       const dialog = page.getByRole("dialog");
       const save = dialog.getByRole("button", { name: "Save" });
       await expect(save).toBeDisabled();

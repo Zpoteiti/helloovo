@@ -1,3 +1,5 @@
+import type { CommandOutput } from "@helloovo/shared";
+import type { ComputerStatus, DirectoryPage, FolderInfo, SettingsDocument } from "@helloovo/shared";
 import type {
   AccountPasswordStatus,
   AskQuestionAnswers,
@@ -66,6 +68,11 @@ import { asArray, fetchResponse, getList, normalizeConversation, normalizeMessag
 export { ApiError, attachmentRawUrl, errorText } from "./api-core";
 
 export const api = {
+  commandOutput: (id: string) => request<CommandOutput>("/api/computer/commands/" + encodeURIComponent(id)),
+  computer: (usage = false) => request<ComputerStatus>("/api/computer" + (usage ? "?usage=1" : "")),
+  settings: () => request<SettingsDocument>("/api/me/settings"),
+  saveSettings: (document: SettingsDocument, secrets: Record<string, string>) =>
+    request<SettingsDocument>("/api/me/settings", { method: "PUT", body: { document, secrets } }),
   // Auth
   getAuthConfig: () => request<AuthConfig>("/api/auth/config"),
   signInEmail: (email: string, password: string) =>
@@ -166,6 +173,7 @@ export const api = {
     return {
       main: normalizeConversation(raw.main),
       sideQuests: asArray(raw.sideQuests),
+      subagents: asArray(raw.subagents),
       automations: asArray(raw.automations),
       channelMirrors: asArray(raw.channelMirrors),
       unreadAutomations: raw.unreadAutomations ?? 0,
@@ -517,6 +525,15 @@ export const api = {
 
   // Workspaces
   getWorkspaces: () => getList<Workspace>("/api/workspaces", ["workspaces"]),
+  ensureFolder: (id: string, path: string) =>
+    request<FolderInfo>(`/api/workspaces/${encodeURIComponent(id)}/folders`, { method: "POST", body: { path } }),
+  moveFolder: (id: string, path: string, to: string) =>
+    request<FolderInfo>(`/api/workspaces/${encodeURIComponent(id)}/folders`, { method: "PATCH", body: { path, to } }),
+  deleteFolder: (id: string, path: string) =>
+    request<{ ok: boolean }>(`/api/workspaces/${encodeURIComponent(id)}/folders?path=${encodeURIComponent(path)}`, { method: "DELETE" }),
+  setFolderEntry: (id: string, path: string | null) =>
+    request<{ ok: boolean; entryPath: string | null }>(`/api/folders/${encodeURIComponent(id)}/entry`,
+      { method: "PUT", body: { path } }),
   createWorkspace: (input: { name: string }) =>
     request<Workspace>("/api/workspaces", { method: "POST", body: input }),
   transferWorkspace: (id: string, targetUserId: string) =>
@@ -528,16 +545,26 @@ export const api = {
     request<{ ok: boolean }>(`/api/workspaces/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
-  listFiles: (workspaceId: string, path = "", q = "", signal?: AbortSignal) => {
-    const params = new URLSearchParams();
+  listFiles: async (workspaceId: string, path = "", q = "", signal?: AbortSignal) => {
+    const params = new URLSearchParams({ compact: "1" });
     if (path) params.set("path", path);
     if (q) params.set("q", q);
-    const suffix = params.toString() ? `?${params.toString()}` : "";
-    return getList<FileEntry>(
-      `/api/workspaces/${encodeURIComponent(workspaceId)}/files${suffix}`,
-      ["entries", "files", "items"],
-      signal,
-    );
+    const seen = new Set<string>();
+    const entries: FileEntry[] = [];
+    // Fetch metadata for this directory only. Global sorting and filtering
+    // should include the last file even when the provider paginates the list.
+    for (;;) {
+      signal?.throwIfAborted();
+      const raw = await request<(Partial<DirectoryPage> & { files?: FileEntry[]; items?: FileEntry[] }) | FileEntry[]>(
+        `/api/workspaces/${encodeURIComponent(workspaceId)}/files?${params}`, { signal },
+      );
+      if (Array.isArray(raw)) return raw;
+      entries.push(...asArray<FileEntry>(raw.entries ?? raw.files ?? raw.items));
+      if (!raw.nextAfter) return entries;
+      if (seen.has(raw.nextAfter)) throw new Error("The directory cursor did not advance.");
+      seen.add(raw.nextAfter);
+      params.set("after", raw.nextAfter);
+    }
   },
   getFileRawUrl: (workspaceId: string, path: string, download = false): string =>
     `/api/workspaces/${encodeURIComponent(workspaceId)}/files/raw?path=${encodeURIComponent(path)}${download ? "&download=1" : ""}`,
@@ -551,6 +578,7 @@ export const api = {
       const data = (await res.json()) as Record<string, unknown>;
       return {
         content: String(data.content ?? data.text ?? ""),
+        etag: typeof data.etag === "string" ? data.etag : undefined,
         mimeType: (data.mimeType ?? data.mime_type ?? null) as string | null,
         binary: Boolean(data.binary),
         truncated: Boolean(data.truncated),
@@ -567,21 +595,23 @@ export const api = {
     path: string,
     content: Blob | string,
     mimeType = "application/octet-stream",
-  ): Promise<{ storageKey?: string }> => {
-    const raw = await request<{ storageKey?: string }>(
+    expected?: string | null,
+  ): Promise<{ storageKey?: string; etag?: string }> => {
+    const raw = await request<{ storageKey?: string; etag?: string }>(
       `/api/workspaces/${encodeURIComponent(workspaceId)}/files/content?path=${encodeURIComponent(path)}`,
       {
         method: "PUT",
         rawBody: content,
-        headers: { "Content-Type": mimeType },
+        headers: { "Content-Type": mimeType, ...(expected === null ? { "If-None-Match": "*" }
+          : expected ? { "If-Match": expected } : {}) },
       },
     );
     return raw ?? {};
   },
-  deleteFile: (workspaceId: string, path: string) =>
+  deleteFile: (workspaceId: string, path: string, etag?: string) =>
     request<{ ok: boolean }>(
       `/api/workspaces/${encodeURIComponent(workspaceId)}/files?path=${encodeURIComponent(path)}`,
-      { method: "DELETE" },
+      { method: "DELETE", headers: etag ? { "If-Match": etag } : {} },
     ),
   uploadAttachment: async (
     workspaceId: string,
@@ -798,7 +828,7 @@ export const api = {
   // Fine-grained resource sharing
   getShareTargets: () => request<ShareTargetsResponse>("/api/shares/targets"),
   getResourceShares: async (
-    resourceType: "device" | "workspace" | "mcp_server" | "provider_credential",
+    resourceType: "device" | "workspace" | "folder" | "mcp_server" | "provider_credential",
     resourceId: string,
   ): Promise<ResourceShareEntry[]> => {
     const raw = await request<{ shares?: ResourceShareEntry[] }>(
@@ -807,7 +837,7 @@ export const api = {
     return asArray<ResourceShareEntry>(raw?.shares);
   },
   putResourceShares: (
-    resourceType: "device" | "workspace" | "mcp_server" | "provider_credential",
+    resourceType: "device" | "workspace" | "folder" | "mcp_server" | "provider_credential",
     resourceId: string,
     shares: Array<{
       targetType: "user" | "org" | "org_group";

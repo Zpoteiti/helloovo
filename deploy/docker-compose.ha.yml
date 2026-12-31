@@ -37,9 +37,10 @@ x-app-common: &app-common
 
 services:
   postgres:
-    image: pgvector/pgvector:pg17
+    image: ${OVO_POSTGRES_IMAGE:-pgvector/pgvector:1.0.0-pg19}
     restart: unless-stopped
     environment:
+      PGDATA: /var/lib/postgresql/data
       POSTGRES_USER: ${POSTGRES_USER:-ovo}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       POSTGRES_DB: ${POSTGRES_DB:-helloovo}
@@ -52,7 +53,7 @@ services:
       retries: 5
 
   redis:
-    image: redis:7.4-alpine
+    image: redis:8.8.6
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
     volumes:
@@ -80,7 +81,7 @@ services:
       OVO_REPLICA_ID: app-2
 
   caddy:
-    image: caddy:2.9-alpine
+    image: caddy:2.11.9-alpine
     restart: unless-stopped
     depends_on:
       - app-1
@@ -105,4 +106,5 @@ services:
 
 volumes:
   postgres_data:
+    name: ${OVO_POSTGRES_VOLUME:-${COMPOSE_PROJECT_NAME}_postgres_data}
   redis_data:

@@ -26,6 +26,48 @@ function makeCtx(overrides: Partial<ToolContext>): ToolContext {
 }
 
 describe("exec auto-background", () => {
+  it.each([false, true])("cancels only one foreground process on a shared computer (auto=%s)", async (auto) => {
+    const active = new Map<string, AbortSignal>();
+    const pending = Promise.withResolvers<SandboxExecResult>();
+    const started = Promise.withResolvers<void>();
+    const sandbox = {
+      renew: vi.fn(), kill: vi.fn(),
+      exec: vi.fn((cmd: string, { signal }: { signal: AbortSignal }) => {
+        active.set(cmd, signal);
+        if (active.size === 2) started.resolve();
+        return new Promise<SandboxExecResult>((resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
+          pending.promise.then(resolve, reject);
+        });
+      }),
+    };
+    const ctx = makeCtx({ getSandbox: vi.fn().mockResolvedValue(sandbox), runBackgroundExec: auto ? vi.fn() : undefined });
+    const run = createFrozenTools(ctx).exec!.execute!;
+    const one = new AbortController();
+    const two = new AbortController();
+    const a = run({ command: "a", ovo_target_device: "cloud" }, { toolCallId: "a", messages: [], abortSignal: one.signal });
+    const b = run({ command: "b", ovo_target_device: "cloud" }, { toolCallId: "b", messages: [], abortSignal: two.signal });
+    await started.promise;
+    one.abort();
+    await expect(a).resolves.toMatchObject({ ok: false });
+    expect(active.get("a")?.aborted).toBe(true);
+    expect(active.get("b")?.aborted).toBe(false);
+    pending.resolve({ exitCode: 0, stdout: "b", stderr: "" });
+    await expect(b).resolves.toMatchObject({ exitCode: 0, stdout: "b" });
+    expect(sandbox.kill).not.toHaveBeenCalled();
+  });
+
+  it("reports a failed commit separately from successful execution and never repeats the command", async () => {
+    const exec = vi.fn().mockResolvedValue({ exitCode: 0, stdout: "created", stderr: "" });
+    const ctx = makeCtx({
+      getSandbox: vi.fn().mockResolvedValue({ renew: vi.fn(), exec }),
+      afterSandboxExec: vi.fn().mockRejectedValue(new Error("storage unavailable")),
+    });
+    expect(await executeFrozenTool(ctx, "exec", { ovo_target_device: "cloud", command: "touch a" }, "1"))
+      .toMatchObject({ ok: false, exitCode: 0, executed: true, error: { code: "sync_failed" } });
+    expect(exec).toHaveBeenCalledOnce();
+  });
+
   it.each([false, true])("reacquires an expired sandbox once and syncs only the successful command (auto=%s)", async (auto) => {
     const expired = new Error("sandbox old not found");
     const result = { exitCode: 0, stdout: "fresh", stderr: "", timedOut: false };
@@ -39,7 +81,7 @@ describe("exec auto-background", () => {
       getSandbox, invalidateSandbox, afterSandboxExec,
       runBackgroundExec: auto ? runBackgroundExec : undefined,
     });
-    expect(await executeFrozenTool(ctx, "exec", { command: "pwd" }, "retry")).toEqual(result);
+    expect(await executeFrozenTool(ctx, "exec", { ovo_target_device: "cloud", command: "pwd" }, "retry")).toEqual(result);
     expect(invalidateSandbox).toHaveBeenCalledTimes(1);
     expect(getSandbox).toHaveBeenCalledTimes(2);
     expect(renew).toHaveBeenCalledTimes(2);
@@ -56,7 +98,7 @@ describe("exec auto-background", () => {
       invalidateSandbox,
       runBackgroundExec: auto ? vi.fn() : undefined,
     });
-    const out = await executeFrozenTool(ctx, "exec", { command: "pwd", cwd: "/missing" }, "once");
+    const out = await executeFrozenTool(ctx, "exec", { ovo_target_device: "cloud", command: "pwd", cwd: "/missing" }, "once");
     expect(out).toMatchObject({ ok: false, error: { code: "workdir_not_found" } });
     expect(exec).toHaveBeenCalledTimes(1);
     expect(invalidateSandbox).not.toHaveBeenCalled();
@@ -84,7 +126,7 @@ describe("exec auto-background", () => {
     );
 
     const out = await (tools.exec as { execute: (a: unknown, o: unknown) => Promise<unknown> }).execute(
-      { command: "echo hello" },
+      { ovo_target_device: "cloud", command: "echo hello" },
       { toolCallId: "tc-1", messages: [] },
     );
     expect(out).toMatchObject({ exitCode: 0, stdout: "hello" });
@@ -119,7 +161,7 @@ describe("exec auto-background", () => {
     );
 
     const out = await (tools.exec as { execute: (a: unknown, o: unknown) => Promise<unknown> }).execute(
-      { command: "python3 -u crawl.py", timeout_seconds: 920 },
+      { ovo_target_device: "cloud", command: "python3 -u crawl.py", timeout_seconds: 920 },
       { toolCallId: "tc-2", messages: [] },
     );
 
@@ -169,7 +211,7 @@ describe("exec auto-background", () => {
     );
 
     const out = await (tools.exec as { execute: (a: unknown, o: unknown) => Promise<unknown> }).execute(
-      { command: "sleep 0.04 && echo finished" },
+      { ovo_target_device: "cloud", command: "sleep 0.04 && echo finished" },
       { toolCallId: "tc-3", messages: [] },
     );
     expect(runBackgroundExec).toHaveBeenCalledTimes(1);

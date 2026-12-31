@@ -7,7 +7,8 @@ import type {
   ChannelSendResult,
   InboundAttachment,
 } from "../types.js";
-import { ChannelFatalError, getString } from "../types.js";
+import { sha256Hex } from "../../lib/crypto.js";
+import { ChannelFatalError, getNumber, getString } from "../types.js";
 import {
   asArray,
   asRecord,
@@ -63,7 +64,7 @@ export class TelegramAdapter implements ChannelAdapter {
       const cbMessage = asRecord(callback.message);
       const cbChat = asRecord(cbMessage.chat);
       const cbFrom = asRecord(callback.from);
-      const chatType = asString(cbChat.type) || "private";
+      const chatType = asString(cbChat.type);
       return {
         kind: "telegram",
         externalChatId: asString(cbChat.id),
@@ -87,7 +88,8 @@ export class TelegramAdapter implements ChannelAdapter {
     if (Object.keys(message).length === 0) return null;
     const chat = asRecord(message.chat);
     const from = asRecord(message.from);
-    const chatType = asString(chat.type) || "private";
+    if (from.is_bot === true) return null;
+    const chatType = asString(chat.type);
     const isGroup = chatType !== "private";
     const text = asString(message.text) || asString(message.caption);
 
@@ -96,7 +98,7 @@ export class TelegramAdapter implements ChannelAdapter {
       const rec = asRecord(entity);
       const type = asString(rec.type);
       if (type === "mention") {
-        if (!botUsername) return true;
+        if (!botUsername) return false;
         const offset = typeof rec.offset === "number" ? rec.offset : -1;
         const length = typeof rec.length === "number" ? rec.length : 0;
         if (offset >= 0 && length > 0) {
@@ -106,7 +108,7 @@ export class TelegramAdapter implements ChannelAdapter {
         return true;
       }
       if (type === "text_mention") {
-        if (!botUsername) return true;
+        if (!botUsername) return false;
         const userRec = asRecord(rec.user);
         return asString(userRec.username).toLowerCase() === botUsername.toLowerCase();
       }
@@ -291,7 +293,10 @@ export class TelegramAdapter implements ChannelAdapter {
     const token = getString(ctx.credentials, "bot_token");
     if (!token) return;
     const transport = ctx.transport ?? defaultHttpTransport;
-    let offset = 0;
+    const account = sha256Hex(token);
+    const saved = getNumber(ctx.credentials, "telegram_offset", 0);
+    let offset = ctx.credentials.telegram_account === account && Number.isSafeInteger(saved) && saved > 0
+      && Date.now() - getNumber(ctx.credentials, "telegram_seen_at", 0) < 6 * 86_400_000 ? saved : 0;
     let backoffMs = 2_000;
     while (!ctx.signal.aborted) {
       try {
@@ -322,19 +327,22 @@ export class TelegramAdapter implements ChannelAdapter {
         }
         backoffMs = 2_000;
         const updates = asArray(json.result);
+        let next = offset;
         for (const rawUpdate of updates) {
           const update = asRecord(rawUpdate);
           const updateId = Number(update.update_id);
-          if (Number.isFinite(updateId) && updateId >= offset) {
-            offset = updateId + 1;
-          }
           const event = this.parseInbound(update, ctx.credentials);
-          if (!event) continue;
-          await ctx.onEvent(event);
+          if (event) await ctx.onEvent(event);
+          if (Number.isSafeInteger(updateId) && updateId >= next) next = updateId + 1;
+        }
+        if (next !== offset) {
+          await ctx.updateCredentials({ telegram_account: account, telegram_offset: next, telegram_seen_at: Date.now() });
+          offset = next;
         }
       } catch (error) {
         if (ctx.signal.aborted) return;
-        if (error instanceof Error && error.name === "AbortError") return;
+        if (error instanceof ChannelFatalError) throw error;
+        console.warn("[channels] telegram poll failed", error instanceof Error ? error.name : "unknown");
         await sleepAbortable(backoffMs, ctx.signal);
         backoffMs = Math.min(30_000, backoffMs * 2);
       }

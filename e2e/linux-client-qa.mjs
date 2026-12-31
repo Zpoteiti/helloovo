@@ -58,11 +58,11 @@ async function waitForUrl(app, matcher, timeoutMs = 20_000) {
   while (Date.now() < deadline) {
     for (const win of app.windows()) {
       const url = win.url();
-      if (matcher(url)) return win;
+      if (await matcher(url, win)) return win;
     }
     await new Promise((r) => setTimeout(r, 250));
   }
-  throw new Error(`Timed out waiting for window matching URL. Current: ${app.windows().map((w) => w.url()).join(", ")}`);
+  throw new Error("Timed out waiting for the desktop window");
 }
 
 function attachListeners(win) {
@@ -87,8 +87,30 @@ function attachListeners(win) {
 
 function markQaUserVerified() {
   if (SKIP_DB_VERIFY) return;
-  const cmd = `DB_USER="$(docker exec helloovo-postgres-1 sh -c 'printf %s "\${POSTGRES_USER:-ovo}"')" && DB_NAME="$(docker exec helloovo-postgres-1 sh -c 'printf %s "\${POSTGRES_DB:-helloovo}"')" && docker exec helloovo-postgres-1 psql -U "$DB_USER" -d "$DB_NAME" -c "UPDATE users SET email_verified = true WHERE email = '${QA_EMAIL.replace(/'/g, "")}';"`;
-  execFileSync("ssh", ["-o", "BatchMode=yes", "aliyun-ph", cmd], { stdio: "pipe" });
+  const readSetting = (envName, fileName, pattern) => {
+    const file = path.join(REPO_ROOT, ".local", fileName);
+    const value = process.env[envName]?.trim() ||
+      (fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim() : "");
+    if (!value) throw new Error(`Set ${envName} for QA database verification.`);
+    if (!pattern.test(value)) throw new Error(`Invalid ${envName} value.`);
+    return value;
+  };
+  const sshHost = readSetting(
+    "OVO_QA_SSH_HOST",
+    "qa-ssh-host",
+    /^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._:-]*$/,
+  );
+  const dbContainer = readSetting(
+    "OVO_QA_DB_CONTAINER",
+    "qa-db-container",
+    /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/,
+  );
+  if (typeof QA_EMAIL !== "string" || !QA_EMAIL || /[\r\n\0]/.test(QA_EMAIL)) {
+    throw new Error("Invalid OVO_QA_EMAIL value.");
+  }
+  const cmd = `docker exec -i '${dbContainer}' sh -c 'exec psql -X -v ON_ERROR_STOP=1 -U "\${POSTGRES_USER:-ovo}" -d "\${POSTGRES_DB:-helloovo}"'`;
+  const sql = `UPDATE users SET email_verified = true WHERE email = '${QA_EMAIL.replaceAll("'", "''")}';\n`;
+  execFileSync("ssh", ["-o", "BatchMode=yes", "--", sshHost, cmd], { input: sql, stdio: "pipe" });
 }
 
 function ensureCleanExit() {
@@ -138,7 +160,9 @@ async function run() {
   });
 
   try {
-    let win = await app.firstWindow();
+    // The hidden Co-Browser toolbar can attach before the main BrowserWindow.
+    let win = await waitForUrl(app, (url, page) => /^https?:/.test(url) ||
+      (url.startsWith("data:text/html") && page.locator("#connect").count()));
     attachListeners(win);
     await win.setViewportSize({ width: 1280, height: 800 }).catch(() => undefined);
 

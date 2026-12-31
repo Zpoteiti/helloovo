@@ -7,6 +7,16 @@ import {
 describe("permission engine", () => {
   const engine = new PermissionEngine();
 
+  it("never grants the isolated cloud exception to missing targets or former aliases", () => {
+    for (const targetDevice of [null, undefined, "", "server", "sandbox"]) {
+      const input = { mode: "build" as const, unattended: true, targetDevice };
+      expect(engine.evaluate({ ...input, toolName: "write_file" }).verdict).toBe("deny");
+      expect(engine.evaluate({
+        ...input, toolName: "exec", isolatedSandbox: true, args: { command: "sh -c 'echo ok'" },
+      }).verdict).toBe("deny");
+    }
+  });
+
   it("scans and hard-blocks eval, $(...), backticks, sh -c", () => {
     expect(scanShellCommand("echo hello && ls -la").blocked).toBe(false);
     expect(scanShellCommand("echo a; echo b | grep a").subcommands).toEqual([
@@ -65,7 +75,7 @@ describe("permission engine", () => {
       engine.evaluate({
         mode: "build",
         toolName: "exec",
-        targetDevice: null,
+        targetDevice: "cloud",
         isolatedSandbox: true,
         args: { command: "for i in $(seq 1 3); do echo $i; done && rm -f /tmp/bench_test" },
       }).verdict,
@@ -74,7 +84,7 @@ describe("permission engine", () => {
       engine.evaluate({
         mode: "build",
         toolName: "exec",
-        targetDevice: "server",
+        targetDevice: "cloud",
         isolatedSandbox: true,
         args: { command: "sh -c 'echo ok'" },
       }).verdict,
@@ -84,7 +94,7 @@ describe("permission engine", () => {
       engine.evaluate({
         mode: "plan",
         toolName: "exec",
-        targetDevice: null,
+        targetDevice: "cloud",
         isolatedSandbox: true,
         args: { command: "echo $(id)" },
       }).verdict,
@@ -150,7 +160,7 @@ describe("permission engine", () => {
         toolName: "exec",
         args: { command: "python3 -c 'print(1)' && mkdir -p /workspace/tmp" },
         isolatedSandbox: true,
-        targetDevice: null,
+        targetDevice: "cloud",
         unattended: true,
       }).verdict,
     ).toBe("allow");
@@ -160,7 +170,7 @@ describe("permission engine", () => {
         toolName: "exec",
         args: { command: "ls" },
         isolatedSandbox: true,
-        targetDevice: "server",
+        targetDevice: "cloud",
         unattended: true,
       }).verdict,
     ).toBe("allow");
@@ -188,7 +198,7 @@ describe("permission engine", () => {
         toolName: "exec",
         args: { command: "ls" },
         isolatedSandbox: true,
-        targetDevice: null,
+        targetDevice: "cloud",
         unattended: true,
       }).verdict,
     ).toBe("deny");

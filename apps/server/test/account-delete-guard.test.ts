@@ -4,6 +4,7 @@ const state = vi.hoisted(() => ({
   user: { id: "user-1", email: "alice@example.com", name: "Alice" },
   devices: [] as Array<{ id: string; name: string; revokedAt: Date | null }>,
   workspaces: [] as Array<{ id: string; name: string; storagePrefix: string }>,
+  sources: [] as { id: string; workspaceId: string; path: string }[],
   deletedUsers: 0,
 }));
 
@@ -20,6 +21,7 @@ vi.mock("../src/agent/runtime.js", () => ({
 }));
 vi.mock("../src/agent/sandbox-registry.js", () => ({
   evictSandboxesForUser: vi.fn(async () => undefined),
+  evictSandboxesForWorkspace: vi.fn(async () => 1),
 }));
 vi.mock("../src/channels/manager.js", () => ({
   channelManager: { stopConnection: vi.fn(async () => undefined) },
@@ -44,6 +46,7 @@ vi.mock("../src/db/index.js", async () => {
     if (table === schema.users) return [state.user];
     if (table === schema.devices) return state.devices;
     if (table === schema.workspaces) return state.workspaces;
+    if (table === schema.sharedFolders) return state.sources;
     return [];
   };
   return {
@@ -58,6 +61,10 @@ vi.mock("../src/db/index.js", async () => {
   };
 });
 
+import { evictSandboxesForWorkspace } from "../src/agent/sandbox-registry.js";
+import { deleteWorkspaceArchiveCache } from "../src/agent/workspace-archive-cache.js";
+import { homePrefix } from "../src/agent/computer-home.js";
+import { workspaceStorage } from "../src/storage/index.js";
 import { meRoutes } from "../src/routes/me.js";
 
 async function deleteMe() {
@@ -72,6 +79,7 @@ describe("DELETE /api/me ownership blocker", () => {
   beforeEach(() => {
     state.devices = [];
     state.workspaces = [];
+    state.sources = [];
     state.deletedUsers = 0;
   });
 
@@ -116,6 +124,16 @@ describe("DELETE /api/me ownership blocker", () => {
       workspaces: [{ id: "w-team", name: "Team Docs" }],
     });
     expect(state.deletedUsers).toBe(0);
+  });
+
+  it("retires shared recipients and purges environment blocks and nested folder caches", async () => {
+    state.workspaces = [{ id: "w-def", name: "Default", storagePrefix: "users/user-1/workspace" }];
+    state.sources = [{ id: "fld_1", workspaceId: "w-def", path: "project/design" }];
+    const res = await deleteMe();
+    expect(res.status).toBe(200);
+    expect(evictSandboxesForWorkspace).toHaveBeenCalledWith("fld_1");
+    expect(deleteWorkspaceArchiveCache).toHaveBeenCalledWith("users/user-1/workspace/project/design", workspaceStorage);
+    expect(workspaceStorage.list).toHaveBeenCalledWith(homePrefix("user-1"), { limit: 1000 });
   });
 
   it("allows deletion when user has only revoked devices and the Default workspace", async () => {

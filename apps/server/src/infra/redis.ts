@@ -2,7 +2,7 @@ import { Redis } from "ioredis";
 import { config } from "../config.js";
 
 export const REPLICA_ID =
-  process.env.OVO_REPLICA_ID?.trim() || `replica_${crypto.randomUUID()}`;
+  config.replicaId?.trim() || `replica_${crypto.randomUUID()}`;
 
 const REPLICA_ALIVE_TTL_SECONDS = 45;
 const REPLICA_HEARTBEAT_MS = 15_000;
@@ -538,8 +538,8 @@ export async function hasAnyOtherAliveReplica(): Promise<boolean> {
 
 export async function withRedisLock<T>(
   lockKey: string,
-  fn: () => Promise<T>,
-  options: { ttlSeconds?: number; waitMs?: number; retryMs?: number } = {},
+  fn: (assertHeld: () => Promise<void>) => Promise<T>,
+  options: { ttlSeconds?: number; waitMs?: number; retryMs?: number; renew?: boolean } = {},
 ): Promise<T> {
   const client = getRedisClient();
   const ttlSeconds = options.ttlSeconds ?? 60;
@@ -561,9 +561,24 @@ export async function withRedisLock<T>(
       code: "lock_timeout",
     });
   }
+  const renew = options.renew ? setInterval(() => {
+    void client.eval(
+      'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("expire", KEYS[1], ARGV[2]) end return 0',
+      1, lockKey, token, ttlSeconds,
+    ).catch((error) => console.warn(`[redis] renewal failed for ${lockKey}`, error));
+  }, Math.max(1000, ttlSeconds * 300)) : null;
+  renew?.unref();
+  const assertHeld = async () => {
+    if (await client.get(lockKey) !== token) {
+      throw Object.assign(new Error("Distributed lock expired"), { code: "lock_expired" });
+    }
+  };
   try {
-    return await fn();
+    const result = await fn(assertHeld);
+    if (renew) await assertHeld();
+    return result;
   } finally {
+    if (renew) clearInterval(renew);
     await deleteRedisKeyIfMatch(lockKey, token, client).catch((err) => console.warn(`[redis] unlock failed key=${lockKey}`, err));
   }
 }

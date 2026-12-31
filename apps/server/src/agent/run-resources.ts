@@ -218,7 +218,7 @@ export async function resolveChatCredential(
     )
     .orderBy(desc(providerCredentials.createdAt));
   const globalRow = globalRows.find(
-    (row) => !isSystemFreeCredentialId(row.id) || isSystemFreeModelEnabled(),
+    (row) => !isSystemFreeCredentialId(row.id) || isSystemFreeModelEnabled(row.id),
   );
   if (globalRow) {
     return {
@@ -420,7 +420,7 @@ export async function resolveSubagentModel(input: {
       .where(and(eq(providerCredentials.capability, "chat"), or(...scopeConds)))
       .orderBy(desc(providerCredentials.createdAt));
     const creds = rawCreds.filter(
-      (cred) => !isSystemFreeCredentialId(cred.id) || isSystemFreeModelEnabled(),
+      (cred) => !isSystemFreeCredentialId(cred.id) || isSystemFreeModelEnabled(cred.id),
     );
     const credIds = creds.map((cred) => cred.id);
     const endpointMap = new Map<string, string[]>();

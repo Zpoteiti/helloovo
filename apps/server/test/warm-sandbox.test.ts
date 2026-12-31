@@ -17,9 +17,14 @@ vi.mock("../src/security/access.js", async (importOriginal) => {
 import {
   acquireWarmSandboxLock,
   acquireWarmSandboxTeardownGuard,
+  releaseWarmSandboxTeardownGuard,
   getActiveWarmLeaseCount,
   sweepIdleWarmSandboxes,
   evictLruWarmSandboxIfNeeded,
+  evictOneLruWarmSandboxOnNodes,
+  getSandboxNodeLoads,
+  releaseSandboxNodeReservation,
+  tryReserveSandboxNodeSlot,
   evictSandboxesForUser,
   evictSandboxesForWorkspace,
   getWarmSandboxForConversation,
@@ -28,13 +33,16 @@ import {
   releaseWarmSandboxLock,
   removeWarmSandbox,
   setWarmSandboxKiller,
+  setSandboxSleep,
+  markAwake,
+  computerActivity,
   setBeforeIdleKillHook,
   type WarmSandboxRecord,
 } from "../src/agent/sandbox-registry.js";
 import { createManagedSandbox } from "../src/agent/execution-helpers.js";
 import { getRedisClient } from "../src/infra/redis.js";
 import { loadConfig } from "../src/config.js";
-import { OpenSandboxPoolProvider, createSandboxProvider } from "../src/agent/sandbox.js";
+import { OpenSandboxPoolProvider, OpenSandboxProvider, createSandboxProvider } from "../src/agent/sandbox.js";
 import { createFakeStorage } from "./helpers/memory-storage.js";
 import { createFakeSandbox, createFakeSandboxProvider } from "./helpers/fake-sandbox.js";
 
@@ -84,6 +92,8 @@ describe("warm sandbox registry and lifecycle", () => {
   });
 
   afterEach(() => {
+    setSandboxSleep(undefined);
+    setBeforeIdleKillHook(null);
     setWarmSandboxKiller(null);
   });
 
@@ -204,6 +214,106 @@ describe("warm sandbox registry and lifecycle", () => {
     expect(await sweepIdleWarmSandboxes({ warmTtlSeconds: 60, skipThrottle: true, killById })).toBe(0);
     expect(killById).not.toHaveBeenCalled();
     expect((await getWarmSandboxForConversation(old.conversationId))?.lastUsedAt).toBeGreaterThan(old.lastUsedAt);
+  });
+
+  it("freezes only idle personal computers, renews asleep and resumes under an owned lease", async () => {
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const record = makeRecord({ nodeId: "node-a", conversationId: "pc:sleep", permissionMode: "build" });
+      const kill = vi.fn(async () => undefined);
+      const save = vi.fn(async () => undefined);
+      const control = vi.fn(async () => undefined);
+      const current = () => getWarmSandboxForConversation(record.conversationId);
+      const sweep = () => sweepIdleWarmSandboxes({ warmTtlSeconds: 60, skipThrottle: true, killById: kill });
+      setBeforeIdleKillHook(save);
+      setSandboxSleep(control, 3600);
+      expect(await registerWarmSandbox(record, "owner", 60)).toBe(true);
+      now += 70_000;
+      await sweep();
+      expect(control).not.toHaveBeenCalled();
+      expect(await computerActivity(record.userId)).toBe("running");
+      await parkWarmSandbox(record, "owner", 60);
+      await sweep();
+      expect(control).not.toHaveBeenCalled();
+      expect(await computerActivity(record.userId)).toBe("warm");
+      now += 70_000;
+      await sweep();
+      expect(save).toHaveBeenCalledOnce();
+      expect(control).toHaveBeenCalledExactlyOnceWith("pause", record.sandboxId, "node-a");
+      const pausedAt = now;
+      expect((await current())?.sleep).toEqual({ since: pausedAt, refreshedAt: pausedAt });
+      expect(await computerActivity(record.userId)).toBe("sleeping");
+      await sweep();
+      expect(control).toHaveBeenCalledOnce();
+      now += 301_000;
+      await sweep();
+      expect(control).toHaveBeenLastCalledWith("renew-paused", record.sandboxId, "node-a");
+      expect(save).toHaveBeenCalledOnce();
+      const sleeping = (await current())!;
+      expect(sleeping.sleep).toEqual({ since: pausedAt, refreshedAt: now });
+      await expect(markAwake(sleeping, "impostor")).rejects.toThrow("retired");
+      expect(await acquireWarmSandboxLock(record.sandboxId, "next", sleeping)).toBe(true);
+      const awake = await markAwake(sleeping, "next");
+      expect((await current())?.sleep).toBeUndefined();
+      expect(await computerActivity(record.userId)).toBe("running");
+      await parkWarmSandbox(awake, "next", 60);
+      now += 70_000;
+      await sweep();
+      now += 3601_000;
+      expect(await sweep()).toBe(1);
+      expect(kill).toHaveBeenCalledOnce();
+      expect(save).toHaveBeenCalledTimes(2);
+      expect(await current()).toBeNull();
+    } finally { clock.mockRestore(); }
+  });
+
+  it("retains an unreachable sleeping computer without extending its original sleep limit", async () => {
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const rec = makeRecord({ conversationId: "pc:outage", permissionMode: "build", lastUsedAt: now - 125_000 });
+      const kill = vi.fn(async () => undefined);
+      const control = vi.fn(async () => undefined);
+      const sweep = () => sweepIdleWarmSandboxes({ warmTtlSeconds: 60, skipThrottle: true, killById: kill });
+      setBeforeIdleKillHook(async () => undefined);
+      setSandboxSleep(control, 600);
+      expect(await registerWarmSandbox(rec, "holder", 60)).toBe(true);
+      await releaseWarmSandboxLock(rec.sandboxId, "holder");
+      await sweep();
+      const since = now;
+      now += 301_000;
+      control.mockRejectedValueOnce(Object.assign(new Error("offline"), { code: "sandbox_offline" }));
+      await sweep();
+      expect(control).toHaveBeenLastCalledWith("renew-paused", rec.sandboxId, rec.nodeId);
+      expect(kill).not.toHaveBeenCalled();
+      expect((await getWarmSandboxForConversation(rec.conversationId))?.sleep).toEqual({ since, refreshedAt: now });
+      now += 300_000;
+      await sweep();
+      expect(kill).toHaveBeenCalledExactlyOnceWith(rec.sandboxId, rec.nodeId);
+      expect(await getWarmSandboxForConversation(rec.conversationId)).toBeNull();
+    } finally { clock.mockRestore(); }
+  });
+
+  it("protects unsaved files on transient checkpoint failure and does not pause after loss of guard", async () => {
+    const rec = makeRecord({ conversationId: "pc:unsafe", permissionMode: "build", lastUsedAt: Date.now() - 125_000 });
+    expect(await registerWarmSandbox(rec, "holder", 60)).toBe(true);
+    await releaseWarmSandboxLock(rec.sandboxId, "holder");
+    const kill = vi.fn(async () => undefined), control = vi.fn(async () => undefined);
+    const sweep = () => sweepIdleWarmSandboxes({ warmTtlSeconds: 60, skipThrottle: true, killById: kill });
+    setBeforeIdleKillHook(async () => { throw new Error("storage unavailable"); });
+    setSandboxSleep(control, 3600);
+    await sweep();
+    expect((await getWarmSandboxForConversation(rec.conversationId))?.sandboxId).toBe(rec.sandboxId);
+    setBeforeIdleKillHook(async () => {
+      await getRedisClient().del("ovo:sandbox:teardown:" + rec.sandboxId);
+      expect(await acquireWarmSandboxLock(rec.sandboxId, "other", rec)).toBe(true);
+    });
+    await sweep();
+    expect(kill).not.toHaveBeenCalled();
+    expect(control).not.toHaveBeenCalled();
+    expect(await getActiveWarmLeaseCount(rec.sandboxId)).toBe(1);
+    await removeWarmSandbox(rec.sandboxId, rec.conversationId);
   });
 
   it("does not kill a new lease holder if the teardown guard expires during archive packing", async () => {
@@ -518,7 +628,7 @@ describe("warm sandbox registry and lifecycle", () => {
     expect(mmProvider.created[0]!.kill).toHaveBeenCalledTimes(1);
     await releaseWarmSandboxTeardownGuard("sbx-busy-mismatch", "other-guard");
 
-    // 7. warmTtlSeconds === 0 stays ephemeral (never registers warm record, kills on cleanup).
+    // 7. TTL=0 still counts against capacity, without a reusable conversation binding.
     const ephemeralEnv = makeFakeProvider({ warmTtlSeconds: 0, maxActive: 2 });
     const ephemeral = createManagedSandbox({
       userId: "user-1",
@@ -538,47 +648,356 @@ describe("warm sandbox registry and lifecycle", () => {
     expect(await getWarmSandboxForConversation("conv-ephemeral")).toBeNull();
   });
 
-  it("supports OVO_OPENSANDBOX_NODES pool config, round-robin failover, and sticky nodeId connect", async () => {
+  describe("node capacity with warm reuse disabled", () => {
+    const nodeId = "cold-only";
+    const load = async () => (await getSandboxNodeLoads([nodeId])).get(nodeId);
+
+    function replica(runId: string) {
+      const node = new OpenSandboxProvider({
+        id: nodeId, domain: "https://sandbox.example.com", image: "example",
+        maxActive: 1, warmTtlSeconds: 0, cpu: "1", memory: "1Gi",
+      });
+      const fake = createFakeSandbox({ id: runId, scanMode: "none" });
+      vi.spyOn(node, "ensureReachable").mockResolvedValue(undefined);
+      const create = vi.spyOn(node, "create").mockResolvedValue({ ...fake.sandbox, nodeId });
+      const managed = createManagedSandbox({
+        userId: "user-1", conversationId: "conv-cold", warm: true, registerRunId: runId,
+        workspaceId: "ws-default", workspacePrefix: "users/user-1/workspace",
+        storage: makeFakeStorage(), sandboxProvider: new OpenSandboxPoolProvider([node]),
+      });
+      return { managed, fake, create };
+    }
+
+    it("holds the shared slot through creation, execution and shutdown across two replicas", async () => {
+      const a = replica("cold-a");
+      const b = replica("cold-b");
+      const creating = Promise.withResolvers<void>();
+      const created = Promise.withResolvers<void>();
+      const killing = Promise.withResolvers<void>();
+      const killed = Promise.withResolvers<void>();
+      a.create.mockImplementationOnce(async () => {
+        creating.resolve();
+        await created.promise;
+        return { ...a.fake.sandbox, nodeId };
+      });
+      a.fake.kill.mockImplementationOnce(async () => {
+        killing.resolve();
+        await killed.promise;
+      });
+      const pending = a.managed.getSandbox();
+      const blocked = async () => {
+        expect(await load()).toBe(1);
+        await expect(b.managed.getSandbox()).rejects.toThrow("OpenSandbox max active sandboxes reached");
+        expect(b.create).not.toHaveBeenCalled();
+      };
+      try {
+        await creating.promise;
+        await blocked();
+        created.resolve();
+        expect((await pending).id).toBe("cold-a");
+        expect(await getWarmSandboxForConversation("conv-cold")).toBeNull();
+        expect(await getActiveWarmLeaseCount("cold-a")).toBe(1);
+        await blocked();
+        const closing = a.managed.cleanup();
+        await killing.promise;
+        await blocked();
+        killed.resolve();
+        await closing;
+        expect(await load()).toBe(0);
+        expect(await getActiveWarmLeaseCount("cold-a")).toBe(0);
+        expect((await b.managed.getSandbox()).id).toBe("cold-b");
+        expect(await load()).toBe(1);
+        expect(a.fake.renew).not.toHaveBeenCalled();
+      } finally {
+        created.resolve();
+        killed.resolve();
+        await pending;
+        await a.managed.cleanup();
+        await b.managed.cleanup();
+      }
+      expect(a.fake.kill).toHaveBeenCalledTimes(1);
+      expect(b.fake.kill).toHaveBeenCalledTimes(1);
+      expect(await load()).toBe(0);
+    });
+
+    it("stops a reserved instance if its capacity lease cannot be registered", async () => {
+      const { managed, fake } = replica("cold-conflict");
+      expect(await acquireWarmSandboxTeardownGuard("cold-conflict", "sweeper")).toBe(true);
+      try {
+        await expect(managed.getSandbox()).rejects.toThrow(/capacity lease/);
+        expect(fake.kill).toHaveBeenCalledTimes(1);
+        expect(fake.close).toHaveBeenCalledTimes(1);
+        expect(await load()).toBe(0);
+      } finally {
+        await releaseWarmSandboxTeardownGuard("cold-conflict", "sweeper");
+        await managed.cleanup();
+      }
+    });
+
+    it("rejects a late create after another replica took the expired slot", async () => {
+      const a = replica("late");
+      const b = replica("replacement");
+      const clock = vi.spyOn(Date, "now");
+      a.create.mockImplementationOnce(async () => {
+        clock.mockReturnValue(Date.now() + 61_000);
+        await b.managed.getSandbox();
+        return { ...a.fake.sandbox, nodeId };
+      });
+      try {
+        await expect(a.managed.getSandbox()).rejects.toThrow(/capacity lease/);
+        expect(a.fake.kill).toHaveBeenCalledTimes(1);
+        expect(b.fake.kill).not.toHaveBeenCalled();
+        expect(await getActiveWarmLeaseCount("replacement")).toBe(1);
+        expect(await load()).toBe(1);
+      } finally {
+        clock.mockRestore();
+        await a.managed.cleanup();
+        await b.managed.cleanup();
+      }
+    });
+
+    it("leaves a failed stop for the sweeper instead of losing the instance", async () => {
+      const { managed, fake } = replica("retry-stop");
+      await managed.getSandbox();
+      fake.kill.mockRejectedValueOnce(new Error("node unreachable"));
+      await managed.cleanup();
+      expect(fake.close).toHaveBeenCalledTimes(1);
+      expect(await load()).toBe(1);
+      expect(await getActiveWarmLeaseCount("retry-stop")).toBe(0);
+      const killById = vi.fn(async () => undefined);
+      expect(await evictOneLruWarmSandboxOnNodes({ nodeIds: [nodeId], warmTtlSeconds: 0, killById })).toBe(nodeId);
+      expect(killById).toHaveBeenCalledWith("retry-stop", nodeId);
+      expect(await load()).toBe(0);
+    });
+
+    it("recovers an orphaned ephemeral slot without sweeping live leases", async () => {
+      const record = makeRecord({
+        nodeId, sandboxId: "orphan", conversationId: "", ephemeral: true,
+        lastUsedAt: Date.now() - 120_000,
+      });
+      const killById = vi.fn(async () => undefined);
+      const sweep = () => sweepIdleWarmSandboxes({ warmTtlSeconds: 0, skipThrottle: true, killById });
+      expect(await registerWarmSandbox(record, "run", 0)).toBe(true);
+      expect(await sweep()).toBe(0);
+      expect(await load()).toBe(1);
+      await releaseWarmSandboxLock(record.sandboxId, "run");
+      expect(await sweep()).toBe(1);
+      expect(killById).toHaveBeenCalledWith("orphan", nodeId);
+      expect(await load()).toBe(0);
+    });
+  });
+
+  it("resolves a Fast Sandbox node independently from image nodes and refuses conflicting options", () => {
+    const node = { id: "fast", domain: "https://sandbox.example.com", templateId: "tpl-example" };
+    const load = (overrides: Record<string, unknown>) => loadConfig({
+      NODE_ENV: "test",
+      OVO_OPENSANDBOX_NODES: JSON.stringify([{ ...node, ...overrides }]),
+    });
+    expect(load({}).openSandbox?.nodes[0]).toMatchObject({ ...node, useServerProxy: false });
+    for (const overrides of [{ cpu: "1" }, { memory: "1Gi" }, { disk: "6Gi" }, { image: "custom" },
+      { templateId: "../other" }, { useServerProxy: true }]) {
+      expect(() => load(overrides)).toThrow(/OVO_OPENSANDBOX_NODES/);
+    }
+  });
+
+  it("supports OVO_OPENSANDBOX_NODES capacity-aware placement, failover, reservation, eviction, and strict nodeId connect", async () => {
     const cfg = loadConfig({
       NODE_ENV: "test",
       OVO_OPENSANDBOX_NODES: JSON.stringify([
-        { id: "home", domain: "https://sbx1.example.com", maxActive: 2 },
-        { id: "e5", domain: "https://sbx2.example.com", maxActive: 8 },
+        { id: "big", domain: "https://sbx-big.example.com", maxActive: 6, cpu: "2", memory: "4Gi" },
+        { id: "small", domain: "https://sbx-small.example.com", maxActive: 2, cpu: "1", memory: "1Gi" },
+      ]),
+      OVO_SEARXNG_URL: "http://searxng:8080",
+      OVO_FREE_MODELS: JSON.stringify([
+        {
+          id: "example-provider",
+          label: "Example Provider",
+          provider: "openai_compatible",
+          baseUrl: "https://llm.example.com/v1",
+          apiKey: "sk-local",
+          models: [{ id: "qwen3-coder" }],
+        },
       ]),
     });
     expect(cfg.openSandbox?.nodes).toHaveLength(2);
-    expect(cfg.openSandbox?.maxActive).toBe(10);
+    expect(cfg.openSandbox?.maxActive).toBe(8);
+    expect(cfg.openSandbox?.nodes[0]?.image).toBe("ghcr.io/zpoteiti/helloovo-sandbox:latest");
+    expect(cfg.searxng.url).toBe("http://searxng:8080");
+    expect(cfg.freeModels[0]?.models[0]).toMatchObject({
+      id: "qwen3-coder",
+      dailyTokens: 1_000_000,
+      maxConcurrency: 1,
+    });
     expect(createSandboxProvider(cfg)).toBeInstanceOf(OpenSandboxPoolProvider);
 
-    const nodeA = {
-      nodeId: "home",
-      maxActive: 2,
+    expect(() =>
+      loadConfig({
+        NODE_ENV: "test",
+        OVO_OPENSANDBOX_NODES: JSON.stringify([
+          { id: "bad", domain: "https://sbx.example.com", maxActive: 0 },
+        ]),
+      }),
+    ).toThrow(/OVO_OPENSANDBOX_NODES/);
+    expect(() =>
+      loadConfig({
+        NODE_ENV: "test",
+        OVO_OPENSANDBOX_NODES: JSON.stringify([
+          { id: "bad", domain: "not-a-url", maxActive: 1 },
+        ]),
+      }),
+    ).toThrow(/OVO_OPENSANDBOX_NODES/);
+    expect(() =>
+      loadConfig({
+        NODE_ENV: "test",
+        OVO_FREE_MODELS: JSON.stringify([
+          { id: "bad", provider: "openai_compatible", apiKey: "k", models: [{ id: "m" }] },
+        ]),
+      }),
+    ).toThrow(/baseUrl/);
+
+    // Capacity-aware ranking: big(6) + small(2) at equal priority distributes
+    // proportionally without overloading small.
+    const placements: string[] = [];
+    const loads = new Map<string, number>([
+      ["big", 0],
+      ["small", 0],
+    ]);
+    const makeNode = (id: string, maxActive: number, priority = 0) => ({
+      nodeId: id,
+      maxActive,
+      priority,
       warmTtlSeconds: 900,
+      activeCount: 0,
+      isOffline: false,
+      ensureReachable: vi.fn(async () => undefined),
+      create: vi.fn(async () => {
+        placements.push(id);
+        loads.set(id, (loads.get(id) ?? 0) + 1);
+        return { ...makeFakeSandboxInstance(`sbx-${id}-${placements.length}`).instance, nodeId: id };
+      }),
+      connect: vi.fn(async (sid: string) => ({ ...makeFakeSandboxInstance(sid).instance, nodeId: id })),
+    });
+    const bigNode = makeNode("big", 6, 0);
+    const smallNode = makeNode("small", 2, 0);
+    const capPool = new OpenSandboxPoolProvider([bigNode as never, smallNode as never], {
+      getNodeLoads: async () => new Map(loads),
+      tryReserveNode: async (nodeId, maxActive) => (loads.get(nodeId) ?? 0) < maxActive,
+      releaseNodeReservation: async () => undefined,
+    });
+    for (let i = 0; i < 8; i += 1) {
+      await capPool.create({ workspaceId: `ws-${i}`, skipLocalLimit: true });
+    }
+    expect(placements).toEqual(["big", "small", "big", "big", "big", "small", "big", "big"]);
+    expect(loads.get("small")).toBe(2);
+    expect(loads.get("big")).toBe(6);
+
+    // Priority tiering: priority 0 fills before priority 1 is touched.
+    const prioOrder: string[] = [];
+    const prioLoads = new Map<string, number>([
+      ["primary", 0],
+      ["secondary", 0],
+    ]);
+    const makePrioNode = (id: string, maxActive: number, priority: number) => ({
+      nodeId: id,
+      maxActive,
+      priority,
+      warmTtlSeconds: 900,
+      activeCount: 0,
+      isOffline: false,
+      ensureReachable: vi.fn(async () => undefined),
+      create: vi.fn(async () => {
+        prioOrder.push(id);
+        prioLoads.set(id, (prioLoads.get(id) ?? 0) + 1);
+        return { ...makeFakeSandboxInstance(`sbx-${id}-${prioOrder.length}`).instance, nodeId: id };
+      }),
+      connect: vi.fn(async (sid: string) => ({ ...makeFakeSandboxInstance(sid).instance, nodeId: id })),
+    });
+    const prioPool = new OpenSandboxPoolProvider(
+      [makePrioNode("secondary", 2, 1) as never, makePrioNode("primary", 2, 0) as never],
+      {
+        getNodeLoads: async () => new Map(prioLoads),
+        tryReserveNode: async (nodeId, maxActive) => (prioLoads.get(nodeId) ?? 0) < maxActive,
+        releaseNodeReservation: async () => undefined,
+      },
+    );
+    for (let i = 0; i < 4; i += 1) {
+      await prioPool.create({ workspaceId: `ws-p-${i}`, skipLocalLimit: true });
+    }
+    expect(prioOrder).toEqual(["primary", "primary", "secondary", "secondary"]);
+
+    // When all nodes are full, eviction hook frees a slot on a healthy node and retries.
+    const evictHook = vi.fn(async () => {
+      prioLoads.set("primary", 1);
+      return "primary";
+    });
+    await prioPool.create({
+      workspaceId: "ws-evict",
+      skipLocalLimit: true,
+      evictIdleOnNodes: evictHook,
+    });
+    expect(evictHook).toHaveBeenCalledWith(["secondary", "primary"]);
+    expect(prioOrder[4]).toBe("primary");
+
+    // Multi-replica Redis reservation blocks concurrent over-allocation on a node.
+    const recBig = makeRecord({ sandboxId: "sbx-res-1", nodeId: "big", conversationId: "c-res-1", lastUsedAt: 100 });
+    await registerWarmSandbox(recBig, "tok-1", 900);
+    await releaseWarmSandboxLock(recBig.sandboxId, "tok-1");
+    expect(await tryReserveSandboxNodeSlot("big", 2, "res-a")).toBe(true);
+    expect(await tryReserveSandboxNodeSlot("big", 2, "res-b")).toBe(false);
+    expect((await getSandboxNodeLoads(["big", "small"])).get("big")).toBe(2);
+    await releaseSandboxNodeReservation("big", "res-a");
+    expect((await getSandboxNodeLoads(["big", "small"])).get("big")).toBe(1);
+    const freedNode = await evictOneLruWarmSandboxOnNodes({
+      nodeIds: ["big", "small"],
+      warmTtlSeconds: 900,
+      killById: async () => undefined,
+    });
+    expect(freedNode).toBe("big");
+    expect((await getSandboxNodeLoads(["big", "small"])).get("big")).toBe(0);
+
+    // Failover & strict nodeId connect (unknown nodeId throws instead of falling back).
+    const nodeA = {
+      nodeId: "secondary",
+      maxActive: 2,
+      priority: 0,
+      warmTtlSeconds: 900,
+      activeCount: 0,
+      isOffline: false,
       ensureReachable: vi.fn(async () => {
-        throw new Error("home offline");
+        throw new Error("secondary offline");
       }),
       create: vi.fn(async () => {
-        throw new Error("home offline");
+        throw new Error("secondary offline");
       }),
-      connect: vi.fn(async (id: string) => ({ ...makeFakeSandboxInstance(id).instance, nodeId: "home" })),
+      connect: vi.fn(async (id: string) => ({ ...makeFakeSandboxInstance(id).instance, nodeId: "secondary" })),
     };
     const nodeB = {
-      nodeId: "e5",
+      nodeId: "primary",
       maxActive: 8,
+      priority: 0,
       warmTtlSeconds: 900,
+      activeCount: 0,
+      isOffline: false,
       ensureReachable: vi.fn(async () => undefined),
-      create: vi.fn(async () => ({ ...makeFakeSandboxInstance("sbx-e5").instance, nodeId: "e5" })),
-      connect: vi.fn(async (id: string) => ({ ...makeFakeSandboxInstance(id).instance, nodeId: "e5" })),
+      create: vi.fn(async () => ({ ...makeFakeSandboxInstance("sbx-primary").instance, nodeId: "primary" })),
+      connect: vi.fn(async (id: string) => ({ ...makeFakeSandboxInstance(id).instance, nodeId: "primary" })),
     };
     const pool = new OpenSandboxPoolProvider([nodeA as never, nodeB as never]);
     expect(pool.maxActive).toBe(10);
     await expect(pool.ensureReachable()).resolves.toBeUndefined();
     const created = await pool.create({ workspaceId: "ws-1" });
-    expect(created.id).toBe("sbx-e5");
-    expect(created.nodeId).toBe("e5");
-    const reconnected = await pool.connect("sbx-e5", "e5");
-    expect(reconnected.nodeId).toBe("e5");
-    expect(nodeB.connect).toHaveBeenCalledWith("sbx-e5");
+    expect(created.id).toBe("sbx-primary");
+    expect(created.nodeId).toBe("primary");
+    const reconnected = await pool.connect("sbx-primary", "primary");
+    expect(reconnected.nodeId).toBe("primary");
+    expect(nodeB.connect).toHaveBeenCalledWith("sbx-primary");
     expect(nodeA.connect).not.toHaveBeenCalled();
+    await expect(pool.connect("sbx-ghost", "removed-node")).rejects.toThrow(
+      /Unknown OpenSandbox node "removed-node"/,
+    );
+    await expect(pool.control("resume", "sbx-ghost", "removed-node"))
+      .rejects.toMatchObject({ code: "sandbox_node_removed" });
+    expect(nodeA.connect).not.toHaveBeenCalled();
+    expect(nodeB.connect).toHaveBeenCalledTimes(1);
   });
 });

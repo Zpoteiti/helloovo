@@ -1,18 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const dbState = vi.hoisted(() => ({
+  homeBytes: 0,
   ownedPrefixes: [] as Array<{ storagePrefix: string }>,
 }));
 
 vi.mock("../src/db/index.js", async () => {
   const { createSimpleSelectDb } = await import("./helpers/mock-db.js");
-  return { db: createSimpleSelectDb(() => dbState.ownedPrefixes) };
+  const { computerHomes } = await import("../src/db/schema.js");
+  return { db: createSimpleSelectDb(table => table === computerHomes
+    ? [{ sizeBytes: dbState.homeBytes, updatedAt: new Date(1000) }] : dbState.ownedPrefixes) };
 });
 
-import { config } from "../src/config.js";
+import { config, loadConfig } from "../src/config.js";
 import {
   WorkspaceQuotaExceededError,
   assertWorkspaceQuota,
+  getUserWorkspaceUsage,
 } from "../src/storage/quota.js";
 import {
   SandboxSyncSession,
@@ -32,10 +36,40 @@ function makeFakeSandbox() {
 
 describe("workspace storage quota", () => {
   beforeEach(() => {
+    dbState.homeBytes = 0;
     dbState.ownedPrefixes = [
       { storagePrefix: "users/u1/workspace" },
       { storagePrefix: "workspaces/ws-extra" },
     ];
+  });
+
+  it("sets one 2 GiB disk by default, respects an explicit quota and maps legacy limits", () => {
+    const env = { NODE_ENV: "test" };
+    const unit = 1024 ** 2;
+    expect(loadConfig(env).workspaceQuotaBytes).toBe(2048 * unit);
+    expect(loadConfig({ ...env, OVO_WORKSPACE_QUOTA_MB: "800", OVO_COMPUTER_HOME_MB: "600" }).workspaceQuotaBytes).toBe(800 * unit);
+    const custom = loadConfig({ ...env, OVO_COMPUTER_DISK_MB: "32", OVO_COMPUTER_HOME_MB: "0", OVO_WORKSPACE_QUOTA_MB: "800" });
+    expect(custom.workspaceQuotaBytes).toBe(32 * unit);
+    expect(custom.persistComputerHome).toBe(false);
+    expect(loadConfig({ ...env, OVO_PERSIST_COMPUTER_HOME: "false" }).persistComputerHome).toBe(false);
+  });
+
+  it("charges the latest environment, files and skills together and lets an over-quota user shrink a file", async () => {
+    const target = "users/u1/workspace/report.txt";
+    const { storage } = makeFakeStorage({
+      [target]: "1234", "workspaces/ws-extra/notes": "56", "users/u1/workspace/skills/demo/SKILL.md": "7",
+      "users/u1/workspace/skills/.index.json": "generated", "users/u2/workspace/foreign": "other",
+      "computers/u1/snapshot": "system", "cache/archives/latest": "compressed",
+    });
+    dbState.homeBytes = 13;
+    const usage = await getUserWorkspaceUsage("u1", storage, target);
+    expect(usage).toEqual({ usedBytes: 20, existingBytes: 4, savedAt: new Date(1000) });
+    const write = { ownerUserId: "u1", storage, existingKey: target, quotaBytes: 20 };
+    await expect(assertWorkspaceQuota({ ...write, newBytes: 4 })).resolves.toBe(20);
+    await expect(assertWorkspaceQuota({ ...write, newBytes: 5 })).rejects.toMatchObject({ status: 413, usedBytes: 20 });
+    await expect(assertWorkspaceQuota({ ...write, newBytes: 2, quotaBytes: 15 })).resolves.toBe(18);
+    dbState.homeBytes = -1;
+    await expect(getUserWorkspaceUsage("u1", storage)).rejects.toThrow("Invalid saved computer size");
   });
 
   it("constructs WorkspaceQuotaExceededError with HTTP 413 and quota_exceeded code", () => {
@@ -162,7 +196,7 @@ describe("workspace storage quota", () => {
       await expect(
         executeFileTransfer(
           { userId: "u1", runId: "r1", workspacePrefix: "users/u1/workspace", storage: fullStorage },
-          { src_device: "server", src_path: "source.txt", dst_device: "server", dst_path: "copy.txt", mode: "copy" },
+          { src_device: "cloud", src_path: "source.txt", dst_device: "cloud", dst_path: "copy.txt", mode: "copy" },
         ),
       ).rejects.toThrow(WorkspaceQuotaExceededError);
       expect(store.has("users/u1/workspace/copy.txt")).toBe(false);
@@ -190,7 +224,7 @@ describe("workspace storage quota", () => {
     // Persistent device -> server sets ownerUserId.
     await executeFileTransfer(
       { userId: "u1", runId: "r1", workspacePrefix: "users/u1/workspace", storage: fullStorage },
-      { src_device: "laptop", src_path: "a.bin", dst_device: "server", dst_path: "inbox/a.bin" },
+      { src_device: "laptop", src_path: "a.bin", dst_device: "cloud", dst_path: "inbox/a.bin" },
       { callDevice, resolveDevice, issueTicket },
     );
     expect(issuedTickets[0]?.ownerUserId).toBe("u1");
@@ -212,7 +246,7 @@ describe("workspace storage quota", () => {
         workspacePrefix: "workspaces/shared-ws",
         storage: fullStorage,
       },
-      { src_device: "laptop", src_path: "a.bin", dst_device: "server", dst_path: "inbox/shared.bin" },
+      { src_device: "laptop", src_path: "a.bin", dst_device: "cloud", dst_path: "inbox/shared.bin" },
       { callDevice, resolveDevice, issueTicket },
     );
     expect(issuedTickets.at(-1)?.ownerUserId).toBe("u-owner");

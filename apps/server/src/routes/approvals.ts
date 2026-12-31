@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { and, desc, eq } from "drizzle-orm";
 import { z } from "zod";
-import { ErrorCodes } from "@helloovo/shared";
+import { ErrorCodes, INTERACTIVE_CHANGES } from "@helloovo/shared";
 import { db } from "../db/index.js";
 import { agentRuns, pendingApprovals, savedApprovals } from "../db/schema.js";
 import {
@@ -186,7 +186,8 @@ approvalRoutes.post("/api/approvals/:id/decision", async (c) => {
       409,
     );
   }
-  if (status === "approved" && body.alwaysAllow && !requiresSecret) {
+  if (status === "approved" && body.alwaysAllow && !requiresSecret && !argsObj.settingsRevision &&
+      !INTERACTIVE_CHANGES.has(approval.toolName)) {
     const rawCommand =
       approval.toolName === "exec" &&
       approval.argumentsJson &&

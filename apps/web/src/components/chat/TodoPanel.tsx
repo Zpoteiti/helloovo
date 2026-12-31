@@ -59,7 +59,7 @@ export function extractLatestTodos(
   return latest;
 }
 
-function summarizeTodos(todos: readonly TodoItem[]) {
+export function summarizeTodos(todos: readonly TodoItem[]) {
   const total = todos.length;
   const completedCount = todos.filter((item) => item.status === "completed").length;
   const hasActive = todos.some(
@@ -102,7 +102,7 @@ function TodoStatusIcon({ status }: { status: TodoItem["status"] }) {
   return <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-faint" />;
 }
 
-function TodoListBody({
+export function TodoListBody({
   todos,
   hasActive,
   progressPct,
@@ -179,7 +179,7 @@ export function TodoHeaderTrigger({
       aria-controls={controlsId}
       title={ariaLabel}
       className={cn(
-        "@[960px]:hidden inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2 text-xs font-medium tabular-nums transition-[transform,background-color,border-color,color] active:scale-[0.97]",
+        "@max-[365px]:hidden @[960px]:hidden inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2 text-xs font-medium tabular-nums transition-[transform,background-color,border-color,color] active:scale-[0.97]",
         open || hasActive
           ? "border-accent/40 bg-accent/10 text-accent hover:bg-accent/15"
           : "border-border bg-surface2 text-muted hover:border-border-strong hover:text-text",

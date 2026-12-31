@@ -61,7 +61,7 @@ export function VoiceCallButton({
           {formatDuration(durationSeconds)}
         </span>
       ) : status === "connecting" || status === "ending" ? (
-        <span className="hidden sm:inline">{label}</span>
+        <span className="hidden @xl:inline">{label}</span>
       ) : null}
     </button>
   );

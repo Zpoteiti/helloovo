@@ -82,6 +82,17 @@ export function createFakeSandbox(opts: FakeSandboxOptions = {}) {
         .join("");
       return { exitCode: 0, stdout, stderr: "" };
     }
+    if (cmd.includes("# ovo-safe-reconcile")) {
+      const [mount, rel, prior, tmp] = JSON.parse(Buffer.from(cmd.split(" ").at(-1)!, "base64").toString()) as
+        [string, string, string | null, string | null];
+      const path = mount + "/" + rel;
+      const current = fs.get(path);
+      const safe = current ? sha256Hex(current) === prior : !tmp || !prior;
+      if (safe && tmp) fs.set(path, fs.get(tmp)!);
+      if (safe && !tmp) fs.delete(path);
+      if (tmp) fs.delete(tmp);
+      return { exitCode: 0, stdout: safe ? "ok" : "changed", stderr: "" };
+    }
     if (cmd.startsWith("python3 -c ")) {
       return { exitCode: 127, stdout: "", stderr: "python3 not found" };
     }

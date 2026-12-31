@@ -1,6 +1,6 @@
 import {
+  CLOUD_TARGET,
   isNoActionChannel,
-  isReservedCloudTarget,
   type PermissionMode,
   type PermissionVerdict,
 } from "@helloovo/shared";
@@ -777,7 +777,7 @@ function evaluateBase(
     }
     if (
       ["write_file", "edit_file"].includes(request.toolName) &&
-      isReservedCloudTarget(request.targetDevice)
+      request.targetDevice === CLOUD_TARGET
     ) {
       return {
         verdict: "allow",
@@ -787,7 +787,7 @@ function evaluateBase(
     }
   }
   if (risk === "exec") {
-    if (request.isolatedSandbox === true && isReservedCloudTarget(request.targetDevice)) {
+    if (request.isolatedSandbox === true && request.targetDevice === CLOUD_TARGET) {
       return {
         verdict: "allow",
         layer: "base",
@@ -871,7 +871,7 @@ function evaluateSaved(request: PermissionRequest, command: string | undefined):
     if (!matchesPattern(command, approval.commandPattern)) continue;
     if (approval.targetDevice !== undefined) {
       if (approval.targetDevice === null) {
-        if (!isReservedCloudTarget(request.targetDevice)) continue;
+        if (request.targetDevice != null) continue;
       } else if (
         (request.targetDevice ?? "").trim().toLowerCase() !==
         approval.targetDevice.trim().toLowerCase()
@@ -890,7 +890,7 @@ export class PermissionEngine {
     const isIsolatedSandbox =
       request.toolName === "exec" &&
       request.isolatedSandbox === true &&
-      isReservedCloudTarget(request.targetDevice);
+      request.targetDevice === CLOUD_TARGET;
     const shellScan =
       request.toolName === "exec" && command && !isIsolatedSandbox
         ? scanShellCommand(command)

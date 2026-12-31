@@ -1,5 +1,7 @@
 import { sql } from "drizzle-orm";
 import {
+  bigint,
+  bigserial,
   boolean,
   index,
   integer,
@@ -63,6 +65,7 @@ export const resourceTypeEnum = pgEnum("resource_type", [
   "provider_credential",
   "workspace",
   "mcp_server",
+  "folder",
 ]);
 export const resourceRoleEnum = pgEnum("resource_role", [
   "viewer",
@@ -893,6 +896,39 @@ export const workspaces = pgTable(
   (table) => [index("workspaces_owner_idx").on(table.ownerUserId)],
 );
 
+// The published private home contains no workspace data. Blocks live in object storage.
+export const computerHomes = pgTable("computer_homes", {
+  userId: text("user_id").primaryKey().references(() => users.id, { onDelete: "cascade" }),
+  revision: text("revision").notNull(),
+  platform: text("platform").notNull(),
+  sizeBytes: bigint("size_bytes", { mode: "number" }).notNull(),
+  manifest: jsonb("manifest").$type<{
+    digest: string; blocks: string[]; toolBlocks?: number;
+    prior?: { revision: string; platform: string; sizeBytes: number; digest: string; blocks: string[]; toolBlocks?: number };
+  }>().notNull(),
+  ...timestamps(),
+});
+
+// A folder points into its owner's ordinary S3 tree. No second quota-bearing workspace.
+export const sharedFolders = pgTable("shared_folders", {
+  id: text("id").primaryKey().$defaultFn(() => "fld_" + crypto.randomUUID()),
+  workspaceId: text("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
+  path: text("path").notNull(),
+  version: text("version").notNull().$defaultFn(() => crypto.randomUUID()),
+  ...timestamps(),
+}, (t) => [uniqueIndex("shared_folders_source_uidx").on(t.workspaceId, t.path)]);
+
+// Revocation keeps a version even without an entry so a later regrant cannot revive an old handle.
+export const folderEntries = pgTable("folder_entries", {
+  folderId: text("folder_id").notNull().references(() => sharedFolders.id, { onDelete: "cascade" }),
+  userId: text("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  path: text("path"),
+  version: text("version").notNull().$defaultFn(() => crypto.randomUUID()),
+}, (t) => [
+  primaryKey({ columns: [t.folderId, t.userId] }),
+  uniqueIndex("folder_entries_user_path_uidx").on(t.userId, t.path),
+]);
+
 export const mcpServers = pgTable(
   "mcp_servers",
   {
@@ -1242,6 +1278,30 @@ export const voiceCalls = pgTable(
   ],
 );
 
+// Durable IM receipts. Drop encrypted payloads at terminal states, retain the
+// opaque ID briefly so a provider retry cannot execute an already handled turn.
+export const channelInbox = pgTable("channel_inbox", {
+  id: text("id").primaryKey(),
+  seq: bigserial("seq", { mode: "bigint" }).notNull(),
+  connectionId: text("connection_id").notNull().references(() => channelConnections.id, { onDelete: "cascade" }),
+  lane: text("lane").notNull(),
+  userId: text("user_id").references(() => users.id, { onDelete: "cascade" }),
+  conversationId: text("conversation_id").references(() => conversations.id, { onDelete: "cascade" }),
+  runId: text("run_id"),
+  status: text("status", { enum: [
+    "queued", "dispatching", "running", "reply", "sending", "done", "cancelled", "uncertain",
+  ] }).notNull().default("queued"),
+  outcome: text("outcome"),
+  encryptedEvent: text("encrypted_event"),
+  encryptedReply: text("encrypted_reply"),
+  ...timestamps(),
+}, (t) => [
+  index("channel_inbox_status_seq_idx").on(t.status, t.seq),
+  index("channel_inbox_lane_seq_idx").on(t.lane, t.seq),
+  index("channel_inbox_connection_idx").on(t.connectionId),
+  index("channel_inbox_updated_idx").on(t.updatedAt),
+]);
+
 export const schema = {
   users,
   sessions,
@@ -1279,6 +1339,8 @@ export const schema = {
   channelConnections,
   channelIdentities,
   channelConversationBindings,
+  channelInbox,
+  computerHomes,
   auditLogs,
   serverMetadata,
   savedApprovals,

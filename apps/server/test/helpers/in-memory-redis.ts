@@ -179,6 +179,14 @@ export class InMemoryRedis implements RedisLikeClient, RedisSubLikeClient {
       this.strings.set(key, String(args[1]));
       return 1;
     }
+    if (script.includes("-- park-sleeping")) {
+      const [records, guard, binding, , id, token, previous, next] = args.map(String);
+      const entries = this.hashes.get(records!);
+      if (this.strings.get(guard!) !== token || this.strings.get(binding!) !== id ||
+          !entries || entries.get(id!) !== previous) return 0;
+      entries.set(id!, next!);
+      return 1;
+    }
     if (script.includes('redis.call("get", KEYS[3]) ~= ARGV[2]')) {
       const recordsKey = String(args[0]);
       const sandboxId = String(args[numkeys]);
@@ -207,6 +215,20 @@ export class InMemoryRedis implements RedisLikeClient, RedisSubLikeClient {
       const token = String(args[numkeys]);
       const nowMs = Number(args[numkeys + 1]);
       const expiresAtMs = String(args[numkeys + 2]);
+      const reservation = args[numkeys + 7];
+      const joining = numkeys === 4 && args[numkeys + 5] === undefined;
+      if (joining) {
+        const id = String(args[numkeys + 4]);
+        if (this.strings.get(String(args[3])) !== id || !this.hashes.get(String(args[2]))?.has(id)) return -1;
+      } else if (numkeys >= 4 && String(args[3]).startsWith("ovo:sandbox:computer:") && this.strings.has(String(args[3]))) {
+        return -1;
+      }
+      if (reservation !== undefined) {
+        const slots = this.hashes.get(String(args[numkeys - 1]));
+        const expiry = Number(slots?.get(String(reservation)));
+        if (!Number.isFinite(expiry) || expiry <= nowMs) return -1;
+        slots?.delete(String(reservation));
+      }
       let map = this.hashes.get(leasesKey);
       if (!map) {
         map = new Map();
@@ -217,22 +239,22 @@ export class InMemoryRedis implements RedisLikeClient, RedisSubLikeClient {
         if (!Number.isFinite(exp) || exp <= nowMs) map.delete(k);
       }
       map.set(token, expiresAtMs);
-      if (numkeys >= 3) {
+      if (numkeys >= 3 && !joining) {
         const recordsKey = String(args[2]);
         const id = String(args[numkeys + 4]);
         const records = this.hashes.get(recordsKey) ?? new Map<string, string>();
         records.set(id, String(args[numkeys + 5]));
         this.hashes.set(recordsKey, records);
-        if (numkeys === 4) this.strings.set(String(args[3]), id);
+        if (numkeys === (reservation === undefined ? 4 : 5)) this.strings.set(String(args[3]), id);
       }
       return map.size;
     }
     if (script.includes('redis.call("hget", KEYS[1], ARGV[1])')) {
       const leasesKey = String(args[0]);
-      const token = String(args[1]);
-      const expiresAtMs = String(args[2]);
+      const token = String(args[numkeys]);
+      const expiresAtMs = String(args[numkeys + 1]);
       const map = this.hashes.get(leasesKey);
-      if (!map?.has(token)) return 0;
+      if (!map?.has(token) || Number(map.get(token)) <= Number(args[numkeys + 3])) return 0;
       map.set(token, expiresAtMs);
       return 1;
     }
@@ -256,10 +278,39 @@ export class InMemoryRedis implements RedisLikeClient, RedisSubLikeClient {
       this.strings.set(teardownKey, guard);
       return 1;
     }
+    if (script.includes('local needle = \'"nodeId":"\' .. nodeId .. \'"\'')) {
+      const warmKey = String(args[0]);
+      const reserveKey = String(args[1]);
+      const nodeId = String(args[numkeys]);
+      const token = String(args[numkeys + 1]);
+      const nowMs = Number(args[numkeys + 2]);
+      const expiresAtMs = String(args[numkeys + 3]);
+      const maxActive = Number(args[numkeys + 5]);
+      const needle = `"nodeId":"${nodeId}"`;
+      let warmCount = 0;
+      for (const value of this.hashes.get(warmKey)?.values() ?? []) {
+        if (value.includes(needle)) warmCount += 1;
+      }
+      let resMap = this.hashes.get(reserveKey);
+      if (!resMap) {
+        resMap = new Map();
+        this.hashes.set(reserveKey, resMap);
+      }
+      let reservedCount = 0;
+      for (const [k, v] of [...resMap.entries()]) {
+        const exp = Number(v);
+        if (!Number.isFinite(exp) || exp <= nowMs) resMap.delete(k);
+        else reservedCount += 1;
+      }
+      if (maxActive > 0 && warmCount + reservedCount >= maxActive) return 0;
+      resMap.set(token, expiresAtMs);
+      return warmCount + reservedCount + 1;
+    }
     if (script.includes('redis.call("get", KEYS[1]) == ARGV[1]')) {
       const key = String(args[0]);
       const token = String(args[1]);
       if (this.strings.get(key) === token) {
+        if (script.includes('redis.call("expire", KEYS[1], ARGV[2])')) return 1;
         this.strings.delete(key);
         return 1;
       }

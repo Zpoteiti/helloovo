@@ -1,0 +1,93 @@
+import { FolderPathSchema } from "@helloovo/shared";
+import { eq, inArray } from "drizzle-orm";
+import { db } from "../db/index.js";
+import { sharedFolders, workspaces } from "../db/schema.js";
+import { within } from "../workspaces/folder-access.js";
+import type { SandboxInstance } from "./sandbox.js";
+import type { SandboxMountPlan } from "./sandbox-sync.js";
+
+const home = "/workspaces/default";
+type Entry = [mount: string, path: string, target: string | null];
+type Source = { owner: string; prefix: string; path: string };
+
+export function layoutEntries(plans: SandboxMountPlan[], sources: Source[]): Entry[] {
+  const output: Entry[] = [];
+  const links: string[] = [];
+  for (const plan of plans) {
+    const { mountPath, folder } = plan;
+    if (!/^\/workspaces\/[a-z0-9_-]+$/.test(mountPath) || plan.isDefault !== (mountPath === home)) {
+      throw new Error("Invalid computer mount");
+    }
+    if (!folder?.entryPath) continue;
+    const entry = FolderPathSchema.parse(folder.entryPath);
+    if (plan.isDefault || !plans.some(p => p.isDefault) || links.some(p => within(p, entry) || within(entry, p))) {
+      throw new Error("Overlapping folder entries");
+    }
+    links.push(entry);
+    output.push([home, entry, mountPath]);
+  }
+  for (const plan of plans) {
+    for (const source of sources) {
+      if (source.owner !== plan.ownerUserId) continue;
+      const name = source.prefix + "/" + source.path;
+      if (!name.startsWith(plan.storagePrefix + "/")) continue;
+      const rel = FolderPathSchema.parse(name.slice(plan.storagePrefix.length + 1));
+      if (!plan.isDefault || !links.some(link => within(rel, link))) output.push([plan.mountPath, rel, null]);
+    }
+  }
+  return output;
+}
+
+// An entry is a shortcut inside the recipient's own tree. The actual mount
+// stays a sibling. No directory walk here or in the upload scan follows it.
+const layout = String.raw`# ovo-folder-layout
+import base64,json,os,sys
+flags=os.O_RDONLY|os.O_NOFOLLOW|os.O_DIRECTORY
+def directory(path):
+    d=os.open('/',flags)
+    try:
+        for part in path:
+            try: n=os.open(part,flags,dir_fd=d)
+            except FileNotFoundError:
+                try: os.mkdir(part,0o700,dir_fd=d)
+                except FileExistsError: pass
+                n=os.open(part,flags,dir_fd=d)
+            os.close(d)
+            d=n
+        return d
+    except BaseException:
+        os.close(d)
+        raise
+for mount,path,target in json.loads(base64.b64decode(sys.argv[1])):
+    parts=path.split('/')
+    if any(p in ('','.','..') for p in parts): raise ValueError("invalid path")
+    names=mount.strip('/').split('/')+(parts[:-1] if target else parts)
+    parent=directory(names)
+    try:
+        if target:
+            os.close(directory(target.strip('/').split('/')))
+            try: os.symlink(target,parts[-1],dir_fd=parent)
+            except FileExistsError:
+                if os.readlink(parts[-1],dir_fd=parent)!=target: raise
+    finally: os.close(parent)
+`;
+
+export async function applyLayout(sandbox: SandboxInstance, entries: Entry[]) {
+  // Bound the encoded argument even with many nested or non-ASCII paths.
+  for (let i = 0; i < entries.length; i += 48) {
+    const arg = Buffer.from(JSON.stringify(entries.slice(i, i + 48))).toString("base64");
+    const result = await sandbox.exec("/usr/bin/python3 -IS -c '" + layout.replaceAll("'", "'\\''") + "' " + arg,
+      { workingDirectory: "/", timeoutSeconds: 30 });
+    if (result.exitCode !== 0) throw new Error("Cannot prepare folders. Check for conflicting files or links.");
+  }
+}
+
+export async function syncLayout(sandbox: SandboxInstance, plans: SandboxMountPlan[]) {
+  if (!plans.length) return;
+  const roots = plans.map(p => p.storagePrefix.split("/").slice(0, p.storagePrefix.startsWith("users/") ? 3 : 2).join("/"));
+  const sources = await db.select({
+    owner: workspaces.ownerUserId, prefix: workspaces.storagePrefix, path: sharedFolders.path,
+  }).from(sharedFolders).innerJoin(workspaces, eq(workspaces.id, sharedFolders.workspaceId))
+    .where(inArray(workspaces.storagePrefix, [...new Set(roots)]));
+  await applyLayout(sandbox, layoutEntries(plans, sources));
+}

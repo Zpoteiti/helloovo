@@ -15,7 +15,7 @@ import { createFakeStorage, sha256Hex as sha } from "./helpers/memory-storage.js
 import { createFakeSandbox, installArchiveLuaSupport, makeTestMountPlan } from "./helpers/fake-sandbox.js";
 import { getRedisClient } from "../src/infra/redis.js";
 import {
-  archiveKeyForGen, getWorkspaceArchiveGen, getWorkspaceArchivePointer, invalidateWorkspaceArchive,
+  archiveKeyForGen, getOrBuildWorkspaceArchive, getWorkspaceArchiveGen, getWorkspaceArchivePointer, invalidateWorkspaceArchive,
   manifestKeyForGen, setWorkspaceArchivePointer,
 } from "../src/agent/workspace-archive-cache.js";
 
@@ -43,6 +43,37 @@ function makeFakeSandbox() {
 }
 
 describe("sandbox workspace sync", () => {
+  it("restores a skill tree byte-for-byte on a new computer without its checkout and local dependencies", async () => {
+    const prefix = "users/u1/workspace";
+    const plan = makeTestMountPlan({ storagePrefix: prefix });
+    const { storage, store } = createFakeStorage();
+    const first = createFakeSandbox({ id: "skill-source" });
+    const sync = new SandboxSyncSession(first.sandbox, storage, [plan]);
+    await sync.pullAll();
+    const root = plan.mountPath + "/skills/report/";
+    const files = new Map([
+      ["SKILL.md", Buffer.from("Run scripts/render.py")],
+      ["scripts/render.py", Buffer.from("print('report')")],
+      ["assets/logo.png", Buffer.from([137, 80, 78, 71, 0, 255])],
+      ["templates/report.docx", Buffer.from([80, 75, 3, 4, 255])],
+      ["requirements.txt", Buffer.from("example-package==1.0")],
+    ]);
+    for (const [path, data] of files) first.fs.set(root + path, data);
+    for (const path of [".git/config", ".venv/bin/python", "node_modules/pkg/index.js", "scripts/__pycache__/render.pyc"]) {
+      first.fs.set(root + path, Buffer.from("local only"));
+    }
+    const saved = await sync.pushAll();
+    expect(saved.skillsChanged).toBe(true);
+    expect(saved.pushedFiles).toBe(files.size);
+    expect([...store.keys()].sort()).toEqual([...files.keys()].map(path => prefix + "/skills/report/" + path).sort());
+
+    const next = createFakeSandbox({ id: "skill-restored" });
+    const cold = new SandboxSyncSession(next.sandbox, storage, [plan]);
+    const pulled = await cold.pullAll();
+    expect(pulled.pulledFiles).toBe(files.size);
+    for (const [path, data] of files) expect(next.fs.get(root + path)).toEqual(data);
+  });
+
   it("mounts Default at /workspace and disambiguates duplicate shared workspace names", () => {
     const workspaces: AccessibleWorkspaceInfo[] = [
       {
@@ -362,6 +393,38 @@ describe("sandbox workspace sync", () => {
     expect(store.get(`${prefix}/new`)?.toString()).toBe("local");
   });
 
+  it("uses GET and PUT response ETags without extra HEADs and still checks for concurrent edits", async () => {
+    const prefix = "workspaces/relay";
+    const key = `${prefix}/doc`;
+    const { sandbox, fs } = createFakeSandbox({ id: "relay-meta" });
+    const { storage, store, head, etags, read, write } = createFakeStorage({
+      initial: { [key]: "base" }, trackEtags: true, includeEtagInList: true,
+    });
+    storage.readWithMeta = async (path) => {
+      const data = store.get(path);
+      return data ? { data, etag: etags.get(path) } : null;
+    };
+    storage.writeWithMeta = async (path, data) => {
+      await write(path, data);
+      const etag = etags.get(path);
+      // A peer writes immediately after our PUT. A redundant HEAD would capture their ETag.
+      store.set(path, Buffer.from("peer"));
+      etags.set(path, "peer");
+      return { etag };
+    };
+    const session = new SandboxSyncSession(sandbox, storage, [makeTestMountPlan({ storagePrefix: prefix })]);
+    expect(await session.pullAll()).toMatchObject({ pulledFiles: 1 });
+    expect(head).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+    fs.set("/workspaces/default/doc", Buffer.from("ours"));
+    expect(await session.pushAll()).toMatchObject({ pushedFiles: 1 });
+    expect(head).toHaveBeenCalledTimes(1); // pre-write conflict check only
+    fs.set("/workspaces/default/doc", Buffer.from("newer"));
+    expect(await session.pushAll()).toMatchObject({ pushedFiles: 0, skippedFiles: 1 });
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(store.get(key)?.toString()).toBe("peer");
+  });
+
   it.each(["before", "after"])("rejects a mismatched relay ETag when a peer writes %s the read", async (timing) => {
     const prefix = "workspaces/relay";
     const key = `${prefix}/doc`;
@@ -420,17 +483,35 @@ describe("sandbox workspace sync", () => {
     }
   });
 
+  it("releases the cold lease after failure and never clears a successor's lease", async () => {
+    const prefix = "workspaces/retry-cold";
+    const key = `ovo:ws:cold:${sha(prefix).slice(0, 24)}`;
+    const client = getRedisClient();
+    await expect(getOrBuildWorkspaceArchive(prefix, async () => {
+      throw new Error("bootstrap failed");
+    })).rejects.toThrow("bootstrap failed");
+    expect(await client.get(key)).toBeNull();
+    await getOrBuildWorkspaceArchive(prefix, async () => {
+      expect(await client.get(key)).toBeTruthy();
+      await client.set(key, "successor");
+    });
+    expect(await client.get(key)).toBe("successor");
+    await client.del(key);
+  });
+
   it("allows only one simultaneous packer to publish each generation", async () => {
     installArchiveLuaSupport();
     const prefix = "workspaces/racing";
     const plans = [makeTestMountPlan({ storagePrefix: prefix })];
-    const { storage, presignPut, deletedKeys, store } = createFakeStorage({
+    const { storage, presignPut, presignGet, deletedKeys, store, listCalls } = createFakeStorage({
       initial: { [`${prefix}/one`]: "downloaded" }, presign: true, includeEtagInList: true,
     });
     await Promise.all(["first", "second"].map(async (id) => {
       const { sandbox } = createFakeSandbox({ id });
-      await new SandboxSyncSession(sandbox, storage, plans).pullAll();
+      expect(await new SandboxSyncSession(sandbox, storage, plans).pullAll()).toMatchObject({ pulledFiles: 1 });
     }));
+    expect(listCalls).toEqual([prefix]);
+    expect(presignGet.mock.calls.map(([key]) => key)).toEqual([`${prefix}/one`, archiveKeyForGen(prefix, 0)]);
     expect(presignPut).toHaveBeenCalledTimes(1);
     expect(deletedKeys).toEqual([]);
     expect((await getWorkspaceArchivePointer(prefix))?.gen).toBe(0);

@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ChevronDown, X } from "lucide-react";
 import { cn, Button } from "./ui-core";
@@ -143,6 +143,15 @@ export function Tabs({
   onChange: (id: string) => void;
   className?: string;
 }) {
+  const selected = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const tab = selected.current;
+    const bar = tab?.parentElement;
+    if (!bar || !tab || bar.clientWidth >= bar.scrollWidth) return;
+    const { left, right } = tab.getBoundingClientRect();
+    const box = bar.getBoundingClientRect();
+    if (left < box.left || right > box.right) bar.scrollLeft += (left + right - box.left - box.right) / 2;
+  }, [value]);
   return (
     <div
       className={cn(
@@ -155,6 +164,8 @@ export function Tabs({
         return (
           <button
             key={item.id}
+            ref={active ? selected : undefined}
+            aria-current={active ? "page" : undefined}
             type="button"
             onClick={() => onChange(item.id)}
             className={cn(

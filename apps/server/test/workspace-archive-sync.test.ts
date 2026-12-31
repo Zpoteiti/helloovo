@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { config } from "../src/config.js";
 import { getRedisClient } from "../src/infra/redis.js";
 import {
   SANDBOX_FALLBACK_MAX_FILE_BYTES,
@@ -29,6 +30,15 @@ import {
   installArchiveLuaSupport,
   makeTestMountPlan,
 } from "./helpers/fake-sandbox.js";
+
+// Pushes now fail closed if ownership lookup fails. Use only synthetic owned
+// roots so this storage suite never needs an actual PostgreSQL connection.
+vi.mock("../src/db/index.js", async () => {
+  const { createSimpleSelectDb } = await import("./helpers/mock-db.js");
+  return { db: createSimpleSelectDb(() => ["shared-head", "shared-3way"].map((id) => ({
+    storagePrefix: "workspaces/" + id,
+  }))) };
+});
 
 function makeDirectStorage(initial: Record<string, string>) {
   return createFakeStorage({ initial, presign: true, trackEtags: true });
@@ -61,6 +71,122 @@ describe("per-workspace archive sync & presigned R2 transfer", () => {
       [`${h}  ./src/a.ts`, "__OVO_SIZES__", "5", "./src/a.ts", ""].join("\0"),
     );
     expect(parsed).toEqual([{ hash: h, size: 5, relPath: "src/a.ts" }]);
+  });
+
+  it("fetches a manifest and a tarball for 5,000 clean 10 KiB files and writes nothing back", async () => {
+    const prefix = "workspaces/bulk-5k";
+    const fileCount = 5_000;
+    const fileSize = 10 * 1024;
+    const files: Record<string, { hash: string; size: number; etag: string }> = {};
+    const hashLines: string[] = [];
+    const sizeLines: string[] = [];
+
+    for (let i = 0; i < fileCount; i += 1) {
+      const rel = `file-${String(i).padStart(4, "0")}.bin`;
+      const hash = sha(`synthetic-${i}`);
+      files[rel] = { hash, size: fileSize, etag: `etag-${i}` };
+      hashLines.push(`${hash}  ./${rel}`);
+      sizeLines.push(String(fileSize), `./${rel}`);
+    }
+    const scanOutput = [...hashLines, "__OVO_SIZES__", ...sizeLines, ""].join("\0");
+
+    await invalidateWorkspaceArchive(prefix);
+    const gen = await getWorkspaceArchiveGen(prefix);
+    const archKey = archiveKeyForGen(prefix, gen);
+    const manKey = manifestKeyForGen(prefix, gen);
+    const {
+      storage, listCalls, writtenKeys, deletedKeys,
+      read, write, del, head, presignGet, presignPut,
+    } = makeDirectStorage({ [manKey]: JSON.stringify({ gen, files }) });
+    await setWorkspaceArchivePointer(prefix, { gen, archiveKey: archKey, manifestKey: manKey }, gen);
+    expect(await getWorkspaceArchivePointer(prefix)).toMatchObject({
+      gen,
+      archiveKey: archKey,
+      manifestKey: manKey,
+    });
+
+    const { sandbox, commands, setScanOverride } = createFakeSandbox({ id: "sbx-bulk" });
+    let scanCalls = 0;
+    setScanOverride((cmd) => {
+      if (!cmd.includes("__OVO_SIZES__")) return null;
+      scanCalls += 1;
+      return scanOutput;
+    });
+
+    const session = new SandboxSyncSession(sandbox, storage, [
+      makeTestMountPlan({ storagePrefix: prefix }),
+    ]);
+
+    const pulled = await session.pullAll();
+    expect(pulled.pulledFiles).toBe(fileCount);
+    expect(pulled.pulledBytes).toBe(fileCount * fileSize);
+    expect(pulled.skippedFiles).toBe(0);
+    expect(pulled.warnings).toEqual([]);
+    expect(presignGet).toHaveBeenCalledTimes(1);
+    expect(presignGet).toHaveBeenCalledWith(archKey, 300);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledWith(manKey);
+    expect(listCalls).toHaveLength(0);
+    expect(head).not.toHaveBeenCalled();
+    expect(commands.filter((c) => c.includes("curl -f"))).toHaveLength(1);
+    expect(scanCalls).toBe(0);
+
+    const pushed = await session.pushAll();
+    expect(scanCalls).toBe(1);
+    expect(pushed.pushedFiles).toBe(0);
+    expect(pushed.deletedFiles).toBe(0);
+    expect(pushed.skippedFiles).toBe(0);
+    expect(pushed.warnings).toEqual([]);
+    expect(presignPut).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    expect(writtenKeys).toEqual([]);
+    expect(del).not.toHaveBeenCalled();
+    expect(deletedKeys).toEqual([]);
+    expect(listCalls).toHaveLength(0);
+    expect(head).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([500, 2048])("accounts for prior mounts before unpacking another user's shared archive on a %i MiB disk", async (mib) => {
+    const total = mib * 1024 * 1024;
+    const count = Math.ceil(total / SANDBOX_MAX_FILE_BYTES);
+    const previous = config.workspaceQuotaBytes;
+    onTestFinished(() => { config.workspaceQuotaBytes = previous; });
+    config.workspaceQuotaBytes = total;
+    const first = "workspaces/full", shared = "workspaces/extra";
+    const { storage, store, presignGet, listCalls } = makeDirectStorage({ [`${shared}/extra.txt`]: "extra" });
+    for (const prefix of [first, shared]) {
+      const archiveKey = archiveKeyForGen(prefix, 0);
+      const manifestKey = manifestKeyForGen(prefix, 0);
+      const files = prefix === first
+        ? Object.fromEntries(Array.from({ length: count }, (_, i) => [
+            `file-${i}`, { hash: sha(String(i)), size: Math.min(SANDBOX_MAX_FILE_BYTES, total - i * SANDBOX_MAX_FILE_BYTES) },
+          ]))
+        : { "extra.txt": { hash: sha("extra"), size: 5 } };
+      store.set(manifestKey, Buffer.from(JSON.stringify({ gen: 0, files })));
+      expect(await setWorkspaceArchivePointer(prefix, { gen: 0, archiveKey, manifestKey }, 0)).toBe(true);
+    }
+    const { sandbox } = createFakeSandbox({ id: "two-mounts" });
+    const session = new SandboxSyncSession(sandbox, storage, [
+      makeTestMountPlan({ storagePrefix: first }),
+      makeTestMountPlan({ storagePrefix: shared, name: "Extra", isDefault: false, ownerUserId: "peer" }),
+    ]);
+    expect(await session.pullAll()).toMatchObject({
+      pulledFiles: count, pulledBytes: total, skippedFiles: 1,
+    });
+    expect(listCalls).toEqual([shared]);
+    expect(presignGet.mock.calls.map(([key]) => key)).toEqual([archiveKeyForGen(first, 0)]);
+  });
+
+  it("refuses to publish a cold archive if downloaded sizes differ from LIST", async () => {
+    const prefix = "workspaces/size-changed";
+    const { storage, presignPut } = makeDirectStorage({ [`${prefix}/one`]: "short" });
+    const { sandbox } = createFakeSandbox({ id: "size-changed" });
+    const session = new SandboxSyncSession(sandbox, storage, [makeTestMountPlan({ storagePrefix: prefix })]);
+    await session.pullAll();
+    expect(presignPut).not.toHaveBeenCalled();
+    expect(await getWorkspaceArchivePointer(prefix)).toBeNull();
+    expect(await getRedisClient().get(`ovo:sandbox:gen:${sandbox.id}:${sha(prefix).slice(0, 16)}`)).toBeNull();
   });
 
   it("pulls archive cache hit with a single presignGet via -K (0600, no URL on curl argv)", async () => {
@@ -124,7 +250,7 @@ describe("per-workspace archive sync & presigned R2 transfer", () => {
   it("discards stale archive repack and deletes both gen-versioned tarball and manifest", async () => {
     const prefix = "users/u1/workspace";
     const { storage, presignPut, store, del } = makeDirectStorage({
-      [`${prefix}/file.txt`]: "hello",
+      [`${prefix}/file.txt`]: "downloaded", // same bytes as the fake curl transfer
     });
     const { sandbox } = makeDirectSandbox();
     const session = new SandboxSyncSession(

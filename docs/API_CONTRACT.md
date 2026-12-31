@@ -1,24 +1,26 @@
-# helloovo REST & SSE API Contract
+# helloovo HTTP, SSE and WebSocket contracts
 
-All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <pat>`). No version prefix (`v2`/`v3`) in URLs.
+User HTTP endpoints accept a Better Auth session or a valid user API key. Device transfers require device credentials. The personal terminal requires a Web session and checks the browser origin.
 
 ## Health & Public Config
 - `GET /health` → `{ ok: true }`
-- `GET /ready` → `{ ok: boolean, db: boolean, sandbox: "enabled" | "disabled", search: "enabled" | "disabled" }`
+- `GET /ready` → `{ ok: boolean, db: boolean, redis: boolean, sandbox: "enabled" | "disabled", search: "enabled" | "disabled" }`
 - `GET /api/auth/config` → `{ inviteRequired: boolean, turnstileSiteKey: string | null, oauthProviders: string[], publicBaseUrl: string }`
-- `ALL /api/auth/*` → Better Auth handler (email+password, verification, forgot/reset password, magic link, Google/Discord OAuth, organization, apiKey). Enforces optional Turnstile fail-closed on sign-up/send-code/forgot-password and `OVO_SIGNUP_INVITE_CODE` on sign-up when configured.
+- `ALL /api/auth/*` → Better Auth handler (email+password, verification, forgot/reset password, magic link, optional Google OAuth, organization, apiKey). Enforces optional Turnstile fail-closed on sign-up/send-code/forgot-password and `OVO_SIGNUP_INVITE_CODE` on sign-up when configured.
 - `GET /install.sh` → Headless Linux daemon installer script (Node >= 24, checks `OVO_PUBLIC_BASE_URL`).
 
 ## Profile & Setup (single-brain, no org switcher)
 - `GET /api/me` → `{ user, timezone, lastUsedModel, hasAnyModel, hasAnyOrg, needsSetup, serverFingerprint }`
 - `PATCH /api/me` → `{ timezone?, lastUsedModel?, name?, language? }`
+- `GET /api/me/settings` returns the private, non-cacheable [SettingsDocument](../packages/shared/src/settings.ts) exposed to an interactive Agent as `~/.ovo/settings.json`. Organization, personal and shared providers carry separate IDs and management permissions. The read-only `managedOrganizations` list supplies valid organization IDs for new providers. Keys appear as `{secret:<providerId>}`.
+- `PUT /api/me/settings` accepts `{ document, secrets?: { apiKey_0?: string, ... } }` and returns the saved document. Keep the original revision. New keys use `{prompt}` in the document and a separate input for that zero-based provider index. A new endpoint requires a new key. Ownership changes and implicit deletions are rejected. A stale revision returns 409, denied access returns 403, invalid data returns 400. Authorized Web edits and approved Agent edits use the same validation and transaction.
 - `GET /api/me/memory` → `{ soul: { content, version }, memory: { content, version }, versions: [...] }`
 - `PUT /api/me/memory/soul` → `{ content }` (user-only; agent tool always rejects)
 - `PUT /api/me/memory/memory` → `{ content }` (creates version snapshot)
 - `POST /api/me/memory/rollback` → `{ doc: "memory", version: number }`
 
 ## Conversations & Decoupled Runs
-- `GET /api/conversations` → `{ main, sideQuests, automations, channelMirrors, unreadAutomations }`
+- `GET /api/conversations` → `{ main, sideQuests, automations, channelMirrors, subagents, unreadAutomations }`. The private `subagents` list contains up to 100 owned conversation summaries, prioritizing active tasks. Each has `id`, `kind`, `title`, `parentConversationId`, `taskId`, `status` and `updatedAt`. Read messages using the usual conversation route. Direct user messages and modifications return `403`
 - `POST /api/conversations/side-quest` → `{ parentConversationId?, title? }` (for `/btw`, independent lease)
 - `GET /api/conversations/:id/messages` → `{ messages, pendingApprovals, activeRunId, lastUsedModel, permissionMode, allowOthersPersonalResources }`
 - `PATCH /api/conversations/:id` → `{ permissionMode?, allowOthersPersonalResources? }`
@@ -34,9 +36,11 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `DELETE /api/approvals/saved/:id` → revoke a saved always-allow rule scoped to current user
 - `POST /api/approvals/:id/decision` → `{ decision: "approved" | "rejected", reason?, secretValues? }` (strictly checks `required_approver_user_id` + HMAC signature; durable `approval_resume` job when no in-memory waiter)
 
+For a settings change, the approval binds the normalized patch, original revision, affected scopes and required secure input names. Only a pending request can be decided. The wrong user receives 403, a missing required key receives 400, and a repeated decision receives 409. Sensitive settings changes cannot create a reusable allow rule. IM clients only display a notice.
+
 ## Models, Catalog & Usage (capability-isolated, union of Me + all joined orgs)
 - `GET /api/models/catalog?capability=chat|fast_decision|voice_realtime` → LiteLLM-synced catalog entries
-- `GET /api/models/credentials` → `{ personal: [...], orgs: [{ orgId, orgName, credentials: [...] }] }` (NEVER returns plaintext `apiKey`)
+- `GET /api/models/credentials` → `{ personal: [...], orgs: [{ orgId, orgName, credentials: [...] }], global: [...] }` (NEVER returns plaintext `apiKey`; for `isSystemFree` global rows, each entry in `endpoints[]` includes per-model `dailyTokenLimit` and `dailyTokensUsed`)
 - `POST /api/models/credentials` → `CreateProviderCredentialInput`
 - `PATCH /api/models/credentials/:id` → partial update (optional new `apiKey`)
 - `DELETE /api/models/credentials/:id` → `{ ok: true }`
@@ -47,20 +51,49 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `GET /api/usage?days=30&orgId=&bucket=day` → `{ bucket, totals, dailyHeatmap, series, byModel, bySource, byUser }`. UTC dates use Monday as the start of each week. The daily heatmap includes request counts for each date. Only an explicit organization scope returns a member breakdown.
 
 ## Devices & Pairing (WSS auth via header/first-frame ONLY — no `?token=`)
-- `GET /api/devices` → `{ devices: [...], serverUrl, serverFingerprint, capabilitiesAvailable: { voiceRealtime, fastDecision } }`
+- `GET /api/devices` → `{ devices: [...], serverUrl, serverFingerprint }`
 - `POST /api/devices/pairing-codes` → `{ code, expiresAt, command }` (10-min one-time code)
 - `PATCH /api/devices/:id` → `{ name?, sharedShares? }` (rejects `server`/`cloud`/`sandbox` with 422 `reserved_device_name`)
 - `DELETE /api/devices/:id` → revokes credential & closes active WSS
 - `WS /ws/device` → Reverse MCP-over-WSS tunnel (`PairDeviceHandshake` first frame → `ServerHandshakeAck` with Ed25519 signature)
 
-## Workspace (S3/R2 or local disk)
-- `GET /api/workspaces` → union of personal + shared org workspaces
-- `POST /api/workspaces` → `{ name, orgId? }`
-- `GET /api/workspaces/:id/files?path=&q=` → directory listing
-- `GET /api/workspaces/:id/files/content?path=` → raw/parsed preview
-- `PUT /api/workspaces/:id/files/content?path=` → upload/save
-- `POST /api/workspaces/:id/files/presign` → `{ path, confirmed: true }` → `{ url, path, storageKey, expiresInSeconds: 300, expiresAt }` (authenticated workspace access + explicit confirmation + prefix containment; short-lived presigned GET for remote MCPs)
-- `DELETE /api/workspaces/:id/files?path=` → delete
+## Cloud computer and files
+
+[Status and terminal schemas](../packages/shared/src/computer.ts) and [folder schemas](../packages/shared/src/folders.ts) are shared between clients and server. All paths below are relative to the selected file root. The API retains the term `workspaces` for backwards compatibility with existing clients.
+
+### Computer status and terminal
+
+- `GET /api/computer` returns `{ state, idleSeconds, terminals, tasks, compute? }` for the authenticated user. State is `disabled`, `sleeping`, `warm` or `running`. A sleeping computer may need a cold restore. Tasks include up to 40 user-owned background commands, prioritizing running commands. Each includes `id`, `kind: "exec"`, `conversationId`, `label`, `targetDevice`, `status`, `startedAt` and `finishedAt`. If enabled, `compute` includes `usedSeconds`, `limitSeconds` and `resetAt` for the UTC day. Concurrent tasks using one physical instance share that clock.
+- `GET /api/computer?usage=1` adds `storage` with `usedBytes`, `limitBytes`, `environmentPersistent` and `savedAt` (last environment checkpoint or null). The single 2 GiB default allowance includes owned files, skills and the current saved environment. Generated archive caches, snapshots and prior checkpoint versions are excluded. Status checks never boot the computer.
+- `GET /api/computer/commands/:id` returns `{status, output, error}` for an owned background command. The output uses the current tail while available and the stored summary afterwards. Missing, foreign or non-command IDs return 404.
+- `WS /ws/computer/terminal?session=new` opens an interactive terminal. To reconnect, use `?session=<id>&since=<byteOffset>`. The Web client sends its session cookie and Origin. The query only carries a session ID and offset. An invalid Origin returns 403, a missing session returns 401, malformed queries return 400 and unsupported compute returns 503.
+- Client JSON frames are `{type:"input",data}`, `{type:"resize",cols,rows}`, `{type:"control",controller}`, or `{type:"interrupt"|"save"|"close"}`. Controller values are `user` and `agent`. A viewer cannot send shell input. Server JSON events are `ready`, `control`, `saved`, `exit` and `error`. A ready event identifies the session and current controller.
+- Binary output starts with an unsigned 64-bit big-endian byte offset followed by the terminal bytes. Drop overlap when reconnecting. Show a gap if the returned offset is greater than requested. Never replay input. A timed-out or disconnected command can already have executed.
+- A private interactive `exec` can request `terminal_id: "new"` or an agent-controlled ID from this conversation. Computer tools always require an explicit `ovo_target_device`. Only `cloud` selects the cloud computer.
+- `POST /api/tasks/:taskId/kill` requests cancellation of a task owned by the caller. Task summaries and terminal output are separate.
+
+### File ownership and grants
+
+- `GET /api/workspaces` returns `{workspaces}` including the default personal root, additional accessible roots and received folders. Received folder entries include `folder: {entryPath, version}`. The owner's private parent path is withheld.
+- `POST /api/workspaces` accepts `{name}` and creates an additional user-owned root. `orgId` is rejected. The default root cannot be shared or transferred. Existing additional roots retain `POST /api/workspaces/:id/transfer` with `{targetUserId}` and `DELETE /api/workspaces/:id`.
+- `POST /api/workspaces/:id/folders` with `{path}` creates an empty directory or registers an existing directory. Returns `{id, workspaceId, path, name}`. An editor can create a subdirectory using the received folder ID as the root. Sharing remains owner-controlled.
+- `PATCH /api/workspaces/:id/folders` with `{path,to}` moves an owned source and preserves its ID. `DELETE /api/workspaces/:id/folders?path=...` removes an empty registered source and its grants. Overlaps and unsafe moves return 409.
+- `GET /api/shares/folder/:id` lists grants. `PUT /api/shares/folder/:id` replaces them with `{shares:[{targetType,targetId,role}]}`. Targets are `user`, `org` or `org_group`, with `viewer` or `editor` access. An empty list revokes sharing.
+- `PUT /api/folders/:id/entry` with `{path}` places a received entry in the caller's personal tree. `{path:null}` removes only this entry. The response is `{ok:true,entryPath}`. The destination must be free.
+
+### File operations
+
+- `GET /api/workspaces/:id/files?path=&q=&after=` lists direct children in UTF-8 key order. The response contains `{path,entries,files,nextAfter}` with up to 500 children. Both lists are aliases. Use `compact=1` for up to 999 entries without duplicate fields or storage keys. Pass the URL-encoded `nextAfter` as `after` until it is null. Keep the same path and query between requests. A cursor is a visible child name with a trailing slash for a folder. Invalid cursors return 400. Incoming directories can include `folderId`. A search matches relative paths inside the authorized subtree and returns their first visible path component. Each page rechecks current access.
+- `GET /api/workspaces/:id/files/content?path=...` returns a text preview or binary metadata with an ETag. Use `GET /api/workspaces/:id/files/raw?path=...&download=1` for attachment bytes.
+- `PUT /api/workspaces/:id/files/content?path=...` accepts raw bytes up to 25 MiB. Use `If-None-Match: *` for creation or a single `If-Match` ETag for replacement. `DELETE /api/workspaces/:id/files?path=...` supports `If-Match`. A version conflict returns 412. A quota violation returns 413 and is charged against the original owner.
+- `POST /api/workspaces/:id/files/presign` accepts `{path,confirmed:true}` for a user-confirmed five-minute GET link. Received folders reject this operation. A public URL for an internal S3 endpoint is not implied.
+- `GET` and `PUT /api/internal/device-transfer/:ticket` require the designated device bearer token, a live grant, matching owner, direction and size, and a single-use ticket valid for five minutes. File objects are checked against the version at issuance. A batch is limited to 500 files, 10 MiB per file and 50 MiB total. A device-to-device relay uses temporary objects. A cloud-to-device move requires delivery receipts and matching final counts before conditional source removal.
+
+### Skill directories
+
+- `GET /api/skills` returns `{skills, builtin, custom}`. Each [SkillSummary](../packages/shared/src/skills.ts) points to `skills/<id>/SKILL.md` under the caller's default file root. When present, `supportingFileCount` counts all other files in that directory tree. `supportingFiles` previews up to 100 relative paths. The registry indexes up to 200 skills.
+- `GET /api/skills/:id`, `POST /api/skills` and `PATCH /api/skills/:id` read, create or edit the entry point. A write that expands usage beyond the disk allowance returns HTTP 413 and `quota_exceeded`. Use the workspace file endpoints for supporting files, including binary assets.
+- `DELETE /api/skills/:id` removes the skill and its supporting files. A directory without a root `SKILL.md` returns 404. A failed supporting-file deletion leaves the entry point in place for retry. Earlier deletions may have completed.
 
 ## MCP Servers (Personal vs Org Shared separated in UI)
 - `GET /api/mcp/servers?scope=personal|<orgId>` → list (never leaks other users' OAuth tokens)
@@ -68,7 +101,7 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `DELETE /api/mcp/servers/:id` → `{ ok: true }`
 
 ## Automations (Personal only — NO org cron)
-- `GET /api/automations` → `{ heartbeat, dream, crons, webhooks, runs }`
+- `GET /api/automations` → `{ now, heartbeat, dream, crons, webhooks, runs }`. The latest 50 owned automation runs include only `id`, `conversationId`, `title`, `triggerSource`, `status`, `createdAt` and `updatedAt`. Open the linked conversation to read messages.
 - `PUT /api/automations/heartbeat` → `HeartbeatConfig`
 - `PUT /api/automations/dream` → `DreamConfig`
 - `POST /api/automations/crons` / `DELETE /api/automations/crons/:id`
@@ -115,6 +148,11 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `DELETE /api/orgs/:orgId/channels/:connectionId`
 - `PATCH /api/orgs/:orgId/channels/:connectionId`
 - `PATCH /api/orgs/:orgId/channels/:connectionId/bindings/:bindingId`
+
+### `computer.ts`
+- `GET /api/computer`
+- `GET /api/computer/commands/:id`
+- `GET /ws/computer/terminal`
 
 ### `conversations.ts`
 - `GET /api/conversations`
@@ -177,6 +215,8 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `PUT /api/me/memory/memory`
 - `POST /api/me/memory/rollback`
 - `PUT /api/me/memory/soul`
+- `GET /api/me/settings`
+- `PUT /api/me/settings`
 
 ### `models.ts`
 - `GET /api/models/catalog`
@@ -241,6 +281,7 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 
 ### `workspaces.ts`
 - `GET /api/attachments/raw`
+- `PUT /api/folders/:id/entry`
 - `GET /api/workspaces`
 - `POST /api/workspaces`
 - `DELETE /api/workspaces/:id`
@@ -250,6 +291,9 @@ All authenticated endpoints use Better Auth cookies (or `Authorization: Bearer <
 - `PUT /api/workspaces/:id/files/content`
 - `POST /api/workspaces/:id/files/presign`
 - `GET /api/workspaces/:id/files/raw`
+- `DELETE /api/workspaces/:id/folders`
+- `PATCH /api/workspaces/:id/folders`
+- `POST /api/workspaces/:id/folders`
 - `POST /api/workspaces/:id/transfer`
 
 <!-- END GENERATED ROUTES -->

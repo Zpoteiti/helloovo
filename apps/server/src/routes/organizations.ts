@@ -19,6 +19,7 @@ import { generateOpaqueCode } from "../lib/crypto.js";
 import { ApiHttpError, parseJsonBody, requireUser } from "./helpers.js";
 import { getOrgRole as getMemberRole } from "../security/access.js";
 import { evictSandboxesForUser } from "../agent/sandbox-registry.js";
+import { changeFolderGrants } from "../workspaces/folder-grants.js";
 
 export const organizationRoutes = new Hono();
 
@@ -241,7 +242,14 @@ organizationRoutes.delete("/api/organizations/:id", async (c) => {
   if (role !== "owner") {
     throw new ApiHttpError(403, ErrorCodes.FORBIDDEN, "Owner access required");
   }
-  await db.delete(organizations).where(eq(organizations.id, id));
+  await changeFolderGrants({ orgId: id, userId: user.id }, async (tx) => {
+    const groups = tx.select({ id: orgGroups.id }).from(orgGroups).where(eq(orgGroups.orgId, id));
+    await tx.delete(resourceShares).where(or(
+      and(eq(resourceShares.targetType, "org"), eq(resourceShares.targetId, id)),
+      and(eq(resourceShares.targetType, "org_group"), inArray(resourceShares.targetId, groups)),
+    ));
+    await tx.delete(organizations).where(eq(organizations.id, id));
+  });
   return c.json({ ok: true });
 });
 
@@ -408,6 +416,31 @@ organizationRoutes.get("/api/organizations/:id/groups", async (c) => {
   });
 });
 
+async function removeMember(orgId: string, targetUserId: string) {
+  await changeFolderGrants({ orgId, userId: targetUserId }, async (tx) => {
+    const groups = await tx
+      .select({ id: orgGroups.id })
+      .from(orgGroups)
+      .where(eq(orgGroups.orgId, orgId));
+    const groupIds = groups.map((g) => g.id);
+    if (groupIds.length > 0) {
+      await tx
+        .delete(orgGroupMembers)
+        .where(
+          and(
+            eq(orgGroupMembers.userId, targetUserId),
+            inArray(orgGroupMembers.groupId, groupIds),
+          ),
+        );
+    }
+    await tx
+      .delete(members)
+      .where(and(eq(members.organizationId, orgId), eq(members.userId, targetUserId)));
+    await cleanupMemberOrgShares(tx, orgId, targetUserId, groupIds);
+  });
+  await evictSandboxesForUser(targetUserId);
+}
+
 organizationRoutes.post("/api/organizations/:id/leave", async (c) => {
   const user = await requireUser(c);
   const orgId = c.req.param("id");
@@ -432,28 +465,7 @@ organizationRoutes.post("/api/organizations/:id/leave", async (c) => {
       );
     }
   }
-  await db.transaction(async (tx) => {
-    const groups = await tx
-      .select({ id: orgGroups.id })
-      .from(orgGroups)
-      .where(eq(orgGroups.orgId, orgId));
-    const groupIds = groups.map((g) => g.id);
-    if (groupIds.length > 0) {
-      await tx
-        .delete(orgGroupMembers)
-        .where(
-          and(
-            eq(orgGroupMembers.userId, user.id),
-            inArray(orgGroupMembers.groupId, groupIds),
-          ),
-        );
-    }
-    await tx
-      .delete(members)
-      .where(and(eq(members.organizationId, orgId), eq(members.userId, user.id)));
-    await cleanupMemberOrgShares(tx, orgId, user.id, groupIds);
-  });
-  await evictSandboxesForUser(user.id);
+  await removeMember(orgId, user.id);
   return c.json({ ok: true });
 });
 
@@ -543,28 +555,7 @@ organizationRoutes.delete("/api/organizations/:id/members/:userId", async (c) =>
       );
     }
   }
-  await db.transaction(async (tx) => {
-    const groups = await tx
-      .select({ id: orgGroups.id })
-      .from(orgGroups)
-      .where(eq(orgGroups.orgId, orgId));
-    const groupIds = groups.map((g) => g.id);
-    if (groupIds.length > 0) {
-      await tx
-        .delete(orgGroupMembers)
-        .where(
-          and(
-            eq(orgGroupMembers.userId, targetUserId),
-            inArray(orgGroupMembers.groupId, groupIds),
-          ),
-        );
-    }
-    await tx
-      .delete(members)
-      .where(and(eq(members.organizationId, orgId), eq(members.userId, targetUserId)));
-    await cleanupMemberOrgShares(tx, orgId, targetUserId, groupIds);
-  });
-  await evictSandboxesForUser(targetUserId);
+  await removeMember(orgId, targetUserId);
   return c.json({ ok: true });
 });
 
@@ -643,14 +634,11 @@ organizationRoutes.delete("/api/organizations/:id/groups/:groupId/members/:userI
   if (!group) {
     throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Group not found");
   }
-  await db
-    .delete(orgGroupMembers)
-    .where(
-      and(
-        eq(orgGroupMembers.groupId, groupId),
-        eq(orgGroupMembers.userId, targetUserId),
-      ),
-    );
+  await changeFolderGrants({ orgId, userId: targetUserId }, async (tx) => {
+    await tx.delete(orgGroupMembers).where(and(
+      eq(orgGroupMembers.groupId, groupId), eq(orgGroupMembers.userId, targetUserId),
+    ));
+  });
   await evictSandboxesForUser(targetUserId);
   return c.json({ ok: true });
 });
@@ -678,9 +666,13 @@ organizationRoutes.delete("/api/organizations/:id/groups/:groupId", async (c) =>
   if (role !== "owner" && role !== "admin") {
     throw new ApiHttpError(403, ErrorCodes.FORBIDDEN, "Admin access required");
   }
-  await db
-    .delete(orgGroups)
-    .where(and(eq(orgGroups.id, groupId), eq(orgGroups.orgId, id)));
+  await changeFolderGrants({ orgId: id, userId: user.id }, async (tx) => {
+    const [removed] = await tx.delete(orgGroups).where(and(eq(orgGroups.id, groupId), eq(orgGroups.orgId, id)))
+      .returning({ id: orgGroups.id });
+    if (removed) await tx.delete(resourceShares).where(and(
+      eq(resourceShares.targetType, "org_group"), eq(resourceShares.targetId, groupId),
+    ));
+  });
   return c.json({ ok: true });
 });
 

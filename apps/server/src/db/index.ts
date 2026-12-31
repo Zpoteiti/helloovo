@@ -16,6 +16,7 @@ pool.on("error", (error) => {
 export const db = drizzle(pool, { schema });
 
 export type Database = typeof db;
+export type DbSession = Pick<Database, "select" | "insert" | "update" | "delete" | "execute">;
 
 export async function checkDbHealth(): Promise<boolean> {
   try {

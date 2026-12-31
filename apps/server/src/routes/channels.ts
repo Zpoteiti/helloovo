@@ -491,7 +491,7 @@ channelRoutes.delete("/api/channels/personal/:id", async (c) => {
     throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Personal channel not found");
   }
   await channelManager.stopConnection(id);
-  wechatQrManager.clearSessionsForUser(user.id);
+  await wechatQrManager.clearSessionsForUser(user.id);
   await db.delete(channelConnections).where(eq(channelConnections.id, id));
   return c.json({ ok: true });
 });

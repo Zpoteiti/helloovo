@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isNoActionChannel, isReservedCloudTarget } from "../src/index.js";
+import { extractOvoTargetDevice, isNoActionChannel, isReservedCloudTarget } from "../src/index.js";
 
 describe("shared enums", () => {
   it("reserves server/cloud/sandbox case-insensitively", () => {
@@ -8,7 +8,20 @@ describe("shared enums", () => {
     expect(isReservedCloudTarget(" Sandbox ")).toBe(true);
     expect(isReservedCloudTarget("")).toBe(true);
     expect(isReservedCloudTarget(null)).toBe(true);
-    expect(isReservedCloudTarget("xiaoshu")).toBe(false);
+    expect(isReservedCloudTarget("lab-pc")).toBe(false);
+  });
+
+  it("keeps cloud distinct from a missing target and reserved names", () => {
+    for (const value of [undefined, null, "", "  ", 0, false, "server", " SANDBOX ", "CLOUD"]) {
+      expect(extractOvoTargetDevice({ ovo_target_device: value, path: "a" })).toEqual({
+        targetDevice: null, args: { path: "a" },
+      });
+    }
+    for (const targetDevice of ["cloud", "Alice/Laptop", "dev-1"]) {
+      expect(extractOvoTargetDevice({ ovo_target_device: targetDevice, path: "a" })).toEqual({
+        targetDevice, args: { path: "a" },
+      });
+    }
   });
 
   it("recognizes proactive NO_ACTION sentinels", () => {

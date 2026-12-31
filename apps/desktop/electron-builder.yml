@@ -4,7 +4,7 @@
 appId: com.helloovo.desktop
 productName: helloovo
 executableName: helloovo
-electronVersion: "36.4.0"
+electronVersion: "45.8.3"
 copyright: Copyright © 2026 helloovo contributors
 
 protocols:

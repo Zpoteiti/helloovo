@@ -1,17 +1,38 @@
+import { lazy, Suspense, type ComponentType } from "react";
 import { Link, Outlet, Route, Routes } from "react-router";
 import { useI18n } from "./lib/i18n";
 import { Layout } from "./components/Layout";
 import { OvOLogo } from "./components/Logo";
-import { SetupPage } from "./pages/SetupPage";
-import { ChatPage } from "./pages/ChatPage";
-import { DevicesPage } from "./pages/DevicesPage";
-import { WorkspacePage } from "./pages/WorkspacePage";
-import { AutomationsPage } from "./pages/AutomationsPage";
-import { McpPage } from "./pages/McpPage";
-import { OrganizationsPage } from "./pages/OrganizationsPage";
-import { UsagePage } from "./pages/UsagePage";
-import { SettingsPage } from "./pages/SettingsPage";
-import { BindChannelPage } from "./pages/BindChannelPage";
+import { Button, Spinner } from "./components/ui";
+
+function RetryPage() {
+  const { t } = useI18n();
+  return <div className="grid h-full place-items-center">
+    <Button variant="secondary" onClick={() => window.location.reload()}>{t("common.retry")}</Button>
+  </div>;
+}
+
+function page(load: () => Promise<ComponentType>) {
+  return lazy(async () => {
+    try {
+      return { default: await load() };
+    } catch (error) {
+      console.error("Failed to load the requested page", error);
+      return { default: RetryPage };
+    }
+  });
+}
+
+const ChatPage = page(() => import("./pages/ChatPage").then(m => m.ChatPage));
+const WorkspacePage = page(() => import("./pages/WorkspacePage").then(m => m.WorkspacePage));
+const SettingsPage = page(() => import("./pages/SettingsPage").then(m => m.SettingsPage));
+const SetupPage = page(() => import("./pages/SetupPage").then(m => m.SetupPage));
+const DevicesPage = page(() => import("./pages/DevicesPage").then(m => m.DevicesPage));
+const AutomationsPage = page(() => import("./pages/AutomationsPage").then(m => m.AutomationsPage));
+const McpPage = page(() => import("./pages/McpPage").then(m => m.McpPage));
+const OrganizationsPage = page(() => import("./pages/OrganizationsPage").then(m => m.OrganizationsPage));
+const UsagePage = page(() => import("./pages/UsagePage").then(m => m.UsagePage));
+const BindChannelPage = page(() => import("./pages/BindChannelPage").then(m => m.BindChannelPage));
 
 function NotFoundPage() {
   const { t } = useI18n();
@@ -33,7 +54,9 @@ export default function ProtectedRoutes() {
       <Route
         element={
           <Layout>
-            <Outlet />
+            <Suspense fallback={<div className="grid h-full place-items-center"><Spinner /></div>}>
+              <Outlet />
+            </Suspense>
           </Layout>
         }
       >

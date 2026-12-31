@@ -36,6 +36,7 @@ import {
   reserveSubagentResumeSlot,
   sendSteerToBackgroundTaskAsync,
   subagentTurnToken,
+  trackTaskCompletion,
   unregisterBackgroundTask,
 } from "./background-tasks.js";
 import { settleTask, type TaskOutcome } from "./task-completion.js";
@@ -78,6 +79,7 @@ function buildSubagentInstructions(input: {
   return [
     `You are a focused subagent (${input.roleLabel}) delegated by OvO.`,
     `Permission mode: ${input.permissionMode}.`,
+    'For file tools and exec set ovo_target_device to "cloud" or the authorized device name or ID. For file_transfer specify both src_device and dst_device.',
     "Complete the assigned task directly using your available tools and return a concise, factual summary (paths touched, commands run, findings, and any actions blocked by approval policy that the parent agent must run).",
     "You cannot ask the user for approval directly or spawn nested subagents. If a tool returns approval_denied explaining that a subagent cannot prompt for approval, stop attempting that risky action and clearly list it for the parent agent.",
     input.isGroupChannel
@@ -98,6 +100,7 @@ export interface SubagentSessionContext {
   triggerSource: TriggerSource;
   workspaceId: string;
   workspacePrefix: string;
+  computer?: ToolContext["computer"];
   mountedWorkspaces?: ToolContext["mountedWorkspaces"];
   storage: WorkspaceStorage;
   sandboxProvider: SandboxProvider;
@@ -110,6 +113,7 @@ export interface SubagentSessionContext {
   getSandbox?: () => Promise<SandboxInstance>;
   onCloudFileWrite?: ToolContext["onCloudFileWrite"];
   afterSandboxExec?: ToolContext["afterSandboxExec"];
+  bindDevice?: ToolContext["bindDevice"];
   callDeviceBuiltin?: ToolContext["callDeviceBuiltin"];
   /** Force background execution regardless of tool arg (used by voice callers). */
   forceBackground?: boolean;
@@ -344,9 +348,11 @@ async function executeSubagentTurn(input: {
     taskAbort.signal.throwIfAborted();
     subLanguageModel = createLanguageModel(subCred, subModelId, { capability: "chat" });
 
+    const computer = ctx.computer && { ...ctx.computer, permissionMode: subagentMode };
     // A background turn outlives its parent's sandbox lease.
-    if (input.isBackground || !ctx.getSandbox) {
+    if (input.isBackground || !ctx.getSandbox || (computer && ctx.permissionMode !== subagentMode)) {
       managedSandbox = createManagedSandbox({
+        computer,
         userId: ctx.userId,
         workspaceId: ctx.workspaceId,
         workspacePrefix: ctx.workspacePrefix,
@@ -359,6 +365,7 @@ async function executeSubagentTurn(input: {
     }
     const sandbox = managedSandbox ?? ctx;
     const subCtx: ToolContext = {
+      isSubagent: true,
       runId: ownerTag,
       conversationId: ctx.conversationId,
       userId: ctx.userId,
@@ -367,12 +374,14 @@ async function executeSubagentTurn(input: {
       triggerSource: ctx.triggerSource,
       workspaceId: ctx.workspaceId,
       workspacePrefix: ctx.workspacePrefix,
+      computer,
       mountedWorkspaces: ctx.mountedWorkspaces,
       storage: ctx.storage,
       sandboxProvider: ctx.sandboxProvider,
       getSandbox: sandbox.getSandbox!,
       onCloudFileWrite: sandbox.onCloudFileWrite,
       afterSandboxExec: sandbox.afterSandboxExec,
+      bindDevice: ctx.bindDevice,
       callDeviceBuiltin: ctx.callDeviceBuiltin,
       savedApprovals: ctx.savedApprovals,
       isVisionModel: caps.supportsVision,
@@ -570,7 +579,7 @@ async function executeSubagentTurn(input: {
     ...(subReasoning ? { reasoning: subReasoning } : {}),
   };
   if (input.isBackground) {
-    void runTurn().catch((err) => console.warn(`[subagent] background turn failed task=${taskId}`, err));
+    trackTaskCompletion(runTurn().catch((err) => console.warn(`[subagent] background turn failed task=${taskId}`, err)));
     return {
       ...success,
       status: "running" as const,

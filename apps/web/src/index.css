@@ -375,19 +375,21 @@ html[data-theme="light"] .prose-ovo [data-streamdown="code-block"] {
   }
 }
 [data-composer-focused="true"] .ovo-mobile-tabbar,
+body:has(.xterm textarea:focus) .ovo-mobile-tabbar,
 body:has([data-ovo-composer] textarea:focus) .ovo-mobile-tabbar {
   display: none;
 }
 @media (max-width: 639px) and (min-height: 501px) {
-  .ovo-composer-bar {
+  .ovo-composer-bar, .ovo-page {
     padding-bottom: calc(3.75rem + env(safe-area-inset-bottom));
   }
+  .ovo-page:has(.xterm textarea:focus),
   [data-composer-focused="true"] .ovo-composer-bar,
   body:has([data-ovo-composer] textarea:focus) .ovo-composer-bar {
     padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
   }
 }
-@media (max-width: 639px) {
+@container (width < 640px) {
   .ovo-header-devices > div > button > span:first-of-type {
     display: none;
   }
@@ -585,3 +587,7 @@ details.ovo-disclosure:not([open])::details-content {
     }
   }
 }
+
+/* Older desktop shells still reserve space for their own independent browser. */
+body:has(#ovo-cobrowser-resizer):has([data-ovo-browser-host]) #root { padding-right: 0 !important; }
+body:has([data-ovo-browser-host]) #ovo-cobrowser-resizer { display: none !important; }

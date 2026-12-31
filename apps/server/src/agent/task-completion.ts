@@ -91,12 +91,13 @@ export async function settleTask(
 }
 
 /** Chat steps and idle wakeups must compete for exactly the same pending rows. */
-export function claimTaskCompletions(conversationId: string) {
+export function claimTaskCompletions(conversationId: string, userId?: string) {
   return db
     .update(backgroundTasks)
     .set({ wakePending: false, updatedAt: new Date() })
     .where(and(
       eq(backgroundTasks.conversationId, conversationId),
+      userId ? eq(backgroundTasks.userId, userId) : undefined,
       eq(backgroundTasks.wakePending, true),
       inArray(backgroundTasks.status, ["completed", "failed", "cancelled", "interrupted"]),
     ))

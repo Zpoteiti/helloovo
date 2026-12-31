@@ -14,7 +14,6 @@
     "verbatimModuleSyntax": true,
     "forceConsistentCasingInFileNames": true,
     "noEmit": true,
-    "baseUrl": ".",
     "paths": {
       "@helloovo/daemon": ["../daemon/src/index.ts"],
       "@helloovo/daemon/security": ["../daemon/src/security.ts"],

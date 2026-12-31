@@ -116,6 +116,23 @@ export function sha256Hex(value: string | Uint8Array): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+/** Bind private disk blocks to their owner and plaintext digest. No keys enter the guest. */
+export function sealHomeBlock(bytes: Buffer, objectKey: string, key?: string): Buffer {
+  const iv = randomBytes(IV_LENGTH);
+  const cipher = createCipheriv(AES_ALGO, resolveEncryptionKey(key), iv, { authTagLength: TAG_LENGTH });
+  cipher.setAAD(Buffer.from(objectKey));
+  return Buffer.concat([iv, cipher.update(bytes), cipher.final(), cipher.getAuthTag()]);
+}
+
+export function openHomeBlock(blob: Buffer, objectKey: string, key?: string): Buffer {
+  if (blob.length <= IV_LENGTH + TAG_LENGTH) throw new DecryptionError("Incomplete private disk block");
+  const decipher = createDecipheriv(AES_ALGO, resolveEncryptionKey(key), blob.subarray(0, IV_LENGTH),
+    { authTagLength: TAG_LENGTH });
+  decipher.setAAD(Buffer.from(objectKey));
+  decipher.setAuthTag(blob.subarray(-TAG_LENGTH));
+  return Buffer.concat([decipher.update(blob.subarray(IV_LENGTH, -TAG_LENGTH)), decipher.final()]);
+}
+
 export function generateToken(byteLength = 32): string {
   return randomBytes(byteLength).toString("base64url");
 }

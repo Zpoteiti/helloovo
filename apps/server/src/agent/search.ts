@@ -21,7 +21,7 @@ const UPSTREAM_SOFT_LIMIT_MS = 5_000;
 const CLIENT_TIMEOUT_MS = 8_000;
 
 export function isSearchEnabled(): boolean {
-  return Boolean(config.searxng.enabled && config.searxng.url);
+  return Boolean(config.searxng.url);
 }
 
 interface SearxngRawResult {

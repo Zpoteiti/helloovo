@@ -1,6 +1,5 @@
-import { desc, eq } from "drizzle-orm";
-import pg from "pg";
-import { config } from "../config.js";
+import { and, desc, eq } from "drizzle-orm";
+import { ChannelLeaderLease } from "./leader-lease.js";
 import { db } from "../db/index.js";
 import {
   channelConnections,
@@ -14,6 +13,7 @@ import {
   sendRpcToChannel,
 } from "../infra/redis.js";
 import { encryptAtRest } from "../lib/crypto.js";
+import { ChannelInbox, isChannelMemberAuthorized, receiveChannelEvent } from "./inbox.js";
 import { buildApprovalCardText } from "./approval-adapter.js";
 import {
   decryptConnectionCredentials,
@@ -32,16 +32,17 @@ import {
 import {
   ChannelFatalError,
   hasRequiredCredentials,
+  requiredCredentialsForKind,
   isChannelKind,
   sanitizeErrorMessage,
   type ChannelAdapter,
-  type ChannelInboundEvent,
   type ChannelKind,
   type ChannelOutbound,
   type ChannelSendResult,
 } from "./types.js";
 
 interface RuntimeEntry {
+  term: string;
   connectionId: string;
   connection: ChannelConnectionRow & { channelType: ChannelKind };
   credentials: Record<string, unknown>;
@@ -50,6 +51,8 @@ interface RuntimeEntry {
   promise: Promise<void>;
 }
 
+type ChannelAudience = { userId: string; conversationId: string };
+
 type ChannelManagerRpcCommand =
   | { action: "refreshConnection"; connectionId: string }
   | { action: "stopConnection"; connectionId: string }
@@ -57,15 +60,8 @@ type ChannelManagerRpcCommand =
       action: "sendToConnection";
       connectionId: string;
       outbound: ChannelOutbound;
-      options?: {
-        event?: ChannelInboundEvent;
-        credentials?: Record<string, unknown>;
-      };
-    }
-  | { action: "notifyApproval"; approval: PendingApproval };
-
-const LEADER_LOCK_RETRY_MS = 10_000;
-const LEADER_LOCK_KEY = "ovo:channel-leader";
+      audience: ChannelAudience;
+    };
 
 function isRpcNoListenerError(error: unknown): boolean {
   return (
@@ -85,26 +81,34 @@ export class ChannelManager {
     wecom: wecomAdapter,
     wechat_ilink: wechatIlinkAdapter,
   };
-  private started = false;
-  private isLeader = true;
-  private leaderClient: pg.Client | null = null;
-  private leaderRetryTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly lease = new ChannelLeaderLease(async term => {
+    this.bindLeaderRpc();
+    await this.launchAllEnabledConnections(term);
+    if (this.lease.current === term) this.inbox.start();
+  }, async () => {
+    this.unbindLeaderRpc();
+    this.inbox.stop();
+    await this.stopLocalAdapters();
+  });
+  private get isLeader(): boolean { return Boolean(this.lease.current); }
   private rpcUnsubscribe: (() => void) | null = null;
   readonly ingress: ChannelIngressService;
+  private readonly inbox = new ChannelInbox(async ({ connection, event, credentials, origin, reply }) => {
+    await this.lease.verify();
+    if (reply !== null) {
+      await this.ingress.sendText(connection, credentials, event, reply);
+      return { reason: "replied" };
+    }
+    return this.ingress.handle(connection, event, credentials, origin);
+  });
 
   constructor(deps?: Partial<ChannelIngressDeps>) {
     this.ingress = new ChannelIngressService({
-      send: async (input) => {
-        const result = await this.sendToConnection(
-          input.connection.id,
-          input.outbound,
-          { event: input.event, credentials: input.credentials },
-        );
-        return result;
-      },
+      send: input => this.sendToConnectionLocal(input.connection.id, input.outbound, input.credentials),
       sendTyping: async (input) => {
         const adapter = this.adapters[input.channelKind];
         if (!adapter.sendTyping) return;
+        await this.lease.verify();
         await adapter.sendTyping(
           input.credentials,
           input.outbound.chatId,
@@ -114,6 +118,7 @@ export class ChannelManager {
       sendAck: async (input) => {
         const adapter = this.adapters[input.channelKind];
         if (!adapter.sendAck || !input.event) return;
+        await this.lease.verify();
         await adapter.sendAck(input.credentials, input.event, {});
       },
       ...deps,
@@ -133,20 +138,30 @@ export class ChannelManager {
         .update(channelConnections)
         .set({ status, updatedAt: new Date() })
         .where(eq(channelConnections.id, connectionId));
-    } catch {
-      // Status updates are best-effort.
+    } catch (error) {
+      console.warn("[channels] status update failed", error instanceof Error ? error.name : "unknown");
     }
   }
 
-  private async persistCredentials(
-    connectionId: string,
-    credentials: Record<string, unknown>,
-  ): Promise<void> {
-    const encrypted = encryptAtRest(JSON.stringify(credentials));
-    await db
-      .update(channelConnections)
+  private async persistCredentials(entry: RuntimeEntry, patch: Record<string, unknown>) {
+    await this.lease.verify(entry.term);
+    const prior = entry.connection.encryptedCredentials;
+    if (!prior || entry.abort.signal.aborted) throw new Error("Channel has stopped");
+    const next = { ...entry.credentials, ...patch };
+    const encrypted = encryptAtRest(JSON.stringify(next));
+    const [written] = await db.update(channelConnections)
       .set({ encryptedCredentials: encrypted, updatedAt: new Date() })
-      .where(eq(channelConnections.id, connectionId));
+      .where(and(eq(channelConnections.id, entry.connectionId), eq(channelConnections.encryptedCredentials, prior)))
+      .returning({ id: channelConnections.id });
+    if (!written) {
+      // A different replica or credential rotation won the race. Reload its
+      // cursor instead of persisting an old snapshot of its credentials.
+      if (!entry.abort.signal.aborted && this.isLeader) void this.refreshConnectionLocal(entry.connectionId);
+      throw new Error("Channel credentials changed");
+    }
+    entry.connection.encryptedCredentials = encrypted;
+    entry.credentials = next;
+    return next;
   }
 
   private bindLeaderRpc(): void {
@@ -159,6 +174,7 @@ export class ChannelManager {
             code: "not_leader",
           });
         }
+        await this.lease.verify();
         switch (cmd.action) {
           case "refreshConnection":
             await this.refreshConnectionLocal(cmd.connectionId);
@@ -167,13 +183,7 @@ export class ChannelManager {
             await this.stopConnectionLocal(cmd.connectionId);
             return { ok: true };
           case "sendToConnection":
-            return this.sendToConnectionLocal(
-              cmd.connectionId,
-              cmd.outbound,
-              cmd.options,
-            );
-          case "notifyApproval":
-            return this.notifyApprovalLocal(cmd.approval);
+            return this.sendToConnectionLocal(cmd.connectionId, cmd.outbound, undefined, cmd.audience);
         }
       },
     );
@@ -186,124 +196,23 @@ export class ChannelManager {
     }
   }
 
-  initChannelManagerCluster(): void {
-    // Only the replica holding the Postgres advisory lock subscribes to CHANNELS_CMD,
-    // so standbys can never race-reject leader RPC requests.
-    if (this.isLeader) {
-      this.bindLeaderRpc();
-    }
-  }
-
-  private clearLeaderRetryTimer(): void {
-    if (this.leaderRetryTimer) {
-      clearInterval(this.leaderRetryTimer);
-      this.leaderRetryTimer = null;
-    }
-  }
-
-  private scheduleLeaderRetry(): void {
-    if (!this.started || this.leaderRetryTimer || this.isLeader) {
-      return;
-    }
-    this.leaderRetryTimer = setInterval(() => {
-      if (!this.started || this.isLeader) {
-        this.clearLeaderRetryTimer();
-        return;
-      }
-      void this.tryAcquireLeadership();
-    }, LEADER_LOCK_RETRY_MS);
-    this.leaderRetryTimer.unref?.();
-  }
-
-  private async handleLeaderConnectionLost(client: pg.Client): Promise<void> {
-    if (this.leaderClient !== client) return;
-    this.leaderClient = null;
-    this.isLeader = false;
-    this.unbindLeaderRpc();
-    await client.end().catch(() => undefined);
-    await this.stopLocalAdapters();
-    if (this.started) {
-      console.warn("[channels] leader advisory lock connection lost; stepping down");
-      this.scheduleLeaderRetry();
-    }
-  }
-
-  private async tryAcquireLeadership(): Promise<void> {
-    if (!this.started || this.isLeader) return;
-    const client = new pg.Client({
-      connectionString: config.databaseUrl,
-      keepAlive: true,
-    });
-    const onLost = () => {
-      void this.handleLeaderConnectionLost(client);
-    };
-    client.on("error", onLost);
-    client.on("end", onLost);
-    try {
-      await client.connect();
-      const res = await client.query<{ locked: boolean }>(
-        "SELECT pg_try_advisory_lock(hashtext($1)) AS locked",
-        [LEADER_LOCK_KEY],
-      );
-      const locked = res.rows[0]?.locked === true;
-      if (!locked) {
-        client.off("error", onLost);
-        client.off("end", onLost);
-        await client.end().catch(() => undefined);
-        this.scheduleLeaderRetry();
-        return;
-      }
-      if (!this.started) {
-        client.off("error", onLost);
-        client.off("end", onLost);
-        await client
-          .query("SELECT pg_advisory_unlock(hashtext($1))", [LEADER_LOCK_KEY])
-          .catch(() => undefined);
-        await client.end().catch(() => undefined);
-        return;
-      }
-      this.leaderClient = client;
-      this.isLeader = true;
-      this.bindLeaderRpc();
-      this.clearLeaderRetryTimer();
-      await this.launchAllEnabledConnections();
-    } catch (error) {
-      client.off("error", onLost);
-      client.off("end", onLost);
-      await client.end().catch(() => undefined);
-      console.warn(
-        `[channels] leader lock attempt failed: ${sanitizeErrorMessage(error)}`,
-      );
-      this.scheduleLeaderRetry();
-    }
-  }
-
-  private async launchAllEnabledConnections(): Promise<void> {
-    try {
-      const rows = await db.select().from(channelConnections);
-      for (const row of rows) {
-        if (!row.encryptedCredentials) continue;
-        if (row.configJson?.enabled === false) continue;
-        const channelType = row.channelType;
-        if (!isChannelKind(channelType)) continue;
+  private async launchAllEnabledConnections(term: string): Promise<void> {
+    const rows = await db.select().from(channelConnections);
+    await this.lease.verify(term);
+    for (const row of rows) {
+      if (this.lease.current !== term) return;
+      if (!row.encryptedCredentials || row.configJson?.enabled === false || !isChannelKind(row.channelType)) continue;
+      try {
         const credentials = decryptConnectionCredentials(row.encryptedCredentials);
-        if (!hasRequiredCredentials(channelType, credentials)) continue;
-        this.launch(row, credentials);
+        if (hasRequiredCredentials(row.channelType, credentials)) this.launch(row, credentials);
+      } catch (error) {
+        console.warn("[channels] invalid connection configuration", row.id, error instanceof Error ? error.name : "unknown");
       }
-    } catch (error) {
-      // Never crash boot when no channels are configured or DB is unavailable.
-      console.warn(
-        `[channels] startup skipped: ${sanitizeErrorMessage(error)}`,
-      );
     }
   }
 
   async start(): Promise<void> {
-    if (this.started) return;
-    this.started = true;
-    this.isLeader = false;
-    this.initChannelManagerCluster();
-    await this.tryAcquireLeadership();
+    await this.lease.start();
   }
 
   private launch(
@@ -311,7 +220,8 @@ export class ChannelManager {
     credentials: Record<string, unknown>,
   ): void {
     const channelType = connection.channelType;
-    if (!isChannelKind(channelType)) return;
+    const term = this.lease.current;
+    if (!term || !isChannelKind(channelType)) return;
     const existing = this.entries.get(connection.id);
     if (existing) {
       existing.abort.abort();
@@ -320,7 +230,7 @@ export class ChannelManager {
     const adapter = this.adapters[channelType];
     const abort = new AbortController();
     const entry: RuntimeEntry = {
-      connectionId: connection.id,
+      term, connectionId: connection.id,
       connection: { ...connection, channelType },
       credentials: { ...credentials },
       adapter,
@@ -339,27 +249,24 @@ export class ChannelManager {
   private async runConnection(entry: RuntimeEntry): Promise<void> {
     const signal = entry.abort.signal;
     let backoffMs = 2_000;
-    while (!signal.aborted) {
+    while (!signal.aborted && entry.term === this.lease.current) {
       try {
+        await this.lease.verify(entry.term);
+        if (signal.aborted) break;
         await entry.adapter.start?.({
           connectionId: entry.connectionId,
-          credentials: entry.credentials,
+          credentials: {
+            ...entry.credentials,
+            ...(entry.connection.configJson.botUsername ? { bot_username: entry.connection.configJson.botUsername } : {}),
+            ...(entry.connection.configJson.botUserId ? { bot_user_id: entry.connection.configJson.botUserId } : {}),
+          },
           signal,
-          onEvent: async (event: ChannelInboundEvent) => {
-            await this.ingress.handle(
-              entry.connection,
-              event,
-              entry.credentials,
-            );
+          onEvent: async event => {
+            await this.lease.verify(entry.term);
+            if (signal.aborted) throw new Error("Channel stopped before receipt");
+            if (await receiveChannelEvent(entry.connection, entry.credentials, event)) this.inbox.wake();
           },
-          updateCredentials: async (patch) => {
-            entry.credentials = { ...entry.credentials, ...patch };
-            await this.persistCredentials(
-              entry.connectionId,
-              entry.credentials,
-            );
-            return entry.credentials;
-          },
+          updateCredentials: patch => this.persistCredentials(entry, patch),
         });
         if (signal.aborted) break;
         await sleepAbortable(backoffMs, signal);
@@ -411,7 +318,9 @@ export class ChannelManager {
       );
     } catch (error) {
       if (opts.fallback) {
-        return opts.fallback();
+        if (isRpcNoListenerError(error)) return opts.fallback();
+        // A timeout can mean the leader already sent the message.
+        throw new Error("Unknown IM delivery outcome. Verify before retrying.");
       }
       if (!(opts.swallowNoListener && isRpcNoListenerError(error))) {
         console.warn(
@@ -434,6 +343,8 @@ export class ChannelManager {
   }
 
   private async refreshConnectionLocal(connectionId: string): Promise<void> {
+    const term = this.lease.current;
+    if (!term) return;
     await this.stopConnectionLocal(connectionId);
     try {
       const [row] = await db
@@ -441,7 +352,7 @@ export class ChannelManager {
         .from(channelConnections)
         .where(eq(channelConnections.id, connectionId))
         .limit(1);
-      if (!row || !row.encryptedCredentials) return;
+      if (this.lease.current !== term || !row || !row.encryptedCredentials) return;
       if (row.configJson?.enabled === false) return;
       const channelType = row.channelType;
       if (!isChannelKind(channelType)) return;
@@ -480,19 +391,7 @@ export class ChannelManager {
   }
 
   async stop(): Promise<void> {
-    this.started = false;
-    this.clearLeaderRetryTimer();
-    this.unbindLeaderRpc();
-    await this.stopLocalAdapters();
-    const client = this.leaderClient;
-    this.leaderClient = null;
-    this.isLeader = false;
-    if (client) {
-      await client
-        .query("SELECT pg_advisory_unlock(hashtext($1))", [LEADER_LOCK_KEY])
-        .catch(() => undefined);
-      await client.end().catch(() => undefined);
-    }
+    await this.lease.stop();
   }
 
   async getCredentials(
@@ -510,79 +409,46 @@ export class ChannelManager {
   }
 
   private async sendToConnectionLocal(
-    connectionId: string,
-    outbound: ChannelOutbound,
-    options: {
-      event?: ChannelInboundEvent;
-      credentials?: Record<string, unknown>;
-    } = {},
+    connectionId: string, outbound: ChannelOutbound, expected?: Record<string, unknown>,
+    audience?: ChannelAudience, standalone = false,
   ): Promise<ChannelSendResult> {
+    const term = this.lease.current;
     const cleaned = sanitizeImOutbound(outbound.text);
-    if (!cleaned) {
-      return { ok: true, skipped: true };
-    }
-    const entry = this.entries.get(connectionId);
-    let row: ChannelConnectionRow | undefined;
-    if (!entry) {
-      const [found] = await db
-        .select()
-        .from(channelConnections)
-        .where(eq(channelConnections.id, connectionId))
-        .limit(1);
-      row = found;
-    }
-    const connection = entry?.connection ?? row;
-    if (!connection) {
+    if (!cleaned) return { ok: true, skipped: true };
+    const [connection] = await db.select().from(channelConnections).where(eq(channelConnections.id, connectionId));
+    if (!connection || !isChannelKind(connection.channelType) || connection.configJson.enabled === false) {
       return { ok: false, error: "connection_not_found" };
     }
-    const channelType = connection.channelType;
-    if (!isChannelKind(channelType)) {
-      return { ok: false, error: "connection_not_found" };
+    const kind = connection.channelType;
+    const credentials = decryptConnectionCredentials(connection.encryptedCredentials);
+    if (!hasRequiredCredentials(kind, credentials)
+      || (expected && requiredCredentialsForKind(kind).some(key => credentials[key] !== expected[key]))) {
+      return { ok: false, error: "channel_credentials_changed" };
     }
-    const credentials = {
-      ...(options.credentials ??
-        entry?.credentials ??
-        decryptConnectionCredentials(connection.encryptedCredentials)),
-    };
-    if (
-      channelType === "wechat_ilink" &&
-      typeof options.event?.raw?.contextToken === "string" &&
-      options.event.raw.contextToken
-    ) {
-      credentials.last_context_token = options.event.raw.contextToken;
+    if (kind === "wechat_ilink" && !outbound.contextToken && credentials.last_context_user_id !== outbound.chatId) {
+      delete credentials.last_context_token;
     }
-    const adapter = this.adapters[channelType];
-    return adapter.send(
-      credentials,
-      { ...outbound, text: cleaned },
-      { connectionId },
-    );
+    if (!expected && (!audience || !await isChannelMemberAuthorized(audience.conversationId, audience.userId,
+      { connectionId, chatId: outbound.chatId }))) return { ok: false, error: "no_channel_binding" };
+    if (!standalone) {
+      if (!term) throw new Error("Channel leadership changed");
+      await this.lease.verify(term);
+    }
+    return this.adapters[kind].send(credentials, { ...outbound, text: cleaned }, { connectionId });
   }
 
-  async sendToConnection(
-    connectionId: string,
-    outbound: ChannelOutbound,
-    options: {
-      event?: ChannelInboundEvent;
-      credentials?: Record<string, unknown>;
-    } = {},
-  ): Promise<ChannelSendResult> {
-    if (!this.isLeader) {
-      return (await this.forwardToLeader<ChannelSendResult>(
-        { action: "sendToConnection", connectionId, outbound, options },
-        {
-          action: "sendToConnection",
-          fallback: () => this.sendToConnectionLocal(connectionId, outbound, options),
-        },
-      ))!;
-    }
-    return this.sendToConnectionLocal(connectionId, outbound, options);
+  private async sendToConnection(connectionId: string, outbound: ChannelOutbound, audience: ChannelAudience): Promise<ChannelSendResult> {
+    if (this.isLeader) return this.sendToConnectionLocal(connectionId, outbound, undefined, audience);
+    return (await this.forwardToLeader<ChannelSendResult>(
+      { action: "sendToConnection", connectionId, outbound, audience }, { action: "sendToConnection",
+        fallback: () => this.sendToConnectionLocal(connectionId, outbound, undefined, audience, true) },
+    ))!;
   }
 
   async sendToConversation(
     conversationId: string,
     text: string,
-    _channel?: string,
+    userId: string,
   ): Promise<ChannelSendResult> {
     const [binding] = await db
       .select()
@@ -596,77 +462,17 @@ export class ChannelManager {
     return this.sendToConnection(binding.channelConnectionId, {
       chatId: binding.platformConversationId,
       text,
-    });
-  }
-
-  private async notifyApprovalLocal(approval: PendingApproval): Promise<ChannelSendResult> {
-    try {
-      const [binding] = await db
-        .select()
-        .from(channelConversationBindings)
-        .where(
-          eq(channelConversationBindings.conversationId, approval.conversationId),
-        )
-        .limit(1);
-      if (!binding) {
-        return { ok: false, error: "no_channel_binding" };
-      }
-      const [connection] = await db
-        .select()
-        .from(channelConnections)
-        .where(eq(channelConnections.id, binding.channelConnectionId))
-        .limit(1);
-      if (!connection) {
-        return { ok: false, error: "connection_not_found" };
-      }
-      const channelType = connection.channelType;
-      if (!isChannelKind(channelType)) {
-        return { ok: false, error: "connection_not_found" };
-      }
-      const credentials = decryptConnectionCredentials(
-        connection.encryptedCredentials,
-      );
-      const text = buildApprovalCardText({
-        approval,
-        channelType,
-      });
-      return this.sendToConnectionLocal(
-        connection.id,
-        {
-          chatId: binding.platformConversationId,
-          text,
-          ...(channelType === "wechat_ilink" &&
-          typeof credentials.last_context_token === "string" &&
-          credentials.last_context_token
-            ? { contextToken: credentials.last_context_token }
-            : {}),
-        },
-        { credentials },
-      );
-    } catch (error) {
-      return {
-        ok: false,
-        error: sanitizeErrorMessage(error),
-      };
-    }
+    }, { userId, conversationId });
   }
 
   async notifyApproval(approval: PendingApproval): Promise<ChannelSendResult> {
-    if (!this.isLeader) {
-      return (await this.forwardToLeader<ChannelSendResult>(
-        { action: "notifyApproval", approval },
-        {
-          action: "notifyApproval",
-          fallback: () => this.notifyApprovalLocal(approval),
-        },
-      ))!;
+    if (!await isChannelMemberAuthorized(approval.conversationId, approval.requiredApproverUserId)) {
+      return { ok: false, error: "no_channel_binding" };
     }
-    return this.notifyApprovalLocal(approval);
+    // Forward only the rendered notice. Approval arguments and credentials
+    // must never be serialized into channel RPC requests.
+    return this.sendToConversation(approval.conversationId, buildApprovalCardText({ approval }), approval.requiredApproverUserId);
   }
 }
 
 export const channelManager = new ChannelManager();
-
-export function initChannelManagerCluster(): void {
-  channelManager.initChannelManagerCluster();
-}
