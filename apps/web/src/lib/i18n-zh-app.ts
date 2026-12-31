@@ -660,6 +660,7 @@ export const zhApp = {
   "devices.desktopTab": "桌面客户端",
   "workspace.viewList": "列表视图",
   "workspace.viewGrid": "网格视图",
+  "workspace.singleItem": "{count} 项",
   "workspace.itemsSummary": "{count} 项",
   "usage.reqsShort": "{count} 次",
 } as const;

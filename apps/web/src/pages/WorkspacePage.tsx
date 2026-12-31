@@ -128,6 +128,10 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
   useEffect(() => { setPage(0); }, [location, filter, sort]);
   const bytes = entries.reduce((n, file) => n + (file.size ?? 0), 0);
   const resetView = () => {
+    // A directory change unmounts the clicked row. Keep navigation keys scoped to this explorer.
+    if (active && (document.activeElement === document.body || explorer.current?.contains(document.activeElement))) {
+      explorer.current?.focus({ preventScroll: true });
+    }
     setSelected(null); setDialog(undefined); setFilter(""); setNotice(""); setError("");
   };
   const travel = (index: number) => {
@@ -261,22 +265,24 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
     {choose(shared.id, t("computer.shared"), <Users className="size-4" />)}
     {drives.map(d => choose(d.id, d.name, <Folder className="size-4" />))}
   </nav>;
-  return <div ref={explorer} className="@container relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+  return <div ref={explorer} tabIndex={-1} role="region" aria-label={t("computer.files")} className="@container relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
     onKeyDown={event => {
-      if (!event.altKey || dialog || selected || !["ArrowLeft", "ArrowRight", "ArrowUp"].includes(event.key)) return;
+      if (!active || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || dialog || selected) return;
+      if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]")) return;
+      if (!["ArrowLeft", "ArrowRight", "ArrowUp"].includes(event.key)) return;
       event.preventDefault();
       if (event.key === "ArrowUp") { if (up) visit(up.to); }
       else travel(cursor + (event.key === "ArrowLeft" ? -1 : 1));
     }}>
     <input type="file" ref={chooser} multiple hidden onChange={e => { if (e.target.files) void upload(e.target.files); e.target.value = ""; }} />
     <div inert={compact && Boolean(selected)} className="flex shrink-0 flex-wrap items-center gap-1 border-y border-border bg-surface/40 px-2 py-2 text-muted @xl:px-4">
-      <Button size="iconSm" variant="ghost" aria-label={t("panel.back")} title={t("panel.back")} disabled={!cursor} onClick={() => travel(cursor - 1)}>
+      <Button size="iconSm" variant="ghost" aria-label={t("panel.back")} title={t("panel.back") + " (Alt+←)"} aria-keyshortcuts="Alt+ArrowLeft" disabled={!cursor} onClick={() => travel(cursor - 1)}>
         <ArrowLeft className="size-4" />
       </Button>
-      <Button size="iconSm" variant="ghost" aria-label={t("computer.forward")} title={t("computer.forward")} disabled={cursor === trail.length - 1} onClick={() => travel(cursor + 1)}>
+      <Button size="iconSm" variant="ghost" aria-label={t("computer.forward")} title={t("computer.forward") + " (Alt+→)"} aria-keyshortcuts="Alt+ArrowRight" disabled={cursor === trail.length - 1} onClick={() => travel(cursor + 1)}>
         <ArrowRight className="size-4" />
       </Button>
-      <Button size="iconSm" variant="ghost" aria-label={t("computer.up")} title={t("computer.up")} disabled={!up} onClick={() => up && visit(up.to)}>
+      <Button size="iconSm" variant="ghost" aria-label={t("computer.up")} title={t("computer.up") + " (Alt+↑)"} aria-keyshortcuts="Alt+ArrowUp" disabled={!up} onClick={() => up && visit(up.to)}>
         <ArrowUp className="size-4" />
       </Button>
       {iconButton(t("workspace.refreshFiles"), <RefreshCw className={cn("size-3.5", files.isFetching && "animate-spin")} />, refresh)}
@@ -356,7 +362,7 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
             canAsk={!compact} sort={sort} onSort={sortBy} onOpen={open} onAction={act} />}
       </div>
       <div className="flex shrink-0 items-center justify-between gap-4 border-t border-border px-4 py-2.5 text-xs text-faint">
-        <span>{t("workspace.itemsSummary", { count: entries.length })}{bytes > 0 && " · " + formatBytes(bytes)}</span>
+        <span>{t(entries.length === 1 ? "workspace.singleItem" : "workspace.itemsSummary", { count: entries.length })}{bytes > 0 && " · " + formatBytes(bytes)}</span>
         {pages > 1 ? <nav aria-label={t("computer.filePages")} className="flex shrink-0 items-center gap-1">
           <Button size="iconSm" variant="ghost" aria-label={t("computer.pageBack")} disabled={!currentPage}
             onClick={() => setPage(currentPage - 1)}><ChevronLeft className="size-4" /></Button>
