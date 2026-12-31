@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { Terminal } from "@xterm/xterm";
 import { TerminalEventSchema, type ComputerStatus, type TerminalInput, type TerminalSummary } from "@helloovo/shared";
@@ -21,10 +21,23 @@ function blockHostRequests(terminal: Terminal) {
   for (const intermediates of ["$", "+"]) p.registerDcsHandler({ intermediates, final: "q" }, block);
 }
 
-export function TerminalShell({ target, active, compute, onReady, onEnd }: { target: string; active: boolean; compute?: ComputerStatus["compute"]; onReady: (id: string) => void; onEnd: () => void }) {
+export function TerminalShell({ ref, target, active, compute, onReady, onEnd }: {
+  ref?: Ref<{ focus: () => void }>;
+  target: string;
+  active: boolean;
+  compute?: ComputerStatus["compute"];
+  onReady: (id: string) => void;
+  onEnd: () => void;
+}) {
   const { t } = useI18n();
   const client = useQueryClient();
   const [status, setStatus] = useState<"waiting" | "open" | "closed">("waiting");
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    if (status !== "waiting") { setSlow(false); return; }
+    const timer = window.setTimeout(() => setSlow(true), 4_000);
+    return () => window.clearTimeout(timer);
+  }, [status]);
   const [control, setControl] = useState<Control>();
   const [message, setMessage] = useState("");
   const [inset, setInset] = useState(0);
@@ -40,9 +53,13 @@ export function TerminalShell({ target, active, compute, onReady, onEnd }: { tar
   const host = useRef<HTMLDivElement>(null);
   const props = useRef({ onReady, onEnd, t });
   const shell = useRef<Terminal | null>(null);
+  const interactive = active && status === "open" && control === "user";
+  useImperativeHandle(ref, () => ({
+    focus() { if (interactive) shell.current?.focus(); },
+  }), [interactive]);
   useEffect(() => {
-    if (active && status === "open" && control === "user") shell.current?.focus();
-  }, [active, status, control]);
+    if (interactive) shell.current?.focus();
+  }, [interactive]);
   const initial = useRef(target);
   const retry = useRef<() => void>(() => undefined);
   const send = useRef<(cmd: TerminalInput) => void>(() => undefined);
@@ -153,7 +170,7 @@ export function TerminalShell({ target, active, compute, onReady, onEnd }: { tar
     ["terminal_expired", "terminal_gone"].includes(message) ? t("terminal.expired") : t("terminal.error");
   return <section className="flex min-h-0 min-w-0 flex-1 flex-col" style={{ paddingBottom: inset }}>
     <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border px-3 py-2">
-      {status === "waiting" ? <div className="flex items-center gap-2 text-xs text-muted"><Spinner />{t("terminal.wait")}</div>
+      {status === "waiting" ? <div className="flex items-center gap-2 text-xs text-muted"><Spinner />{t(slow ? "terminal.preparing" : "terminal.wait")}</div>
         : status === "closed" ? <>
           {target !== "new" && !["terminal_expired", "terminal_gone"].includes(message) && <Button size="sm" onClick={() => retry.current()}><RefreshCw className="size-4" />{t("terminal.reconnect")}</Button>}
           <Button size="sm" variant="ghost" onClick={onEnd}>{t("common.close")}</Button>

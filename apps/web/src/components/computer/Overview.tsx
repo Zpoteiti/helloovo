@@ -16,11 +16,11 @@ import { TaskRows, useComputerTasks } from "./TaskList";
 const row = "flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] hover:bg-surface2 [&>svg]:size-4 [&>svg]:shrink-0 [&>svg]:text-muted";
 const trigger = "relative grid size-8 shrink-0 cursor-pointer place-items-center rounded-lg text-muted hover:bg-surface2 hover:text-text";
 
-function Section({ label, count, icon, children }: { label: string; count: number; icon: ReactNode; children: ReactNode }) {
+function Section({ label, count, icon, children }: { label: string; count?: number; icon: ReactNode; children: ReactNode }) {
   return <details className="group">
     <summary className={cn(row, "list-none [&::-webkit-details-marker]:hidden")}>
       {icon}<span className="min-w-0 flex-1 truncate">{label}</span>
-      <span className="rounded-md bg-surface2 px-1.5 text-[11px] text-muted tabular-nums">{count}</span>
+      {count === undefined ? <Spinner className="size-3" /> : <span className="rounded-md bg-surface2 px-1.5 text-[11px] text-muted tabular-nums">{count}</span>}
       <ChevronRight className="transition-transform group-open:rotate-90" />
     </summary>
     {children}
@@ -73,13 +73,13 @@ export function ComputerActions({ todos }: { todos?: readonly TodoItem[] | null 
       <button className={row} onClick={() => launch(() => panel.show({ kind: "files" }))}><FolderOpen />{t("panel.openFile")}</button>
       {todos !== undefined && <div className="mt-1 border-t border-border/70 pt-1">
         <div className="flex items-center gap-2.5 px-2.5 py-2 text-[13px]"><ListChecks className="size-4 text-muted" />{t("chat.todoTitle")}
-          <span className="ml-auto text-xs text-faint">{progress.completedCount}/{progress.total}</span>
+          {progress.total > 0 && <span className="ml-auto text-xs text-faint">{progress.completedCount}/{progress.total}</span>}
         </div>
         {todos?.length ? <TodoListBody todos={todos} hasActive={progress.hasActive} progressPct={progress.progressPct} listClassName="max-h-40" /> :
           <p className="px-2.5 pb-2 text-xs text-faint">{t("panel.noTodos")}</p>}
       </div>}
       <div className="mt-1 border-t border-border/70 pt-1">
-        <Section label={t("panel.skills")} icon={<BookOpen />} count={enabled.length}>
+        <Section label={t("panel.skills")} icon={<BookOpen />} count={skills.isLoading ? undefined : enabled.length}>
           <ul className="max-h-48 overflow-y-auto">
             {enabled.map(skill => <li key={skill.id}>
               <button className={cn(row, "truncate pl-9 text-xs")} title={skill.description ?? skill.name}
@@ -89,7 +89,7 @@ export function ComputerActions({ todos }: { todos?: readonly TodoItem[] | null 
           {!enabled.length && <div className="px-2.5 py-2 text-xs text-faint">{skills.isLoading ? <Spinner /> : t("panel.noSkills")}</div>}
         </Section>
         {(["running", "past"] as const).map(key => <Section key={key} label={t(key === "running" ? "panel.running" : "panel.history")}
-          icon={key === "running" ? <Activity /> : <Clock3 />} count={tasks[key].length}>
+          icon={key === "running" ? <Activity /> : <Clock3 />} count={tasks.loading ? undefined : tasks[key].length}>
           <TaskRows items={tasks[key]} compact onSelect={close} />
           {!tasks[key].length && <div className="px-2.5 py-2 text-xs text-faint">
             {tasks.loading ? <Spinner /> : tasks.failed ? t("common.networkError") : t(key === "running" ? "panel.noRunning" : "panel.noHistory")}
