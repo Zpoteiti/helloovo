@@ -115,12 +115,17 @@ automationRoutes.get("/api/automations", async (c) => {
       .where(eq(inboundWebhooks.userId, user.id))
       .orderBy(desc(inboundWebhooks.createdAt)),
     db
-      .select({ run: agentRuns })
+      .select({
+        id: agentRuns.id, title: conversations.title, conversationId: agentRuns.conversationId,
+        triggerSource: agentRuns.triggerSource, status: agentRuns.status,
+        createdAt: agentRuns.createdAt, updatedAt: agentRuns.updatedAt,
+      })
       .from(agentRuns)
       .innerJoin(conversations, eq(conversations.id, agentRuns.conversationId))
       .where(
         and(
           eq(conversations.ownerUserId, user.id),
+          eq(agentRuns.userId, user.id),
           eq(conversations.kind, "automation"),
         ),
       )
@@ -134,7 +139,7 @@ automationRoutes.get("/api/automations", async (c) => {
     dream: prefs?.dreamJson ?? null,
     crons: decorated.crons,
     webhooks: webhooks.map(sanitizeWebhook),
-    runs: runRows.map((row) => row.run),
+    runs: runRows,
   });
 });
 

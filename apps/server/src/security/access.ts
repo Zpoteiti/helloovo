@@ -1,8 +1,9 @@
 import { and, desc, eq, inArray, isNull, or } from "drizzle-orm";
-import type { ModelCapability, ResourceRole, ResourceType } from "@helloovo/shared";
-import { db, type Database } from "../db/index.js";
+import type { FolderMount, ModelCapability, ResourceRole, ResourceType } from "@helloovo/shared";
+import { db, type DbSession as Database } from "../db/index.js";
 import {
   devices,
+  folderEntries,
   mcpServers,
   members,
   orgGroupMembers,
@@ -10,6 +11,7 @@ import {
   organizations,
   providerCredentials,
   resourceShares,
+  sharedFolders,
   users,
   workspaces,
 } from "../db/schema.js";
@@ -76,10 +78,9 @@ export async function loadAccessContext(
   userId: string,
   database: Database = db,
 ): Promise<ResourceAccessContext> {
-  const [memberRows, groupIds] = await Promise.all([
-    database.select({ orgId: members.organizationId }).from(members).where(eq(members.userId, userId)),
-    listGroupIds(userId, database),
-  ]);
+  const memberRows = await database.select({ orgId: members.organizationId })
+    .from(members).where(eq(members.userId, userId));
+  const groupIds = await listGroupIds(userId, database);
   return {
     userId,
     orgIds: memberRows.map((row) => row.orgId),
@@ -125,6 +126,12 @@ async function findResourceOwnership(
         .from(workspaces)
         .where(eq(workspaces.id, resourceId))
         .limit(1);
+      return row ? { ownerUserId: row.ownerUserId, orgId: null } : null;
+    }
+    case "folder": {
+      const [row] = await database.select({ ownerUserId: workspaces.ownerUserId })
+        .from(sharedFolders).innerJoin(workspaces, eq(sharedFolders.workspaceId, workspaces.id))
+        .where(eq(sharedFolders.id, resourceId)).limit(1);
       return row ? { ownerUserId: row.ownerUserId, orgId: null } : null;
     }
     case "mcp_server": {
@@ -228,6 +235,44 @@ export interface AccessibleWorkspaceInfo {
   role: ResourceRole;
   writable: boolean;
   isDefault: boolean;
+  folder?: FolderMount;
+}
+
+/** Resolve grants, current membership, source identity and epoch in one database snapshot. */
+export async function listAccessibleFoldersForUser(
+  userId: string, database: Database = db, folderId?: string,
+): Promise<AccessibleWorkspaceInfo[]> {
+  const orgs = database.select({ id: members.organizationId }).from(members).where(eq(members.userId, userId));
+  const groups = database.select({ id: orgGroupMembers.groupId }).from(orgGroupMembers)
+    .innerJoin(orgGroups, eq(orgGroups.id, orgGroupMembers.groupId))
+    .where(and(eq(orgGroupMembers.userId, userId), inArray(orgGroups.orgId, orgs)));
+  const rows = await database.select({
+    id: sharedFolders.id, path: sharedFolders.path, version: sharedFolders.version,
+    ownerUserId: workspaces.ownerUserId, ownerName: users.name, storagePrefix: workspaces.storagePrefix,
+    role: resourceShares.role, entry: folderEntries.path, epoch: folderEntries.version,
+  }).from(sharedFolders)
+    .innerJoin(workspaces, eq(workspaces.id, sharedFolders.workspaceId))
+    .innerJoin(users, eq(users.id, workspaces.ownerUserId))
+    .innerJoin(resourceShares, and(eq(resourceShares.resourceType, "folder"),
+      eq(resourceShares.resourceId, sharedFolders.id), eq(resourceShares.ownerUserId, workspaces.ownerUserId)))
+    .leftJoin(folderEntries, and(eq(folderEntries.folderId, sharedFolders.id), eq(folderEntries.userId, userId)))
+    .where(and(folderId ? eq(sharedFolders.id, folderId) : undefined, or(
+      and(eq(resourceShares.targetType, "user"), eq(resourceShares.targetId, userId)),
+      and(eq(resourceShares.targetType, "org"), inArray(resourceShares.targetId, orgs)),
+      and(eq(resourceShares.targetType, "org_group"), inArray(resourceShares.targetId, groups)),
+    )));
+  const result = new Map<string, AccessibleWorkspaceInfo>();
+  for (const row of rows) {
+    // The owner uses the original path, even when a recipient organization includes them.
+    if (row.ownerUserId === userId || result.get(row.id)?.writable) continue;
+    const writable = row.role === "editor";
+    result.set(row.id, {
+      id: row.id, name: row.path.split("/").at(-1)!, ownerUserId: row.ownerUserId, ownerName: row.ownerName,
+      storagePrefix: row.storagePrefix + "/" + row.path, role: writable ? "editor" : "viewer", writable, isDefault: false,
+      folder: { entryPath: row.entry, version: row.version + "." + (row.epoch ?? "initial") },
+    });
+  }
+  return [...result.values()];
 }
 
 /**
@@ -238,7 +283,9 @@ export async function listAccessibleWorkspacesForUser(
   userId: string,
   database: Database = db,
 ): Promise<AccessibleWorkspaceInfo[]> {
-  const sharedRoleMap = await listSharedResourceIds(userId, "workspace", database);
+  const [sharedRoleMap, folders] = await Promise.all([
+    listSharedResourceIds(userId, "workspace", database), listAccessibleFoldersForUser(userId, database),
+  ]);
   const sharedIds = [...sharedRoleMap.keys()];
   const wsConds = [eq(workspaces.ownerUserId, userId)];
   if (sharedIds.length > 0) wsConds.push(inArray(workspaces.id, sharedIds));
@@ -264,7 +311,7 @@ export async function listAccessibleWorkspacesForUser(
   const ownerNames = new Map(ownerRows.map((u) => [u.id, u.name]));
 
   const defaultPrefix = `users/${userId}/workspace`;
-  const result: AccessibleWorkspaceInfo[] = [];
+  const result: AccessibleWorkspaceInfo[] = folders;
   for (const row of rows) {
     const role = row.ownerUserId === userId ? "admin" : sharedRoleMap.get(row.id);
     if (!role) continue;
@@ -313,7 +360,10 @@ export async function requireOrgAdminRole(
   orgId: string,
   database: Database = db,
 ): Promise<boolean> {
-  const role = await getOrgRole(userId, orgId, database);
+  return isOrgAdminRole(await getOrgRole(userId, orgId, database));
+}
+
+export function isOrgAdminRole(role: string | null): boolean {
   return role === "owner" || role === "admin";
 }
 
@@ -351,7 +401,7 @@ export async function checkOwnerOrOrgAdmin(
  * Org-scoped credentials (`orgId != null`) always require active membership;
  * personal credentials also accept explicit `resource_shares` grants.
  * Global credentials (`userId == null && orgId == null`) are readable by all
- * authenticated users (with `system:ovo-free` gated by `isSystemFreeModelEnabled()`).
+ * authenticated users (with `system:ovo-free:*` gated by `isSystemFreeModelEnabled(id)`).
  */
 export interface AccessibleProviderCredentials {
   personal: Array<typeof providerCredentials.$inferSelect>;
@@ -360,7 +410,7 @@ export interface AccessibleProviderCredentials {
   global: Array<typeof providerCredentials.$inferSelect>;
   sharedRoleMap: Map<string, ResourceRole>;
   all: Array<typeof providerCredentials.$inferSelect>;
-  orgMemberships: Array<{ orgId: string; orgName: string }>;
+  orgMemberships: Array<{ orgId: string; orgName: string; role: string }>;
   orgNameById: Map<string, string>;
   seenIds: Set<string>;
 }
@@ -381,14 +431,12 @@ export async function listAccessibleProviderCredentials(
   const database = options.database ?? db;
   const includeShared = options.includeShared !== false;
   const includeGlobal = options.includeGlobal !== false;
-  const [orgMemberships, groupIds] = await Promise.all([
-    database
-      .select({ orgId: organizations.id, orgName: organizations.name })
-      .from(members)
-      .innerJoin(organizations, eq(organizations.id, members.organizationId))
-      .where(eq(members.userId, userId)),
-    includeShared ? listGroupIds(userId, database) : [],
-  ]);
+  const orgMemberships = await database
+    .select({ orgId: organizations.id, orgName: organizations.name, role: members.role })
+    .from(members)
+    .innerJoin(organizations, eq(organizations.id, members.organizationId))
+    .where(eq(members.userId, userId));
+  const groupIds = includeShared ? await listGroupIds(userId, database) : [];
   const orgNameById = new Map(orgMemberships.map((m) => [m.orgId, m.orgName]));
   const orgIds = [...orgNameById.keys()];
   const sharedRoleMap = includeShared
@@ -406,7 +454,7 @@ export async function listAccessibleProviderCredentials(
         includeGlobal ? and(isNull(providerCredentials.userId), isNull(providerCredentials.orgId)) : undefined,
       ),
     ))
-    .orderBy(desc(providerCredentials.createdAt));
+    .orderBy(desc(providerCredentials.createdAt), providerCredentials.id);
 
   const personal: typeof visible = [];
   const orgs: typeof visible = [];
@@ -415,9 +463,9 @@ export async function listAccessibleProviderCredentials(
   for (const row of visible) {
     if (row.userId === userId) personal.push(row);
     else if (row.orgId && orgNameById.has(row.orgId)) orgs.push(row);
-    else if (sharedRoleMap.has(row.id)) shared.push(row);
+    else if (row.userId && !row.orgId && sharedRoleMap.has(row.id)) shared.push(row);
     else if (includeGlobal && isGlobalProviderCredential(row) &&
-        (!isSystemFreeCredentialId(row.id) || isSystemFreeModelEnabled())) global.push(row);
+        (!isSystemFreeCredentialId(row.id) || isSystemFreeModelEnabled(row.id))) global.push(row);
   }
   const all = [...personal, ...orgs, ...shared, ...global];
   return {
@@ -440,7 +488,7 @@ export async function canAccessModelCredential(
 ): Promise<boolean> {
   if (isGlobalProviderCredential(credential)) {
     if (isSystemFreeCredentialId(credential.id)) {
-      return isSystemFreeModelEnabled();
+      return isSystemFreeModelEnabled(credential.id);
     }
     return true;
   }
@@ -567,6 +615,8 @@ export async function replaceResourceSharesInTx(
     resourceId: string;
     shares: ShareEntryInput[];
     defaultRole?: ResourceRole;
+    /** A point edit never replaces the grants of other recipients. */
+    onlyTarget?: Pick<ShareEntryInput, "targetType" | "targetId">;
   },
 ): Promise<void> {
   await tx
@@ -575,6 +625,8 @@ export async function replaceResourceSharesInTx(
       and(
         eq(resourceShares.resourceType, input.resourceType),
         eq(resourceShares.resourceId, input.resourceId),
+        input.onlyTarget && eq(resourceShares.targetType, input.onlyTarget.targetType),
+        input.onlyTarget && eq(resourceShares.targetId, input.onlyTarget.targetId),
       ),
     );
   if (input.shares.length) {

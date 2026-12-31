@@ -115,7 +115,7 @@ describe("OpenCode-aligned PDF / document reading", () => {
     const out = await executeFrozenTool(
       makeCtx(storage, { supportsPdf: true, events }),
       "read_file",
-      { path: "report.pdf" },
+      { ovo_target_device: "cloud", path: "report.pdf" },
       "t1",
     );
     const extracted = extractReadPdf(out);
@@ -160,7 +160,7 @@ describe("OpenCode-aligned PDF / document reading", () => {
     const out = (await executeFrozenTool(
       makeCtx(storage, { isVisionModel: true, supportsPdf: false }),
       "read_file",
-      { path: "notes.pdf" },
+      { ovo_target_device: "cloud", path: "notes.pdf" },
       "t2",
     )) as { ok?: boolean; type?: string; data?: unknown; path?: string; note?: string };
     expect(out.ok).toBe(true);
@@ -182,7 +182,7 @@ describe("OpenCode-aligned PDF / document reading", () => {
     const out = (await executeFrozenTool(
       makeCtx(storage, { supportsPdf: true }),
       "read_file",
-      { path: "locked.pdf" },
+      { ovo_target_device: "cloud", path: "locked.pdf" },
       "t3",
     )) as { ok?: boolean; error?: { code?: string; message?: string } };
     expect(out.ok).toBe(false);
@@ -197,7 +197,7 @@ describe("OpenCode-aligned PDF / document reading", () => {
     const xlsxOut = (await executeFrozenTool(
       makeCtx(storage, { supportsPdf: true }),
       "read_file",
-      { path: "budget.xlsx" },
+      { ovo_target_device: "cloud", path: "budget.xlsx" },
       "t4",
     )) as { ok?: boolean; error?: { code?: string; message?: string } };
     expect(xlsxOut.ok).toBe(false);
@@ -207,7 +207,7 @@ describe("OpenCode-aligned PDF / document reading", () => {
     const docxOut = (await executeFrozenTool(
       makeCtx(storage, { supportsPdf: true }),
       "read_file",
-      { path: "spec.docx" },
+      { ovo_target_device: "cloud", path: "spec.docx" },
       "t5",
     )) as { ok?: boolean; error?: { code?: string; message?: string } };
     expect(docxOut.ok).toBe(false);

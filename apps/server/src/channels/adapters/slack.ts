@@ -65,7 +65,7 @@ function parseBlockActions(
     platformMessageId: asString(message.ts) || asString(payload.message_ts),
     attachments: [],
     callbackData,
-    callbackQueryId: envelopeId,
+    callbackQueryId: asString(payload.trigger_id) || asString(action.action_ts) || envelopeId,
     raw: payload,
   };
 }
@@ -75,22 +75,17 @@ function parseMessageEvent(
   event: Record<string, unknown>,
   credentials: Record<string, unknown>,
 ): ChannelInboundEvent | null {
-  if (asString(event.type) !== "message") return null;
+  const appMention = event.type === "app_mention";
+  if ((!appMention && event.type !== "message") || event.bot_id) return null;
   const subtype = asString(event.subtype);
   if (subtype && subtype !== "file_share") return null;
   const channelId = asString(event.channel);
   if (!channelId) return null;
   const botUserId = getString(credentials, "bot_user_id");
   const text = asString(event.text);
-  let mentionedBot = false;
-  if (botUserId) {
-    if (text.includes(`<@${botUserId}>`)) mentionedBot = true;
-  } else if (/<@[A-Z0-9]+>/.test(text)) {
-    mentionedBot = true;
-  }
-  if (!mentionedBot && /@OvO\b/i.test(text)) mentionedBot = true;
+  const mentionedBot = appMention || (Boolean(botUserId) && text.includes(`<@${botUserId}>`)) || /@OvO\b/i.test(text);
   const channelType = asString(event.channel_type);
-  const isGroup = channelType ? channelType !== "im" : !channelId.startsWith("D");
+  const isGroup = !channelId.startsWith("D") || (Boolean(channelType) && channelType !== "im");
   const threadTs = asString(event.thread_ts);
   const ts = asString(event.ts);
   const replyToMessageId = threadTs && threadTs !== ts ? threadTs : undefined;
@@ -103,7 +98,7 @@ function parseMessageEvent(
       asString(event.user_name) || asString(event.user) || "user",
     text,
     mentionedBot,
-    platformMessageId: ts,
+    platformMessageId: ts || asString(payload.event_id),
     attachments: slackFiles(event),
     ...(replyToMessageId ? { replyToMessageId } : {}),
     raw: payload,
@@ -277,7 +272,7 @@ export class SlackAdapter implements ChannelAdapter {
     await runChannelWebSocket({
       url: wsUrl,
       signal: ctx.signal,
-      onMessage: (raw, ws, closeAndFinish) => {
+      onMessage: async (raw, ws, closeAndFinish) => {
         let envelope: Record<string, unknown>;
         try {
           envelope = asRecord(JSON.parse(raw.toString()));
@@ -286,9 +281,6 @@ export class SlackAdapter implements ChannelAdapter {
         }
         const envelopeId = asString(envelope.envelope_id);
         const type = asString(envelope.type);
-        if (envelopeId && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ envelope_id: envelopeId }));
-        }
         if (type === "disconnect") {
           closeAndFinish();
           return;
@@ -301,7 +293,10 @@ export class SlackAdapter implements ChannelAdapter {
           return;
         }
         const event = this.parseInbound(envelope, ctx.credentials);
-        if (event) void Promise.resolve(ctx.onEvent(event)).catch(() => undefined);
+        if (event) await ctx.onEvent(event);
+        if (envelopeId && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ envelope_id: envelopeId }));
+        }
       },
     });
   }

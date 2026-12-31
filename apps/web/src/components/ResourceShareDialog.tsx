@@ -9,6 +9,7 @@ import { Badge, Button, Field, InlineAlert, Modal, Select, Spinner } from "./ui"
 export type ShareableResourceType =
   | "device"
   | "workspace"
+  | "folder"
   | "mcp_server"
   | "provider_credential";
 
@@ -18,6 +19,7 @@ const ROLE_OPTIONS_BY_TYPE: Record<
 > = {
   device: ["operator", "viewer", "admin"],
   workspace: ["viewer", "editor", "admin"],
+  folder: ["viewer", "editor"],
   mcp_server: ["operator", "viewer", "admin"],
   provider_credential: ["operator", "viewer"],
 };
@@ -150,7 +152,7 @@ export function ResourceShareDialog({
       onClose={() => !saving && onClose()}
       title={zh ? `共享「${resourceName}」` : `Share "${resourceName}"`}
       description={
-        zh
+        resourceType === "folder" ? t("computer.shareHint") : zh
           ? "仅可共享给你所在的组织、用户组或同组织成员；模型密钥不会向他人明文暴露。"
           : "Share with your organizations, groups, or fellow org members. API keys are never exposed."
       }
@@ -167,7 +169,7 @@ export function ResourceShareDialog({
       }
     >
       <div className="space-y-4">
-        {resourceType === "workspace" ? (
+        {resourceType === "workspace" || resourceType === "folder" ? (
           <p className="text-xs leading-relaxed text-muted">
             {t("workspace.shareQuotaNote")}
           </p>

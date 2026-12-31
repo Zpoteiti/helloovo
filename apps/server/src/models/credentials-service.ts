@@ -1,6 +1,6 @@
 import { eq } from "drizzle-orm";
 import type { ModelCapability, ModelEndpointConfig, ProviderKind } from "@helloovo/shared";
-import { db } from "../db/index.js";
+import { db, type DbSession } from "../db/index.js";
 import { modelEndpoints, providerCredentials } from "../db/schema.js";
 import { encryptAtRest } from "../lib/crypto.js";
 import { checkOwnerOrOrgAdmin, serviceFail, type ServiceFailure } from "../security/access.js";
@@ -27,6 +27,7 @@ export async function upsertNormalizedEndpoints(
   capability: typeof modelEndpoints.$inferInsert.capability,
   isCustom: boolean,
   endpoints: readonly ModelEndpointConfig[],
+  database: DbSession = db,
 ): Promise<void> {
   for (const ep of endpoints) {
     const catalog = isCustom ? undefined : findCatalogEntry(ep.modelId);
@@ -36,7 +37,7 @@ export async function upsertNormalizedEndpoints(
     const supportsReasoning = Boolean(
       (ep.reasoningLevels && ep.reasoningLevels.length > 0) || (!isCustom && catalog?.supportsReasoning),
     );
-    await db
+    await database
       .insert(modelEndpoints)
       .values({
         credentialId,
@@ -74,8 +75,8 @@ export async function createProviderCredential(input: {
   supportsVision?: boolean;
   createdByUserId?: string | null;
   endpointMode?: "all" | "wildcard_only";
-}): Promise<typeof providerCredentials.$inferSelect> {
-  const [created] = await db
+}, database: DbSession = db): Promise<typeof providerCredentials.$inferSelect> {
+  const [created] = await database
     .insert(providerCredentials)
     .values({
       userId: input.orgId ? null : input.userId,
@@ -92,7 +93,7 @@ export async function createProviderCredential(input: {
 
   if (input.endpointMode === "wildcard_only") {
     if (input.supportsVision !== undefined) {
-      await db.insert(modelEndpoints).values({
+      await database.insert(modelEndpoints).values({
         credentialId: created!.id,
         modelId: "*",
         capability: input.capability,
@@ -100,12 +101,12 @@ export async function createProviderCredential(input: {
       });
     }
   } else if (input.normalizedEndpoints !== undefined) {
-    await upsertNormalizedEndpoints(created!.id, input.capability, Boolean(input.isCustom), input.normalizedEndpoints);
+    await upsertNormalizedEndpoints(created!.id, input.capability, Boolean(input.isCustom), input.normalizedEndpoints, database);
   } else {
     const targets = input.modelIds.length > 0 ? input.modelIds : input.supportsVision !== undefined ? ["*"] : [];
     for (const modelId of targets) {
       const catalog = input.isCustom || modelId === "*" ? undefined : findCatalogEntry(modelId);
-      await db
+      await database
         .insert(modelEndpoints)
         .values({
           credentialId: created!.id,

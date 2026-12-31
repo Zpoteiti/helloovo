@@ -2,7 +2,8 @@ import { Hono } from "hono";
 import { and, eq, exists, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { APIError } from "better-auth/api";
-import { ErrorCodes, ModelRefSchema } from "@helloovo/shared";
+import { ErrorCodes, ModelRefSchema, SaveSettingsSchema } from "@helloovo/shared";
+import { readSettings, saveSettings, SettingsError } from "../settings/service.js";
 import type { AuthUser } from "../auth/context.js";
 import { auth } from "../auth/index.js";
 import { config } from "../config.js";
@@ -15,15 +16,20 @@ import {
   members,
   organizations,
   providerCredentials,
+  sharedFolders,
   userPreferences,
   users,
   workspaces,
 } from "../db/schema.js";
 import { cancelRun } from "../agent/runtime.js";
-import { evictSandboxesForUser } from "../agent/sandbox-registry.js";
+import { evictSandboxesForUser, evictSandboxesForWorkspace } from "../agent/sandbox-registry.js";
 import { channelManager } from "../channels/manager.js";
 import { closeDeviceConnection } from "../mcp/device-gateway.js";
+import { withWorkspaceMutation } from "../storage/quota.js";
 import { workspaceStorage } from "../storage/index.js";
+import { homeLock, homePrefix } from "../agent/computer-home.js";
+import { withRedisLock } from "../infra/redis.js";
+import { purgeStoragePrefix } from "../workspaces/service.js";
 import { deleteWorkspaceArchiveCache } from "../agent/workspace-archive-cache.js";
 import { canAccessModelCredential } from "../security/access.js";
 import { getServerFingerprint } from "../security/server-identity.js";
@@ -42,6 +48,27 @@ import { ApiHttpError, parseJsonBody, requireUser } from "./helpers.js";
 import { resyncDreamForUserTimezone } from "../scheduler/boss.js";
 
 export const meRoutes = new Hono();
+
+meRoutes.get("/api/me/settings", async (c) => {
+  const user = await requireUser(c);
+  c.header("Cache-Control", "private, no-store");
+  return c.json(await readSettings(user.id));
+});
+
+meRoutes.put("/api/me/settings", async (c) => {
+  const user = await requireUser(c);
+  c.header("Cache-Control", "private, no-store");
+  const { document, secrets } = await parseJsonBody(c, SaveSettingsSchema);
+  try {
+    return c.json(await saveSettings(user.id, document, secrets));
+  } catch (error) {
+    if (error instanceof SettingsError) {
+      const status = error.code === "conflict" ? 409 : error.code === "forbidden" ? 403 : 400;
+      throw new ApiHttpError(status, error.code, error.message);
+    }
+    throw error;
+  }
+});
 
 const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
 const AVATAR_MIME_BY_EXT: Record<string, string> = {
@@ -263,7 +290,8 @@ meRoutes.get("/api/me", async (c) => {
   if (!profile) throw new ApiHttpError(401, "unauthorized", "User not found");
   const { prefs, hasAnyOrg, hasAnyModel } = profile;
   const hasSelectedFreeModel =
-    isSystemFreeModelEnabled() && isSystemFreeCredentialId(prefs?.lastUsedModelJson?.credentialId);
+    isSystemFreeModelEnabled(prefs?.lastUsedModelJson?.credentialId) &&
+    isSystemFreeCredentialId(prefs?.lastUsedModelJson?.credentialId);
   return c.json({
     ...profileResponse(profile.user, prefs),
     hasAnyModel,
@@ -557,26 +585,42 @@ meRoutes.delete("/api/me", async (c) => {
     closeDeviceConnection(dev.id, 4001, "account_deleted");
   }
 
-  await db.delete(users).where(eq(users.id, user.id));
+  // Folder grants cascade with the owner. Collect their IDs and archive
+  // prefixes now so we can retire recipients and remove the caches afterwards.
+  const owned = new Map(personalWorkspaces.map(ws => [ws.id, ws.storagePrefix]));
+  const folders = await withRedisLock(homeLock(user.id), () => withWorkspaceMutation(user.id, async () => {
+    const sources = owned.size ? await db.select().from(sharedFolders)
+      .where(inArray(sharedFolders.workspaceId, [...owned.keys()])) : [];
+    await db.delete(users).where(eq(users.id, user.id));
+    return sources;
+  }), { renew: true, waitMs: 180_000 });
+
+  for (const { id, workspaceId, path } of folders) {
+    const prefix = owned.get(workspaceId);
+    if (!prefix) continue;
+    await evictSandboxesForWorkspace(id).catch(error => console.warn("[account] folder retirement failed", error));
+    await deleteWorkspaceArchiveCache(prefix + "/" + path, workspaceStorage)
+      .catch(error => console.warn("[account] folder cache cleanup failed", error));
+  }
 
   // Best-effort cleanup of personal workspace / user objects in S3/R2.
   const prefixes = new Set<string>([
+    homePrefix(user.id),
     `users/${user.id}/`,
     ...personalWorkspaces
       .map((ws) => ws.storagePrefix.replace(/\/+$/, "") + "/")
       .filter((p) => p.length > 1),
   ]);
   for (const ws of personalWorkspaces) {
-    await deleteWorkspaceArchiveCache(ws.storagePrefix, workspaceStorage).catch(() => undefined);
+    await deleteWorkspaceArchiveCache(ws.storagePrefix, workspaceStorage)
+      .catch(error => console.warn("[account] workspace cache cleanup failed", error));
   }
   for (const prefix of prefixes) {
     try {
-      const objects = await workspaceStorage.list(prefix, { limit: 1000 });
-      await Promise.allSettled(
-        objects.map((obj) => workspaceStorage.delete(obj.key)),
-      );
-    } catch {
-      // Object cleanup is best-effort after account deletion succeeds.
+      const removed = await purgeStoragePrefix(prefix);
+      if (removed.failed) console.warn("[account] file cleanup incomplete", removed.failed);
+    } catch (error) {
+      console.warn("[account] unable to clean up files after deletion", error);
     }
   }
 

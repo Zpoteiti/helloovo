@@ -12,17 +12,17 @@ const { appendTrailingUserContext, buildSystemInstructions } = await import("../
 const { SELF_CONFIG_TOOLS } = await import("../apps/server/src/agent/self-tools.ts");
 
 const cases = [
-  ["读取默认工作区 notes.md 的内容。", "read_file", { path: "notes.md" }],
-  ["Find all Markdown files anywhere in this workspace by filename.", "glob", { pattern: "**/*.md" }],
-  ["在默认工作区的文件内容里搜精确字符串 exampleFlag。", "grep", { pattern: "exampleFlag" }],
+  ["读取默认工作区 notes.md 的内容。", "read_file", { ovo_target_device: "cloud", path: "notes.md" }],
+  ["Find all Markdown files anywhere in this workspace by filename.", "glob", { ovo_target_device: "cloud", pattern: "**/*.md" }],
+  ["在默认工作区的文件内容里搜精确字符串 exampleFlag。", "grep", { ovo_target_device: "cloud", pattern: "exampleFlag" }],
   ["Fetch https://example.org/report and summarize the text, without a browser.", "web_fetch", { url: "https://example.org/report" }],
-  ["把默认工作区的 report.pdf 复制到已在线的 Laptop 的 /tmp/report.pdf。", "file_transfer", { src_device: "server", src_path: "report.pdf", dst_device: "Laptop", dst_path: "/tmp/report.pdf" }],
-  ["Start npm test in the cloud in the background. Do not wait.", "exec", { command: "npm test", background: true }],
+  ["把默认工作区的 report.pdf 复制到已在线的 Laptop 的 /tmp/report.pdf。", "file_transfer", { src_device: "cloud", src_path: "report.pdf", dst_device: "Laptop", dst_path: "/tmp/report.pdf" }],
+  ["Start npm test in the cloud in the background. Do not wait.", "exec", { ovo_target_device: "cloud", command: "npm test", background: true }],
   ["只看一次后台任务 task_123 的运行状态。", "manage_task", { action: "status", task_id: "task_123" }],
   ["Search my long-term memory for my preferred unit of length.", "memory_search"],
   ["查一下已连接的 Calendar 有哪些可用的日历查询工具。只看工具列表。", "tool_search"],
   ["Use the known authorized Calendar__list_events tool with no arguments.", "call_tool", { tool_name: "Calendar__list_events" }],
-  ["请帮我配置一个新的模型供应商，第一步应该读取配置指引。", "read_file", { path: "skills/self-config/SKILL.md" }],
+  ["请帮我配置一个新的模型供应商，第一步应该读取配置指引。", "read_file", { ovo_target_device: "cloud", path: "skills/self-config/SKILL.md" }],
   ["What is 12 plus 30? Just answer the number.", null],
 ];
 

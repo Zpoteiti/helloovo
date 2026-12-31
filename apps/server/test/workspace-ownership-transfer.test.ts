@@ -7,6 +7,8 @@ const mockState = vi.hoisted(() => ({
   users: [] as Array<{ id: string; name: string; email: string }>,
   workspaces: [] as Array<Record<string, unknown>>,
   shares: [] as Array<Record<string, unknown>>,
+  folders: [] as Array<Record<string, unknown>>,
+  entries: [] as Array<Record<string, unknown>>,
   objectsByPrefix: new Map<string, Array<{ key: string; size: number; lastModified: Date }>>(),
   simulateRaceOnUpdate: false,
   quotaBytes: 1000,
@@ -72,6 +74,9 @@ vi.mock("../src/db/index.js", async () => {
       if (table === mockState.tableRef.members) return mockState.memberships as never;
       if (table === mockState.tableRef.users) return mockState.users as never;
       if (table === mockState.tableRef.workspaces) return mockState.workspaces;
+      if (table === schema.computerHomes) return [];
+      if (table === schema.sharedFolders) return mockState.folders;
+      if (table === schema.folderEntries) return mockState.entries;
       if (table === mockState.tableRef.resourceShares) return mockState.shares;
       throw new Error("Unexpected table in mock db");
     },
@@ -160,6 +165,8 @@ describe("POST /api/workspaces/:id/transfer", () => {
       ["workspaces/ws-proj", [{ key: "workspaces/ws-proj/a.txt", size: 400, lastModified: new Date() }]],
       ["users/u-bob/workspace", [{ key: "users/u-bob/workspace/b.txt", size: 300, lastModified: new Date() }]],
     ]);
+    mockState.folders = [];
+    mockState.entries = [];
     mockState.simulateRaceOnUpdate = false;
     mockState.quotaBytes = 1000;
     mockState.evictMock.mockClear();
@@ -185,6 +192,18 @@ describe("POST /api/workspaces/:id/transfer", () => {
     expect(mockState.shares.map((s) => s.id).sort()).toEqual(["sh-eve", "sh-org"]);
     expect(mockState.shares.every((s) => s.ownerUserId === "u-bob")).toBe(true);
     expect(mockState.evictMock).toHaveBeenCalledWith("ws-proj");
+  });
+
+  it("transfers nested folder grants, removes the new owner's entry and fences old handles", async () => {
+    mockState.folders = [{ id: "fld_draft", workspaceId: "ws-proj", version: "old" }];
+    mockState.entries = [{ folderId: "fld_draft", userId: "u-bob", path: "Docs" }];
+    mockState.shares.push({ resourceType: "folder", resourceId: "fld_draft", ownerUserId: "u-alice", targetType: "user", targetId: "u-eve" });
+    const res = await post("ws-proj", { targetUserId: "u-bob" });
+    expect(res.status).toBe(200);
+    expect(mockState.shares.find((s) => s.resourceId === "fld_draft")?.ownerUserId).toBe("u-bob");
+    expect(mockState.entries).toEqual([]);
+    expect(mockState.folders[0]!.version).not.toBe("old");
+    expect(mockState.evictMock).toHaveBeenCalledWith("fld_draft");
   });
 
   it("rejects Default workspace, self, non-owner, and non-peer transfers", async () => {

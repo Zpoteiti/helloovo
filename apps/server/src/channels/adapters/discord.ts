@@ -74,7 +74,7 @@ export class DiscordAdapter implements ChannelAdapter {
       const user = asRecord(asRecord(data.member).user ?? data.user);
       const channelId = asString(data.channel_id);
       const guildId = asString(data.guild_id);
-      const isGroup = Boolean(guildId);
+      const isGroup = Boolean(guildId) || Number(asRecord(data.channel).type) === 3;
       const displayName =
         asString(user.global_name) || asString(user.username) || "user";
       if (interactionType === 3) {
@@ -262,14 +262,13 @@ export class DiscordAdapter implements ChannelAdapter {
           heartbeat = null;
         }
       },
-      onMessage: (raw, ws, closeAndFinish) => {
+      onMessage: async (raw, ws, closeAndFinish) => {
         let payload: Record<string, unknown>;
         try {
           payload = asRecord(JSON.parse(raw.toString()));
         } catch {
           return;
         }
-        if (typeof payload.s === "number") sequence = payload.s;
         const op = Number(payload.op);
         if (op === 10) {
           const hello = asRecord(payload.d);
@@ -306,8 +305,9 @@ export class DiscordAdapter implements ChannelAdapter {
             eventType === "INTERACTION_CREATE"
           ) {
             const event = this.parseInbound(payload, ctx.credentials);
-            if (event) void Promise.resolve(ctx.onEvent(event)).catch(() => undefined);
+            if (event) await ctx.onEvent(event);
           }
+          if (typeof payload.s === "number") sequence = payload.s;
         } else if (op === 7 || op === 9) {
           closeAndFinish();
         }

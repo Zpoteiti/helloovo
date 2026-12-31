@@ -54,7 +54,7 @@ export async function resolveOrgPeerTransferTarget(
  */
 export async function transferResourceSharesOwnerInTx(
   tx: Pick<Database, "update" | "delete">,
-  resourceType: "workspace" | "device",
+  resourceType: "workspace" | "device" | "folder",
   resourceId: string,
   newOwnerUserId: string,
 ): Promise<void> {

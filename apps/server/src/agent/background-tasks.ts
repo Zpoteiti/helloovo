@@ -109,6 +109,8 @@ export interface ActiveBackgroundTaskHandle {
 
 export interface BackgroundTaskNotice {
   taskId: string;
+  /** Scope progress dispatch to the original invoker when a channel has multiple speakers. */
+  invokerUserId?: string;
   /** Internal delivery identity only. Never included in model or wire payloads. */
   turnToken?: string;
   kind: string;
@@ -127,6 +129,20 @@ export interface BackgroundTaskNotice {
 }
 
 const activeTasks = new Map<string, ActiveBackgroundTaskHandle>();
+const finishingTasks = new Set<Promise<unknown>>();
+let shuttingDown = false;
+export function trackTaskCompletion(work: Promise<unknown>) {
+  finishingTasks.add(work);
+  const finished = () => finishingTasks.delete(work);
+  void work.then(finished, finished);
+}
+
+export async function interruptBackgroundTasksForShutdown() {
+  shuttingDown = true;
+  for (const handle of activeTasks.values()) handle.abort.abort(new Error("server_shutdown"));
+  await Promise.allSettled([...finishingTasks]);
+}
+
 const pendingWakeupsByRun = new Map<string, BackgroundTaskNotice[]>();
 const pendingSteersByTask = new Map<string, string[]>();
 let unregisterTaskHeartbeat: (() => void) | null = null;
@@ -237,6 +253,7 @@ export function countSubagentSteers(taskId: string): number {
 }
 
 export function registerBackgroundTask(handle: ActiveBackgroundTaskHandle): void {
+  if (shuttingDown) handle.abort.abort(new Error("server_shutdown"));
   const previous = activeTasks.get(handle.taskId);
   if (previous?.turnToken && handle.turnToken) {
     if (Number(previous.turnToken) >= Number(handle.turnToken)) {
@@ -824,6 +841,7 @@ export async function checkDueBackgroundTaskNotifications(
     const logTail = rawTail ? extractUtf8Tail(rawTail, BG_EXEC_LOG_TAIL_BYTES) : "";
     const notice: BackgroundTaskNotice = {
       taskId: row.id,
+      invokerUserId: row.userId,
       kind: row.kind,
       role: row.role ?? (row.kind === "exec" ? `exec (${row.targetDevice ?? "server"})` : "Subagent"),
       modelId: row.modelId,

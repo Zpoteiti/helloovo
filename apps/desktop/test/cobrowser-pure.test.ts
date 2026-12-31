@@ -187,6 +187,18 @@ describe("takeover / pause / stop lock and sensitive heuristics", () => {
 });
 
 describe("Co-Browser layout never covers chat", () => {
+  it("uses a host tab viewport without reserving the same width twice", () => {
+    const viewportBounds = { x: 700, y: 44, width: 500, height: 756 };
+    const props = { windowWidth: 1200, windowHeight: 800, widthPercent: 40, visible: true };
+    const layout = computeCobrowserLayout({ ...props, viewportBounds: { ...viewportBounds, hostManaged: true } });
+    expect(layout.reservedRightPx).toBe(0);
+    expect(layout.panel).toEqual(viewportBounds);
+    expect(layout.toolbar).toEqual({ x: 700, y: 44, width: 500, height: 96 });
+    expect(layout.page).toEqual({ x: 700, y: 140, width: 500, height: 660 });
+    const covered = computeCobrowserLayout({ ...props, viewportBounds: { ...viewportBounds, hostManaged: true, width: 0, height: 0 } });
+    expect(covered.toolbar.height + covered.page.height).toBe(0);
+  });
+
   it("reserves right-side space and stacks toolbar above the page view", () => {
     const layout = computeCobrowserLayout({
       windowWidth: 1200,

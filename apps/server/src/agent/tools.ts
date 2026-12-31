@@ -1,9 +1,16 @@
-import { isUtf8 } from "node:buffer";
+import { INTERACTIVE_CHANGES, type FolderMount } from "@helloovo/shared";
+import { folderChildren, folderTree } from "../workspaces/folder-access.js";
+import {
+  changeTextFile, rememberRead, resolveCloudWorkspaceTarget, saveToolArtifact, targetKey, type ResolvedCloudWorkspace,
+} from "./computer-files.js";
+export { normalizeCloudWorkspacePath } from "./computer-files.js";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { checkMountAccess, type ComputerScope } from "./computer-scope.js";
+import { isSettingsFile, prepareSettingsFile } from "../settings/virtual-file.js";
+import { runTerminalCommand } from "./terminals.js";
 import { isSandboxNotFoundError } from "./execution-helpers.js";
 import { jsonSchema, tool, type ToolResultPart, type ToolSet } from "ai";
-import { applySmartEdit, withFileMutationLock } from "./edit-format.js";
 import {
   describeToolMedia,
   extractCobrowserScreenshot,
@@ -33,13 +40,14 @@ import {
   ASK_QUESTION_MIN_QUESTIONS,
   ASK_QUESTION_TOOL_DESCRIPTION,
   ASK_QUESTION_TOOL_NAME,
+  CLOUD_TARGET,
   MAX_TODO_ITEMS,
   OVO_TARGET_DEVICE_PARAM,
   extractOvoTargetDevice,
   formatAskQuestionAnswers,
   formatTodoSummary,
   isNoActionChannel,
-  isReservedCloudTarget,
+  parseComputerTarget,
   normalizeAskQuestions,
   normalizeTodoItems,
   stripOvoTargetDevice,
@@ -62,10 +70,6 @@ import { SANDBOX_DEFAULT_MOUNT_PATH } from "./sandbox-sync.js";
 import type { WorkspaceStorage } from "../storage/index.js";
 
 export const EXEC_AUTO_BACKGROUND_MS = 30_000;
-import {
-  WorkspaceQuotaExceededError,
-  assertWorkspaceQuota,
-} from "../storage/quota.js";
 import {
   buildReadNotFoundMessage,
   findUniqueLookalikePath,
@@ -99,11 +103,6 @@ import {
   searchMemoryChunks,
   updateMemoryDocument,
 } from "../memory/service.js";
-import {
-  invalidateSkillsIndex,
-  shouldInvalidateSkillsForPath,
-} from "../skills/registry.js";
-import { invalidateWorkspaceArchive } from "./workspace-archive-cache.js";
 import {
   executeFileTransfer,
   type FileTransferInput,
@@ -165,9 +164,11 @@ export interface ToolContext {
   permissionMode: PermissionMode;
   unattended: boolean;
   triggerSource: TriggerSource;
+  computer?: ComputerScope;
   workspaceId?: string;
   workspacePrefix: string;
   mountedWorkspaces?: Array<{
+    folder?: FolderMount;
     workspaceId: string;
     name: string;
     ownerUserId: string;
@@ -279,7 +280,7 @@ export interface ToolContext {
     cwd?: string;
     timeoutSeconds: number;
     notifyAfterSeconds?: number;
-    targetDevice: string | null;
+    targetDevice: string;
     toolCallId: string;
     adopted?: {
       promise: Promise<SandboxExecResult>;
@@ -296,6 +297,8 @@ export interface ToolContext {
     error?: { code: string; message: string };
   }>;
   autoBackgroundMs?: number;
+  /** Bind a paired device to its current owner and ID before permission checks. */
+  bindDevice?: (selector: string, operation: string) => Promise<string>;
   callDeviceBuiltin?: (
     targetDevice: string,
     toolName: string,
@@ -312,6 +315,7 @@ export interface ToolContext {
   supportsPdf?: boolean;
   /** True for group-chat channel mirrors: personal memory is hard-forbidden. */
   isGroupChannel?: boolean;
+  isSubagent?: boolean;
   /** True for scheduled Dream runs: permits memory_update_doc (never Soul). */
   isDreamRun?: boolean;
   /** Verify the signed target after canonical resolution, even if current policy would allow it. */
@@ -332,7 +336,7 @@ function isOkResult(result: unknown): boolean {
 }
 
 export async function offloadToolResult(
-  ctx: Pick<ToolContext, "workspacePrefix" | "storage">,
+  ctx: Pick<ToolContext, "workspacePrefix" | "storage" | "computer">,
   toolCallId: string,
   toolName: string,
   result: unknown,
@@ -342,7 +346,7 @@ export async function offloadToolResult(
 }
 
 async function offloadPlainResult(
-  ctx: Pick<ToolContext, "workspacePrefix" | "storage">,
+  ctx: Pick<ToolContext, "workspacePrefix" | "storage" | "computer">,
   toolCallId: string,
   toolName: string,
   result: unknown,
@@ -353,8 +357,13 @@ async function offloadPlainResult(
   const bytes = Buffer.byteLength(serialized, "utf8");
   if (bytes <= OFFLOAD_THRESHOLD_BYTES) return result;
   const safeId = toolCallId.replace(/[^A-Za-z0-9_-]/g, "_");
-  const key = `${ctx.workspacePrefix}/.offload/${safeId}.txt`;
-  await ctx.storage.write(key, serialized, "text/plain");
+  try {
+    await saveToolArtifact(ctx, ".offload/" + safeId + ".txt", serialized);
+  } catch (error) {
+    console.warn("[tools] unable to save large result", error);
+    return { offloaded: false, truncated: true, bytes, preview: serialized.slice(0, 4096),
+      warning: "The operation finished but its full output could not be saved." };
+  }
   const savedPath = `${SANDBOX_DEFAULT_MOUNT_PATH}/.offload/${safeId}.txt`;
   return {
     offloaded: true,
@@ -377,119 +386,6 @@ function summaryOf(result: unknown): string {
   }
 }
 
-export function normalizeCloudWorkspacePath(rawPath: string): string {
-  let clean = rawPath.trim().replace(/\\/g, "/");
-  if (/^\/workspaces\/default(?:\/|$)/.test(clean)) {
-    clean = clean.slice("/workspaces/default".length);
-  }
-  return clean.replace(/^\.?\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
-}
-
-interface ResolvedCloudWorkspace {
-  workspaceId?: string;
-  storagePrefix: string;
-  mountPath: string;
-  writable: boolean;
-  ownerUserId: string;
-  isDefault: boolean;
-  relPath: string;
-  displayPath: string;
-}
-
-type CloudWorkspaceResolveResult =
-  | { ok: true; target: ResolvedCloudWorkspace }
-  | { ok: false; code: "invalid_path" | "workspace_not_found"; message: string };
-
-function defaultMountEntry(ctx: Pick<ToolContext, "workspaceId" | "workspacePrefix" | "userId">) {
-  return {
-    workspaceId: ctx.workspaceId,
-    name: "Default",
-    ownerUserId: ctx.userId,
-    storagePrefix: ctx.workspacePrefix,
-    mountPath: "/workspaces/default",
-    writable: true,
-    isDefault: true,
-  };
-}
-
-function resolveCloudWorkspaceTarget(
-  ctx: Pick<ToolContext, "workspaceId" | "workspacePrefix" | "userId" | "mountedWorkspaces">,
-  rawPath: string,
-): CloudWorkspaceResolveResult {
-  const normalizedRaw = rawPath.trim().replace(/\\/g, "/");
-  const list =
-    ctx.mountedWorkspaces && ctx.mountedWorkspaces.length > 0
-      ? ctx.mountedWorkspaces
-      : [defaultMountEntry(ctx)];
-
-  if (normalizedRaw === "/workspaces" || normalizedRaw === "/workspaces/") {
-    return {
-      ok: false,
-      code: "workspace_not_found",
-      message: `Choose a mounted workspace path instead of /workspaces root. Mounted workspaces: ${list.map((w) => `${w.mountPath} (${w.writable ? "rw" : "ro"})`).join(", ")}`,
-    };
-  }
-  if (normalizedRaw.startsWith("/workspaces/")) {
-    const rest = normalizedRaw.slice("/workspaces/".length);
-    const slashIdx = rest.indexOf("/");
-    const slug = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
-    const rawRel = slashIdx === -1 ? "" : rest.slice(slashIdx + 1);
-    const mountPath = `/workspaces/${slug}`;
-    const ws = list.find((item) => item.mountPath === mountPath);
-    if (!ws) {
-      return {
-        ok: false,
-        code: "workspace_not_found",
-        message: `Workspace mount "${mountPath}" is not mounted. Creating folders directly under /workspaces/ does not create a persistent workspace. Mounted workspaces: ${list.map((w) => `${w.mountPath} (${w.writable ? "rw" : "ro"})`).join(", ")}`,
-      };
-    }
-    const relPath = rawRel.replace(/^\.?\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
-    if (relPath.split("/").some((seg) => seg === "..")) {
-      return { ok: false, code: "invalid_path", message: "Invalid workspace path" };
-    }
-    return {
-      ok: true,
-      target: {
-        workspaceId: ws.workspaceId,
-        storagePrefix: ws.storagePrefix,
-        mountPath: ws.mountPath,
-        writable: ws.writable,
-        ownerUserId: ws.ownerUserId,
-        isDefault: ws.isDefault,
-        relPath,
-        displayPath: ws.isDefault ? relPath : (relPath ? `${ws.mountPath}/${relPath}` : ws.mountPath),
-      },
-    };
-  }
-
-  const relPath = normalizeCloudWorkspacePath(normalizedRaw);
-  if (relPath.split("/").some((seg) => seg === "..")) {
-    return { ok: false, code: "invalid_path", message: "Invalid workspace path" };
-  }
-  const def = list.find((item) => item.isDefault) ?? defaultMountEntry(ctx);
-  return {
-    ok: true,
-    target: {
-      workspaceId: def.workspaceId,
-      storagePrefix: def.storagePrefix,
-      mountPath: def.mountPath,
-      writable: def.writable,
-      ownerUserId: def.ownerUserId,
-      isDefault: true,
-      relPath,
-      displayPath: relPath,
-    },
-  };
-}
-
-function targetKey(target: ResolvedCloudWorkspace, relPath = target.relPath): string {
-  const clean = relPath.replace(/^\.?\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
-  if (!clean || clean.split("/").some((seg) => seg === "..")) {
-    throw Object.assign(new Error("Invalid workspace path"), { code: "invalid_path" });
-  }
-  return `${target.storagePrefix}/${clean}`;
-}
-
 function relativeToStoragePrefix(storagePrefix: string, key: string): string {
   const prefix = `${storagePrefix}/`;
   return key.startsWith(prefix) ? key.slice(prefix.length) : key;
@@ -504,6 +400,7 @@ type ToolExecute = (
   input: unknown,
   opts: {
     toolCallId: string;
+    targetDevice: string | null;
     signal?: AbortSignal;
     secretValues?: Record<string, string>;
   },
@@ -513,7 +410,7 @@ const MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024;
 const ALLOWED_SCREENSHOT_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 
 async function persistScreenshotImage(
-  ctx: Pick<ToolContext, "workspaceId" | "workspacePrefix" | "storage">,
+  ctx: Pick<ToolContext, "workspaceId" | "workspacePrefix" | "storage" | "computer">,
   toolCallId: string,
   shot: ExtractedScreenshot,
 ): Promise<ToolResultImage[] | undefined> {
@@ -525,7 +422,6 @@ async function persistScreenshotImage(
   const safeId = toolCallId.replace(/[^A-Za-z0-9_-]/g, "_");
   const ext = shot.format === "png" ? "png" : "jpg";
   const relPath = `.screenshots/${safeId}.${ext}`;
-  const key = `${ctx.workspacePrefix}/${relPath}`;
   try {
     // Reject oversized base64 payloads before decoding into a Buffer.
     if (shot.data.length > Math.ceil((MAX_SCREENSHOT_BYTES * 4) / 3) + 4) {
@@ -534,7 +430,7 @@ async function persistScreenshotImage(
     }
     const bytes = Buffer.from(shot.data, "base64");
     if (bytes.byteLength === 0 || bytes.byteLength > MAX_SCREENSHOT_BYTES) return undefined;
-    await ctx.storage.write(key, bytes, shot.mime);
+    await saveToolArtifact(ctx, relPath, bytes, shot.mime);
     const width = typeof shot.metadata.width === "number" ? shot.metadata.width : undefined;
     const height = typeof shot.metadata.height === "number" ? shot.metadata.height : undefined;
     return [
@@ -558,11 +454,12 @@ async function finalizeAndEmit(
   toolName: string,
   result: unknown,
   startedAt: number,
+  virtual = false,
 ): Promise<unknown> {
   const media = describeToolMedia(result);
   const images = media?.shot ? await persistScreenshotImage(ctx, toolCallId, media.shot) : undefined;
   if (images?.length) ctx.recordToolImages?.(toolCallId, images);
-  const offloaded = media ? result : await offloadPlainResult(ctx, toolCallId, toolName, result);
+  const offloaded = media || virtual || ctx.isGroupChannel ? result : await offloadPlainResult(ctx, toolCallId, toolName, result);
   ctx.emit({
     type: "tool_result",
     toolCallId,
@@ -574,6 +471,10 @@ async function finalizeAndEmit(
   });
   return offloaded;
 }
+
+const COMPUTER_TOOLS = new Set(["exec", "read_file", "write_file", "edit_file", "glob", "grep"]);
+const TARGET_HINT = 'Set ovo_target_device to "cloud" or an authorized paired device name or ID.';
+const MCP_TARGET_HINT = 'For MCP tools, omit ovo_target_device or specify a paired device. Use computer tools with ovo_target_device="cloud" for cloud files and commands.';
 
 async function executeWithPolicy(
   ctx: ToolContext,
@@ -594,13 +495,46 @@ async function executeWithPolicy(
   const fail = (code: string, message: string) =>
     finalizeAndEmit(ctx, toolCallId, toolName, errorResult(code, message), started);
   const policyName = opts.unwrappedName ?? toolName;
+  const interactive = INTERACTIVE_CHANGES.has(policyName);
+  if (interactive && (ctx.isGroupChannel || ctx.isSubagent || ctx.unattended || ctx.permissionMode === "plan")) {
+    return fail("forbidden", "This change requires an interactive private chat.");
+  }
   const rawPolicyArgs = opts.unwrappedArgs ?? args;
-  const extracted = extractOvoTargetDevice(rawPolicyArgs);
-  const policyArgs = extracted.args;
-  const targetDevice = opts.targetDevice === undefined
-    ? extracted.targetDevice
-    : opts.targetDevice && !isReservedCloudTarget(opts.targetDevice) ? opts.targetDevice.trim() : null;
-  if (policyName === "exec" && !targetDevice) {
+  const { args: policyArgs, targetDevice: requested } = extractOvoTargetDevice(rawPolicyArgs);
+  let targetDevice = opts.targetDevice === undefined ? requested : opts.targetDevice;
+  if (COMPUTER_TOOLS.has(policyName) && !targetDevice) {
+    return fail("validation_error", TARGET_HINT);
+  }
+  if (toolName === "file_transfer" &&
+      (!parseComputerTarget(args.src_device) || !parseComputerTarget(args.dst_device))) {
+    return fail("validation_error", 'Set both src_device and dst_device to "cloud" or an authorized paired device.');
+  }
+  if (toolName === "tool_search" && OVO_TARGET_DEVICE_PARAM in args && (!targetDevice || targetDevice === CLOUD_TARGET)) {
+    return fail("validation_error", MCP_TARGET_HINT);
+  }
+  if (ctx.isGroupChannel && (targetDevice && targetDevice !== CLOUD_TARGET || toolName === "file_transfer" ||
+      (COMPUTER_TOOLS.has(policyName) && policyName !== "exec"))) {
+    return fail("forbidden", "Private computers and transfers are unavailable in group chats.");
+  }
+  try {
+    if (ctx.bindDevice) {
+      if (COMPUTER_TOOLS.has(toolName) && targetDevice && targetDevice !== CLOUD_TARGET) {
+        targetDevice = await ctx.bindDevice(targetDevice, toolName);
+      }
+      if (toolName === "file_transfer") {
+        for (const field of ["src_device", "dst_device"] as const) {
+          const selector = parseComputerTarget(policyArgs[field])!;
+          policyArgs[field] = selector === CLOUD_TARGET ? selector
+            : await ctx.bindDevice(selector, field === "src_device" ? "read_file" : "write_file");
+        }
+      }
+    }
+  } catch (error) {
+    const { code } = asRecord(error);
+    return fail(typeof code === "string" ? code : "device_offline", error instanceof Error ? error.message : String(error));
+  }
+  const cloudExec = toolName === "exec" && targetDevice === CLOUD_TARGET;
+  if (cloudExec) {
     if (!ctx.sandboxProvider.enabled) {
       return fail("sandbox_disabled", "Cloud sandbox is not configured; pass ovo_target_device for a paired device.");
     }
@@ -626,32 +560,53 @@ async function executeWithPolicy(
     toolName: policyName,
     args: policyArgs,
     targetDevice,
-    isolatedSandbox: policyName === "exec" && !targetDevice,
+    isolatedSandbox: cloudExec,
     unattended: ctx.unattended,
     isDreamRun: ctx.isDreamRun,
     managedRules: ctx.managedRules,
     savedApprovals: ctx.savedApprovals,
   });
   if (decision.verdict === "deny") return fail("forbidden", decision.reason);
-  const requiresSecret = opts.requiresSecret === true && (opts.secretFields?.length ?? 0) > 0;
+  let virtual: Awaited<ReturnType<typeof prepareSettingsFile>> | undefined;
+  if (targetDevice === CLOUD_TARGET && ["read_file", "write_file", "edit_file"].includes(toolName) && isSettingsFile(policyArgs.path)) {
+    if (ctx.isGroupChannel || ctx.isSubagent || ctx.unattended || (toolName !== "read_file" && ctx.permissionMode === "plan")) {
+      return fail("forbidden", "Settings require an interactive private chat.");
+    }
+    try {
+      virtual = await prepareSettingsFile(ctx.userId, toolName, policyArgs, ctx.resumingApproval);
+    } catch (error) {
+      const { code } = asRecord(error);
+      return fail(typeof code === "string" ? code : "validation_error", error instanceof Error ? error.message : "Invalid settings");
+    }
+  }
+  const secretFields = virtual?.secretFields ?? (opts.requiresSecret ? opts.secretFields : undefined);
+  const requiresSecret = Boolean(secretFields?.length);
   if (requiresSecret && ctx.unattended) {
     return fail("forbidden", "Secret input requires an interactive approval");
   }
   let secretValues: Record<string, string> | undefined;
-  if (decision.verdict === "ask" || requiresSecret || ctx.resumingApproval) {
+  if (decision.verdict === "ask" || requiresSecret || interactive || virtual?.sensitive || ctx.resumingApproval) {
     const approval = await ctx.requestApproval({
       toolCallId,
       toolName: policyName,
       targetDevice,
-      args: policyArgs,
-      ...(requiresSecret ? { requiresSecret: true, secretFields: opts.secretFields } : {}),
+      args: virtual?.approvalArgs ?? policyArgs,
+      ...(requiresSecret ? { requiresSecret: true, secretFields } : {}),
     });
     if (!approval.approved) return fail("approval_denied", approval.reason ?? "Rejected by user");
     secretValues = approval.secretValues;
   }
   try {
-    const result = await handler(args, {
+    if (virtual) {
+      const saved = await virtual.execute(secretValues);
+      return finalizeAndEmit(ctx, toolCallId, toolName, saved, started, true);
+    }
+    if (ctx.computer && targetDevice === CLOUD_TARGET && COMPUTER_TOOLS.has(toolName)) {
+      await checkMountAccess(ctx.computer);
+    }
+    const result = await handler(policyArgs, {
       toolCallId,
+      targetDevice,
       signal: opts.abortSignal,
       secretValues,
     });
@@ -687,8 +642,8 @@ function frozenTool(
 
 const TARGET_DEVICE_PROP = {
   type: "string",
-  description:
-    'Optional paired device name or ID via ovo_target_device. Leave empty or pass "server" (reserved: server/cloud/sandbox) to run in the cloud.',
+  minLength: 1,
+  description: TARGET_HINT,
 };
 
 function createRoutedHandler(
@@ -698,8 +653,10 @@ function createRoutedHandler(
   deviceArgMapper?: (args: Record<string, unknown>) => Record<string, unknown>,
 ): ToolExecute {
   return async (input, opts) => {
-    const { targetDevice, args } = extractOvoTargetDevice(asRecord(input));
-    if (!targetDevice) {
+    const { targetDevice } = opts;
+    const args = asRecord(input);
+    if (!targetDevice) return errorResult("validation_error", TARGET_HINT);
+    if (targetDevice === CLOUD_TARGET) {
       return cloudHandler(args, opts);
     }
     if (!ctx.callDeviceBuiltin) {
@@ -711,19 +668,6 @@ function createRoutedHandler(
     const mapped = deviceArgMapper ? deviceArgMapper(args) : args;
     return ctx.callDeviceBuiltin(targetDevice, toolName, mapped);
   };
-}
-
-async function afterCloudFileWrite(
-  ctx: Pick<ToolContext, "userId" | "storage" | "workspacePrefix" | "onCloudFileWrite">,
-  target: Pick<ResolvedCloudWorkspace, "storagePrefix" | "isDefault">,
-  relPath: string,
-  content: string,
-): Promise<void> {
-  await invalidateWorkspaceArchive(target.storagePrefix).catch((err) => console.warn("[tools] archive invalidate failed", err));
-  if (target.isDefault && shouldInvalidateSkillsForPath(relPath)) {
-    await invalidateSkillsIndex(ctx.userId, ctx.storage, target.storagePrefix);
-  }
-  await ctx.onCloudFileWrite?.(relPath, content, target.storagePrefix).catch((err) => console.warn(`[tools] mirror cloud write failed path=${relPath}`, err));
 }
 
 function unsupportedPdf(path: string, sizeBytes: number) {
@@ -757,8 +701,9 @@ function inlineFile(
 
 type ExecRequest = Parameters<NonNullable<ToolContext["runBackgroundExec"]>>[0];
 
-async function runCloudCommand(ctx: ToolContext, request: ExecRequest) {
+async function runCloudCommand(ctx: ToolContext, request: ExecRequest, signal?: AbortSignal) {
   const { command, cwd, timeoutSeconds } = request;
+  signal?.throwIfAborted();
   const options = { workingDirectory: cwd ?? SANDBOX_DEFAULT_MOUNT_PATH, timeoutSeconds };
   const acquire = async () => {
     const sandbox = await ctx.getSandbox();
@@ -771,27 +716,39 @@ async function runCloudCommand(ctx: ToolContext, request: ExecRequest) {
     return acquire();
   };
   const finish = async (result: SandboxExecResult) => {
-    await ctx.afterSandboxExec?.().catch((err) => console.warn("[tools] post-exec sandbox sync failed", err));
+    try {
+      await ctx.afterSandboxExec?.();
+    } catch (err) {
+      console.warn("[tools] post-exec sandbox sync failed", err);
+      const copies = asRecord(err).conflictCopies;
+      return { ...result, executed: true, ...(Array.isArray(copies) && { conflictCopies: copies }),
+        ...errorResult("sync_failed", "Command ran, but some changes could not be saved. Check files before retrying.") };
+    }
     const error = classifyExecWorkdirError(result, cwd);
     return error ? { ...result, ok: false, error } : result;
   };
 
   const waitMs = Math.max(0, ctx.autoBackgroundMs ?? EXEC_AUTO_BACKGROUND_MS);
   const start = async (sandbox: SandboxInstance) => {
-    if (!ctx.runBackgroundExec) return sandbox.exec(command, options);
+    signal?.throwIfAborted();
+    if (!ctx.runBackgroundExec) return sandbox.exec(command, { ...options, signal });
 
     const live = createLiveOutputTail();
     const abort = new AbortController();
+    const cancel = () => abort.abort(signal?.reason);
+    signal?.addEventListener("abort", cancel, { once: true });
     const promise = sandbox.exec(command, {
       ...options,
       signal: abort.signal,
       onStdout: live.appendStdout,
       onStderr: live.appendStderr,
     });
+    const detach = () => signal?.removeEventListener("abort", cancel);
+    void promise.then(detach, detach);
     const timer = new AbortController();
     try {
       const result = await Promise.race([promise, delay(waitMs, undefined, { signal: timer.signal })]);
-      return result ?? { promise, abort, getOutput: live.joined };
+      return result ?? { promise, abort, getOutput: live.joined, detach };
     } finally {
       timer.abort();
     }
@@ -812,6 +769,7 @@ async function runCloudCommand(ctx: ToolContext, request: ExecRequest) {
   // Transfer the exact promise. If the slot was refused, keep waiting inline.
   const adopted = await ctx.runBackgroundExec!({ ...request, adopted: outcome });
   if (!adopted.ok) return finish(await outcome.promise);
+  outcome.detach();
   return {
     ...adopted,
     autoBackgrounded: true,
@@ -832,6 +790,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     const offset = typeof args.offset === "number" ? args.offset : undefined;
     const limit = typeof args.limit === "number" ? args.limit : undefined;
 
+    let tree: Awaited<ReturnType<typeof folderTree>> | undefined;
     const listDirEntries = async (dirRel: string) => {
       const prefix = dirRel ? `${target.storagePrefix}/${dirRel}` : target.storagePrefix;
       const objects = await ctx.storage.list(prefix, { limit: 2000 });
@@ -851,6 +810,10 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
           seen.set(remainder, false);
         }
       }
+      if (ctx.computer && target.workspaceId) {
+        tree ??= await folderTree(target);
+        for (const dir of folderChildren(tree, dirRel, target.isDefault)) seen.set(dir.name + "/", true);
+      }
       return [...seen.entries()]
         .sort((a, b) => Number(b[1]) - Number(a[1]) || a[0].localeCompare(b[0]))
         .map(([name]) => name);
@@ -866,7 +829,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
 
     if (!cleanedPath || rawPath === "." || rawPath.endsWith("/")) {
       const entries = await listDirEntries(cleanedPath);
-      if (cleanedPath && entries.length === 0) {
+      if (cleanedPath && entries.length === 0 && !tree?.sources.some(s => s.path === cleanedPath)) {
         const recoveredDir = await findUniqueLookalikePath(cleanedPath, listDirEntries);
         if (recoveredDir) {
           const recoveredEntries = await listDirEntries(recoveredDir);
@@ -894,7 +857,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     let data = await ctx.storage.read(targetKey(target, cleanedPath));
     if (!data) {
       const dirEntries = await listDirEntries(cleanedPath);
-      if (dirEntries.length > 0) {
+      if (dirEntries.length > 0 || tree?.sources.some(s => s.path === cleanedPath)) {
         return formatDirectoryPage(formatTargetPath(target, cleanedPath), dirEntries, {
           offset,
           limit,
@@ -926,6 +889,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       return errorResult("not_found", message);
     }
 
+    await rememberRead(ctx, targetKey(target, effectivePath), data);
     const ext = path.posix.extname(effectivePath.toLowerCase());
     if (ext === ".pdf") {
       if (isPdfEncrypted(data)) return encryptedPdf(effectivePath);
@@ -994,7 +958,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         limit: { type: "number" },
         ovo_target_device: TARGET_DEVICE_PROP,
       },
-      required: ["path"],
+      required: ["path", OVO_TARGET_DEVICE_PARAM],
       additionalProperties: false,
     } as never),
     execute: async (input, execOpts) => {
@@ -1050,78 +1014,27 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         content: { type: "string" },
         ovo_target_device: TARGET_DEVICE_PROP,
       },
-      required: ["path", "content"],
+      required: ["path", "content", OVO_TARGET_DEVICE_PARAM],
       additionalProperties: false,
     },
     createRoutedHandler(ctx, "write_file", async (input) => {
       const args = asRecord(input);
       const filePath = String(args.path ?? "");
       const content = String(args.content ?? "");
-      const resolved = resolveCloudWorkspaceTarget(ctx, filePath);
-      if (!resolved.ok) {
-        return errorResult(resolved.code, resolved.message);
-      }
-      const target = resolved.target;
-      if (!target.writable) {
-        return errorResult(
-          "read_only_workspace",
-          `Workspace "${target.mountPath}" is read-only.`,
-        );
-      }
-      if (!target.relPath) {
-        return errorResult("invalid_path", "Invalid workspace path");
-      }
-      const key = targetKey(target);
-      return withFileMutationLock(key, async () => {
-        const existing = await ctx.storage.read(key);
-        let finalContent = content;
-        if (existing) {
-          if (!isUtf8(existing)) {
-            return errorResult(
-              "invalid_utf8",
-              `File is not valid UTF-8 and was left unchanged: ${filePath}`,
-            );
-          }
-          const hasBom =
-            existing.byteLength >= 3 &&
-            existing[0] === 0xef &&
-            existing[1] === 0xbb &&
-            existing[2] === 0xbf;
-          if (hasBom) {
-            finalContent = `\uFEFF${content.replace(/^\uFEFF/, "")}`;
-          }
-        }
-        const byteLength = Buffer.byteLength(finalContent, "utf8");
-        try {
-          await assertWorkspaceQuota({
-            ownerUserId: target.ownerUserId,
-            storage: ctx.storage,
-            newBytes: byteLength,
-            existingKey: key,
-          });
-        } catch (err) {
-          if (err instanceof WorkspaceQuotaExceededError) {
-            return errorResult(err.code, err.message);
-          }
-          throw err;
-        }
-        await ctx.storage.write(key, finalContent, "text/plain");
-        await afterCloudFileWrite(ctx, target, target.relPath, finalContent);
-        return { ok: true, path: target.displayPath, bytes: byteLength };
-      });
+      return changeTextFile(ctx, filePath, { content });
     }),
   );
 
   const fileTransferTool = frozenTool(
     ctx,
     "file_transfer",
-    "Copy or move a file or entire folder recursively between the cloud workspace ('server') and any online paired device (or between two devices).",
+    "Copy or move a file or entire folder recursively between the cloud workspace ('cloud') and any online paired device (or between two devices).",
     {
       type: "object",
       properties: {
         src_device: {
           type: "string",
-          description: "Source site: 'server' or an online paired device name/owner/id.",
+          description: "Source must be 'cloud' or an online paired device name, owner/name or ID.",
         },
         src_path: {
           type: "string",
@@ -1129,7 +1042,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         },
         dst_device: {
           type: "string",
-          description: "Destination site: 'server' or an online paired device name/owner/id.",
+          description: "Destination must be 'cloud' or an online paired device name, owner/name or ID.",
         },
         dst_path: {
           type: "string",
@@ -1138,7 +1051,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         mode: {
           type: "string",
           enum: ["copy", "move"],
-          description: "Defaults to 'copy'. 'move' currently supports server sources only.",
+          description: "Defaults to 'copy'. 'move' currently supports cloud sources only.",
         },
         overwrite: {
           type: "boolean",
@@ -1185,7 +1098,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         },
         ovo_target_device: TARGET_DEVICE_PROP,
       },
-      required: ["path", "old_text", "new_text"],
+      required: ["path", "old_text", "new_text", OVO_TARGET_DEVICE_PARAM],
       additionalProperties: false,
     },
     createRoutedHandler(
@@ -1197,54 +1110,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         const oldText = String(args.old_text ?? "");
         const newText = String(args.new_text ?? "");
         const replaceAll = args.replace_all === true;
-        const resolved = resolveCloudWorkspaceTarget(ctx, filePath);
-        if (!resolved.ok) {
-          return errorResult(resolved.code, resolved.message);
-        }
-        const target = resolved.target;
-        if (!target.writable) {
-          return errorResult(
-            "read_only_workspace",
-            `Workspace "${target.mountPath}" is read-only.`,
-          );
-        }
-        if (!target.relPath) {
-          return errorResult("invalid_path", "Invalid workspace path");
-        }
-        const key = targetKey(target);
-        return withFileMutationLock(key, async () => {
-          const data = await ctx.storage.read(key);
-          if (!data) return errorResult("not_found", `File not found: ${filePath}`);
-          if (!isUtf8(data)) {
-            return errorResult(
-              "invalid_utf8",
-              `File is not valid UTF-8 and was left unchanged: ${filePath}`,
-            );
-          }
-          const current = data.toString("utf8");
-          const applied = applySmartEdit(current, oldText, newText, filePath, { replaceAll });
-          if (!applied.ok) {
-            return errorResult(applied.code, applied.message);
-          }
-          try {
-            await assertWorkspaceQuota({
-              ownerUserId: target.ownerUserId,
-              storage: ctx.storage,
-              newBytes: Buffer.byteLength(applied.updated, "utf8"),
-              existingKey: key,
-            });
-          } catch (err) {
-            if (err instanceof WorkspaceQuotaExceededError) {
-              return errorResult(err.code, err.message);
-            }
-            throw err;
-          }
-          await ctx.storage.write(key, applied.updated, "text/plain");
-          await afterCloudFileWrite(ctx, target, target.relPath, applied.updated);
-          return replaceAll
-            ? { ok: true, path: target.displayPath, replaced: true, replacements: applied.replacements }
-            : { ok: true, path: target.displayPath, replaced: true };
-        });
+        return changeTextFile(ctx, filePath, { oldText, newText, replaceAll });
       },
       (args) => ({
         path: args.path,
@@ -1274,7 +1140,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         },
         ovo_target_device: TARGET_DEVICE_PROP,
       },
-      required: ["pattern"],
+      required: ["pattern", OVO_TARGET_DEVICE_PARAM],
       additionalProperties: false,
     },
     createRoutedHandler(
@@ -1352,7 +1218,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         },
         ovo_target_device: TARGET_DEVICE_PROP,
       },
-      required: ["pattern"],
+      required: ["pattern", OVO_TARGET_DEVICE_PARAM],
       additionalProperties: false,
     },
     createRoutedHandler(
@@ -1480,6 +1346,10 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       properties: {
         command: { type: "string" },
         cwd: { type: "string" },
+        terminal_id: {
+          type: "string",
+          description: "For a visible collaborative shell on cloud, pass 'new' or a terminal ID handed to you in this chat. The user can take over at any time. Do not replay unconfirmed input. Omit for ordinary commands.",
+        },
         timeout_seconds: {
           type: "number",
           description:
@@ -1496,15 +1366,17 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         },
         ovo_target_device: TARGET_DEVICE_PROP,
       },
-      required: ["command"],
+      required: ["command", OVO_TARGET_DEVICE_PARAM],
       additionalProperties: false,
     },
     async (input, opts) => {
-      const { targetDevice, args } = extractOvoTargetDevice(asRecord(input));
+      const { targetDevice } = opts;
+      if (!targetDevice) return errorResult("validation_error", TARGET_HINT);
+      const args = asRecord(input);
       const command = String(args.command ?? "");
       const cwd = args.cwd ? String(args.cwd) : undefined;
       const isBackground = args.background === true;
-      const isCloudTarget = !targetDevice;
+      const isCloudTarget = targetDevice === CLOUD_TARGET;
       const maxTimeout =
         isBackground || (isCloudTarget && ctx.runBackgroundExec) ? 1800 : 600;
       const timeoutSeconds = Math.min(
@@ -1524,8 +1396,24 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         targetDevice,
         toolCallId: opts.toolCallId,
       };
+      if (args.terminal_id !== undefined) {
+        if (typeof args.terminal_id !== "string" || !isCloudTarget || isBackground || ctx.unattended ||
+            ctx.isSubagent || ctx.isGroupChannel || ctx.computer?.audience !== "personal" || ctx.permissionMode === "plan") {
+          return errorResult("forbidden", "Shared terminals require a private, interactive cloud command.");
+        }
+        const result = await runTerminalCommand(await ctx.getSandbox(), ctx.computer, ctx.conversationId,
+          { ...request, id: args.terminal_id }, opts.signal);
+        if (!result.executed) return result;
+        try {
+          await ctx.afterSandboxExec?.();
+        } catch (error) {
+          console.warn("[terminal] could not confirm save", error);
+          return { ...result, ...errorResult("sync_failed", "Inspect the terminal and saved files. Do not repeat the command.") };
+        }
+        return result;
+      }
       if (isBackground && ctx.runBackgroundExec) return ctx.runBackgroundExec(request);
-      if (isCloudTarget) return runCloudCommand(ctx, request);
+      if (isCloudTarget) return runCloudCommand(ctx, request, opts.signal);
       if (!ctx.callDeviceBuiltin) {
         return errorResult(
           "device_offline",
@@ -2118,10 +2006,8 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       required: ["query"],
       additionalProperties: false,
     },
-    async (input) => {
-      const raw = asRecord(input);
-      const { targetDevice } = extractOvoTargetDevice(raw);
-      const args = stripOvoTargetDevice(raw);
+    async (input, { targetDevice }) => {
+      const args = asRecord(input);
       const tools = ctx.mcpSearchTools
         ? await ctx.mcpSearchTools(String(args.query ?? ""), targetDevice ?? undefined)
         : [];
@@ -2147,17 +2033,32 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       const raw = asRecord(input);
       let toolName = String(raw.tool_name ?? "");
       let { targetDevice } = extractOvoTargetDevice(raw);
-      const unwrappedArgs = stripOvoTargetDevice(asRecord(raw.arguments));
-      if (toolName && ctx.resolveMcpTool) {
-        const resolved = await ctx.resolveMcpTool(toolName, targetDevice ?? undefined);
-        if (resolved) {
-          toolName = resolved.toolName;
-          if (resolved.targetDevice !== undefined) {
-            targetDevice = resolved.targetDevice;
+      if (OVO_TARGET_DEVICE_PARAM in raw && (!targetDevice || targetDevice === CLOUD_TARGET)) {
+        return finalizeAndEmit(ctx, execOpts.toolCallId, "call_tool", errorResult("validation_error", MCP_TARGET_HINT), Date.now());
+      }
+      const unwrappedArgs = stripOvoTargetDevice({ ...asRecord(raw.arguments) });
+      try {
+        if (toolName && ctx.resolveMcpTool) {
+          const resolved = await ctx.resolveMcpTool(toolName, targetDevice ?? undefined);
+          if (resolved) {
+            toolName = resolved.toolName;
+            if (resolved.targetDevice !== undefined) targetDevice = resolved.targetDevice;
           }
         }
+        if (ctx.bindDevice && toolName.startsWith("ovo_mcp_") && typeof unwrappedArgs.targetDevice === "string" && unwrappedArgs.targetDevice.trim()) {
+          unwrappedArgs.targetDevice = await ctx.bindDevice(unwrappedArgs.targetDevice, "mcp");
+        }
+      } catch (error) {
+        const { code } = asRecord(error);
+        return finalizeAndEmit(ctx, execOpts.toolCallId, "call_tool",
+          errorResult(typeof code === "string" ? code : "tool_error", error instanceof Error ? error.message : String(error)), Date.now());
       }
       const secretFields = getSelfConfigSecretFields(toolName, unwrappedArgs);
+      if (secretFields.length && Object.keys(unwrappedArgs).some(key =>
+        secretFields.includes(key) || /^(api[_-]?key|secret|secrets|access[_-]?token|token|password)$/i.test(key))) {
+        return finalizeAndEmit(ctx, execOpts.toolCallId, "call_tool",
+          errorResult("validation_error", "Use the secure Web prompt for credentials."), Date.now());
+      }
       return executeWithPolicy(
         ctx,
         execOpts.toolCallId,

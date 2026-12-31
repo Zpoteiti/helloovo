@@ -361,6 +361,7 @@ export class CobrowserManager {
   setViewportBounds(bounds: CoBrowserBounds | null): void {
     this.viewportBounds = bounds
       ? {
+          hostManaged: bounds.hostManaged,
           x: Number.isFinite(bounds.x) ? bounds.x : 0,
           y: Number.isFinite(bounds.y) ? bounds.y : 0,
           width: Math.max(0, Number.isFinite(bounds.width) ? bounds.width : 0),

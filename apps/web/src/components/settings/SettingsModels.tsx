@@ -147,14 +147,19 @@ export function SettingsModels() {
                         <p className="text-[11px] leading-relaxed text-muted">
                           {t("freeModel.disclaimer")}
                         </p>
-                        <p className="font-mono text-[10px] text-faint">
-                          {cred.dailyTokenLimit && cred.dailyTokenLimit > 0
-                            ? t("freeModel.dailyQuota", {
-                                used: (cred.dailyTokensUsed ?? 0).toLocaleString("en-US"),
-                                limit: cred.dailyTokenLimit.toLocaleString("en-US"),
-                              })
-                            : t("freeModel.unlimitedQuota")}
-                        </p>
+                        <div className="space-y-0.5">
+                          {(cred.endpoints ?? []).map((ep) => (
+                            <p key={ep.modelId} className="font-mono text-[10px] text-faint">
+                              {ep.modelId} ·{" "}
+                              {ep.dailyTokenLimit && ep.dailyTokenLimit > 0
+                                ? t("freeModel.dailyQuota", {
+                                    used: (ep.dailyTokensUsed ?? 0).toLocaleString("en-US"),
+                                    limit: ep.dailyTokenLimit.toLocaleString("en-US"),
+                                  })
+                                : t("freeModel.unlimitedQuota")}
+                            </p>
+                          ))}
+                        </div>
                       </>
                     ) : null}
                   </div>

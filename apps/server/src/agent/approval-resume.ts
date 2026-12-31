@@ -19,14 +19,9 @@ import {
   listMessages,
 } from "../db/conversation-repo.js";
 import { verifyApprovalSignature } from "../lib/crypto.js";
-import { listDeviceTools } from "../mcp/device-gateway.js";
-import {
-  listAccessibleDeviceIds,
-  listAccessibleWorkspacesForUser,
-} from "../security/access.js";
-import { resolveSandboxMountPlans } from "./sandbox-sync.js";
+import { visibleToolInput } from "../settings/virtual-file.js";
+import { loadComputerScope } from "./computer-scope.js";
 import { workspaceStorage } from "../storage/index.js";
-import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
 import { approvalSignaturePayload, verifiedApprovalDecision } from "./approvals.js";
 import { isGroupChannelConversation } from "../channels/formatting.js";
 import { eventBus } from "./event-bus.js";
@@ -43,7 +38,8 @@ import {
   isUnattendedTrigger,
   mapSavedApprovalRows,
 } from "./tool-context.js";
-import { startApprovalResumeRun } from "./runtime.js";
+import { createBackgroundExec } from "./background-exec.js";
+import { startApprovalResumeRun, triggerBackgroundWakeupRun } from "./runtime.js";
 
 function isFrozenToolName(name: string): boolean {
   return (FROZEN_TOOL_NAMES as readonly string[]).includes(name);
@@ -100,8 +96,8 @@ async function executeApprovedTool(
   isGroupChannel: boolean,
   requestApproval: ToolContext["requestApproval"],
 ): Promise<unknown> {
-  const defaultWs = await getOrCreateDefaultWorkspace(run.userId);
-  const workspacePrefix = defaultWs.storagePrefix;
+  const computer = await loadComputerScope(run, isGroupChannel);
+  const { workspaceId, workspacePrefix, plans: sandboxPlans } = computer;
   const savedApprovalRows = await db
     .select({
       toolPattern: savedApprovals.toolPattern,
@@ -119,7 +115,8 @@ async function executeApprovedTool(
       run.triggerSource === "web" ||
       run.triggerSource === "im" ||
       run.triggerSource === "approval_resume",
-    workspaceId: defaultWs.id,
+    computer,
+    workspaceId,
     workspacePrefix,
     storage: workspaceStorage,
     sandboxProvider,
@@ -128,9 +125,8 @@ async function executeApprovedTool(
 
   const sharedCallbacks = createSharedToolCallbacks({
     userId: run.userId, conversationId: approval.conversationId, isGroupChannel,
+    boundOnly: true,
   });
-  const accessibleWorkspaces = await listAccessibleWorkspacesForUser(run.userId);
-  const sandboxPlans = resolveSandboxMountPlans(accessibleWorkspaces);
   const ctx: ToolContext = {
     runId: run.id,
     conversationId: approval.conversationId,
@@ -138,7 +134,8 @@ async function executeApprovedTool(
     permissionMode: run.permissionMode,
     unattended: isUnattendedTrigger(run.triggerSource),
     triggerSource: run.triggerSource,
-    workspaceId: defaultWs.id,
+    computer,
+    workspaceId,
     workspacePrefix,
     mountedWorkspaces: sandboxPlans,
     storage: workspaceStorage,
@@ -151,30 +148,11 @@ async function executeApprovedTool(
     requestApproval,
     resumingApproval: true,
     isGroupChannel,
-    savedApprovals: mapSavedApprovalRows(savedApprovalRows),
-    callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
-    mcpSearchTools: async (query, targetDevice) => {
-      const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
-      const deviceTools = await listDeviceTools(
-        query,
-        targetDevice,
-        allowedDeviceIds,
-        run.userId,
-      );
-      return deviceTools.map((tool) => ({
-        name: tool.qualifiedName,
-        description: tool.description,
-        inputSchema: tool.inputSchema,
-        deviceId: tool.deviceId,
-        deviceName: tool.deviceName,
-        ownerName: tool.ownerName,
-      }));
-    },
-    resolveMcpTool: sharedCallbacks.resolveMcpTool,
-    mcpCallTool: sharedCallbacks.mcpCallTool,
-    sendExternalMessage: sharedCallbacks.sendExternalMessage,
+    savedApprovals: isGroupChannel ? [] : mapSavedApprovalRows(savedApprovalRows),
+    ...sharedCallbacks,
   };
 
+  ctx.runBackgroundExec = createBackgroundExec(ctx, managedSandbox, triggerBackgroundWakeupRun);
   const targetDevice = approval.targetDevice ?? null;
   const storedArgs = { ...approval.argumentsJson };
   if (approval.secretValuesEncrypted) {
@@ -322,7 +300,9 @@ export async function processApprovalResume(
     await eventBus.restoreRun(run.id);
 
     const newerMessage = isApprovalSupersededByNewerMessage(approval.createdAt, messages);
-    const superseded = newerMessage || run.cancelRequested;
+    const channel = run.sourceRef?.startsWith("channel:") ? run.sourceRef : null;
+    const superseded = newerMessage || run.cancelRequested || (channel &&
+      !await import("../channels/inbox.js").then(m => m.isChannelRunAuthorized(run)));
     let dispatched = false;
     let resultPart: Record<string, unknown>;
     if (superseded) {
@@ -378,7 +358,10 @@ export async function processApprovalResume(
           type: "tool-call",
           toolCallId: approval.toolCallId,
           toolName: approval.toolName,
-          input: approval.argumentsJson ?? {},
+          input: visibleToolInput(approval.toolName, {
+            ...approval.argumentsJson,
+            ...(approval.targetDevice ? { [OVO_TARGET_DEVICE_PARAM]: approval.targetDevice } : {}),
+          }),
         }],
       });
     }
@@ -400,7 +383,11 @@ export async function processApprovalResume(
       if (claimed) await appendMessagesAtomic(approval.conversationId, batch, tx);
       return claimed;
     });
-    if (!closed || superseded) return "cancelled";
+    if (!closed) return "cancelled";
+    if (superseded) {
+      if (channel) await import("../channels/inbox.js").then(m => m.recordChannelResult(run, "cancelled", ""));
+      return "cancelled";
+    }
     eventBus.append(run.id, {
       type: "approval_resolved", approvalId, status, decidedByUserId: approval.decidedByUserId,
     });
@@ -409,12 +396,17 @@ export async function processApprovalResume(
     // The resume path checks for a newer run under the conversation lock.
     // Make the successor visible to clients refreshing on the terminal event.
     try {
-      await startApprovalResumeRun({
+      const resumed = await startApprovalResumeRun({
         conversationId: approval.conversationId,
+        ...(channel && { sourceRef: channel }),
         userId: run.userId,
         model: (run.modelJson as ModelRef | null) ?? conversation.lastUsedModelJson,
         permissionMode: run.permissionMode ?? conversation.permissionMode,
       });
+      if (channel && resumed === null) {
+        const { recordChannelResult } = await import("../channels/inbox.js");
+        await recordChannelResult(run, "cancelled", "");
+      }
     } finally {
       eventBus.appendDone(run.id, "completed");
     }

@@ -6,6 +6,11 @@ const mockWorkspaces = vi.hoisted(() => ({
   rows: [] as AccessibleWorkspaceInfo[],
 }));
 
+vi.mock("../src/db/index.js", async () => {
+  const { createSimpleSelectDb } = await import("./helpers/mock-db.js");
+  return { db: createSimpleSelectDb(() => mockWorkspaces.rows) };
+});
+
 vi.mock("../src/security/access.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/security/access.js")>();
   return {

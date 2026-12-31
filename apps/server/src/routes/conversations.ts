@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import { and, asc, desc, eq, inArray, ne } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   ErrorCodes,
@@ -11,6 +11,7 @@ import {
 import { db } from "../db/index.js";
 import {
   agentRuns,
+  backgroundTasks,
   channelConversationBindings,
   conversations,
   messages,
@@ -97,6 +98,9 @@ function firstNameOf(raw: string | null | undefined, isZh: boolean): string {
 }
 
 export function assertConversationWritable(conversation: { kind: string }): void {
+  if (conversation.kind === "subagent") {
+    throw new ApiHttpError(403, ErrorCodes.FORBIDDEN, "Direct subagent messages are disabled. Use the parent conversation.");
+  }
   if (conversation.kind === "channel_mirror") {
     throw new ApiHttpError(
       403,
@@ -108,11 +112,19 @@ export function assertConversationWritable(conversation: { kind: string }): void
 
 conversationRoutes.get("/api/conversations", async (c) => {
   const user = await requireUser(c);
-  const sorted = await db
-    .select()
-    .from(conversations)
-    .where(and(eq(conversations.ownerUserId, user.id), ne(conversations.kind, "subagent")))
-    .orderBy(desc(conversations.updatedAt));
+  const [sorted, subagents] = await Promise.all([
+    db.select().from(conversations)
+      .where(and(eq(conversations.ownerUserId, user.id), ne(conversations.kind, "subagent")))
+      .orderBy(desc(conversations.updatedAt)),
+    db.select({
+      id: conversations.id, title: conversations.title, kind: conversations.kind, updatedAt: conversations.updatedAt,
+      parentConversationId: conversations.parentConversationId, taskId: backgroundTasks.id, status: backgroundTasks.status,
+    }).from(conversations).leftJoin(backgroundTasks, and(
+      eq(backgroundTasks.subagentConversationId, conversations.id), eq(backgroundTasks.userId, user.id),
+      eq(backgroundTasks.kind, "subagent"),
+    )).where(and(eq(conversations.ownerUserId, user.id), eq(conversations.kind, "subagent")))
+      .orderBy(desc(sql`coalesce(${backgroundTasks.status} = 'running', false)`), desc(conversations.updatedAt)).limit(100),
+  ]);
   const main = sorted.find((row) => row.kind === "main") ?? await getOrCreateMainConversation(user.id);
   const sideQuests = sorted.filter((row) => row.kind === "side_quest");
   const automations = sorted.filter((row) => row.kind === "automation");
@@ -144,6 +156,7 @@ conversationRoutes.get("/api/conversations", async (c) => {
   return c.json({
     main,
     sideQuests,
+    subagents,
     automations,
     channelMirrors: enrichedMirrors,
     unreadAutomations,

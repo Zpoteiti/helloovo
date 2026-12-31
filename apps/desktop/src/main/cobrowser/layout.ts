@@ -56,7 +56,8 @@ export function computeCobrowserLayout(input: {
     return {
       visible: true,
       panelWidthPx: panelWidth,
-      reservedRightPx: Math.max(0, windowWidth - panelX),
+      // Tabbed renderers allocate their viewport. Legacy renderers still need the inset.
+      reservedRightPx: input.viewportBounds.hostManaged ? 0 : Math.max(0, windowWidth - panelX),
       panel: { x: panelX, y: panelY, width: panelWidth, height: panelHeight },
       toolbar: { x: panelX, y: panelY, width: panelWidth, height: toolbarHeight },
       page: {

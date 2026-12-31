@@ -1,13 +1,13 @@
 # OvO 交互与执行路径
 
-2026-12-30 本地 dev 工作区快照。性能数据和取舍见[性能审计](PERFORMANCE.md)。
+2026-12-31 更新了“我的电脑”、文件夹分享、终端、设置和文件接口。其他章节的行号与统计来自 2026-12-30 的 dev 快照。当前请求格式见 [API 契约](API_CONTRACT.md)，产品说明见[云电脑使用和恢复](USER_COMPUTER.md)，性能数据见[性能审计](PERFORMANCE.md)。
 
 先按操作名定位 JSX，再点方法名查看调用点、HTTP 处理器和主要业务函数。点击链接能跳到工作区对应版本的源码行，后续代码移动以符号名为准。
 
-- **Web** 覆盖 67 个文件的 526 处 JSX 控件、事件或导航位置，其中 313 处绑定 `onClick`。同时计入表单、链接、输入、拖放、通用控件和两个自动跳转。列表项按模板计，包装组件和内部按钮各保留一处。同一元素上的点击与键盘行为合列。
+- **原快照的 Web 统计** 覆盖 67 个文件的 526 处 JSX 控件、事件或导航位置，其中 313 处绑定 `onClick`。同时计入表单、链接、输入、拖放、通用控件和两个自动跳转。列表项按模板计，包装组件和内部按钮各保留一处。同一元素上的点击与键盘行为合列。
 - **对应逻辑** 一栏列出直接调用及父组件、目标页或弹窗可能触发的读写。查询可命中缓存，进入草稿或确认框时通常还没有写请求。模型选择器在聊天与默认设置中可写个人偏好，在计划、心跳和语音表单中先更新草稿。
-- **API** 覆盖 128 个 Web 方法。127 个有静态调用点，另一个是尚未接入界面的渠道策略更新方法。远端第三方页面与操作系统原生控件以调用边界为止。此表来自 TypeScript 语法树、路由匹配和源码复核，浏览器实测路径另列。
-- **页面入口** [路由定义](../apps/web/src/ProtectedRoutes.tsx#L29)通过 [App](../apps/web/src/App.tsx#L68) 校验登录状态。[会话索引](../apps/web/src/lib/conversations.ts#L4)由入口、侧栏和聊天页共享。[请求层](../apps/web/src/lib/api-core.ts#L136)传递取消信号和错误。[服务端挂载](../apps/server/src/app.ts#L66)区分业务 API 和 Better Auth。
+- **原快照的 API 统计** 覆盖 128 个 Web 方法。127 个有静态调用点，另一个是尚未接入界面的渠道策略更新方法。远端第三方页面与操作系统原生控件以调用边界为止。此表来自 TypeScript 语法树、路由匹配和源码复核，浏览器实测路径另列。
+- **页面入口** [路由定义](../apps/web/src/ProtectedRoutes.tsx)通过 [App](../apps/web/src/App.tsx#L68) 校验登录状态。[会话索引](../apps/web/src/lib/conversations.ts#L4)由入口、侧栏和聊天页共享。[请求层](../apps/web/src/lib/api-core.ts#L136)传递取消信号和错误。[服务端挂载](../apps/server/src/app.ts#L66)区分业务 API 和 Better Auth。
 
 ## 命令表
 
@@ -81,14 +81,14 @@
 | Layout | [路由项](../apps/web/src/components/Layout.tsx#L84)、[打开会话](../apps/web/src/components/Layout.tsx#L133) | [getConversations](#api-20)、[getMessages](#api-22) |
 |  | [开合列表](../apps/web/src/components/Layout.tsx#L177)、[主会话](../apps/web/src/components/Layout.tsx#L398)、[合上导航](../apps/web/src/components/Layout.tsx#L418)、[切换侧栏](../apps/web/src/components/Layout.tsx#L431) | 本地或父组件 |
 |  | [设备](../apps/web/src/components/Layout.tsx#L451) | [getDevices](#api-49) |
-|  | [工作区](../apps/web/src/components/Layout.tsx#L457) | [getWorkspaces](#api-58)、[listFiles](#api-62) |
+|  | [我的电脑](../apps/web/src/components/Layout.tsx) | [getWorkspaces](#api-58)、[listFiles](#api-62) |
 |  | [自动化](../apps/web/src/components/Layout.tsx#L463) | [getAutomations](#api-79) |
 |  | [MCP 与技能](../apps/web/src/components/Layout.tsx#L475) | [getMcpServers](#api-68)、[getSkills](#api-72) |
 |  | [组织](../apps/web/src/components/Layout.tsx#L481) | [getOrganizations](#api-88) |
 |  | [用量](../apps/web/src/components/Layout.tsx#L487) | [getUsage](#api-48) |
 |  | [开合渠道](../apps/web/src/components/Layout.tsx#L504)、[开合支线](../apps/web/src/components/Layout.tsx#L515)、[桌面浏览器开关](../apps/web/src/components/Layout.tsx#L535)、[账号设置](../apps/web/src/components/Layout.tsx#L559)、[点遮罩关闭](../apps/web/src/components/Layout.tsx#L601)、[打开移动菜单](../apps/web/src/components/Layout.tsx#L629)、[返回首页](../apps/web/src/components/Layout.tsx#L639) | 本地或父组件 |
 | MobileBottomNav | [设备](../apps/web/src/components/MobileBottomNav.tsx#L70) | [getDevices](#api-49) |
-|  | [工作区](../apps/web/src/components/MobileBottomNav.tsx#L78) | [getWorkspaces](#api-58)、[listFiles](#api-62) |
+|  | [我的电脑](../apps/web/src/components/MobileBottomNav.tsx) | [getWorkspaces](#api-58)、[listFiles](#api-62) |
 |  | [自动化](../apps/web/src/components/MobileBottomNav.tsx#L86) | [getAutomations](#api-79) |
 |  | [更多](../apps/web/src/components/MobileBottomNav.tsx#L97)、[遮罩](../apps/web/src/components/MobileBottomNav.tsx#L116)、[关闭](../apps/web/src/components/MobileBottomNav.tsx#L132)、[选择更多菜单项](../apps/web/src/components/MobileBottomNav.tsx#L151)、[主题](../apps/web/src/components/MobileBottomNav.tsx#L173)、[本地语言](../apps/web/src/components/MobileBottomNav.tsx#L188) | 本地或父组件 |
 |  | [退出](../apps/web/src/components/MobileBottomNav.tsx#L201) | [signOut](#api-7) |
@@ -136,8 +136,8 @@
 |  | [提交回答](../apps/web/src/components/chat/AskQuestionCard.tsx#L352) | [answerQuestion](#api-34) |
 |  | [跳过](../apps/web/src/components/chat/AskQuestionCard.tsx#L362) | [dismissQuestion](#api-35) |
 |  | [跳过原因](../apps/web/src/components/chat/AskQuestionCard.tsx#L378) | 本地或父组件 |
-| BackgroundTasksPopover | [任务弹层](../apps/web/src/components/chat/BackgroundTasksPopover.tsx#L45) | [getConversationTasks](#api-31) |
-|  | [终止任务](../apps/web/src/components/chat/BackgroundTasksPopover.tsx#L104) | [killTask](#api-32) |
+| 聊天右栏 | [概览与工作计划](../apps/web/src/components/computer/Overview.tsx) | [getConversationTasks](#api-31) 和 `GET /api/computer` |
+|  | [任务列表](../apps/web/src/components/computer/TaskList.tsx) 和[详情](../apps/web/src/components/computer/ComputerPanel.tsx) | `GET /api/computer/commands/:id` 和 [killTask](#api-32) |
 | DevicesPopover | [打开设备列表](../apps/web/src/components/chat/DevicesPopover.tsx#L25)、[管理设备](../apps/web/src/components/chat/DevicesPopover.tsx#L112) | [getDevices](#api-49) |
 | TodoPanel | [待办开关](../apps/web/src/components/chat/TodoPanel.tsx#L174)、[关闭侧栏](../apps/web/src/components/chat/TodoPanel.tsx#L385)、[打开抽屉](../apps/web/src/components/chat/TodoPanel.tsx#L401)、[点外部收起](../apps/web/src/components/chat/TodoPanel.tsx#L433)、[关闭抽屉](../apps/web/src/components/chat/TodoPanel.tsx#L469) | 本地或父组件 |
 | Onboarding | [快捷提示或配对](../apps/web/src/components/chat/Onboarding.tsx#L44) | [getDevices](#api-49) |
@@ -149,63 +149,19 @@
 |  | [麦克风静音](../apps/web/src/components/chat/VoiceCallDrawer.tsx#L428) | 本地或父组件 |
 |  | [挂断](../apps/web/src/components/chat/VoiceCallDrawer.tsx#L445) | [appendVoiceTurns](#api-120)、[endVoiceCall](#api-123) |
 
-### 工作区与共享
+### 我的电脑、共享和设置
 
-| 组件 | 控件和入口 | 对应逻辑 |
+| 入口 | 交互 | 执行路径 |
 | --- | --- | --- |
-| WorkspacePage | [文件输入](../apps/web/src/pages/WorkspacePage.tsx#L324) | [putFileContent](#api-65) |
-|  | [新建弹窗](../apps/web/src/pages/WorkspacePage.tsx#L341) | 本地或父组件 |
-|  | [拖放上传](../apps/web/src/pages/WorkspacePage.tsx#L350) | [putFileContent](#api-65) |
-|  | [移动端筛选](../apps/web/src/pages/WorkspacePage.tsx#L364)、[清空](../apps/web/src/pages/WorkspacePage.tsx#L374)、[问 OvO](../apps/web/src/pages/WorkspacePage.tsx#L384) | 本地或父组件 |
-|  | [切换工作区](../apps/web/src/pages/WorkspacePage.tsx#L403) | [listFiles](#api-62) |
-|  | [新建弹窗](../apps/web/src/pages/WorkspacePage.tsx#L426) | 本地或父组件 |
-|  | [移动端共享](../apps/web/src/pages/WorkspacePage.tsx#L438) | [getShareTargets](#api-104)、[getResourceShares](#api-105)、[putResourceShares](#api-106) |
-|  | [转让](../apps/web/src/pages/WorkspacePage.tsx#L448) | [transferWorkspace](#api-60) |
-|  | [请求删除](../apps/web/src/pages/WorkspacePage.tsx#L458) | 本地或父组件 |
-|  | [桌面切换工作区](../apps/web/src/pages/WorkspacePage.tsx#L475) | [listFiles](#api-62) |
-|  | [桌面共享](../apps/web/src/pages/WorkspacePage.tsx#L505) | [getShareTargets](#api-104)、[getResourceShares](#api-105)、[putResourceShares](#api-106) |
-|  | [转让](../apps/web/src/pages/WorkspacePage.tsx#L515) | [transferWorkspace](#api-60) |
-|  | [请求删除](../apps/web/src/pages/WorkspacePage.tsx#L525)、[筛选](../apps/web/src/pages/WorkspacePage.tsx#L545) | 本地或父组件 |
-|  | [刷新](../apps/web/src/pages/WorkspacePage.tsx#L555) | [getWorkspaces](#api-58)、[listFiles](#api-62) |
-|  | [新建文件夹弹窗](../apps/web/src/pages/WorkspacePage.tsx#L565) | 本地或父组件 |
-|  | [上传](../apps/web/src/pages/WorkspacePage.tsx#L574) | [putFileContent](#api-65) |
-|  | [全部文件](../apps/web/src/pages/WorkspacePage.tsx#L592)、[面包屑](../apps/web/src/pages/WorkspacePage.tsx#L607) | [listFiles](#api-62) |
-|  | [排序菜单](../apps/web/src/pages/WorkspacePage.tsx#L629)、[选择排序](../apps/web/src/pages/WorkspacePage.tsx#L652)、[网格或列表](../apps/web/src/pages/WorkspacePage.tsx#L677) | 本地或父组件 |
-|  | [刷新](../apps/web/src/pages/WorkspacePage.tsx#L691) | [getWorkspaces](#api-58)、[listFiles](#api-62) |
-|  | [空列表新建](../apps/web/src/pages/WorkspacePage.tsx#L727)、[小窗开关](../apps/web/src/pages/WorkspacePage.tsx#L805) | 本地或父组件 |
-|  | [移动端上传](../apps/web/src/pages/WorkspacePage.tsx#L824) | [putFileContent](#api-65) |
-|  | [新文件夹](../apps/web/src/pages/WorkspacePage.tsx#L841)、[新工作区](../apps/web/src/pages/WorkspacePage.tsx#L855)、[展开快捷操作](../apps/web/src/pages/WorkspacePage.tsx#L870)、[取消](../apps/web/src/pages/WorkspacePage.tsx#L895) | 本地或父组件 |
-|  | [创建文件夹](../apps/web/src/pages/WorkspacePage.tsx#L898)、[名称与回车](../apps/web/src/pages/WorkspacePage.tsx#L909) | [putFileContent](#api-65) |
-|  | [取消](../apps/web/src/pages/WorkspacePage.tsx#L932) | 本地或父组件 |
-|  | [确认删除文件](../apps/web/src/pages/WorkspacePage.tsx#L939) | [deleteFile](#api-66) |
-|  | [取消](../apps/web/src/pages/WorkspacePage.tsx#L991) | 本地或父组件 |
-|  | [确认删除工作区](../apps/web/src/pages/WorkspacePage.tsx#L998) | [deleteWorkspace](#api-61) |
-| WorkspaceNewModal | [关闭](../apps/web/src/components/workspace/WorkspaceNewModal.tsx#L28) | 本地或父组件 |
-|  | [提交创建](../apps/web/src/components/workspace/WorkspaceNewModal.tsx#L31) | [createWorkspace](#api-59) |
-|  | [名称与回车](../apps/web/src/components/workspace/WorkspaceNewModal.tsx#L43) | [createWorkspace](#api-59) |
-| WorkspaceFileList | [更多操作](../apps/web/src/components/workspace/WorkspaceFileList.tsx#L55) | 本地或父组件 |
-|  | [打开目录或预览](../apps/web/src/components/workspace/WorkspaceFileList.tsx#L77) | [listFiles](#api-62)、[getFileRawUrl](#api-63)、[getFileContent](#api-64) |
-|  | [下载](../apps/web/src/components/workspace/WorkspaceFileList.tsx#L95) | [getFileRawUrl](#api-63) |
-|  | [向 OvO 提问](../apps/web/src/components/workspace/WorkspaceFileList.tsx#L107)、[请求删除](../apps/web/src/components/workspace/WorkspaceFileList.tsx#L124)、[表头排序](../apps/web/src/components/workspace/WorkspaceFileList.tsx#L159) | 本地或父组件 |
-|  | [表格打开](../apps/web/src/components/workspace/WorkspaceFileList.tsx#L309)、[网格打开](../apps/web/src/components/workspace/WorkspaceFileList.tsx#L334) | [listFiles](#api-62)、[getFileRawUrl](#api-63)、[getFileContent](#api-64) |
-|  | [确认删除](../apps/web/src/components/workspace/WorkspaceFileList.tsx#L390) | [deleteFile](#api-66) |
-|  | [取消](../apps/web/src/components/workspace/WorkspaceFileList.tsx#L398)、[发起删除](../apps/web/src/components/workspace/WorkspaceFileList.tsx#L408) | 本地或父组件 |
-| WorkspacePreview | [复制内容](../apps/web/src/components/workspace/WorkspacePreview.tsx#L87) | 本地或父组件 |
-|  | [新标签打开](../apps/web/src/components/workspace/WorkspacePreview.tsx#L90)、[下载](../apps/web/src/components/workspace/WorkspacePreview.tsx#L100) | [getFileRawUrl](#api-63) |
-|  | [提问](../apps/web/src/components/workspace/WorkspacePreview.tsx#L108) | 本地或父组件 |
-|  | [确认删除](../apps/web/src/components/workspace/WorkspacePreview.tsx#L120) | [deleteFile](#api-66) |
-|  | [请求删除](../apps/web/src/components/workspace/WorkspacePreview.tsx#L133)、[关闭](../apps/web/src/components/workspace/WorkspacePreview.tsx#L143) | 本地或父组件 |
-|  | [下载非预览文件](../apps/web/src/components/workspace/WorkspacePreview.tsx#L191) | [getFileRawUrl](#api-63) |
-| WorkspaceMiniChat | [打开小窗](../apps/web/src/components/workspace/WorkspaceMiniChat.tsx#L153)、[遮罩开关](../apps/web/src/components/workspace/WorkspaceMiniChat.tsx#L175)、[关闭小窗](../apps/web/src/components/workspace/WorkspaceMiniChat.tsx#L192) | 本地或父组件 |
-|  | [转到完整会话](../apps/web/src/components/workspace/WorkspaceMiniChat.tsx#L248) | [getMessages](#api-22) |
-|  | [提问与回车](../apps/web/src/components/workspace/WorkspaceMiniChat.tsx#L259)、[发送](../apps/web/src/components/workspace/WorkspaceMiniChat.tsx#L277) | [createSideQuest](#api-21)、[sendMessage](#api-24) |
-| ResourceShareDialog | [关闭](../apps/web/src/components/ResourceShareDialog.tsx#L159) | 本地或父组件 |
-|  | [保存全部授权](../apps/web/src/components/ResourceShareDialog.tsx#L162) | [putResourceShares](#api-106) |
-|  | [对象类型](../apps/web/src/components/ResourceShareDialog.tsx#L179)、[对象](../apps/web/src/components/ResourceShareDialog.tsx#L193)、[角色](../apps/web/src/components/ResourceShareDialog.tsx#L211)、[追加授权](../apps/web/src/components/ResourceShareDialog.tsx#L225)、[修改角色](../apps/web/src/components/ResourceShareDialog.tsx#L256)、[撤销草稿项](../apps/web/src/components/ResourceShareDialog.tsx#L277) | [getShareTargets](#api-104)、[getResourceShares](#api-105) |
-| ResourceTransferDialog | [关闭](../apps/web/src/components/ResourceTransferDialog.tsx#L102) | 本地或父组件 |
-|  | [确认转让](../apps/web/src/components/ResourceTransferDialog.tsx#L105) | [transferDevice](#api-52)、[transferWorkspace](#api-60) |
-|  | [接收者](../apps/web/src/components/ResourceTransferDialog.tsx#L139) | [getShareTargets](#api-104) |
-|  | [新设备名称](../apps/web/src/components/ResourceTransferDialog.tsx#L160) | 本地或父组件 |
+| [我的电脑](../apps/web/src/pages/WorkspacePage.tsx) | 文件、文件夹分享和磁盘用量 | `GET /api/computer` 查资源与会话状态。浏览文件和查看用量无需唤醒计算节点 |
+| [文件列表](../apps/web/src/components/workspace/WorkspaceFileList.tsx) | 打开目录、翻页、切换视图、筛选和排序 | [getWorkspaces](#api-58) 和 [listFiles](#api-62) 读取当前目录，筛选覆盖全部已返回的页面 |
+| [文件操作](../apps/web/src/components/workspace/FileDialog.tsx) | 新建文件、上传、创建目录、移动目录、删除 | 文件使用[条件写入](#api-65)。目录通过 [folders](../apps/server/src/workspaces/folders.ts) 注册和移动，只能删除空目录 |
+| [共享对话框](../apps/web/src/components/ResourceShareDialog.tsx) | 右键目录或点更多，选择个人、组织或组并授权查看或编辑 | 先取得稳定的目录 ID，再提交分享范围。接收者可[设置或移除自己的入口](../apps/server/src/workspaces/folders.ts)，不改变源文件 |
+| [转让](../apps/web/src/components/ResourceTransferDialog.tsx) | 转让旧版附加空间 | [transferWorkspace](#api-60) 按所有者校验用量和接收人。用户默认目录不支持转让 |
+| [预览](../apps/web/src/components/workspace/WorkspacePreview.tsx) | 下载、编辑、另存副本、删除 | [读取内容](#api-64) 获取 ETag。冲突时保留编辑内容。下载使用[原文接口](#api-63) |
+| [询问 OvO](../apps/web/src/components/workspace/WorkspaceMiniChat.tsx) | 引用文件并发消息 | 以当前可见路径发起独立对话，权限以服务端检查为准 |
+| [终端](../apps/web/src/components/workspace/ComputerTerminal.tsx) | 打开、调整尺寸、接管、交还、结束 | [WebSocket](../apps/server/src/routes/computer.ts) 连接交互终端。用户和助手只有一方能同时输入，断线恢复时从已收到的字节位置继续 |
+| [设置文件](../apps/web/src/components/settings/SettingsFile.tsx) | 打开 `/settings?tab=json`，编辑偏好或提供商 | [设置服务](../apps/server/src/settings/service.ts) 与虚拟文件 `~/.ovo/settings.json` 共用。密钥独立填写，保存前检查版本和组织权限 |
 
 ### 设备、MCP 和技能
 
@@ -480,18 +436,22 @@
 
 ### 文件与工作区
 
-| Web 引用 | API 方法 | HTTP 与服务端入口 | 业务效果及主要实现 |
-| --- | --- | --- | --- |
-| [ChatPage:756](../apps/web/src/pages/ChatPage.tsx#L756)、[WorkspacePage:69](../apps/web/src/pages/WorkspacePage.tsx#L69) | <a id="api-58"></a>[`getWorkspaces`](../apps/web/src/lib/api.ts#L519) | [`GET /api/workspaces`](../apps/server/src/routes/workspaces.ts#L131) | 确保默认工作区，合并资源授权并生成挂载信息。[`listEnrichedWorkspaces`](../apps/server/src/workspaces/service.ts#L36) |
-| [ChatPage:761](../apps/web/src/pages/ChatPage.tsx#L761)、[WorkspacePage:241](../apps/web/src/pages/WorkspacePage.tsx#L241) | <a id="api-59"></a>[`createWorkspace`](../apps/web/src/lib/api.ts#L520) | [`POST /api/workspaces`](../apps/server/src/routes/workspaces.ts#L136) | 建立当前用户拥有的工作区。[`createWorkspace`](../apps/server/src/workspaces/service.ts#L51) |
-| [ResourceTransferDialog:75](../apps/web/src/components/ResourceTransferDialog.tsx#L75) | <a id="api-60"></a>[`transferWorkspace`](../apps/web/src/lib/api.ts#L522) | [`POST /api/workspaces/:id/transfer`](../apps/server/src/routes/workspaces.ts#L374) | 核对接收者配额并转让所有权，回收相关沙箱。[`assertWorkspaceQuota`](../apps/server/src/storage/quota.ts#L49)、[`evictSandboxesForWorkspace`](../apps/server/src/agent/sandbox-registry.ts#L598) |
-| [WorkspacePage:300](../apps/web/src/pages/WorkspacePage.tsx#L300) | <a id="api-61"></a>[`deleteWorkspace`](../apps/web/src/lib/api.ts#L527) | [`DELETE /api/workspaces/:id`](../apps/server/src/routes/workspaces.ts#L368) | 删除工作区并清理存储和挂载。[`deleteWorkspace`](../apps/server/src/workspaces/service.ts#L102) |
-| [WorkspacePage:143](../apps/web/src/pages/WorkspacePage.tsx#L143) | <a id="api-62"></a>[`listFiles`](../apps/web/src/lib/api.ts#L531) | [`GET /api/workspaces/:id/files`](../apps/server/src/routes/workspaces.ts#L142) | 校验访问权和前缀，列出对象并合成目录项。[`assertResourceAccess`](../apps/server/src/security/access.ts#L194)、[`loadWorkspaceOrThrow`](../apps/server/src/routes/workspaces.ts#L119) |
-| [WorkspaceFileList:51](../apps/web/src/components/workspace/WorkspaceFileList.tsx#L51)、[WorkspacePreview:50](../apps/web/src/components/workspace/WorkspacePreview.tsx#L50)、[WorkspacePreview:51](../apps/web/src/components/workspace/WorkspacePreview.tsx#L51) | <a id="api-63"></a>[`getFileRawUrl`](../apps/web/src/lib/api.ts#L542) | [`GET /api/workspaces/:id/files/raw`](../apps/server/src/routes/workspaces.ts#L252) | 返回带 MIME 和下载策略的原始对象。[`assertResourceAccess`](../apps/server/src/security/access.ts#L194)、[`sendWorkspaceRawBody`](../apps/server/src/routes/workspaces.ts#L219) |
-| [WorkspacePreview:54](../apps/web/src/components/workspace/WorkspacePreview.tsx#L54) | <a id="api-64"></a>[`getFileContent`](../apps/web/src/lib/api.ts#L544) | [`GET /api/workspaces/:id/files/content`](../apps/server/src/routes/workspaces.ts#L268) | 读取文件并区分文本、图片与二进制。[`assertResourceAccess`](../apps/server/src/security/access.ts#L194) |
-| [WorkspacePage:201](../apps/web/src/pages/WorkspacePage.tsx#L201)、[WorkspacePage:226](../apps/web/src/pages/WorkspacePage.tsx#L226) | <a id="api-65"></a>[`putFileContent`](../apps/web/src/lib/api.ts#L565) | [`PUT /api/workspaces/:id/files/content`](../apps/server/src/routes/workspaces.ts#L342) | 限制大小并检查配额，写对象并使归档及相关技能索引失效。[`assertWorkspaceQuota`](../apps/server/src/storage/quota.ts#L49)、[`invalidateWorkspaceArchive`](../apps/server/src/agent/workspace-archive-cache.ts#L155) |
-| [WorkspacePage:262](../apps/web/src/pages/WorkspacePage.tsx#L262) | <a id="api-66"></a>[`deleteFile`](../apps/web/src/lib/api.ts#L581) | [`DELETE /api/workspaces/:id/files`](../apps/server/src/routes/workspaces.ts#L432) | 删除对象并使归档及相关技能索引失效。[`invalidateWorkspaceArchive`](../apps/server/src/agent/workspace-archive-cache.ts#L155)、[`invalidateSkillsIndex`](../apps/server/src/skills/registry.ts#L465) |
-| [ChatPage:765](../apps/web/src/pages/ChatPage.tsx#L765) | <a id="api-67"></a>[`uploadAttachment`](../apps/web/src/lib/api.ts#L586) | [`PUT /api/workspaces/:id/files/content`](../apps/server/src/routes/workspaces.ts#L342) | 上传附件，复用工作区文件写入与配额检查。[`assertWorkspaceQuota`](../apps/server/src/storage/quota.ts#L49)、[`invalidateWorkspaceArchive`](../apps/server/src/agent/workspace-archive-cache.ts#L155) |
+当前实现沿用 HTTP 路径中的 `workspaces`。用户使用[我的电脑](../apps/web/src/pages/WorkspacePage.tsx)中的普通目录和共享入口。下面的方法位于 [Web 客户端](../apps/web/src/lib/api.ts)，路由与权限检查见[文件接口](../apps/server/src/routes/workspaces.ts)及[共享说明](FOLDER_SHARING.md)。
+
+| API 方法 | 请求 | 效果 |
+| --- | --- | --- |
+| <a id="api-58"></a>`getWorkspaces` | `GET /api/workspaces` | 返回默认目录、可访问的附加空间与共享目录 |
+| <a id="api-59"></a>`createWorkspace` | `POST /api/workspaces` | 保留旧客户端的附加空间创建操作。网页新建目录使用 `ensureFolder` |
+| <a id="api-60"></a>`transferWorkspace` | `POST /api/workspaces/:id/transfer` | 转移附加空间的所有权和用量 |
+| <a id="api-61"></a>`deleteWorkspace` | `DELETE /api/workspaces/:id` | 删除附加空间并清理存储及挂载 |
+| <a id="api-62"></a>`listFiles` | `GET /api/workspaces/:id/files` | 只列当前层级，合并空目录和收到的共享入口。网页按 `nextAfter` 续取元数据 |
+| <a id="api-63"></a>`getFileRawUrl` | `GET /api/workspaces/:id/files/raw` | 读取或下载原文件 |
+| <a id="api-64"></a>`getFileContent` | `GET /api/workspaces/:id/files/content` | 区分文本和二进制，返回版本信息 |
+| <a id="api-65"></a>`putFileContent` | `PUT /api/workspaces/:id/files/content` | 新建或按版本替换文件，费用与用量归源文件所有者 |
+| <a id="api-66"></a>`deleteFile` | `DELETE /api/workspaces/:id/files` | 按版本删除，更新归档和技能索引 |
+| <a id="api-67"></a>`uploadAttachment` | `PUT /api/workspaces/:id/files/content` | 聊天附件写入个人默认目录，沿用文件用量检查 |
+| `ensureFolder`、`moveFolder`、`deleteFolder` | `POST`、`PATCH`、`DELETE /api/workspaces/:id/folders` | 创建、移动或删除目录 |
+| `setFolderEntry` | `PUT /api/folders/:id/entry` | 只修改接收者的本地显示路径 |
 
 ### 云 MCP 与技能
 

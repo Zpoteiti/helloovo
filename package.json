@@ -4,7 +4,7 @@
   "type": "module",
   "license": "MIT",
   "engines": {
-    "node": ">=24.0.0"
+    "node": "^24.15.0 || >=26.0.0"
   },
   "workspaces": [
     "packages/*",
@@ -16,6 +16,7 @@
     "build": "npm run build:packages && npm run build:apps",
     "typecheck": "npm run build:packages && npm run typecheck --workspaces --if-present",
     "test": "npm run build:packages && npm run test --workspaces --if-present",
+    "test:integration": "node e2e/computer-leases.mjs && node --import tsx e2e/channel-inbox.mjs && node e2e/local-folders.mjs",
     "dev:server": "npm run dev --workspace @helloovo/server",
     "dev:web": "npm run dev --workspace @helloovo/web",
     "dev:daemon": "npm run dev --workspace @helloovo/daemon"
@@ -23,8 +24,24 @@
   "devDependencies": {
     "@playwright/test": "^1.66.1",
     "@types/node": "^26.6.12",
-    "tsx": "^4.23.16",
-    "typescript": "^5.9.3",
+    "tsx": "^4.23.18",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "@esbuild-kit/core-utils": {
+      "esbuild": "^0.28.2"
+    },
+    "app-builder-lib": {
+      "minimatch@10": "^11.0.31",
+      "semver@7": "^7.8.6",
+      "tar@7": "^8.2.3"
+    },
+    "@electron/universal": {
+      "minimatch@9": "^11.0.31"
+    },
+    "@electron/rebuild": {
+      "node-gyp": "^13.2.0"
+    }
   }
 }

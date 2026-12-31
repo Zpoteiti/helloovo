@@ -10,6 +10,7 @@ import { StoragePathError } from "../storage/index.js";
 import { CryptoConfigError, DecryptionError } from "../lib/crypto.js";
 import { SandboxDisabledError, SandboxOfflineError } from "../agent/sandbox.js";
 import { WorkspaceQuotaExceededError } from "../storage/quota.js";
+import { FolderConflictError } from "../workspaces/folder-access.js";
 
 export class ApiHttpError extends Error {
   constructor(
@@ -71,6 +72,7 @@ export function handleRouteError(c: Context, error: unknown) {
   if (error instanceof WorkspaceQuotaExceededError) {
     return errorResponse(c, error.status, error.code, error.message);
   }
+  if (error instanceof FolderConflictError) return errorResponse(c, 409, ErrorCodes.CONFLICT, error.message);
   if (error instanceof SandboxDisabledError) {
     return errorResponse(c, 503, ErrorCodes.SANDBOX_DISABLED, error.message);
   }

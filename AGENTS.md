@@ -1,7 +1,9 @@
 # OvO (`helloovo`) — Agent Guidelines
 
-Node `>=24` TypeScript ESM monorepo. Keep this file sharp and under ~120 lines; move long design docs to `docs/`.
+Node `^24.15 || >=26` TypeScript ESM monorepo. Keep this file sharp and under ~120 lines; move long design docs to `docs/`.
 
+- Treat tracked files as public. Keep site-specific operations notes in the ignored root `.local/` directory. Use placeholders in shared docs, examples and tests.
+- **Product model**: Read [docs/PRODUCT.md](docs/PRODUCT.md). One persistent Agent, one default Cloud Computer and zero or more authorized Client Computers per user. Channels preserve separate audiences. Users share individual folders. Self-hosters can omit cloud compute. [docs/USER_COMPUTER.md](docs/USER_COMPUTER.md) describes the current workspace, mount and authorization contracts.
 - **LOC budget**: Keep production source (`apps/*/src`, `packages/*/src`) under 100K LOC (target 87–89K). Track tests separately; never delete or weaken assertions to hit a line-count target.
 
 ## 1. Monorepo Boundaries
@@ -15,15 +17,16 @@ Node `>=24` TypeScript ESM monorepo. Keep this file sharp and under ~120 lines; 
 ## 2. Verification Commands
 Build workspace packages first whenever `packages/*` changes:
 - Full gate (run before PRs): `npm run typecheck && npm test && npm run build`
+- Local integration after build: `npm run test:integration` with [README prerequisites](README.md#verification).
 - Targeted server test: `npm test --workspace=@helloovo/server -- test/<file>.test.ts`
 - Targeted web test: `npm test --workspace=@helloovo/web`
 - Desktop dev requires `npm run build:packages`, daemon build, then `npm run build:main --workspace @helloovo/desktop`; on Linux dev set `chrome-sandbox` SUID or use `dev:no-sandbox` (never in production builds).
 - Branch flow: feature PRs target `dev`; promote to `main` via `release:` PRs only.
 
 ## 3. Settled Architecture Invariants (Do Not Break)
-- **Redis & S3/R2 are mandatory**: `loadConfig()` rejects missing `S3_BUCKET`/keys or `REDIS_URL` whenever `NODE_ENV !== "test"` (despite README's optional-profile wording). Never add in-memory single-replica fallbacks for cross-replica state. Use `apps/server/src/infra/redis.ts` for locks, pub/sub, warm sandbox shared leases (`ovo:sandbox:leases:<id>` + exclusive `teardown`), free-model run slots (`ovo:free:slots:<userId>`), and live task tailing.
+- **Redis & S3/R2 are mandatory**: `loadConfig()` rejects missing `S3_BUCKET`/keys or `REDIS_URL` whenever `NODE_ENV !== "test"`. Never add in-memory single-replica fallbacks for cross-replica state. Use `apps/server/src/infra/redis.ts` for locks, pub/sub, warm sandbox shared leases (`ovo:sandbox:leases:<id>` + exclusive `teardown`), free-model run slots (`ovo:free:slots:<userId>`), and live task tailing.
 - **Tests are service-free**: Vitest runs with `NODE_ENV=test` and server setup swaps in `InMemoryRedis`, so unit tests need no Postgres/Redis/S3. Server startup auto-runs Drizzle migrations (`runMigrations()`), no separate migrate step needed.
-- **Owner-only workspaces (Plan A)**: Every workspace has a non-null `owner_user_id` charged to that owner's `OVO_WORKSPACE_QUOTA_MB` (500 MB) pool. `workspaces.org_id` is permanently removed; org/team sharing goes exclusively through `resource_shares`. Account deletion must stay blocked while active devices or non-default workspaces remain owned.
+- **Owner-only workspaces (Plan A)**: Every workspace has a non-null `owner_user_id` charged to that owner's single `OVO_COMPUTER_DISK_MB` pool (2048 MiB by default) together with the published private environment. Platform archives and snapshots are excluded. `workspaces.org_id` is permanently removed; org/team sharing goes exclusively through `resource_shares`. Account deletion must stay blocked while active devices or non-default workspaces remain owned.
 - **Canonical sandbox mount layout**: Default workspace mounts at `/workspaces/default` (`SANDBOX_DEFAULT_MOUNT_PATH`), additional/shared workspaces at `/workspaces/<slug>`. Never reintroduce legacy `/workspace` paths or symlinks.
 - **R2 single source of truth + delta cold pulls**: Keep workspace files canonical in R2 (no split-brain local Docker volumes). `invalidateWorkspaceArchive()` only increments `gen` and keeps the last tarball pointer as a baseline for ETag delta patching; idle/exit handles compaction.
 - **Credential isolation**: Never inject long-lived API keys, OAuth tokens, or `gh` credentials into sandbox env vars or mounted volumes. MCP OAuth uses Server-Relayed OAuth (no local loopback), isolated per owner.

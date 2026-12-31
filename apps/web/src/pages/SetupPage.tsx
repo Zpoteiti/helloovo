@@ -537,11 +537,16 @@ export function SetupPage() {
                         </div>
                         <p className="font-mono text-xs text-muted">
                           {freeCredential.label} · {freeCredential.modelIds?.[0]}
-                          {freeCredential.dailyTokenLimit && freeCredential.dailyTokenLimit > 0
-                            ? ` · ${t("freeModel.dailyQuotaShort", {
-                                limit: formatTokenLimit(freeCredential.dailyTokenLimit),
-                              })}`
-                            : ` · ${t("freeModel.unlimitedQuota")}`}
+                          {(() => {
+                            const firstEp = freeCredential.endpoints?.find(
+                              (ep) => ep.modelId === freeCredential.modelIds?.[0],
+                            ) ?? freeCredential.endpoints?.[0];
+                            return firstEp?.dailyTokenLimit && firstEp.dailyTokenLimit > 0
+                              ? ` · ${t("freeModel.dailyQuotaShort", {
+                                  limit: formatTokenLimit(firstEp.dailyTokenLimit),
+                                })}`
+                              : ` · ${t("freeModel.unlimitedQuota")}`;
+                          })()}
                         </p>
                       </div>
                       <Button

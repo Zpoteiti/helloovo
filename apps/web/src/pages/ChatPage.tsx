@@ -24,6 +24,7 @@ import type {
 import { OvOLogo } from "../components/Logo";
 import { Button, Spinner } from "../components/ui";
 import { ChatComposerBar } from "../components/chat/ChatComposerBar";
+import { SubagentInfo } from "../components/computer/SubagentView";
 import { ChatHeader } from "../components/chat/ChatHeader";
 import { ChatThread } from "../components/chat/ChatThread";
 import { TodoDrawer, extractLatestTodos } from "../components/chat/TodoPanel";
@@ -68,8 +69,10 @@ export function ChatPage() {
     ? []
     : (voiceModelsQuery.data?.models ?? []);
 
+  const subagent = conversationsQuery.data?.subagents?.find(item => item.id === conversationId);
   const messagesQuery = useQuery({
     queryKey: ["messages", conversationId],
+    refetchInterval: subagent?.status === "running" ? 3_000 : false,
     queryFn: ({ signal }) => api.getMessages(conversationId as string, signal),
     enabled: Boolean(conversationId),
     staleTime: 5_000,
@@ -108,18 +111,6 @@ export function ChatPage() {
     }
     prevRunningTasksRef.current = runningNow;
   }, [backgroundTasks]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const handleKillTask = useCallback(
-    async (taskId: string) => {
-      try {
-        await api.killTask(taskId);
-        await queryClient.invalidateQueries({ queryKey: ["tasks", conversationId] });
-      } catch {
-        // ignore transient errors
-      }
-    },
-    [conversationId, queryClient],
-  );
 
   const [optimistic, setOptimistic] = useState<ChatMessage[]>([]);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
@@ -225,6 +216,7 @@ export function ChatPage() {
             new Date(message.createdAt).getTime() >= startedMs,
         );
         void queryClient.invalidateQueries({ queryKey: ["tasks", doneConversationId] });
+        void queryClient.invalidateQueries({ queryKey: ["computer"] });
         void queryClient.invalidateQueries({
           queryKey: ["pending-messages", doneConversationId],
         });
@@ -290,6 +282,7 @@ export function ChatPage() {
     messagesQuery.data?.conversation?.kind ||
     mirrorConversation?.kind ||
     null;
+  const isSubagent = queryKind === "subagent" || Boolean(subagent);
   const isChannelMirror = queryKind === "channel_mirror" || Boolean(mirrorConversation);
   const isSideQuest =
     queryKind === "side_quest" ||
@@ -495,7 +488,7 @@ export function ChatPage() {
   const pendingMessagesQuery = useQuery({
     queryKey: ["pending-messages", conversationId],
     queryFn: ({ signal }) => api.getPendingMessages(conversationId as string, signal),
-    enabled: Boolean(conversationId) && !isChannelMirror,
+    enabled: Boolean(conversationId) && !isChannelMirror && !isSubagent,
     staleTime: 1_000,
     retry: false,
     refetchInterval: streaming ? 1_500 : false,
@@ -756,12 +749,8 @@ export function ChatPage() {
       workspaces = await api.getWorkspaces();
       queryClient.setQueryData(["workspaces"], workspaces);
     }
-    let workspace = workspaces[0];
-    if (!workspace) {
-      workspace = await api.createWorkspace({ name: "Personal" });
-      workspaces = [workspace];
-      queryClient.setQueryData(["workspaces"], workspaces);
-    }
+    const workspace = workspaces.find(item => item.isDefault);
+    if (!workspace) throw new Error(t("workspace.fileLoadError"));
     return api.uploadAttachment(workspace.id, file);
   };
 
@@ -874,9 +863,7 @@ export function ChatPage() {
         onAllowOthers={(next) => void handleAllowOthers(next)}
         devices={devicesQuery.data?.devices ?? []}
         devicesLoading={devicesQuery.isLoading}
-        backgroundTasks={backgroundTasks}
-        onKillTask={handleKillTask}
-        voiceModels={voiceModels}
+        voiceModels={isSubagent ? [] : voiceModels}
         voiceOpen={voiceOpen}
         voiceStatus={voiceState.hasError ? "error" : voiceState.status}
         voiceDurationSeconds={voiceState.durationSeconds}
@@ -886,7 +873,7 @@ export function ChatPage() {
         onToggleTodos={() => setTodoOpen((prev) => !prev)}
         todoDrawerId={todoDrawerId}
       />
-      {!isChannelMirror && (voiceModels.length > 0 || voiceOpen || voiceState.status === "active" || voiceState.status === "connecting" || voiceState.status === "ending") ? (
+      {!isChannelMirror && !isSubagent && (voiceModels.length > 0 || voiceOpen || voiceState.status === "active" || voiceState.status === "connecting" || voiceState.status === "ending") ? (
         <VoiceCallDrawer
           key={conversationId}
           open={voiceOpen}
@@ -934,7 +921,7 @@ export function ChatPage() {
           onDismissQuestion={handleDismissQuestion}
         />
       </div>
-      <ChatComposerBar
+      {isSubagent ? <SubagentInfo thread={subagent} /> : <ChatComposerBar
         key={conversationId}
         readOnly={isChannelMirror}
         hasNoModel={me?.hasAnyModel === false && !model}
@@ -957,7 +944,7 @@ export function ChatPage() {
         onSteerQueued={(id) => changeQueued(id, { steer: true })}
         onEditQueued={(id, content) => changeQueued(id, { content })}
         onDeleteQueued={changeQueued}
-      />
+      />}
     </div>
   );
 }

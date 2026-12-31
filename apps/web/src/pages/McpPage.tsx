@@ -200,6 +200,7 @@ export function McpPage() {
 
   const renderCard = (skill: Skill, editable: boolean) => {
     const Icon = (skill.id && SKILL_ICONS[skill.id]) || WandSparkles;
+    const files = skill.supportingFileCount ?? skill.supportingFiles?.length ?? 0;
     const badge = sourceBadge(skill.source, t);
     const isBuiltin = skill.source === "builtin";
     const canReset =
@@ -255,7 +256,11 @@ export function McpPage() {
               <Button
                 size="iconSm"
                 variant="ghost"
-                onClick={() => void handleDelete(skill.id!)}
+                onClick={() => {
+                  if (!files || window.confirm(t("mcp.deleteSkillFolder", { name: skill.name }))) {
+                    void handleDelete(skill.id!);
+                  }
+                }}
                 disabled={deletingId === skill.id}
                 aria-label={t("common.delete")}
               >
@@ -278,8 +283,8 @@ export function McpPage() {
           ) : (
             <span />
           )}
-          {skill.supportingFiles && skill.supportingFiles.length > 0 ? (
-            <span className="font-mono">+{skill.supportingFiles.length} files</span>
+          {files > 0 ? (
+            <span className="font-mono">{t("mcp.skillFileCount", { count: files })}</span>
           ) : null}
         </div>
       </div>

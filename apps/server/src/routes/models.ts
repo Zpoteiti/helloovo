@@ -35,7 +35,7 @@ import {
 } from "../security/access.js";
 import { getModelCatalog, getCatalogUpdatedAt } from "../models/catalog.js";
 import {
-  getGlobalFreeQuotaMetadata,
+  getGlobalFreeModelQuotas,
   isSystemFreeCredentialId,
 } from "../models/system-free.js";
 import {
@@ -57,6 +57,8 @@ interface SanitizedModelEndpoint {
   supportsVision: boolean;
   contextWindow: number | null;
   reasoningLevels: ConcreteReasoningTier[] | null;
+  dailyTokenLimit?: number;
+  dailyTokensUsed?: number;
 }
 
 function toSanitizedEndpoints(
@@ -224,19 +226,29 @@ modelRoutes.get("/api/models/credentials", async (c) => {
       .filter((row) => row.orgId === org.orgId)
       .map(formatCred),
   }));
-  const hasFreeRow = globalRows.some((row) => isSystemFreeCredentialId(row.id));
-  const freeQuota = hasFreeRow
-    ? await getGlobalFreeQuotaMetadata(user.id)
-    : null;
-  const global = globalRows.map((row) => {
-    const isSystemFree = isSystemFreeCredentialId(row.id);
-    return {
-      ...formatCred(row),
-      isGlobal: true,
-      isSystemFree,
-      ...(isSystemFree && freeQuota ? freeQuota : {}),
-    };
-  });
+  const global = await Promise.all(
+    globalRows.map(async (row) => {
+      const isSystemFree = isSystemFreeCredentialId(row.id);
+      const baseEndpoints = toSanitizedEndpoints(endpointsByCred.get(row.id) ?? []);
+      const endpoints = isSystemFree
+        ? await (async () => {
+            const quotas = await getGlobalFreeModelQuotas(user.id, row.id);
+            return baseEndpoints.map((ep) => {
+              const quota = quotas.get(ep.modelId);
+              return quota ? { ...ep, ...quota } : ep;
+            });
+          })()
+        : baseEndpoints;
+      return {
+        ...sanitizeCredential(row, {
+          supportsVision: visionByCred.get(row.id),
+          endpoints,
+        }),
+        isGlobal: true,
+        isSystemFree,
+      };
+    }),
+  );
   return c.json({
     personal: [
       ...personalRows.map(formatCred),

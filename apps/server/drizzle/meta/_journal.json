@@ -43,6 +43,13 @@
       "when": 1798515600000,
       "tag": "0005_drop_workspaces_org_id",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1798698717909,
+      "tag": "0006_computer_folders_inbox",
+      "breakpoints": true
     }
   ]
 }

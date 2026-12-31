@@ -17,7 +17,7 @@ import {
 } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import type { MemoryVersion } from "../../lib/types";
-import { Markdown } from "../Markdown";
+import { DeferredMarkdown } from "../DeferredMarkdown";
 import { DreamCard } from "../automations/DreamCard";
 import {
   Badge,
@@ -283,7 +283,7 @@ export function SettingsMemory() {
                       </div>
                       {section.body ? (
                         <div className="[&_.prose-ovo]:text-[13px] [&_.prose-ovo]:leading-relaxed [&_.prose-ovo]:text-muted">
-                          <Markdown content={section.body} />
+                          <DeferredMarkdown content={section.body} />
                         </div>
                       ) : (
                         <p className="text-xs text-faint">{t("common.noneYet")}</p>

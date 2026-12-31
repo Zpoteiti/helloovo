@@ -6,9 +6,12 @@ import { db } from "../db/index.js";
 import { devices } from "../db/schema.js";
 import { sha256Hex } from "../lib/crypto.js";
 import { getRedisClient } from "../infra/redis.js";
-import { workspaceStorage } from "../storage/index.js";
+import { sanitizeStorageKey, workspaceStorage } from "../storage/index.js";
+import { AccessDeniedError, assertResourceAccess } from "../security/access.js";
+import { assertFolderAccess, assertFolderWrite, type FileRoot } from "../workspaces/folder-access.js";
+import { ApiHttpError, handleRouteError } from "../routes/helpers.js";
 import {
-  WorkspaceQuotaExceededError,
+  withWorkspaceMutation,
   assertWorkspaceQuota,
 } from "../storage/quota.js";
 import { invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
@@ -25,21 +28,18 @@ export interface TransferTicketInput {
   direction: TransferTicketDirection;
   storageKey: string;
   maxBytes?: number;
-  /** Persistent destination owner enforced against the user's storage quota on upload. */
-  ownerUserId?: string | null;
-  /** Destination workspace prefix to invalidate archive cache on upload. */
-  workspacePrefix?: string | null;
+  /** Quota attribution for persistent uploads. Authorization is checked against the live root. */
+  ownerUserId?: string;
+  requireReceipt?: boolean;
+  /** Only issued by the authorized coordinator. A ticket cannot expand a grant. */
+  authorization?: {
+    userId: string;
+    deviceOwnerId: string;
+    source: { kind: "file"; root: FileRoot; expected: string | null } | { kind: "relay"; prefix: string };
+  };
 }
 
-interface TransferTicketRecord {
-  deviceId: string;
-  direction: TransferTicketDirection;
-  storageKey: string;
-  maxBytes: number;
-  expiresAt: number;
-  ownerUserId?: string | null;
-  workspacePrefix?: string | null;
-}
+type TransferTicketRecord = TransferTicketInput & { maxBytes: number; expiresAt: number };
 
 const TRANSFER_TICKET_TTL_SECONDS = Math.ceil(TRANSFER_TICKET_TTL_MS / 1000);
 
@@ -56,10 +56,11 @@ export async function issueTransferTicketAsync(
     deviceId: input.deviceId,
     direction: input.direction,
     storageKey: input.storageKey,
-    maxBytes: input.maxBytes ?? TRANSFER_MAX_FILE_BYTES,
+    maxBytes: Math.min(input.maxBytes ?? TRANSFER_MAX_FILE_BYTES, TRANSFER_MAX_FILE_BYTES),
     expiresAt: Date.now() + TRANSFER_TICKET_TTL_MS,
-    ...(input.ownerUserId ? { ownerUserId: input.ownerUserId } : {}),
-    ...(input.workspacePrefix ? { workspacePrefix: input.workspacePrefix } : {}),
+    authorization: input.authorization,
+    ownerUserId: input.ownerUserId,
+    requireReceipt: input.requireReceipt,
   };
   await client.set(
     transferTicketKey(ticket),
@@ -68,6 +69,19 @@ export async function issueTransferTicketAsync(
     TRANSFER_TICKET_TTL_SECONDS,
   );
   return ticket;
+}
+
+export async function closeTransferBatch(tickets: string[], verifyReceipts = false) {
+  if (tickets.length === 0) return;
+  const client = getRedisClient();
+  const keys = tickets.map(transferTicketKey);
+  await client.del(...keys);
+  if (verifyReceipts) {
+    const receipts = keys.map(k => k + ":served");
+    const delivered = await client.mget(...receipts);
+    await client.del(...receipts);
+    if (delivered.some(v => v !== "1")) throw new Error("Device did not download every file. Originals kept.");
+  }
 }
 
 export async function consumeTransferTicketAsync(
@@ -95,17 +109,17 @@ export async function consumeTransferTicketAsync(
 
 async function authenticateDeviceBearer(
   authHeader: string | undefined,
-): Promise<{ deviceId: string } | null> {
+): Promise<{ deviceId: string; ownerUserId: string } | null> {
   if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
   const rawToken = authHeader.slice(7).trim();
   if (!rawToken) return null;
   const tokenHash = sha256Hex(rawToken);
   const [row] = await db
-    .select({ id: devices.id })
+    .select({ id: devices.id, ownerUserId: devices.ownerUserId })
     .from(devices)
     .where(and(eq(devices.deviceTokenHash, tokenHash), isNull(devices.revokedAt)))
     .limit(1);
-  return row ? { deviceId: row.id } : null;
+  return row ? { deviceId: row.id, ownerUserId: row.ownerUserId } : null;
 }
 
 async function readBoundedStream(request: Request, maxBytes: number): Promise<Buffer | null> {
@@ -132,6 +146,31 @@ async function readBoundedStream(request: Request, maxBytes: number): Promise<Bu
 }
 
 export const deviceTransferRoutes = new Hono();
+deviceTransferRoutes.onError((error, c) => handleRouteError(c, error));
+
+// Authenticate again after streaming. The device, organization or folder might
+// have changed while waiting for the daemon to upload the body.
+export async function authorizeTransfer(
+  ticket: TransferTicketRecord, device: { deviceId: string; ownerUserId: string },
+) {
+  const auth = ticket.authorization;
+  if (ticket.expiresAt <= Date.now() || !auth || !auth.deviceOwnerId || auth.deviceOwnerId !== device.ownerUserId ||
+      ticket.deviceId !== device.deviceId || sanitizeStorageKey(ticket.storageKey) !== ticket.storageKey) {
+    throw new AccessDeniedError("Transfer authorization expired.");
+  }
+  const upload = ticket.direction === "upload";
+  await assertResourceAccess(auth.userId, "device", device.deviceId, upload ? "viewer" : "editor");
+  const src = auth.source;
+  if (src.kind === "relay") {
+    if (!src.prefix.startsWith("transfers/") || !ticket.storageKey.startsWith(src.prefix + "/")) throw new AccessDeniedError();
+    return;
+  }
+  if (!src.root.workspaceId || !ticket.storageKey.startsWith(src.root.storagePrefix + "/")) throw new AccessDeniedError();
+  if (upload && ticket.ownerUserId !== src.root.ownerUserId) throw new AccessDeniedError();
+  if (upload) await assertFolderWrite(auth.userId, src.root, ticket.storageKey.slice(src.root.storagePrefix.length + 1));
+  else await assertFolderAccess(auth.userId, src.root);
+  return src;
+}
 
 deviceTransferRoutes.get("/api/internal/device-transfer/:ticket", async (c) => {
   const device = await authenticateDeviceBearer(c.req.header("authorization"));
@@ -142,12 +181,24 @@ deviceTransferRoutes.get("/api/internal/device-transfer/:ticket", async (c) => {
   if (!ticket) {
     return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Invalid, used, or expired transfer ticket" } }, 404);
   }
-  const data = await workspaceStorage.read(ticket.storageKey);
+  const src = await authorizeTransfer(ticket, device);
+  const read = await workspaceStorage.readWithMeta?.(ticket.storageKey);
+  const data = read === undefined ? await workspaceStorage.read(ticket.storageKey) : read?.data;
+  if (src?.expected && src.expected !== read?.etag) {
+    throw new ApiHttpError(412, "precondition_failed", "Source changed during transfer.");
+  }
   if (!data) {
     return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Source object not found" } }, 404);
   }
   if (data.byteLength > ticket.maxBytes) {
     return c.json({ error: { code: ErrorCodes.VALIDATION_ERROR, message: "Object exceeds transfer limit" } }, 413);
+  }
+  const live = await authenticateDeviceBearer(c.req.header("authorization"));
+  if (!live) throw new AccessDeniedError();
+  await authorizeTransfer(ticket, live);
+  if (data.byteLength !== ticket.maxBytes) throw new ApiHttpError(412, "precondition_failed", "Source size changed.");
+  if (ticket.requireReceipt) {
+    await getRedisClient().set(transferTicketKey(c.req.param("ticket")) + ":served", "1", "EX", TRANSFER_TICKET_TTL_SECONDS);
   }
   c.header("Content-Type", "application/octet-stream");
   c.header("X-Content-Type-Options", "nosniff");
@@ -164,28 +215,31 @@ deviceTransferRoutes.put("/api/internal/device-transfer/:ticket", async (c) => {
   if (!ticket) {
     return c.json({ error: { code: ErrorCodes.NOT_FOUND, message: "Invalid, used, or expired transfer ticket" } }, 404);
   }
+  await authorizeTransfer(ticket, device);
   const bytes = await readBoundedStream(c.req.raw, ticket.maxBytes);
   if (!bytes) {
     return c.json({ error: { code: ErrorCodes.VALIDATION_ERROR, message: `Upload exceeds ${ticket.maxBytes} bytes limit` } }, 413);
   }
-  if (ticket.ownerUserId) {
-    try {
+  const save = async () => {
+    const live = await authenticateDeviceBearer(c.req.header("authorization"));
+    if (!live) throw new AccessDeniedError();
+    const dst = await authorizeTransfer(ticket, live);
+    if (bytes.byteLength !== ticket.maxBytes) throw new ApiHttpError(409, "conflict", "Upload size changed.");
+    if (dst) {
       await assertWorkspaceQuota({
-        ownerUserId: ticket.ownerUserId,
-        storage: workspaceStorage,
-        existingKey: ticket.storageKey,
-        newBytes: bytes.byteLength,
+        ownerUserId: dst.root.ownerUserId, storage: workspaceStorage, existingKey: ticket.storageKey, newBytes: bytes.length,
       });
-    } catch (error) {
-      if (error instanceof WorkspaceQuotaExceededError) {
-        return c.json({ error: { code: error.code, message: error.message } }, 413);
+      const current = await workspaceStorage.head?.(ticket.storageKey);
+      if (dst.expected === null ? current !== null : current?.etag !== dst.expected) {
+        throw new ApiHttpError(412, "precondition_failed", "Destination changed during transfer.");
       }
-      throw error;
     }
-  }
-  await workspaceStorage.write(ticket.storageKey, bytes, "application/octet-stream");
-  if (ticket.workspacePrefix) {
-    await invalidateWorkspaceArchive(ticket.workspacePrefix).catch(() => undefined);
-  }
+    if (!workspaceStorage.writeWithMeta) throw new Error("Conditional transfer storage required");
+    await workspaceStorage.writeWithMeta(ticket.storageKey, bytes, "application/octet-stream", dst?.expected ?? null);
+    if (dst) await invalidateWorkspaceArchive(dst.root.storagePrefix);
+  };
+  const src = ticket.authorization?.source;
+  if (src?.kind === "file") await withWorkspaceMutation(src.root.ownerUserId, save);
+  else await save();
   return c.json({ ok: true, bytes: bytes.byteLength });
 });

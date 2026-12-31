@@ -2,6 +2,9 @@ import { asc, eq } from "drizzle-orm";
 import { db, type Database } from "../db/index.js";
 import { messages, type MessageRow } from "../db/schema.js";
 import { invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
+import { sha256Hex } from "../lib/crypto.js";
+import { assertWorkspaceQuota, withWorkspaceMutation } from "../storage/quota.js";
+import { assertFolderWrite, type FileRoot } from "../workspaces/folder-access.js";
 import { safeFetch } from "../lib/safe-fetch.js";
 import type { WorkspaceStorage } from "../storage/index.js";
 import type { ChannelKind, InboundAttachment } from "./types.js";
@@ -15,6 +18,7 @@ export interface StoredChannelAttachment {
   filename: string;
   mimeType: string;
   sizeBytes: number;
+  contentHash: string;
 }
 
 export interface ChannelMetaPart {
@@ -34,6 +38,7 @@ export interface AttachmentRefPart {
   filename: string;
   mimeType: string;
   sizeBytes?: number;
+  contentHash?: string;
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -77,6 +82,8 @@ export async function ingestInboundAttachments(input: {
   attachments: InboundAttachment[];
   storage: WorkspaceStorage;
   workspacePrefix: string;
+  root?: FileRoot;
+  slackToken?: string;
   channelType: ChannelKind;
   connectionId: string;
   fetchImpl?: typeof fetch;
@@ -114,11 +121,14 @@ export async function ingestInboundAttachments(input: {
       let response = await fetcher(currentUrl, {
         method: "GET",
         redirect: "manual",
-      } as RequestInit);
+        ...(input.channelType === "slack" && input.slackToken && new URL(currentUrl).origin === "https://files.slack.com"
+          ? { headers: { Authorization: `Bearer ${input.slackToken}` } } : {}),
+      });
       for (let hop = 0; hop < 2; hop += 1) {
         if (!response || response.status < 300 || response.status >= 400) break;
         const location = response.headers?.get("location");
         if (!location) break;
+        await response.body?.cancel();
         currentUrl = new URL(location, currentUrl).toString();
         response = await fetcher(currentUrl, {
           method: "GET",
@@ -154,19 +164,32 @@ export async function ingestInboundAttachments(input: {
       const safeName = sanitizeFilename(filename || attachment.filename || "attachment");
       const mimeType = guessMimeType(safeName, contentType || response.headers?.get("content-type"));
       const isImage = mimeType.startsWith("image/") || attachment.kind === "image";
-      const key = `${input.workspacePrefix}/channels/${input.channelType}/${input.connectionId}/${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${safeName}`;
-      await input.storage.write(key, buffer, mimeType);
-      await invalidateWorkspaceArchive(input.workspacePrefix).catch(() => undefined);
+      const relative = `channels/${input.channelType}/${input.connectionId}/${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${safeName}`;
+      const key = `${input.workspacePrefix}/${relative}`;
+      const write = async () => {
+        if (input.root) {
+          if (input.root.storagePrefix !== input.workspacePrefix) throw new Error("Attachment workspace changed");
+          await assertFolderWrite(input.root.ownerUserId, input.root, relative);
+          await assertWorkspaceQuota({
+            ownerUserId: input.root.ownerUserId, storage: input.storage, newBytes: buffer.byteLength, existingKey: key,
+          });
+        }
+        await input.storage.write(key, buffer, mimeType);
+        await invalidateWorkspaceArchive(input.workspacePrefix);
+      };
+      if (input.root) await withWorkspaceMutation(input.root.ownerUserId, write);
+      else await write();
       stored.push({
         kind: isImage ? "image" : "file",
         storageKey: key,
         filename: safeName,
         mimeType,
         sizeBytes: buffer.byteLength,
+        contentHash: sha256Hex(buffer),
       });
-    } catch {
-      // Attachment failures must never fail the text turn.
-      continue;
+    } catch (error) {
+      // Keep the text turn, but don't expose signed URLs or credentials in errors.
+      console.warn("[channels] attachment unavailable", error instanceof Error ? error.name : "unknown");
     }
   }
   return stored;
@@ -188,6 +211,7 @@ export function buildAttachmentParts(
         filename: att.filename,
         mimeType: att.mimeType,
         sizeBytes: att.sizeBytes,
+        contentHash: att.contentHash,
       });
     } else {
       parts.push({
@@ -200,6 +224,7 @@ export function buildAttachmentParts(
         filename: att.filename,
         mimeType: att.mimeType,
         sizeBytes: att.sizeBytes,
+        contentHash: att.contentHash,
       });
     }
   }
@@ -297,7 +322,7 @@ export async function readChannelAttachment(input: {
       filename: string;
       mimeType: string;
       sizeBytes: number;
-      storageKey: string;
+      storageKey?: string;
       content?: string;
       truncated?: boolean;
     }
@@ -365,11 +390,18 @@ export async function readChannelAttachment(input: {
       },
     };
   }
-  const bytes = await input.storage.read(ref.storageKey).catch(() => null);
-  if (!bytes) {
+  const meta = target.partsJson.find(isChannelMetaPart);
+  if (!meta || target.supersededBySeq !== null || (meta.isGroup === false && input.userId !== target.userId)) {
+    return { ok: false, error: { code: "forbidden", message: "Attachment not available in this chat" } };
+  }
+  // Group history references bytes originally posted, never subsequent private
+  // edits to the same object key. Older unverified references require a resend.
+  const group = meta.isGroup !== false;
+  const bytes = group && !ref.contentHash ? null : await input.storage.read(ref.storageKey).catch(() => null);
+  if (!bytes || (group && ref.contentHash !== sha256Hex(bytes))) {
     return {
       ok: false,
-      error: { code: "attachment_unavailable", message: "Attachment bytes unavailable" },
+      error: { code: "attachment_unavailable", message: "Attachment unavailable or changed. Please send it again." },
     };
   }
   const base = {
@@ -380,7 +412,7 @@ export async function readChannelAttachment(input: {
     filename: ref.filename,
     mimeType: ref.mimeType,
     sizeBytes: ref.sizeBytes ?? bytes.byteLength,
-    storageKey: ref.storageKey,
+    ...(!group && { storageKey: ref.storageKey }),
   };
   if (ref.mimeType.startsWith("image/")) {
     return base;

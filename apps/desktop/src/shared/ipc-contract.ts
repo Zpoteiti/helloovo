@@ -90,6 +90,7 @@ export const CoBrowserSetWidthPayloadSchema = z.object({
 export type CoBrowserSetWidthPayload = z.infer<typeof CoBrowserSetWidthPayloadSchema>;
 
 export const CoBrowserBoundsSchema = z.object({
+  hostManaged: z.boolean().optional(),
   x: z.number().finite(),
   y: z.number().finite(),
   width: z.number().finite().nonnegative(),

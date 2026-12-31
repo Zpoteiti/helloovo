@@ -14,6 +14,12 @@ import {
 import { FROZEN_TOOL_NAMES, executeFrozenTool, type ToolContext } from "../src/agent/tools.js";
 import { InMemoryWorkspaceStorage } from "./helpers/memory-storage.js";
 
+vi.mock("../src/db/index.js", async () => {
+  const { createSimpleSelectDb } = await import("./helpers/mock-db.js");
+  const { workspaces } = await import("../src/db/schema.js");
+  return { db: createSimpleSelectDb(table => table === workspaces ? [{ storagePrefix: "users/u1/workspace" }] : []) };
+});
+
 afterEach(() => {
   clearSkillsCacheForTests();
 });
@@ -44,6 +50,51 @@ function toolCtx(storage: InMemoryWorkspaceStorage): ToolContext {
 }
 
 describe("workspace-backed skills registry", () => {
+  it("guides repository imports to preserve resources and resolves a skill while compute is disabled", async () => {
+    const selfConfig = BUILTIN_SKILLS.find(s => s.id === "self-config")!.content;
+    for (const term of ["mktemp -d", "templates/", "assets/", "relative paths", "lockfiles"]) {
+      expect(selfConfig).toContain(term);
+    }
+    const storage = new InMemoryWorkspaceStorage();
+    const ctx = toolCtx(storage);
+    const prefix = ctx.workspacePrefix + "/skills/report/";
+    await storage.write(prefix + "SKILL.md", "Prepare report using templates/report.docx");
+    await storage.write(prefix + "templates/report.docx", Buffer.from([0x50, 0x4b, 0x03, 0xff]));
+    await storage.write(prefix + "assets/logo.png", Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    await storage.write(prefix + "scripts/render.py", "print(42)");
+    const list = await listWorkspaceSkills(ctx.userId, storage, ctx.workspacePrefix, { ensureBuiltins: false });
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({
+      supportingFileCount: 3, supportingFiles: ["assets/logo.png", "scripts/render.py", "templates/report.docx"],
+    });
+    const block = formatAvailableSkillsBlock(list);
+    expect(block).toContain('ovo_target_device="cloud"');
+    expect(block).not.toContain("scripts/render.py");
+    const content = await executeFrozenTool(ctx, "read_file", {
+      ovo_target_device: "cloud", path: list[0]!.path,
+    }, "read-skill");
+    expect(JSON.stringify(content)).toContain("Prepare report using templates/report.docx");
+  });
+
+  it("removes a whole package across pages and leaves its entry point on partial failure", async () => {
+    const { purgeStoragePrefix } = await import("../src/workspaces/service.js");
+    const storage = new InMemoryWorkspaceStorage();
+    const folder = "users/user-1/workspace/skills/report";
+    const entry = folder + "/SKILL.md";
+    const neighbor = folder + "-other/SKILL.md";
+    await storage.write(entry, "# Report");
+    await storage.write(neighbor, "# Other");
+    for (let i = 0; i < 2050; i++) await storage.write(folder + "/references/" + i + ".md", "reference");
+    const del = vi.spyOn(storage, "delete").mockRejectedValueOnce(new Error("storage unavailable"));
+    const first = await purgeStoragePrefix(folder, storage, entry);
+    expect(first).toEqual({ deleted: 2049, failed: 1 });
+    expect(await storage.exists(entry)).toBe(true);
+    expect(await purgeStoragePrefix(folder, storage, entry)).toEqual({ deleted: 2, failed: 0 });
+    expect(del).toHaveBeenLastCalledWith(entry);
+    expect(await storage.list(folder)).toEqual([]);
+    expect(await storage.exists(neighbor)).toBe(true);
+  });
+
   it("parses YAML frontmatter and degrades gracefully when missing", () => {
     const parsed = parseSkillFrontmatter(
       '---\nname: "Blender Vector"\ndescription: "Stylized NPR"\ncategory: "3D"\ndisabled: true\n---\n\n# Body\nSteps here',
@@ -134,16 +185,16 @@ describe("workspace-backed skills registry", () => {
     expect(groupFiltered.map((s) => s.id)).toEqual(["web-search"]);
 
     const ctx = toolCtx(storage);
-    const defaultGlob = (await executeFrozenTool(ctx, "glob", { pattern: "**/*" }, "t1")) as { files: Array<{ path: string }> };
+    const defaultGlob = (await executeFrozenTool(ctx, "glob", { ovo_target_device: "cloud", pattern: "**/*" }, "t1")) as { files: Array<{ path: string }> };
     expect(defaultGlob.files.map((f) => f.path)).toEqual(["notes.md"]);
 
-    const skillsGlob = (await executeFrozenTool(ctx, "glob", { pattern: "**/*", path: "skills" }, "t2")) as { files: Array<{ path: string }> };
+    const skillsGlob = (await executeFrozenTool(ctx, "glob", { ovo_target_device: "cloud", pattern: "**/*", path: "skills" }, "t2")) as { files: Array<{ path: string }> };
     expect(skillsGlob.files.some((f) => f.path === "skills/blender/SKILL.md")).toBe(true);
 
-    const defaultGrep = (await executeFrozenTool(ctx, "grep", { pattern: "hello" }, "t3")) as { matches: Array<{ path: string }> };
+    const defaultGrep = (await executeFrozenTool(ctx, "grep", { ovo_target_device: "cloud", pattern: "hello" }, "t3")) as { matches: Array<{ path: string }> };
     expect(defaultGrep.matches.map((m) => m.path)).toEqual(["notes.md"]);
 
-    const skillsGrep = (await executeFrozenTool(ctx, "grep", { pattern: "hello", path: "skills" }, "t4")) as { matches: Array<{ path: string }> };
+    const skillsGrep = (await executeFrozenTool(ctx, "grep", { ovo_target_device: "cloud", pattern: "hello", path: "skills" }, "t4")) as { matches: Array<{ path: string }> };
     expect(skillsGrep.matches.some((m) => m.path === "skills/blender/SKILL.md")).toBe(true);
 
     await invalidateSkillsIndex("user-1", storage, prefix);

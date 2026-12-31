@@ -11,7 +11,7 @@ import { AuthPage } from "./pages/AuthPage";
 import { DesktopAuthorizePage } from "./pages/DesktopAuthorizePage";
 import { PrivacyPage, TermsPage } from "./pages/LegalPages";
 
-// Load the signed-in UI together so switching pages doesn't require another download.
+// Load the signed-in shell only after authentication. Route-specific code stays lazy.
 const ProtectedRoutes = lazy(() =>
   import("./ProtectedRoutes").catch((error: unknown) => {
     console.error("Failed to load signed-in pages", error);

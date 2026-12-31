@@ -486,14 +486,23 @@ export function ModelPicker({
     </div>
   );
 
+  const footerModelId =
+    (target && target.credential.id === selectedCredential?.id ? target.modelId : undefined) ??
+    (value?.credentialId === selectedCredential?.id ? value?.modelId : undefined) ??
+    selectedCredential?.endpoints?.[0]?.modelId;
+  const footerEndpoint = selectedCredential?.isSystemFree
+    ? selectedCredential.endpoints?.find((ep) => ep.modelId === footerModelId) ??
+      selectedCredential.endpoints?.[0]
+    : undefined;
   const credentialFooter = selectedCredential?.isSystemFree ? (
     <div className="space-y-2 border-t border-border/70 bg-surface2/40 p-2.5 text-[11px] leading-relaxed text-muted">
       <p>{t("freeModel.disclaimer")}</p>
       <p className="font-mono text-[10px] text-faint">
-        {selectedCredential.dailyTokenLimit && selectedCredential.dailyTokenLimit > 0
+        {footerEndpoint?.modelId ? `${footerEndpoint.modelId} · ` : ""}
+        {footerEndpoint?.dailyTokenLimit && footerEndpoint.dailyTokenLimit > 0
           ? t("freeModel.dailyQuota", {
-              used: formatCompactTokens(selectedCredential.dailyTokensUsed ?? 0),
-              limit: formatCompactTokens(selectedCredential.dailyTokenLimit),
+              used: formatCompactTokens(footerEndpoint.dailyTokensUsed ?? 0),
+              limit: formatCompactTokens(footerEndpoint.dailyTokenLimit),
             })
           : t("freeModel.unlimitedQuota")}
       </p>

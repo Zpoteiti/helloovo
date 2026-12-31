@@ -1,11 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const sandboxCreateMock = vi.hoisted(() => vi.fn());
+const templateCreateMock = vi.hoisted(() => vi.fn());
+const managerCreateMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@alibaba-group/opensandbox", () => ({
   Sandbox: {
     create: sandboxCreateMock,
+    createFromTemplate: templateCreateMock,
   },
+  SandboxManager: { create: managerCreateMock },
 }));
 
 import {
@@ -19,6 +23,7 @@ import {
   type SandboxInstance,
 } from "../src/agent/sandbox.js";
 import { executeFrozenTool, type ToolContext } from "../src/agent/tools.js";
+import { isRetiredBinding } from "../src/agent/sandbox-registry.js";
 
 function fakeSandbox() {
   return {
@@ -32,9 +37,9 @@ function fakeSandbox() {
 }
 
 const cfg = {
-  domain: "sandbox.example.com",
+  domain: "https://sandbox.example.com",
   apiKey: "test-key",
-  image: "ubuntu:24.04",
+  image: "ghcr.io/zpoteiti/helloovo-sandbox:latest",
   maxActive: 2,
   timeoutSeconds: 600,
   cpu: "1",
@@ -44,9 +49,128 @@ const cfg = {
 describe("sandbox provider", () => {
   beforeEach(() => {
     sandboxCreateMock.mockReset();
+    templateCreateMock.mockReset();
+    managerCreateMock.mockReset();
   });
 
-  it("reports sandbox_disabled when OVO_OPENSANDBOX_DOMAIN is not configured", async () => {
+  it("starts a template with per-boot settings and no image or resource overrides", async () => {
+    const backend = fakeSandbox();
+    backend.commands.run.mockResolvedValue({ exitCode: 0 });
+    templateCreateMock.mockResolvedValueOnce(backend);
+    const provider = new OpenSandboxProvider({ ...cfg, templateId: "tpl-example" }, {
+      fetch: async () => new Response("ok"),
+    });
+    const env = { OVO_WORKSPACE: "/workspaces/default" };
+    const instance = await provider.create({ workspaceId: "example", env });
+    expect(templateCreateMock).toHaveBeenCalledExactlyOnceWith({
+      templateId: "tpl-example", metadata: { "workspace-id": "example" }, env,
+      extensions: { "bootstrap.execd.runtime-init": "enable" },
+      connectionConfig: expect.objectContaining({ useServerProxy: false }),
+      timeoutSeconds: 600, networkPolicy: buildSandboxNetworkPolicy(),
+    });
+    expect(backend.commands.run).toHaveBeenCalledTimes(1);
+    await instance.close();
+    templateCreateMock.mockRejectedValueOnce(new Error("Template unavailable"));
+    await expect(provider.create({ workspaceId: "example" })).rejects.toThrow("Template unavailable");
+    await expect(provider.create({ workspaceId: "example", image: "other" })).rejects.toThrow(/template image/);
+    expect(sandboxCreateMock).not.toHaveBeenCalled();
+    expect(provider.activeCount).toBe(0);
+  });
+
+  it("waits for a checkpoint, verifies a sleeping computer and resets its expiry only on resume", async () => {
+    const states = ["Running", "Pausing", "Paused", "Paused", "Paused", "Resuming", "Running", "Failed"];
+    const manager = {
+      getSandboxInfo: vi.fn(async () => ({ status: { state: states.shift() } })),
+      pauseSandbox: vi.fn(), renewSandbox: vi.fn(), resumeSandbox: vi.fn(), close: vi.fn(),
+    };
+    managerCreateMock.mockReturnValue(manager);
+    const provider = new OpenSandboxProvider({ ...cfg, templateId: "tpl-example", timeoutSeconds: 700 });
+    await provider.control("pause", "fsb-example");
+    expect(manager.getSandboxInfo).toHaveBeenCalledTimes(3);
+    await provider.control("renew-paused", "fsb-example");
+    expect(manager.pauseSandbox).toHaveBeenCalledExactlyOnceWith("fsb-example");
+    expect(manager.renewSandbox).not.toHaveBeenCalled();
+    await provider.control("resume", "fsb-example");
+    expect(manager.resumeSandbox).toHaveBeenCalledExactlyOnceWith("fsb-example", 700);
+    expect(manager.getSandboxInfo).toHaveBeenCalledTimes(7);
+    await expect(provider.control("resume", "fsb-example")).rejects.toThrow(/Failed/);
+    expect(manager.close).toHaveBeenCalledTimes(4);
+  });
+
+  it("allows cold restoration only after confirmed checkpoint loss", async () => {
+    const provider = new OpenSandboxProvider({ ...cfg, templateId: "tpl-example" });
+    const manager = {
+      getSandboxInfo: vi.fn()
+        .mockRejectedValueOnce(new Error("connection lost"))
+        .mockResolvedValueOnce({ status: { state: "Failed", reason: "CheckpointPublishLost" } }),
+      killSandbox: vi.fn(), close: vi.fn(),
+    };
+    managerCreateMock.mockReturnValue(manager);
+    expect(isRetiredBinding(await provider.control("resume", "fsb-example").catch(e => e))).toBe(false);
+    expect(manager.killSandbox).not.toHaveBeenCalled();
+    expect(isRetiredBinding(await provider.control("resume", "fsb-example").catch(e => e))).toBe(true);
+    expect(manager.killSandbox).toHaveBeenCalledExactlyOnceWith("fsb-example");
+  });
+
+  it("still extends leases on paused containers", async () => {
+    const manager = {
+      getSandboxInfo: vi.fn(async () => ({ status: { state: "Paused" } })),
+      renewSandbox: vi.fn(), close: vi.fn(),
+    };
+    managerCreateMock.mockReturnValue(manager);
+    await new OpenSandboxProvider(cfg).control("renew-paused", "sbx-1");
+    expect(manager.renewSandbox).toHaveBeenCalledExactlyOnceWith("sbx-1", 900);
+  });
+
+  it("distinguishes an unavailable sleep check from a missing computer", async () => {
+    const unavailable = Object.assign(new Error("Service Unavailable"), { statusCode: 503 });
+    const missing = Object.assign(new Error("Sandbox not found"), { statusCode: 404 });
+    const manager = {
+      getSandboxInfo: vi.fn().mockRejectedValueOnce(unavailable).mockRejectedValueOnce(missing),
+      close: vi.fn(),
+    };
+    managerCreateMock.mockReturnValue(manager);
+    const provider = new OpenSandboxProvider({ ...cfg, templateId: "tpl-example" });
+    await expect(provider.control("renew-paused", "fsb-example")).rejects.toBeInstanceOf(SandboxOfflineError);
+    await expect(provider.control("renew-paused", "fsb-example")).rejects.toBe(missing);
+    expect(manager.close).toHaveBeenCalledTimes(2);
+  });
+
+  it("streams large byte arrays through bounded views and preserves exact bytes", async () => {
+    const backend = fakeSandbox();
+    sandboxCreateMock.mockResolvedValueOnce(backend);
+    const provider = new OpenSandboxProvider(cfg, { fetch: async () => new Response("ok") });
+    const sandbox = await provider.create({ workspaceId: "w" });
+    const payload = Buffer.alloc(513 * 1024 + 3, "A string with spaces.").subarray(7);
+    await sandbox.writeFile("/tmp/part", payload);
+    const [{ data, path }] = backend.files.writeFiles.mock.calls[0]![0];
+    expect(path).toBe("/tmp/part");
+    expect(typeof data[Symbol.asyncIterator]).toBe("function");
+    let seen = 0;
+    for await (const chunk of data) {
+      expect(chunk.byteLength).toBeLessThanOrEqual(128 * 1024);
+      expect(chunk.buffer).toBe(payload.buffer);
+      expect(chunk.equals(payload.subarray(seen, seen + chunk.byteLength))).toBe(true);
+      seen += chunk.byteLength;
+    }
+    expect(seen).toBe(payload.byteLength);
+    await sandbox.writeFile("/tmp/message", "small");
+    expect(backend.files.writeFiles).toHaveBeenLastCalledWith([{ path: "/tmp/message", data: "small" }]);
+    await sandbox.close();
+  });
+
+  it("passes a requested scratch disk limit through without retrying unbounded", async () => {
+    const provider = new OpenSandboxProvider({ ...cfg, disk: "6Gi" }, {
+      fetch: async () => new Response("ok"),
+    });
+    sandboxCreateMock.mockRejectedValueOnce(new Error("storage quota not supported"));
+    await expect(provider.create({ workspaceId: "w" })).rejects.toThrow(/storage quota not supported/);
+    expect(sandboxCreateMock).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      resource: { cpu: "1", memory: "1Gi", disk: "6Gi" },
+    }));
+  });
+
+  it("reports sandbox_disabled when OVO_OPENSANDBOX_NODES is not configured", async () => {
     const provider = createSandboxProvider({
       openSandbox: undefined,
     } as never);
@@ -81,7 +205,7 @@ describe("sandbox provider", () => {
     const result = await executeFrozenTool(
       ctx,
       "exec",
-      { command: "echo hi" },
+      { ovo_target_device: "cloud", command: "echo hi" },
       "call-disabled",
     );
     expect(result).toMatchObject({
@@ -107,7 +231,7 @@ describe("sandbox provider", () => {
       string,
       RequestInit,
     ];
-    expect(url).toBe("http://sandbox.example.com/health");
+    expect(url).toBe("https://sandbox.example.com/health");
     expect(init.method).toBe("GET");
     expect((init.headers as Record<string, string>)["OPEN-SANDBOX-API-KEY"]).toBe(
       "test-key",
@@ -188,7 +312,7 @@ describe("sandbox provider", () => {
     const result = await executeFrozenTool(
       ctx,
       "exec",
-      { command: "echo hi" },
+      { ovo_target_device: "cloud", command: "echo hi" },
       "call-offline",
     );
     expect(result).toMatchObject({
@@ -204,7 +328,7 @@ describe("sandbox provider", () => {
     const provider = new OpenSandboxProvider(
       {
         ...cfg,
-        domain: "https://sandbox.helloovo.com/v1",
+        domain: "https://sandbox.example.com/v1",
         useServerProxy: true,
         cpu: "2",
         memory: "2Gi",
@@ -224,7 +348,7 @@ describe("sandbox provider", () => {
       expect.objectContaining({
         connectionConfig: expect.objectContaining({
           protocol: "https",
-          domain: "sandbox.helloovo.com",
+          domain: "sandbox.example.com",
           useServerProxy: true,
           headers: {
             "CF-Access-Client-Id": "cf-id",

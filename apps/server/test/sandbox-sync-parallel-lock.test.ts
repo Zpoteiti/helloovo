@@ -3,6 +3,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const heartbeatHandlers: Array<() => void | Promise<void>> = [];
 
+vi.mock("../src/db/index.js", async () => {
+  const { createPgMockDb } = await import("./helpers/mock-db.js");
+  const rows = ["u-retry", "u-perfile", "u-orphan"].map((ownerUserId) =>
+    ({ ownerUserId, storagePrefix: `users/${ownerUserId}/workspace` }));
+  return { db: createPgMockDb({ rowsForTable: () => rows }) };
+});
+
 vi.mock("../src/infra/redis.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/infra/redis.js")>();
   return {
@@ -65,13 +72,14 @@ function installRenewLuaSupport() {
     .mockImplementation(async (script: string, numkeys: number, ...args: (string | number)[]) => {
       if (script.includes('redis.call("hget", KEYS[1], ARGV[1])')) {
         const key = String(args[0]);
-        const field = String(args[1]);
-        const exp = String(args[2]);
-        const ttl = Number(args[3]);
+        const field = String(args[numkeys]);
+        const exp = String(args[numkeys + 1]);
+        const ttl = Number(args[numkeys + 2]);
         const cur = await client.hget(key, field);
-        if (!cur) return 0;
+        if (!cur || Number(cur) <= Number(args[numkeys + 3])) return 0;
         await client.hset(key, field, exp);
         await client.expire(key, ttl);
+        if (numkeys === 2) await client.expire(String(args[1]), 3600);
         return 1;
       }
       return origEval(script, numkeys, ...args);
@@ -193,6 +201,8 @@ describe("sandbox-registry warm busy-lock heartbeat renewal", () => {
 
     expect(expireSpy).toHaveBeenCalledWith("ovo:sandbox:leases:sbx-hb-1", 660);
     expect(expireSpy).toHaveBeenCalledWith("ovo:sandbox:leases:sbx-hb-3", 660);
+    expect(expireSpy).toHaveBeenCalledWith("ovo:sandbox:baseline:sbx-hb-1", 3600);
+    expect(expireSpy).not.toHaveBeenCalledWith("ovo:sandbox:baseline:sbx-hb-2", 3600);
     expect(await client.hget("ovo:sandbox:leases:sbx-hb-2", "run-other-replica")).not.toBeNull();
 
     // Releasing sbx-hb-1 directly and sbx-hb-3 by runId stops further renewals;
