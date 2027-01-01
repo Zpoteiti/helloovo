@@ -14,7 +14,7 @@ export function layoutEntries(plans: SandboxMountPlan[], sources: Source[]): Ent
   const links: string[] = [];
   for (const plan of plans) {
     const { mountPath, folder } = plan;
-    if (plan.isDefault ? mountPath !== home : !/^\/workspaces\/(?!default$)[a-z0-9_-]+$/.test(mountPath)) {
+    if (plan.isDefault ? mountPath !== home : !/^\/workspaces\/(?!default$)[\p{L}\p{M}\p{N}_-]+$/u.test(mountPath)) {
       throw new Error("Invalid computer mount");
     }
     if (plan.isDefault) output.push([home, SKILLS_DIR, null]);

@@ -176,6 +176,11 @@ export async function moveObjects<T>(
 }
 
 export async function moveFolder(userId: string, workspaceId: string, rawPath: string, rawTo: string): Promise<FolderInfo> {
+  return (await moveFolderTree(userId, workspaceId, rawPath, rawTo)).folder;
+}
+
+/** Both file_transfer and the file manager use one owner-locked rename. */
+export async function moveFolderTree(userId: string, workspaceId: string, rawPath: string, rawTo: string) {
   const path = folderPath(rawPath), to = folderPath(rawTo);
   if (within(path, to) || within(to, path)) throw new FolderConflictError("Source and destination overlap.");
   const change = await withWorkspaceMutation(userId, async () => {
@@ -194,6 +199,7 @@ export async function moveFolder(userId: string, workspaceId: string, rawPath: s
       if (grant) throw new FolderConflictError("Moving across a shared boundary would change access. Copy individual files explicitly.");
     }
     const source = root.storagePrefix + "/" + path, target = root.storagePrefix + "/" + to;
+    if (await workspaceStorage.exists(source)) throw new FolderConflictError("The source is a file.");
     const objects = await workspaceStorage.list(source, { limit: Number.MAX_SAFE_INTEGER });
     if (!objects.length && !moved.length && !aliases.length) throw new ResourceNotFoundError("Folder not found.");
     await checkStorageDestination(root.storagePrefix, to);
@@ -212,7 +218,8 @@ export async function moveFolder(userId: string, workspaceId: string, rawPath: s
     });
     try {
       const outcome = await moveObjects(workspaceStorage, objects, source, target, commit);
-      return { ...outcome, moved, aliases, prefix: root.storagePrefix };
+      return { ...outcome, moved, aliases, prefix: root.storagePrefix,
+        transferredFiles: objects.length, transferredBytes: objects.reduce((n, item) => n + item.size, 0) };
     } finally {
       await invalidateWorkspaceArchive(root.storagePrefix);
       if (isDefaultWorkspace(root) && (isSkillPath(path) || isSkillPath(to))) {
@@ -228,5 +235,5 @@ export async function moveFolder(userId: string, workspaceId: string, rawPath: s
   }
   for (const row of change.aliases) await evictSandboxesForWorkspace(row.id, { onlyUserIds: new Set([userId]) });
   if (change.remaining) throw new FolderConflictError("Folder moved. Some original files remain because they changed or could not be removed.");
-  return change.result;
+  return { folder: change.result, transferredFiles: change.transferredFiles, transferredBytes: change.transferredBytes };
 }

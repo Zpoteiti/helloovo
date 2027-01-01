@@ -1,15 +1,25 @@
-import { isHomeFile, isSkillPath } from "./home.js";
+import { isHomeFile, isSkillPath, parseCloudPath } from "./home.js";
 import { z } from "zod";
 
 const internal = new Set([".offload", ".screenshots", ".sync-cache"]);
 
-/** Source and entry paths are relative. Keep a single canonical spelling per database key. */
-export const FolderPathSchema = z.string().min(1).max(768).refine((path) => {
-  const parts = path.split("/");
-  return parts.length <= 48 && new TextEncoder().encode(path).length <= 768 &&
-    parts.every((part, i) => (part !== ".ovo" || (i === 0 && isSkillPath(path) && isHomeFile(path))) && part && part === part.trim() && part !== "." && part !== ".." &&
-      !internal.has(part) && !/[\\\x00-\x1f\x7f]/.test(part) && new TextEncoder().encode(part).length <= 255);
-}, "Choose a regular folder path relative to the file root.");
+const utf8 = new TextEncoder();
+// Migration inserted one system component. Charge the old path budget on
+// those trees so a valid 48-level, 768-byte directory can still be mounted.
+function validFolder(path: string) {
+  if (path.split("/", 1)[0] === ".ovo" && !isHomeFile(path)) return false;
+  const key = isSkillPath(path) ? path.slice(".ovo/".length) : path.replace(/^Recovered-[a-f0-9-]{36}\//, "");
+  return key.split("/").length <= 48 && utf8.encode(key).length <= 768 &&
+    path.split("/").every(part => part && part === part.trim() && part !== "." && part !== ".." &&
+      !internal.has(part) && !/[\\\x00-\x1f\x7f]/.test(part) && utf8.encode(part).length <= 255);
+}
+
+/** Keep one canonical spelling in the database and on the wire. */
+export const FolderPathSchema = z.string().min(1).max(1024)
+  .refine(path => path === path.trim() && !path.includes("\\") && !path.includes("//") &&
+    !path.endsWith("/") && !path.endsWith("/.") && !path.includes("/./"))
+  .overwrite(path => parseCloudPath(path) ?? "")
+  .refine(validFolder, "Choose a folder inside your home or the selected file root.");
 
 export const FolderSourceSchema = z.strictObject({ path: FolderPathSchema });
 export const MoveFolderSchema = FolderSourceSchema.extend({ to: FolderPathSchema });

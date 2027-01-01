@@ -798,7 +798,11 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
     let tree: Awaited<ReturnType<typeof folderTree>> | undefined;
     const listDirEntries = async (dirRel: string) => {
       const prefix = dirRel ? `${target.storagePrefix}/${dirRel}` : target.storagePrefix;
-      const objects = await ctx.storage.list(prefix, { limit: 2000 });
+      // Ask S3 for direct children. Paginate visible names only, after merging
+      // empty folders and shortcuts, never a prefix of a recursive object scan.
+      const objects = await ctx.storage.list(prefix, {
+        limit: Number.MAX_SAFE_INTEGER, directory: { hideOffload: !dirRel },
+      });
       const rootPrefix = `${target.storagePrefix}/`;
       const folderPrefix = dirRel ? `${dirRel}/` : "";
       const seen = new Map<string, boolean>();
@@ -896,7 +900,10 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       return errorResult("not_found", message);
     }
 
-    await rememberRead(ctx, targetKey(target, effectivePath), data);
+    const corrected = effectivePath !== cleanedPath;
+    await rememberRead(ctx, targetKey(target, effectivePath), data,
+      corrected ? { key: targetKey(target), path: displayEffectivePath } : undefined);
+    const correction = corrected ? { requestedPath: rawPath, useExactPath: displayEffectivePath } : {};
     const ext = path.posix.extname(effectivePath.toLowerCase());
     if (ext === ".pdf") {
       if (isPdfEncrypted(data)) return encryptedPdf(effectivePath);
@@ -910,7 +917,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       return {
         ok: true,
         type: "pdf",
-        path: effectivePath,
+        path: displayEffectivePath, ...correction,
         mime: "application/pdf",
         sizeBytes: data.byteLength,
         data: data.toString("base64"),
@@ -940,7 +947,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       return {
         ok: true,
         type: "image",
-        path: effectivePath,
+        path: displayEffectivePath, ...correction,
         mime: imageMime,
         sizeBytes: data.byteLength,
         data: data.toString("base64"),
@@ -951,7 +958,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       return errorResult("binary_file", `Cannot read binary file: ${rawPath}`);
     }
 
-    return formatTextPage(displayEffectivePath, data.toString("utf8"), { offset, limit });
+    return { ...formatTextPage(displayEffectivePath, data.toString("utf8"), { offset, limit }), ...correction };
   });
 
   const readFile = tool({

@@ -9,6 +9,7 @@ import { invalidateSkillsIndex, shouldInvalidateSkillsForPath } from "../skills/
 import { sanitizeStorageKey, type WorkspaceStorage } from "../storage/index.js";
 import { assertWorkspaceQuota } from "../storage/quota.js";
 import { assertFolderAccess, assertFolderWrite, within, type FileRoot } from "../workspaces/folder-access.js";
+import { moveFolderTree } from "../workspaces/folders.js";
 import { withOwnerLocks } from "../workspaces/folder-grants.js";
 import { isSettingsFile } from "../settings/virtual-file.js";
 import { resolveCloudWorkspaceTarget, targetKey, type ResolvedCloudWorkspace } from "./computer-files.js";
@@ -136,6 +137,15 @@ export async function executeFileTransfer(
       else await assertFolderAccess(userId, root);
     }
   };
+  if (moving && from && to && from.workspaceId && from.workspaceId === to.workspaceId &&
+      !from.folder && !to.folder && from.ownerUserId === userId && to.ownerUserId === userId) {
+    await assertFolderAccess(userId, from, true);
+    if (!await metadata(storage, targetKey(from))) {
+      const { transferredFiles, transferredBytes } = await moveFolderTree(userId, from.workspaceId, from.relPath, to.relPath);
+      return { ok: true, kind: "dir", mode, transferredFiles, transferredBytes,
+        src_device: CLOUD_TARGET, dst_device: CLOUD_TARGET, src_path: from.displayPath, dst_path: to.displayPath };
+    }
+  }
   if (from) await guard(from, moving ? [from.relPath] : undefined);
   if (to) await guard(to, [to.relPath]);
   const resolve = (target: string, operation: string): Promise<Device> => deps.resolveDevice

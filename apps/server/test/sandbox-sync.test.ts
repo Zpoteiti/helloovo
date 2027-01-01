@@ -108,12 +108,20 @@ describe("sandbox workspace sync", () => {
     const plans = resolveSandboxMountPlans(workspaces);
     expect(plans.map((p) => p.mountPath)).toEqual([
       "/home/ovo",
-      "/workspaces/docs-aaaaaa",
-      "/workspaces/docs-bbbbbb",
+      "/workspaces/docs-ed39b0f87346",
+      "/workspaces/docs-dfb130ae131b",
     ]);
     expect(plans[2]!.writable).toBe(false);
+    const first = { ...workspaces[1]!, name: "周报" };
+    const [solo] = resolveSandboxMountPlans([first]);
+    const others = resolveSandboxMountPlans([{ ...first, id: "aaaaaa111112" },
+      { ...first, id: "aaaaaa111113", name: "日报" }, { ...first, ownerName: "Renamed" }]);
+    expect(solo!.mountPath).toMatch(/^\/workspaces\/周报-[a-f0-9]{12}$/u);
+    expect(others[1]!.mountPath).toMatch(/^\/workspaces\/日报-/);
+    expect(others[2]!.mountPath).toBe(solo!.mountPath);
+    expect(new Set(others.map(p => p.mountPath)).size).toBe(3);
 
-    // Org/owner names disambiguate colliding slugs and reserved `"default"` before falling back to short id.
+    // Display names are mutable and may collide. Only the resource identity disambiguates paths.
     const namedPlans = resolveSandboxMountPlans([
       {
         id: "def111",
@@ -157,9 +165,9 @@ describe("sandbox workspace sync", () => {
     ]);
     expect(namedPlans.map((p) => p.mountPath)).toEqual([
       "/home/ovo",
-      "/workspaces/docs-acme-org",
-      "/workspaces/docs-alice",
-      "/workspaces/default-bob",
+      "/workspaces/docs-1979927138b4",
+      "/workspaces/docs-fca0db9fb79c",
+      "/workspaces/default-a374c28fef49",
     ]);
   });
 
@@ -207,16 +215,16 @@ describe("sandbox workspace sync", () => {
     expect(pulled.pulledFiles).toBe(4);
     expect(fs.has("/home/ovo/.offload/big.txt")).toBe(false);
     expect(fs.get("/home/ovo/helloworld.ts")?.toString()).toContain("hi");
-    expect(fs.get("/workspaces/team-rw/shared.md")?.toString()).toBe("rw initial");
-    expect(fs.get("/workspaces/team-ro/spec.md")?.toString()).toBe("ro initial");
-    expect(commands.some((c) => c.includes("chmod -R a-w '/workspaces/team-ro'"))).toBe(true);
+    expect(fs.get("/workspaces/team-rw-58eb2ee094f0/shared.md")?.toString()).toBe("rw initial");
+    expect(fs.get("/workspaces/team-ro-bec388bbe8f1/spec.md")?.toString()).toBe("ro initial");
+    expect(commands.some((c) => c.includes("chmod -R a-w '/workspaces/team-ro-bec388bbe8f1'"))).toBe(true);
 
     // Simulate edits inside sandbox: create, modify, delete, and unauthorized edit in ro mount.
     fs.set("/home/ovo/out.txt", Buffer.from("generated"));
     fs.set("/home/ovo/helloworld.ts", Buffer.from("console.log('updated');\n"));
     fs.delete("/home/ovo/old.txt");
-    fs.set("/workspaces/team-rw/shared.md", Buffer.from("rw edited"));
-    fs.set("/workspaces/team-ro/spec.md", Buffer.from("should NOT push"));
+    fs.set("/workspaces/team-rw-58eb2ee094f0/shared.md", Buffer.from("rw edited"));
+    fs.set("/workspaces/team-ro-bec388bbe8f1/spec.md", Buffer.from("should NOT push"));
     fs.set("/home/ovo/node_modules/pkg/index.js", Buffer.from("ignore"));
 
     const pushed = await session.pushAll();
@@ -281,8 +289,8 @@ describe("sandbox workspace sync", () => {
     // Simulate another run updating both files remotely before our push.
     store.set("workspaces/team/shared.md", Buffer.from("v2-from-other-run", "utf8"));
     store.set("workspaces/team/gone.md", Buffer.from("v2-must-not-delete", "utf8"));
-    fs.set("/workspaces/team/shared.md", Buffer.from("v2-from-this-run", "utf8"));
-    fs.delete("/workspaces/team/gone.md");
+    fs.set("/workspaces/team-ca8b22d0db83/shared.md", Buffer.from("v2-from-this-run", "utf8"));
+    fs.delete("/workspaces/team-ca8b22d0db83/gone.md");
 
     const pushed = await session.pushAll();
     expect(pushed.pushedFiles).toBe(0);

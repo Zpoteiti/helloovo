@@ -379,6 +379,24 @@ describe("wave1 write_file safety", () => {
 });
 
 describe("wave1 read_file recovery", () => {
+  it("paginates actual direct children, even after thousands of hidden logs", async () => {
+    const storage = new InMemoryWorkspaceStorage();
+    for (let i = 0; i < 2012; i++) {
+      await storage.write(`${PREFIX}/.offload/${i}/log`, "hidden");
+      await storage.write(`${PREFIX}/docs/${i}`, "visible child");
+    }
+    await storage.write(`${PREFIX}/zz-readme.txt`, "visible file");
+    const ctx = makeCtx(storage);
+    const read = (path: string, offset: number) => executeFrozenTool(ctx, "read_file",
+      { ovo_target_device: "cloud", path, offset }, "listing");
+    const root = await read(".", 1);
+    expect(JSON.stringify(root)).toContain("zz-readme.txt");
+    expect(JSON.stringify(root)).not.toContain(".offload");
+    expect(root).toMatchObject({ truncated: false });
+    expect(await read("docs/", 1)).toMatchObject({ truncated: true });
+    expect(JSON.stringify(await read("docs/", 2001))).toContain("2001-2012 of 2012");
+  });
+
   it("recovers unique Unicode look-alikes (NFC, NBSP, curly apostrophe) and refuses ambiguous matches", async () => {
     const storage = new InMemoryWorkspaceStorage();
     await storage.write(`${PREFIX}/Alice’s Notes/caf\u00e9\u00a0list.txt`, "espresso\n");
@@ -395,6 +413,17 @@ describe("wave1 read_file recovery", () => {
     expect(recovered.ok).toBe(true);
     expect(recovered.path).toBe("Alice’s Notes/caf\u00e9\u00a0list.txt");
     expect(recovered.content).toContain("1: espresso");
+    const quotaCheck = vi.spyOn(quota, "assertWorkspaceQuota").mockResolvedValue(0);
+    const write = (path: string) => executeFrozenTool(ctx, "write_file",
+      { ovo_target_device: "cloud", path, content: "edited" }, "r2");
+    const requested = "Alice's Notes/cafe\u0301 list.txt";
+    expect(recovered).toMatchObject({ requestedPath: requested, useExactPath: recovered.path });
+    expect(await write(requested)).toMatchObject({ ok: false, error: { code: "path_mismatch" } });
+    expect(await storage.read(`${PREFIX}/${requested}`)).toBeNull();
+    expect(await write(recovered.path)).toMatchObject({ ok: true });
+    expect(quotaCheck).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ existingKey: PREFIX + "/" + recovered.path }));
+    quotaCheck.mockRestore();
+    expect((await storage.read(`${PREFIX}/${recovered.path}`))?.toString()).toBe("edited");
 
     const listEntries = async (dirRel: string) => {
       if (dirRel === "dup") return ["a'b.txt", "a\u2019b.txt"];

@@ -1,4 +1,4 @@
-import { CLOUD_HOME, ENVIRONMENT_ROOTS, homeRelativePath, isHomeFile, isSkillPath, SKILL_METADATA, SKILLS_DIR } from "@helloovo/shared";
+import { CLOUD_HOME, ENVIRONMENT_ROOTS, parseCloudPath, isHomeFile, isSkillPath, SKILL_METADATA, SKILLS_DIR } from "@helloovo/shared";
 import path from "node:path";
 import { config } from "../config.js";
 import { getRedisClient, withRedisLock } from "../infra/redis.js";
@@ -72,52 +72,18 @@ export interface SandboxMountPlan {
 }
 
 export function slugifyWorkspaceName(name: string): string {
-  return (
-    name
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 48) || "workspace"
-  );
+  const clean = name.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{N}\p{M}_-]+/gu, "-").replace(/^-+|-+$/g, "");
+  return Array.from(clean).slice(0, 48).join("") || "workspace";
 }
 
-/**
- * The owner’s home and separately authorized mounts never overlap:
- * - Personal files -> `/home/ovo`
- * - Additional owned, org, or shared workspaces -> `/workspaces/<slug>`
- *   (appending org/owner name slug, then short id, on collisions or `"default"`).
- */
-export function resolveSandboxMountPlans(
-  workspaces: AccessibleWorkspaceInfo[],
-): SandboxMountPlan[] {
-  const slugCounts = new Map<string, number>();
-  for (const ws of workspaces) {
-    if (ws.isDefault) continue;
-    const slug = slugifyWorkspaceName(ws.name);
-    slugCounts.set(slug, (slugCounts.get(slug) ?? 0) + 1);
-  }
-
+/** Each non-home mount is a pure function of its own name and identity.
+ * New shares, display names and access-list ordering cannot move its peers. */
+export function resolveSandboxMountPlans(workspaces: AccessibleWorkspaceInfo[]): SandboxMountPlan[] {
   const usedPaths = new Set<string>();
   return workspaces.map((ws) => {
-    let mountPath = CLOUD_HOME;
-    if (!ws.isDefault) {
-      const baseSlug = slugifyWorkspaceName(ws.name);
-      const ownerLabel = (ws.ownerName ?? "").trim();
-      const ownerSlug = slugifyWorkspaceName(ownerLabel);
-      const shortId = `${baseSlug}-${ws.id.slice(0, 6).toLowerCase()}`;
-      let slug = baseSlug;
-      if (baseSlug === "default" || (slugCounts.get(baseSlug) ?? 0) > 1) {
-        slug = ownerLabel ? `${baseSlug}-${ownerSlug}` : shortId;
-      }
-      mountPath = `${SANDBOX_WORKSPACES_ROOT}/${slug}`;
-      if (usedPaths.has(mountPath)) {
-        mountPath = `${SANDBOX_WORKSPACES_ROOT}/${shortId}`;
-      }
-      for (let n = 2; usedPaths.has(mountPath); n += 1) {
-        mountPath = `${SANDBOX_WORKSPACES_ROOT}/${shortId}-${n}`;
-      }
-    }
+    const mountPath = ws.isDefault ? CLOUD_HOME :
+      `${SANDBOX_WORKSPACES_ROOT}/${slugifyWorkspaceName(ws.name)}-${sha256Hex(ws.id).slice(0, 12)}`;
+    if (usedPaths.has(mountPath)) throw new Error("Duplicate computer mount");
     usedPaths.add(mountPath);
     return {
       workspaceId: ws.id,
@@ -1725,12 +1691,8 @@ export class SandboxSyncSession {
     if (!this.pulled) return;
     const plan = this.plansByPrefix.get(storagePrefix);
     if (!plan || !plan.writable) return;
-    let cleanRel = relPath.replace(/\\/g, "/").trim();
-    if (plan.isDefault) cleanRel = homeRelativePath(cleanRel);
-    const mountPrefix = plan.mountPath.replace(/\/+$/, "");
-    if (cleanRel === mountPrefix) return;
-    if (cleanRel.startsWith(`${mountPrefix}/`)) cleanRel = cleanRel.slice(mountPrefix.length + 1);
-    cleanRel = cleanRel.replace(/^\.?\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
+    let cleanRel = parseCloudPath(relPath, plan.isDefault);
+    if (cleanRel?.startsWith(plan.mountPath + "/")) cleanRel = cleanRel.slice(plan.mountPath.length + 1);
     if (!cleanRel || !isSafeDeltaRelPath(cleanRel) || isSkippedRelPath(plan, cleanRel, "pull")) return;
     const bytes = typeof data === "string" ? Buffer.from(data, "utf8") : data;
     if (bytes.byteLength > SANDBOX_MAX_FILE_BYTES) return;

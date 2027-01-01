@@ -228,7 +228,7 @@ describe("per-workspace archive sync & presigned R2 transfer", () => {
 
     const summary = await session.pullAll();
     expect(summary.pulledFiles).toBe(1);
-    expect(fs.get("/workspaces/shared/a.txt")?.toString()).toBe("alpha");
+    expect(fs.get("/workspaces/shared-f3a3cc0537c4/a.txt")?.toString()).toBe("alpha");
     expect(presignGet).toHaveBeenCalledTimes(1);
     expect(presignGet).toHaveBeenCalledWith(archKey, 300);
     expect(read).toHaveBeenCalledWith(manKey);
@@ -326,8 +326,8 @@ describe("per-workspace archive sync & presigned R2 transfer", () => {
     // Update big.bin locally (etag matches etag-big-v1 -> must NOT false-conflict!)
     // and modify err.txt while head() throws transient 503 (must fail closed, NOT upload).
     const newBig = Buffer.alloc(16, 7);
-    fs.set("/workspaces/shared/big.bin", newBig);
-    fs.set("/workspaces/shared/err.txt", Buffer.from("v2-err", "utf8"));
+    fs.set("/workspaces/shared-2cd0ccbb21d8/big.bin", newBig);
+    fs.set("/workspaces/shared-2cd0ccbb21d8/err.txt", Buffer.from("v2-err", "utf8"));
     headThrow = true;
 
     const pushed = await session.pushAll();
@@ -361,7 +361,7 @@ describe("per-workspace archive sync & presigned R2 transfer", () => {
     );
     const r1 = await s1.pullAll();
     expect(r1.pulledFiles).toBe(1);
-    expect(noCurl.fs.get("/workspaces/team-fb/doc.txt")?.toString()).toBe("fallback-body");
+    expect(noCurl.fs.get("/workspaces/team-fb-dda80fae4e63/doc.txt")?.toString()).toBe("fallback-body");
     expect(presignGet).not.toHaveBeenCalled();
     expect(r1.warnings.some((w) => w.includes("server-relayed"))).toBe(true);
 
@@ -385,7 +385,7 @@ describe("per-workspace archive sync & presigned R2 transfer", () => {
     );
     const r2 = await s2.pullAll();
     expect(r2.pulledFiles).toBe(1);
-    expect(timeoutSbx.fs.get("/workspaces/team-fb/doc.txt")?.toString()).toBe("fallback-body");
+    expect(timeoutSbx.fs.get("/workspaces/team-fb-dda80fae4e63/doc.txt")?.toString()).toBe("fallback-body");
     expect(s2.isDirectTransferEnabled).toBe(true);
     expect(r2.warnings.filter((w) => w.includes("server-relayed"))).toHaveLength(0);
 
@@ -459,8 +459,8 @@ describe("per-workspace archive sync & presigned R2 transfer", () => {
     await storage.write(`${prefix}/del.txt`, "v2-del-from-B");
     await invalidateWorkspaceArchive(prefix);
 
-    fs.set("/workspaces/shared/a.txt", Buffer.from("v2-a-from-A", "utf8"));
-    fs.delete("/workspaces/shared/del.txt");
+    fs.set("/workspaces/shared-a0ecb05d3918/a.txt", Buffer.from("v2-a-from-A", "utf8"));
+    fs.delete("/workspaces/shared-a0ecb05d3918/del.txt");
 
     const pushed = await session.pushAll();
     expect(pushed.pushedFiles).toBe(1);

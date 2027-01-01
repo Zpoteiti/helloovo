@@ -41,6 +41,15 @@ export function homeRelativePath(path: string) {
   return path;
 }
 
+/** Parse cloud tool, folder and file paths. Preserve an absolute non-home
+ * path for explicit mount matching. Never collapse ".." through a grant. */
+export function parseCloudPath(value: string, home = true): string | null {
+  const slash = value.trim().replaceAll("\\", "/").replace(/\/+/g, "/");
+  if (/[\0\r\n]/.test(value) || slash.split("/").includes("..")) return null;
+  const path = home ? homeRelativePath(slash) : slash;
+  return (path.startsWith("/") ? "/" : "") + path.split("/").filter(part => part && part !== ".").join("/");
+}
+
 /** Explicit working directories are sent to execd, which does not expand shell tildes. */
 export function cloudWorkingDirectory(path?: string) {
   if (!path || path === "~" || path === ".") return CLOUD_HOME;

@@ -778,7 +778,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       action: z.enum(["create", "move", "delete_empty", "place", "unmount"]),
       workspaceId: z.string().min(1).optional().describe("Use an owned root or editable folder ID for create. Move and delete_empty require an owned root."),
       folderId: z.string().min(1).optional().describe("Received folder ID from ovo_workspace_list for place or unmount."),
-      path: FolderPathSchema.optional().describe("Relative source path, or your desired personal entry path for place."),
+      path: FolderPathSchema.optional().describe("Home path (~/Projects, /home/ovo/Projects or Projects), or relative to the selected file root. For place, choose an entry in your home."),
       to: FolderPathSchema.optional().describe("Destination relative to the same file root for move."),
     }),
     run: async ({ userId, isGroupChannel }, { action, workspaceId, folderId, path, to }) => {

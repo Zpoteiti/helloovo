@@ -1,5 +1,5 @@
 import {
-  homeRelativePath, isHomeFile, SKILLS_DIR,
+  parseCloudPath, isHomeFile, SKILLS_DIR,
   DirectoryAfterSchema, ErrorCodes, FolderEntrySchema, FolderSourceSchema, MoveFolderSchema, detectImageMime, isBinaryBuffer,
 } from "@helloovo/shared";
 import { Hono, type Context } from "hono";
@@ -64,13 +64,12 @@ export const WORKSPACE_PRESIGN_TTL_SECONDS = 300;
  */
 export function resolveWorkspacePresignKey(
   storagePrefix: string,
-  rawPath: string,
+  rawPath: string, home = true,
 ): { key: string; relativePath: string } {
-  const raw = typeof rawPath === "string" ? rawPath.trim() : "";
-  if (!raw || raw.includes("\0")) {
-    throw new ApiHttpError(400, "invalid_workspace_path", "path is required");
+  const normalizedRel = typeof rawPath === "string" && parseCloudPath(rawPath, home);
+  if (!normalizedRel || normalizedRel.startsWith("/")) {
+    throw new ApiHttpError(400, "invalid_workspace_path", "Choose a file inside your home.");
   }
-  const normalizedRel = raw.replace(/\\/g, "/").replace(/^\/+/, "");
   const prefix = sanitizeStorageKey(storagePrefix);
   const key = sanitizeStorageKey(`${prefix}/${normalizedRel}`);
   const requiredPrefix = `${prefix}/`;
@@ -131,7 +130,6 @@ async function loadWorkspaceOrThrow(id: string) {
 
 /** Direct mount IDs and personal entry paths resolve to the same authorized file root. */
 async function fileTarget(userId: string, id: string, path: string, write = false, list = false) {
-  let requested = path;
   let root: FileRoot & { id: string };
   if (id.startsWith("fld_")) {
     const [mount] = await listAccessibleFoldersForUser(userId, db, id);
@@ -140,12 +138,10 @@ async function fileTarget(userId: string, id: string, path: string, write = fals
   } else {
     await assertResourceAccess(userId, "workspace", id, write ? "editor" : "viewer");
     root = await loadWorkspaceOrThrow(id);
-    if (isDefaultWorkspace(root)) {
-      requested = homeRelativePath(path);
-      if (requested.startsWith("/")) throw new ApiHttpError(400, "invalid_workspace_path", "Use a path inside the cloud home.");
-    }
   }
-  requested = !requested && list ? "" : resolveWorkspacePresignKey("root", requested).relativePath;
+  const home = isDefaultWorkspace(root);
+  const requested = list && parseCloudPath(path, home) === "" ? "" :
+    resolveWorkspacePresignKey(root.storagePrefix, path, home).relativePath;
   let relativePath = requested;
   if (requested && isDefaultWorkspace(root)) {
     const directory = requested === ".ovo" || requested === SKILLS_DIR;

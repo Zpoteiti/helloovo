@@ -243,6 +243,23 @@ try {
   const privateDir = await execFolder({ action: "create", path: "Projects" });
   assert.equal((await execFolder({ action: "move", path: "Projects", to: "Renamed projects" })).folderId, privateDir.folderId);
   assert.deepEqual(evicted, []);
+  const { executeFileTransfer } = await import("../apps/server/src/agent/file-transfer.ts");
+  const move = (from, to) => executeFileTransfer({
+    userId: "owner", workspaceId: root, workspacePrefix: "users/owner/workspace", storage: workspaceStorage, runId: randomUUID(),
+  }, { mode: "move", src_device: "cloud", src_path: from, dst_device: "cloud", dst_path: to });
+  assert.equal((await move("~/Renamed projects", "/home/ovo/Empty")).transferredFiles, 0);
+  assert.equal((await ensure("owner", root, "~/Empty")).id, privateDir.folderId);
+  assert.equal((await execFolder({ action: "create", path: "/home/ovo/Empty" })).folderId, privateDir.folderId);
+  await send("owner", "PUT", content(root, "~/Empty/.ovo/notes..md"), "canary");
+  const moved = await move("Empty", "~/Projects");
+  assert.equal(moved.transferredFiles, 1);
+  assert.equal(moved.transferredBytes, 6);
+  const readMoved = await send("owner", "GET", content(root, "/home/ovo/Projects/.ovo/notes..md"));
+  assert.equal(readMoved.content, "canary");
+  assert.equal(readMoved.path, "Projects/.ovo/notes..md");
+  assert.equal((await ensure("owner", root, "Projects")).id, privateDir.folderId);
+  await send("owner", "GET", content(root, "/tmp/a"), undefined, 400);
+  assert.deepEqual(evicted, []);
   const newly = await execFolder({ action: "create", path: "new folder" });
   const items = await tool("owner", "ovo_workspace_list", {});
   assert(items.ownedFolders.some((r) => r.id === newly.folderId));

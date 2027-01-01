@@ -1,10 +1,9 @@
-import path from "node:path";
-import { CLOUD_TARGET, SETTINGS_FILE, SETTINGS_REL, homeRelativePath, formatTextPage } from "@helloovo/shared";
+import { CLOUD_TARGET, SETTINGS_FILE, SETTINGS_REL, parseCloudPath, formatTextPage } from "@helloovo/shared";
 import { applySmartEdit } from "../agent/edit-format.js";
 import { parseSettings, readSettings, saveSettings, settingsChanges, SettingsError } from "./service.js";
 
 export function isSettingsFile(value: unknown): boolean {
-  return typeof value === "string" && homeRelativePath(path.posix.normalize(value.trim().replaceAll("\\", "/"))) === SETTINGS_REL;
+  return typeof value === "string" && parseCloudPath(value) === SETTINGS_REL;
 }
 
 /** A malformed edit might contain a pasted API key. Never echo edits into tool logs or chat history. */

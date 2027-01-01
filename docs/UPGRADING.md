@@ -65,3 +65,5 @@ For a managed PostgreSQL provider, use its backup, branch and major-upgrade proc
 - The [sandbox deployment guide](../deploy/opensandbox/README.md) describes pause retention and writable-layer quotas. An existing storage driver may need separate preparation. Check it before enabling a disk limit.
 - Computer tools require an explicit `ovo_target_device`. A pending legacy approval missing an unambiguous target or settings revision needs a fresh decision. Pairing, organization grants and credential ownership are preserved.
 - The standalone daemon runs on Node 24+. For a source checkout, use Node 26 LTS or Node 24.15+ on the 24.x line. The Electron build tooling requires the newer 24.x patch level. Run `npm ci` with the checked-in lockfile. The OpenTelemetry SDK and API stay on the compatible lines required by the current Langfuse integration. Check with `npm ls --all` before changing these together.
+
+Scripts referencing additional mounts should read the new `mountPath` from `GET /api/workspaces` once after this upgrade. Paths now include a fixed resource suffix and retain Unicode names. Adding another share with the same name will not change an existing mount.

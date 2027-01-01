@@ -1,4 +1,4 @@
-import { CLOUD_HOME, homeRelativePath, isHomeFile, SKILLS_DIR } from "@helloovo/shared";
+import { CLOUD_HOME, parseCloudPath, isHomeFile, SKILLS_DIR } from "@helloovo/shared";
 import { isUtf8 } from "node:buffer";
 import { getRedisClient } from "../infra/redis.js";
 import { sha256Hex } from "../lib/crypto.js";
@@ -11,8 +11,9 @@ import type { ToolContext } from "./tools.js";
 import { invalidateWorkspaceArchive } from "./workspace-archive-cache.js";
 
 export function normalizeCloudWorkspacePath(rawPath: string): string {
-  const clean = rawPath.trim().replaceAll("\\", "/").replace(/\/+/g, "/");
-  return homeRelativePath(clean).split("/").filter(part => part && part !== ".").join("/");
+  const path = parseCloudPath(rawPath);
+  if (path === null || path.startsWith("/")) throw new Error("Choose a path inside your home.");
+  return path;
 }
 
 export interface ResolvedCloudWorkspace extends FileRoot {
@@ -30,9 +31,8 @@ export function resolveCloudWorkspaceTarget(
   rawPath: string,
 ) {
   const mounts = ctx.mountedWorkspaces ?? [];
-  const raw = rawPath.trim().replaceAll("\\", "/");
-  if (raw.includes("\0") || raw.split("/").includes("..")) return invalidPath;
-  const expanded = homeRelativePath(raw.replace(/\/+/g, "/"));
+  const expanded = parseCloudPath(rawPath);
+  if (expanded === null) return invalidPath;
   const absolute = expanded.startsWith("/");
   const mount = absolute
     ? mounts.find(m => !m.isDefault && (expanded === m.mountPath || expanded.startsWith(m.mountPath + "/")))
@@ -46,8 +46,7 @@ export function resolveCloudWorkspaceTarget(
     workspaceId: ctx.workspaceId, ownerUserId: ctx.userId, isDefault: true,
     storagePrefix: ctx.workspacePrefix, mountPath: CLOUD_HOME, writable: true,
   };
-  const rel = absolute ? expanded.slice(root.mountPath.length).split("/").filter(p => p && p !== ".").join("/")
-    : normalizeCloudWorkspacePath(raw);
+  const rel = absolute ? expanded.slice(root.mountPath.length + 1) : expanded;
   if (root.isDefault && rel && rel !== ".ovo" && rel !== SKILLS_DIR && !isHomeFile(rel)) return invalidPath;
   const entry = root.isDefault && resolveFolderEntry(mounts, rel);
   const target: ResolvedCloudWorkspace = {
@@ -66,8 +65,11 @@ function revisionKey(ctx: Pick<ToolContext, "runId" | "userId">, key: string) {
   return "ovo:files:read:" + sha256Hex(JSON.stringify([ctx.userId, ctx.runId, key]));
 }
 
-export async function rememberRead(ctx: ToolContext, key: string, data: Buffer | string) {
-  if (ctx.computer) await getRedisClient().set(revisionKey(ctx, key), sha256Hex(data), "EX", 86400);
+export async function rememberRead(ctx: ToolContext, key: string, data: Buffer | string,
+  correction?: { key: string; path: string }) {
+  const redis = getRedisClient();
+  if (correction) await redis.set(revisionKey(ctx, correction.key), "use:" + correction.path, "EX", 86400);
+  await redis.set(revisionKey(ctx, key), sha256Hex(data), "EX", 86400);
 }
 
 function fail(code: string, message: string) {
@@ -89,7 +91,10 @@ export async function changeTextFile(
     if (ctx.computer || target.folder) await assertFolderWrite(ctx.userId, target, relPath);
     const data = await ctx.storage.read(key);
     if (data && !isUtf8(data)) return fail("invalid_utf8", "File is not valid UTF-8 and was left unchanged: " + filePath);
-    const previous = ctx.computer && await getRedisClient().get(revisionKey(ctx, key));
+    const previous = await getRedisClient().get(revisionKey(ctx, key));
+    if (previous?.startsWith("use:")) {
+      return fail("path_mismatch", "The last read matched a different spelling. Use the exact path: " + previous.slice(4));
+    }
     if (previous && (!data || sha256Hex(data) !== previous)) {
       return fail("conflict", "The file changed after your last read. Read it again before saving.");
     }
