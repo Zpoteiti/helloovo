@@ -90,6 +90,8 @@ For a settings change, the approval binds the normalized patch, original revisio
 - `POST /api/workspaces/:id/files/presign` accepts `{path,confirmed:true}` for a user-confirmed five-minute GET link. Received folders reject this operation. A public URL for an internal S3 endpoint is not implied.
 - `GET` and `PUT /api/internal/device-transfer/:ticket` require the designated device bearer token, a live grant, matching owner, direction and size, and a single-use ticket valid for five minutes. File objects are checked against the version at issuance. A batch is limited to 500 files, 10 MiB per file and 50 MiB total. A device-to-device relay uses temporary objects. A cloud-to-device move requires delivery receipts and matching final counts before conditional source removal.
 
+The owner’s disk allowance includes files, skill packages and the published environment. Generated indexes, transient tool output, screenshots and checkpoint data are excluded. A large tool result includes a `readWith` hint for `read_file` on `cloud`. Paths under `.offload/` and `.screenshots/` are private, read-only artifact identifiers unavailable to shell commands.
+
 ### Skill directories
 
 - `GET /api/skills` returns `{skills, builtin, custom}`. Each [SkillSummary](../packages/shared/src/skills.ts) points to `.ovo/skills/<id>/SKILL.md` under the caller's default file root. When present, `supportingFileCount` counts all other files in that directory tree. `supportingFiles` previews up to 100 relative paths. The registry indexes up to 200 skills.

@@ -4,6 +4,7 @@ import { Hono } from "hono";
 import { ErrorCodes } from "@helloovo/shared";
 import { db } from "../db/index.js";
 import { devices } from "../db/schema.js";
+import type { FileMutation } from "../storage/quota.js";
 import { sha256Hex } from "../lib/crypto.js";
 import { getRedisClient } from "../infra/redis.js";
 import { sanitizeStorageKey, workspaceStorage } from "../storage/index.js";
@@ -220,14 +221,14 @@ deviceTransferRoutes.put("/api/internal/device-transfer/:ticket", async (c) => {
   if (!bytes) {
     return c.json({ error: { code: ErrorCodes.VALIDATION_ERROR, message: `Upload exceeds ${ticket.maxBytes} bytes limit` } }, 413);
   }
-  const save = async () => {
+  const save = async (usage?: FileMutation) => {
     const live = await authenticateDeviceBearer(c.req.header("authorization"));
     if (!live) throw new AccessDeniedError();
     const dst = await authorizeTransfer(ticket, live);
     if (bytes.byteLength !== ticket.maxBytes) throw new ApiHttpError(409, "conflict", "Upload size changed.");
     if (dst) {
       await assertWorkspaceQuota({
-        ownerUserId: dst.root.ownerUserId, storage: workspaceStorage, existingKey: ticket.storageKey, newBytes: bytes.length,
+        ownerUserId: dst.root.ownerUserId, storage: workspaceStorage, existingKey: ticket.storageKey, newBytes: bytes.length, usage,
       });
       const current = await workspaceStorage.head?.(ticket.storageKey);
       if (dst.expected === null ? current !== null : current?.etag !== dst.expected) {

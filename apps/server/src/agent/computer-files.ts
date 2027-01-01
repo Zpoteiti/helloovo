@@ -1,4 +1,4 @@
-import { CLOUD_HOME, parseCloudPath, isHomeFile, SKILLS_DIR } from "@helloovo/shared";
+import { CLOUD_HOME, parseCloudPath, isPlatformArtifact, isHomeFile, SKILLS_DIR } from "@helloovo/shared";
 import { isUtf8 } from "node:buffer";
 import { getRedisClient } from "../infra/redis.js";
 import { sha256Hex } from "../lib/crypto.js";
@@ -28,7 +28,7 @@ const invalidPath = { ok: false as const, code: "invalid_path", message: "Invali
 
 export function resolveCloudWorkspaceTarget(
   ctx: Pick<ToolContext, "workspaceId" | "workspacePrefix" | "userId" | "mountedWorkspaces">,
-  rawPath: string,
+  rawPath: string, readArtifact = false,
 ) {
   const mounts = ctx.mountedWorkspaces ?? [];
   const expanded = parseCloudPath(rawPath);
@@ -47,7 +47,9 @@ export function resolveCloudWorkspaceTarget(
     storagePrefix: ctx.workspacePrefix, mountPath: CLOUD_HOME, writable: true,
   };
   const rel = absolute ? expanded.slice(root.mountPath.length + 1) : expanded;
-  if (root.isDefault && rel && rel !== ".ovo" && rel !== SKILLS_DIR && !isHomeFile(rel)) return invalidPath;
+  if (isPlatformArtifact(rel)) {
+    if (!readArtifact || !root.isDefault || !/^\.(?:offload|screenshots)\/[^/]+$/.test(rel)) return invalidPath;
+  } else if (root.isDefault && rel && rel !== ".ovo" && rel !== SKILLS_DIR && !isHomeFile(rel)) return invalidPath;
   const entry = root.isDefault && resolveFolderEntry(mounts, rel);
   const target: ResolvedCloudWorkspace = {
     ...(entry ? entry.mount : root),
@@ -87,7 +89,7 @@ export async function changeTextFile(
   if (!target.writable) return fail("read_only_workspace", "This folder is read-only.");
   if (!relPath || (target.isDefault && !isHomeFile(relPath))) return fail(invalidPath.code, invalidPath.message);
   const key = targetKey(target);
-  const result = await withWorkspaceMutation(ownerUserId, async () => {
+  const result = await withWorkspaceMutation(ownerUserId, async usage => {
     if (ctx.computer || target.folder) await assertFolderWrite(ctx.userId, target, relPath);
     const data = await ctx.storage.read(key);
     if (data && !isUtf8(data)) return fail("invalid_utf8", "File is not valid UTF-8 and was left unchanged: " + filePath);
@@ -112,7 +114,7 @@ export async function changeTextFile(
       replacements = edit.replacements;
     }
     const bytes = Buffer.byteLength(content);
-    await assertWorkspaceQuota({ ownerUserId, storage: ctx.storage, newBytes: bytes, existingKey: key });
+    await assertWorkspaceQuota({ ownerUserId, storage: ctx.storage, newBytes: bytes, existingKey: key, usage });
     await ctx.storage.write(key, content, "text/plain");
     await invalidateWorkspaceArchive(storagePrefix);
     await rememberRead(ctx, key, content);
@@ -129,21 +131,16 @@ export async function changeTextFile(
     : { replaced: true, ...(mutation.replaceAll && { replacements: result.replacements }) }) };
 }
 
-/** Agent artifacts share the private file quota. Group tasks have no personal drive. */
+/** Only platform-generated artifacts go here. They are never shell files or
+ * part of the personal disk budget and cannot be written through file tools. */
 export async function saveToolArtifact(
   ctx: Pick<ToolContext, "storage" | "workspacePrefix" | "computer">,
   relative: string, value: string | Buffer, mime = "text/plain",
 ) {
   const { computer, storage, workspacePrefix } = ctx;
-  const key = workspacePrefix + "/" + sanitizeStorageKey(relative);
-  if (!computer) return storage.write(key, value, mime);
-  if (computer.audience === "group") throw new Error("No private files in a group");
-  return withWorkspaceMutation(computer.userId, async () => {
-    await assertFolderWrite(computer.userId, {
-      workspaceId: computer.workspaceId, ownerUserId: computer.userId, storagePrefix: workspacePrefix,
-    }, relative);
-    await assertWorkspaceQuota({ ownerUserId: computer.userId, storage, newBytes: Buffer.byteLength(value), existingKey: key });
-    await storage.write(key, value, mime);
-    await invalidateWorkspaceArchive(workspacePrefix);
-  });
+  if (computer?.audience === "group" || (computer && computer.workspacePrefix !== workspacePrefix) ||
+      !/^(?:\.offload\/[a-zA-Z0-9_-]+\.(?:txt|log)|\.screenshots\/[a-zA-Z0-9_-]+\.(?:png|jpg))$/.test(relative)) {
+    throw new Error("Invalid tool artifact destination");
+  }
+  await storage.write(workspacePrefix + "/" + relative, value, mime);
 }

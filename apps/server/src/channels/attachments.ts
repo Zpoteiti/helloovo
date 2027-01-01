@@ -2,6 +2,7 @@ import { asc, eq } from "drizzle-orm";
 import { db, type Database } from "../db/index.js";
 import { messages, type MessageRow } from "../db/schema.js";
 import { invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
+import type { FileMutation } from "../storage/quota.js";
 import { sha256Hex } from "../lib/crypto.js";
 import { assertWorkspaceQuota, withWorkspaceMutation } from "../storage/quota.js";
 import { assertFolderWrite, type FileRoot } from "../workspaces/folder-access.js";
@@ -166,12 +167,12 @@ export async function ingestInboundAttachments(input: {
       const isImage = mimeType.startsWith("image/") || attachment.kind === "image";
       const relative = `channels/${input.channelType}/${input.connectionId}/${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${safeName}`;
       const key = `${input.workspacePrefix}/${relative}`;
-      const write = async () => {
+      const write = async (usage?: FileMutation) => {
         if (input.root) {
           if (input.root.storagePrefix !== input.workspacePrefix) throw new Error("Attachment workspace changed");
           await assertFolderWrite(input.root.ownerUserId, input.root, relative);
           await assertWorkspaceQuota({
-            ownerUserId: input.root.ownerUserId, storage: input.storage, newBytes: buffer.byteLength, existingKey: key,
+            ownerUserId: input.root.ownerUserId, storage: input.storage, newBytes: buffer.byteLength, existingKey: key, usage,
           });
         }
         await input.storage.write(key, buffer, mimeType);

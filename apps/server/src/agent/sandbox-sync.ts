@@ -1,4 +1,4 @@
-import { CLOUD_HOME, ENVIRONMENT_ROOTS, parseCloudPath, isHomeFile, isSkillPath, SKILL_METADATA, SKILLS_DIR } from "@helloovo/shared";
+import { ARTIFACT_ROOTS as SKIP_TOP_DIRS, CLOUD_HOME, ENVIRONMENT_ROOTS, parseCloudPath, isHomeFile, isSkillPath, SKILL_METADATA, SKILLS_DIR } from "@helloovo/shared";
 import path from "node:path";
 import { config } from "../config.js";
 import { getRedisClient, withRedisLock } from "../infra/redis.js";
@@ -45,7 +45,6 @@ const DELTA_EXEC_BATCH_SIZE = 200;
 const LARGE_SECTION = "__OVO_OVERSIZED__";
 const SIZE_SECTION_MARKER = "__OVO_SIZES__";
 
-const SKIP_TOP_DIRS = [".offload", ".screenshots", ".sync-cache"];
 const SKIP_PUSH_SEGMENTS = new Set([
   ...SKIP_TOP_DIRS,
   "node_modules",

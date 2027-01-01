@@ -153,7 +153,7 @@ describe("wave1 runtime upgrades", () => {
   it("builds deterministic bg log paths and UTF-8-safe tail snippets", () => {
     expect(backgroundExecLogRelPath("abc-123")).toBe(".offload/bg-abc-123.log");
     expect(backgroundExecWorkspaceLogPath("abc-123")).toBe(
-      "/home/ovo/.offload/bg-abc-123.log",
+      ".offload/bg-abc-123.log",
     );
 
     const text = "header line\n" + "中文日志🙂".repeat(120) + "\nfinal error line";

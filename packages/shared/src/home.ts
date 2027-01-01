@@ -26,9 +26,15 @@ export function isSkillMetadata(path: string) {
   return SKILL_METADATA.some(key => path === key || path.startsWith(key + "/"));
 }
 
+export const ARTIFACT_ROOTS = [".offload", ".screenshots", ".sync-cache"] as const;
+export function isPlatformArtifact(path: string) {
+  return ARTIFACT_ROOTS.some(root => path === root || path.startsWith(root + "/"));
+}
+
 /** Only normalized, relative paths. The two system directories can be listed but not replaced. */
 export function isHomeFile(path: string) {
   const first = path.split("/", 1)[0]!;
+  if (isPlatformArtifact(first)) return false;
   if (first === ".ovo") return path.startsWith(SKILLS_DIR + "/") && !isSkillMetadata(path);
   return Boolean(first) && first !== "." && first !== ".." && !privateRoots.has(first);
 }

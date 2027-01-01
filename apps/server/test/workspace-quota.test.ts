@@ -15,6 +15,7 @@ vi.mock("../src/db/index.js", async () => {
 import { config, loadConfig } from "../src/config.js";
 import {
   WorkspaceQuotaExceededError,
+  withWorkspaceMutation,
   assertWorkspaceQuota,
   getUserWorkspaceUsage,
 } from "../src/storage/quota.js";
@@ -41,6 +42,36 @@ describe("workspace storage quota", () => {
       { storagePrefix: "users/u1/workspace" },
       { storagePrefix: "workspaces/ws-extra" },
     ];
+  });
+
+  it("uses an owner-wide delta for ordinary writes and recounts after interrupted or untracked mutations", async () => {
+    const prefix = "users/u1/workspace";
+    const { storage, listCalls, head } = makeFakeStorage({
+      [prefix + "/.offload/bg-1.log"]: "large platform output",
+      [prefix + "/.screenshots/s.webp"]: "preview",
+      [prefix + "/notes/.offload/project.txt"]: "mine",
+      "workspaces/ws-extra/old": "other",
+    });
+    const save = (path: string, value: string, crash = false) => withWorkspaceMutation("u1", async usage => {
+      const projected = await assertWorkspaceQuota({
+        ownerUserId: "u1", usage, storage, existingKey: path, newBytes: value.length, quotaBytes: 26,
+      });
+      await storage.write(path, value);
+      if (crash) throw new Error("interrupted");
+      return projected;
+    });
+    expect(await save(prefix + "/one", "123")).toBe(12);
+    dbState.homeBytes = 3;
+    expect(await save("workspaces/ws-extra/old", "shorter")).toBe(17);
+    expect(await save(prefix + "/two", "12")).toBe(19);
+    expect(listCalls).toHaveLength(2);
+    expect(head).toHaveBeenCalledTimes(2);
+    await expect(save(prefix + "/two", "12345", true)).rejects.toThrow("interrupted");
+    expect(await save(prefix + "/one", "0")).toBe(20);
+    expect(listCalls).toHaveLength(4);
+    await withWorkspaceMutation("u1", () => storage.write(prefix + "/three", "12345"));
+    await expect(save(prefix + "/four", "xx")).rejects.toMatchObject({ status: 413, usedBytes: 25 });
+    expect(listCalls).toHaveLength(6);
   });
 
   it("sets one 2 GiB disk by default, respects an explicit quota and maps legacy limits", () => {

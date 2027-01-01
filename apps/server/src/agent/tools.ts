@@ -369,12 +369,13 @@ async function offloadPlainResult(
     return { offloaded: false, truncated: true, bytes, preview: serialized.slice(0, 4096),
       warning: "The operation finished but its full output could not be saved." };
   }
-  const savedPath = `${CLOUD_HOME}/.offload/${safeId}.txt`;
+  const savedPath = `.offload/${safeId}.txt`;
   return {
     offloaded: true,
     path: savedPath,
+    readWith: { tool: "read_file", ovo_target_device: "cloud", path: savedPath },
     bytes,
-    preview: formatKeepEndsPreview(serialized, savedPath),
+    preview: formatKeepEndsPreview(serialized, savedPath + " (read_file on cloud only, unavailable in the shell)"),
   };
 }
 
@@ -786,7 +787,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const readFileHandler = createRoutedHandler(ctx, "read_file", async (input) => {
     const args = asRecord(input);
     const rawPath = String(args.path ?? "").trim();
-    const resolved = resolveCloudWorkspaceTarget(ctx, rawPath);
+    const resolved = resolveCloudWorkspaceTarget(ctx, rawPath, true);
     if (!resolved.ok) {
       return errorResult(resolved.code, resolved.message);
     }

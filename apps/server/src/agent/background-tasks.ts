@@ -1,4 +1,4 @@
-import { CLOUD_HOME, type PermissionMode, type TriggerSource } from "@helloovo/shared";
+import type { PermissionMode, TriggerSource } from "@helloovo/shared";
 import { and, count, desc, eq, lt, lte, ne, or, sql } from "drizzle-orm";
 import { db } from "../db/index.js";
 import { backgroundTasks } from "../db/schema.js";
@@ -38,9 +38,7 @@ export function backgroundExecLogRelPath(taskId: string): string {
   return `.offload/bg-${taskId}.log`;
 }
 
-export function backgroundExecWorkspaceLogPath(taskId: string): string {
-  return `${CLOUD_HOME}/${backgroundExecLogRelPath(taskId)}`;
-}
+export const backgroundExecWorkspaceLogPath = backgroundExecLogRelPath;
 
 /**
  * Return a UTF-8-safe tail snippet capped at `maxBytes`, advancing past any
@@ -738,7 +736,7 @@ export function formatBackgroundTaskProgressNotice(
   ].join(" ");
   const bodyLines = [
     `Task is still running${elapsed !== undefined ? ` (${elapsed}s elapsed)` : ""}.`,
-    ...(notice.logPath ? [`Log: ${notice.logPath}`] : []),
+    ...(notice.logPath ? [`Log (read_file on cloud only): ${notice.logPath}`] : []),
     ...(tail ? [`Recent output:\n${tail}`] : []),
   ];
   return `<background_task_progress ${attrs}>\n${bodyLines.join("\n")}\n</background_task_progress>`;

@@ -1,7 +1,7 @@
-import { isHomeFile, isSkillPath, parseCloudPath } from "./home.js";
+import { ARTIFACT_ROOTS, isHomeFile, isSkillPath, parseCloudPath } from "./home.js";
 import { z } from "zod";
 
-const internal = new Set([".offload", ".screenshots", ".sync-cache"]);
+const internal = new Set<string>(ARTIFACT_ROOTS);
 
 const utf8 = new TextEncoder();
 // Migration inserted one system component. Charge the old path budget on

@@ -1,5 +1,5 @@
 import {
-  parseCloudPath, isHomeFile, SKILLS_DIR,
+  parseCloudPath, isPlatformArtifact, isHomeFile, SKILLS_DIR,
   DirectoryAfterSchema, ErrorCodes, FolderEntrySchema, FolderSourceSchema, MoveFolderSchema, detectImageMime, isBinaryBuffer,
 } from "@helloovo/shared";
 import { Hono, type Context } from "hono";
@@ -143,7 +143,11 @@ async function fileTarget(userId: string, id: string, path: string, write = fals
   const requested = list && parseCloudPath(path, home) === "" ? "" :
     resolveWorkspacePresignKey(root.storagePrefix, path, home).relativePath;
   let relativePath = requested;
-  if (requested && isDefaultWorkspace(root)) {
+  if (isPlatformArtifact(requested)) {
+    if (write || list || !isDefaultWorkspace(root) || !/^\.(?:screenshots|offload)\/[^/]+$/.test(requested)) {
+      throw new ApiHttpError(400, "invalid_workspace_path", "Reserved for assistant output.");
+    }
+  } else if (requested && isDefaultWorkspace(root)) {
     const directory = requested === ".ovo" || requested === SKILLS_DIR;
     if ((!list || !directory) && !isHomeFile(requested)) {
       throw new ApiHttpError(400, "invalid_workspace_path", "This path belongs to the assistant or private environment.");
@@ -229,7 +233,7 @@ workspaceRoutes.get("/api/workspaces/:id/files", async (c) => {
   for (const object of objects) {
     if (!object.key.startsWith(prefix + "/")) continue;
     const remainder = object.key.slice(prefix.length + 1);
-    if (!remainder || (!relativePath && remainder.startsWith(".offload/"))) continue;
+    if (!remainder || (!relativePath && isPlatformArtifact(remainder))) continue;
     if (query && !remainder.toLowerCase().includes(query)) continue;
     const name = remainder.split("/")[0];
     if (!name || entries.has(name) || (personal && !isHomeFile(child(name)))) continue;
@@ -396,7 +400,7 @@ async function mutateFile(c: Context, id: string, deleting: boolean) {
   const expected = filePrecondition(c.req.header("if-match"), c.req.header("if-none-match"), deleting);
   const contentType = c.req.header("content-type") ?? "application/octet-stream";
   const buffer = deleting ? null : await readBoundedBody(c.req.raw, MAX_UPLOAD_BYTES);
-  const etag = await withWorkspaceMutation(workspace.ownerUserId, async () => {
+  const etag = await withWorkspaceMutation(workspace.ownerUserId, async usage => {
     await assertFolderWrite(user.id, workspace, relativePath);
     const conflict = new ApiHttpError(412, "precondition_failed", "This file changed. Refresh to see the current version.");
     if (expected !== undefined && workspaceStorage.head) {
@@ -407,7 +411,7 @@ async function mutateFile(c: Context, id: string, deleting: boolean) {
     try {
       if (buffer) {
         await assertWorkspaceQuota({
-          ownerUserId: workspace.ownerUserId, storage: workspaceStorage, newBytes: buffer.byteLength, existingKey: key,
+          ownerUserId: workspace.ownerUserId, storage: workspaceStorage, newBytes: buffer.byteLength, existingKey: key, usage,
         });
         if (workspaceStorage.writeWithMeta) {
           written = (await workspaceStorage.writeWithMeta(key, buffer, contentType, expected)).etag;

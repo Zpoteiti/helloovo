@@ -379,6 +379,21 @@ describe("wave1 write_file safety", () => {
 });
 
 describe("wave1 read_file recovery", () => {
+  it("keeps generated output addressable by read_file without exposing a writable unmetered directory", async () => {
+    const storage = new InMemoryWorkspaceStorage();
+    const ctx = makeCtx(storage);
+    const result = await offloadToolResult(ctx, "log01", "exec", "ok".repeat(OFFLOAD_THRESHOLD_BYTES));
+    expect(result).toMatchObject({
+      offloaded: true, path: ".offload/log01.txt",
+      readWith: { tool: "read_file", ovo_target_device: "cloud", path: ".offload/log01.txt" },
+    });
+    const path = { path: ".offload/log01.txt", ovo_target_device: "cloud" };
+    expect(await executeFrozenTool(ctx, "read_file", path, "read")).toMatchObject({ ok: true });
+    expect(await executeFrozenTool(ctx, "write_file", { ...path, content: "changed" }, "write"))
+      .toMatchObject({ ok: false, error: { code: "invalid_path" } });
+    expect((await storage.read(PREFIX + "/" + path.path))?.length).toBe(2 * OFFLOAD_THRESHOLD_BYTES);
+  });
+
   it("paginates actual direct children, even after thousands of hidden logs", async () => {
     const storage = new InMemoryWorkspaceStorage();
     for (let i = 0; i < 2012; i++) {
