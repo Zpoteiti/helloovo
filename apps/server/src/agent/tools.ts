@@ -1,4 +1,3 @@
-import { INTERACTIVE_CHANGES, type FolderMount } from "@helloovo/shared";
 import { folderChildren, folderTree } from "../workspaces/folder-access.js";
 import {
   changeTextFile, rememberRead, resolveCloudWorkspaceTarget, saveToolArtifact, targetKey, type ResolvedCloudWorkspace,
@@ -40,7 +39,14 @@ import {
   ASK_QUESTION_MIN_QUESTIONS,
   ASK_QUESTION_TOOL_DESCRIPTION,
   ASK_QUESTION_TOOL_NAME,
+  CLOUD_HOME,
   CLOUD_TARGET,
+  INTERACTIVE_CHANGES,
+  SKILLS_DIR,
+  cloudWorkingDirectory,
+  homeRelativePath,
+  isHomeFile,
+  type FolderMount,
   MAX_TODO_ITEMS,
   OVO_TARGET_DEVICE_PARAM,
   extractOvoTargetDevice,
@@ -66,7 +72,6 @@ import {
   type SandboxInstance,
   type SandboxProvider,
 } from "./sandbox.js";
-import { SANDBOX_DEFAULT_MOUNT_PATH } from "./sandbox-sync.js";
 import type { WorkspaceStorage } from "../storage/index.js";
 
 export const EXEC_AUTO_BACKGROUND_MS = 30_000;
@@ -364,7 +369,7 @@ async function offloadPlainResult(
     return { offloaded: false, truncated: true, bytes, preview: serialized.slice(0, 4096),
       warning: "The operation finished but its full output could not be saved." };
   }
-  const savedPath = `${SANDBOX_DEFAULT_MOUNT_PATH}/.offload/${safeId}.txt`;
+  const savedPath = `${CLOUD_HOME}/.offload/${safeId}.txt`;
   return {
     offloaded: true,
     path: savedPath,
@@ -704,7 +709,7 @@ type ExecRequest = Parameters<NonNullable<ToolContext["runBackgroundExec"]>>[0];
 async function runCloudCommand(ctx: ToolContext, request: ExecRequest, signal?: AbortSignal) {
   const { command, cwd, timeoutSeconds } = request;
   signal?.throwIfAborted();
-  const options = { workingDirectory: cwd ?? SANDBOX_DEFAULT_MOUNT_PATH, timeoutSeconds };
+  const options = { workingDirectory: cwd ?? CLOUD_HOME, timeoutSeconds };
   const acquire = async () => {
     const sandbox = await ctx.getSandbox();
     await sandbox.renew(Math.max(600, Math.ceil(timeoutSeconds) + 120));
@@ -797,9 +802,11 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       const rootPrefix = `${target.storagePrefix}/`;
       const folderPrefix = dirRel ? `${dirRel}/` : "";
       const seen = new Map<string, boolean>();
+      if (target.isDefault && !dirRel) seen.set(".ovo/", true);
+      if (target.isDefault && dirRel === ".ovo") seen.set("skills/", true);
       for (const obj of objects) {
         const rel = obj.key.startsWith(rootPrefix) ? obj.key.slice(rootPrefix.length) : obj.key;
-        if (!rel || (folderPrefix && !rel.startsWith(folderPrefix))) continue;
+        if (!rel || (folderPrefix && !rel.startsWith(folderPrefix)) || (target.isDefault && !isHomeFile(rel))) continue;
         if (!dirRel && (rel.startsWith(".offload/") || rel.startsWith(".screenshots/"))) continue;
         const remainder = folderPrefix ? rel.slice(folderPrefix.length) : rel;
         if (!remainder) continue;
@@ -827,9 +834,9 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       return Boolean(await ctx.storage.read(key));
     };
 
-    if (!cleanedPath || rawPath === "." || rawPath.endsWith("/")) {
+    if (!cleanedPath || rawPath === "." || rawPath.endsWith("/") || (target.isDefault && cleanedPath === SKILLS_DIR)) {
       const entries = await listDirEntries(cleanedPath);
-      if (cleanedPath && entries.length === 0 && !tree?.sources.some(s => s.path === cleanedPath)) {
+      if (cleanedPath && !(target.isDefault && cleanedPath === SKILLS_DIR) && entries.length === 0 && !tree?.sources.some(s => s.path === cleanedPath)) {
         const recoveredDir = await findUniqueLookalikePath(cleanedPath, listDirEntries);
         if (recoveredDir) {
           const recoveredEntries = await listDirEntries(recoveredDir);
@@ -1124,7 +1131,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const globTool = frozenTool(
     ctx,
     "glob",
-    "Find files matching a glob pattern in the workspace or on a paired device. Skips noise dirs (.offload, .screenshots, node_modules, .git, skills) unless explicitly requested.",
+    "Find files matching a glob pattern in the workspace or on a paired device. Skips noise dirs (.offload, .screenshots, node_modules, .git, .ovo/skills) unless explicitly requested.",
     {
       type: "object",
       properties: {
@@ -1148,7 +1155,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       "glob",
       async (input) => {
         const args = asRecord(input);
-        const pattern = String(args.pattern ?? "**/*");
+        const pattern = homeRelativePath(String(args.pattern ?? "**/*"));
         const resolved = resolveCloudWorkspaceTarget(ctx, String(args.path ?? ""));
         if (!resolved.ok) {
           return errorResult(resolved.code, resolved.message);
@@ -1168,7 +1175,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
         const candidates: Array<{ path: string; size: number }> = [];
         for (const object of scanSlice) {
           const relative = relativeToStoragePrefix(target.storagePrefix, object.key);
-          if (isNoiseWorkspacePath(relative, allowDirs)) continue;
+          if ((target.isDefault && !isHomeFile(relative)) || isNoiseWorkspacePath(relative, allowDirs)) continue;
           const scoped =
             subPath && relative.startsWith(`${subPath}/`)
               ? relative.slice(subPath.length + 1)
@@ -1194,7 +1201,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const grepTool = frozenTool(
     ctx,
     "grep",
-    "Search text files with a regex or literal string (case-sensitive by default). Skips noise dirs (.offload, .screenshots, node_modules, .git, skills) unless explicitly requested.",
+    "Search text files with a regex or literal string (case-sensitive by default). Skips noise dirs (.offload, .screenshots, node_modules, .git, .ovo/skills) unless explicitly requested.",
     {
       type: "object",
       properties: {
@@ -1287,7 +1294,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
 
         for (const object of scanSlice) {
           const rel = relativeToStoragePrefix(target.storagePrefix, object.key);
-          if (isNoiseWorkspacePath(rel, allowDirs)) continue;
+          if ((target.isDefault && !isHomeFile(rel)) || isNoiseWorkspacePath(rel, allowDirs)) continue;
           if (BINARY_FILE_EXT_RE.test(rel)) continue;
           if (includeMatcher) {
             const scoped =
@@ -1340,7 +1347,7 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
   const execTool = frozenTool(
     ctx,
     "exec",
-    `Run a shell command in the cloud sandbox (cwd defaults to ${SANDBOX_DEFAULT_MOUNT_PATH}) or on a paired device (pass ovo_target_device). Cloud commands still running after 30s auto-background and wake you when finished. For known long commands/builds/crawls (or on paired devices), set background=true immediately. Do NOT sleep/poll or use '&'/'nohup' — continue other work or end your turn and wait for automatic wakeup. Use 'python3 -u' for unbuffered logs.`,
+    `Run a shell command in the cloud sandbox (cwd defaults to ${CLOUD_HOME}) or on a paired device (pass ovo_target_device). Cloud commands still running after 30s auto-background and wake you when finished. For known long commands/builds/crawls (or on paired devices), set background=true immediately. Do NOT sleep/poll or use '&'/'nohup' — continue other work or end your turn and wait for automatic wakeup. Use 'python3 -u' for unbuffered logs.`,
     {
       type: "object",
       properties: {
@@ -1374,7 +1381,8 @@ export function createFrozenTools(ctx: ToolContext): ToolSet {
       if (!targetDevice) return errorResult("validation_error", TARGET_HINT);
       const args = asRecord(input);
       const command = String(args.command ?? "");
-      const cwd = args.cwd ? String(args.cwd) : undefined;
+      const workingDir = args.cwd ? String(args.cwd) : undefined;
+      const cwd = workingDir && targetDevice === CLOUD_TARGET ? cloudWorkingDirectory(workingDir) : workingDir;
       const isBackground = args.background === true;
       const isCloudTarget = targetDevice === CLOUD_TARGET;
       const maxTimeout =

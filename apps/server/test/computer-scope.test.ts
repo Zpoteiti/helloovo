@@ -135,10 +135,10 @@ describe("logical computer lifecycle", () => {
       await a.forceKill();
       await a.cleanup();
       expect(sb.kill).not.toHaveBeenCalled();
-      sb.fs.set("/workspaces/default/note", Buffer.from("first"));
+      sb.fs.set("/home/ovo/note", Buffer.from("first"));
       await b.afterSandboxExec();
       expect(store.get(prefix + "/note")?.toString()).toBe("first");
-      sb.fs.set("/workspaces/default/note", Buffer.from("second"));
+      sb.fs.set("/home/ovo/note", Buffer.from("second"));
       await c.afterSandboxExec();
       expect(store.get(prefix + "/note")?.toString()).toBe("second");
       await b.cleanup();
@@ -146,7 +146,7 @@ describe("logical computer lifecycle", () => {
       store.set(prefix + "/other", Buffer.from("new"));
       await invalidateWorkspaceArchive(prefix);
       await c.refreshFromRemote();
-      expect(sb.fs.get("/workspaces/default/other")?.toString()).toBe("new");
+      expect(sb.fs.get("/home/ovo/other")?.toString()).toBe("new");
     } finally {
       hold.resolve();
       await Promise.all([a.cleanup(), b.cleanup(), c.cleanup()]);
@@ -364,7 +364,7 @@ describe("resuming a metered computer", () => {
     try {
       const next = await managed.getSandbox();
       expect(next.id).not.toBe(first.id);
-      expect(await next.readFile("/workspaces/default/new")).toEqual(Buffer.from("changed on the web"));
+      expect(await next.readFile("/home/ovo/new")).toEqual(Buffer.from("changed on the web"));
       expect(control.mock.calls.map(([action, id]) => [action, id])).toEqual([["kill", first.id]]);
       expect(provider.connect).not.toHaveBeenCalled();
     } finally {

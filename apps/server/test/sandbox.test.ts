@@ -60,7 +60,7 @@ describe("sandbox provider", () => {
     const provider = new OpenSandboxProvider({ ...cfg, templateId: "tpl-example" }, {
       fetch: async () => new Response("ok"),
     });
-    const env = { OVO_WORKSPACE: "/workspaces/default" };
+    const env = { OVO_WORKSPACE: "/home/ovo" };
     const instance = await provider.create({ workspaceId: "example", env });
     expect(templateCreateMock).toHaveBeenCalledExactlyOnceWith({
       templateId: "tpl-example", metadata: { "workspace-id": "example" }, env,

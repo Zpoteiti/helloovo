@@ -143,13 +143,12 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
     queryKey: ["files", mine?.id, ""], queryFn: ({ signal }) => api.listFiles(mine!.id, "", "", signal),
     enabled: Boolean(mine) && wide && active && treeOpen, retry: false, staleTime: 60_000,
   });
-  const existingLabel = t("computer.stored");
-  const folders = useMemo(() => homeEntries(roots.data ?? [], "", existingLabel)
-    .filter(file => file.type === "folder"), [roots.data, existingLabel]);
+  const folders = useMemo(() => homeEntries(roots.data ?? [], "")
+    .filter(file => file.type === "folder"), [roots.data]);
   const entries = useMemo(() => sortWorkspaceEntries(isShared ? incoming.map(p => ({
     name: p.name, path: p.id, folderId: p.id, type: "folder", updatedAt: p.updatedAt,
-  })) : personal ? homeEntries(files.data ?? [], path, existingLabel) : files.data ?? [], filter, sort),
-  [isShared, incoming, personal, path, existingLabel, files.data, filter, sort]);
+  })) : personal ? homeEntries(files.data ?? [], path) : files.data ?? [], filter, sort),
+  [isShared, incoming, personal, path, files.data, filter, sort]);
   const pages = Math.ceil(entries.length / PAGE_SIZE);
   const currentPage = Math.max(0, Math.min(page, pages - 1));
   const visible = entries.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE);
@@ -167,7 +166,7 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
   const syncDirectory = (next: Location) => {
     if (compact) return;
     const url = next.id ? "/workspace" : next.path === OVO ? "/workspace?path=~/.ovo"
-      : inSkills(next.path) ? skillsLink(next.path.split("/")[1]) : "/workspace";
+      : inSkills(next.path) ? skillsLink(next.path.split("/")[2]) : "/workspace";
     if (url === route.pathname + route.search) return;
     navigate(url, { replace: true, state: { explorerKey: route.state?.explorerKey ?? route.key } });
   };
@@ -219,13 +218,13 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
     } finally { setUploading(false); refresh(); }
   };
   const open = (entry: FileEntry) => {
-    if (entry.shortcut === "settings") { navigate("/settings?tab=json"); return; }
+    if (entry.systemEntry === "settings") { navigate("/settings?tab=json"); return; }
     if (entry.folderId) visit({ id: entry.folderId, path: "", entryPath: place?.isDefault ? entry.path : undefined });
     else if (entry.type === "folder") visit({ ...location, path: entry.path });
     else setSelected(entry);
   };
   const act = (type: FileAction, item: FileEntry) => {
-    if (item.shortcut) return;
+    if (item.systemEntry) return;
     if (type === "ask") { setSelected(item); setMini(true); return; }
     const target = item.folderId ? places.find(p => p.id === item.folderId) : place;
     if (target) setDialog({ type, place: target, item, path });
@@ -241,7 +240,6 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
   const breadcrumbs: { label: string; to: Location }[] = [];
   if (!location.id || place?.isDefault || alias) breadcrumbs.push({ label: "~", to: home });
   else if (!owns) breadcrumbs.push({ label: t("computer.shared"), to: shared });
-  if (skillPath || alias && inSkills(alias)) breadcrumbs.push({ label: OVO, to: { id: "", path: OVO } });
   if (alias) {
     const parents = alias.split("/").slice(0, -1);
     parents.forEach((label, i) => breadcrumbs.push({ label, to: { id: "", path: parents.slice(0, i + 1).join("/") } }));
@@ -295,12 +293,12 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
           const linked = Boolean(file.folderId);
           const Icon = linked ? FolderSymlink : Folder;
           const active = linked ? alias === file.path : personal && (path === file.path ||
-            path.startsWith(file.path + "/") || (file.shortcut === "ovo" && skillPath));
+            path.startsWith(file.path + "/"));
           return <button key={file.path} type="button" title={file.name} aria-pressed={Boolean(active)}
             className={cn("flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-[13px] hover:bg-surface2",
               active ? "bg-surface2 text-text" : "text-muted")}
             onClick={() => visit(linked ? { id: file.folderId!, path: "", entryPath: file.path } : { id: "", path: file.path })}>
-            <Icon className={cn("size-4 shrink-0", linked || file.shortcut ? "text-accent" : "fill-amber-400/20 text-amber-500 dark:text-amber-400")} />
+            <Icon className={cn("size-4 shrink-0", linked || file.systemEntry ? "text-accent" : "fill-amber-400/20 text-amber-500 dark:text-amber-400")} />
             <span className="truncate">{file.name}</span>
           </button>;
         })}

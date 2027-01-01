@@ -1,5 +1,5 @@
+import { CLOUD_HOME, PermissionModeSchema, TerminalSummarySchema, type TerminalSummary } from "@helloovo/shared";
 import { stripVTControlCharacters } from "node:util";
-import { PermissionModeSchema, TerminalSummarySchema, type TerminalSummary } from "@helloovo/shared";
 import { z } from "zod";
 import { getRedisClient, withRedisLock } from "../infra/redis.js";
 import { checkMountAccess, computerKey, type ComputerScope } from "./computer-scope.js";
@@ -7,7 +7,6 @@ import { requireComputeTime, watchComputeTime } from "./compute-usage.js";
 import { getWarmSandboxForConversation } from "./sandbox-registry.js";
 import type { SandboxInstance } from "./sandbox.js";
 import { ptyOutput, stdin, type PtyClient } from "./execd-pty.js";
-import { SANDBOX_DEFAULT_MOUNT_PATH } from "./sandbox-sync.js";
 
 const record = TerminalSummarySchema.extend({
   sandboxId: z.string(), remote: z.uuid(), scope: z.string(), conversationId: z.string(),
@@ -60,7 +59,7 @@ export const forgetTerminal = (user: string, id: string) => getRedisClient().hde
 
 export async function openTerminal(
   scope: ComputerScope, sandbox: SandboxInstance, client: PtyClient, conversationId: string,
-  controller: "user" | "agent", cwd = SANDBOX_DEFAULT_MOUNT_PATH,
+  controller: "user" | "agent", cwd = CLOUD_HOME,
 ) {
   const key = computerKey(scope);
   if (!key || scope.audience !== "personal") throw terminalError("terminal_forbidden");

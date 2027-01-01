@@ -1455,7 +1455,7 @@ describe("slashTokens", () => {
     expect(findActiveSlashToken("你好啊 /")).toEqual({ start: 4, end: 5, query: "" });
     expect(findActiveSlashToken("你好啊/compact")).toBeNull();
     expect(findActiveSlashToken("https://example.com/compact")).toBeNull();
-    expect(findActiveSlashToken("/workspaces/default")).toBeNull();
+    expect(findActiveSlashToken("/home/ovo")).toBeNull();
     expect(findActiveSlashToken("你好 /compact 后文", 11)).toEqual({
       start: 3,
       end: 11,

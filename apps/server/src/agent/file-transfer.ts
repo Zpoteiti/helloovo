@@ -1,5 +1,5 @@
+import { isHomeFile, CLOUD_TARGET, parseComputerTarget } from "@helloovo/shared";
 import path from "node:path";
-import { CLOUD_TARGET, parseComputerTarget } from "@helloovo/shared";
 import {
   TRANSFER_MAX_FILES, TRANSFER_MAX_FILE_BYTES, TRANSFER_MAX_TOTAL_BYTES,
   closeTransferBatch, issueTransferTicketAsync, type TransferTicketInput,
@@ -90,7 +90,7 @@ async function inspect(storage: WorkspaceStorage, src: ResolvedCloudWorkspace) {
   const objects = await storage.list(key, { limit: TRANSFER_MAX_FILES + 2 });
   const files: Item[] = [];
   for (const obj of objects) {
-    if (!obj.key.startsWith(key + "/") || obj.key === src.storagePrefix + "/skills/.index.json") continue;
+    if (!obj.key.startsWith(key + "/") || (src.isDefault && !isHomeFile(obj.key.slice(src.storagePrefix.length + 1)))) continue;
     const etag = obj.etag ?? (await metadata(storage, obj.key))?.etag;
     if (storage.head && !etag) fail("conflict", "A source file was removed.");
     files.push({ key: obj.key, relPath: obj.key.slice(key.length + 1), size: obj.size, etag });
@@ -103,7 +103,7 @@ function cloud(ctx: TransferContext, raw: string, write: boolean) {
   if (!resolved.ok) fail(resolved.code, resolved.message);
   const root = resolved.target;
   if (!ctx.mountedWorkspaces?.length && ctx.ownerUserId) root.ownerUserId = ctx.ownerUserId;
-  if (!root.relPath || isSettingsFile(raw) || root.relPath === "skills/.index.json") {
+  if (!root.relPath || isSettingsFile(raw) || (root.isDefault && !isHomeFile(root.relPath))) {
     fail("invalid_path", "Choose a file or directory inside a mounted folder.");
   }
   if (write && !root.writable) fail("read_only_workspace", "This folder is read-only.");

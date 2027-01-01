@@ -50,6 +50,13 @@
       "when": 1798698717909,
       "tag": "0006_computer_folders_inbox",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1798773797101,
+      "tag": "0007_cloud_home_layout",
+      "breakpoints": true
     }
   ]
 }

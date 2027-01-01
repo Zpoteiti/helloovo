@@ -1,3 +1,4 @@
+import { upgradeCloudHomes } from "./workspaces/upgrade-home.js";
 import { serve } from "@hono/node-server";
 import { WebSocketServer } from "ws";
 import { app } from "./app.js";
@@ -115,7 +116,10 @@ if (config.databaseUrl) {
   try {
     // Drizzle reads the latest migration before starting its transaction.
     // Booting several API replicas on an empty database must serialize that read too.
-    await withRedisLock("ovo:db:migrate", runMigrations, { renew: true, waitMs: 300_000 });
+    await withRedisLock("ovo:db:migrate", async verify => {
+      await runMigrations();
+      await upgradeCloudHomes(verify);
+    }, { renew: true, waitMs: 300_000 });
     console.log("[db] migrations applied");
     const freeStatus = await syncGlobalFreeProviderFromEnv();
     if (freeStatus.synced > 0) {

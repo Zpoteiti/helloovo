@@ -1,5 +1,6 @@
+import { isHomeFile, isSkillPath, FolderPathSchema, type FolderInfo } from "@helloovo/shared";
+import { invalidateSkillsIndex } from "../skills/registry.js";
 import { and, eq, inArray } from "drizzle-orm";
-import { FolderPathSchema, type FolderInfo } from "@helloovo/shared";
 import { evictSandboxesForWorkspace } from "../agent/sandbox-registry.js";
 import { deleteWorkspaceArchiveCache, invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
 import { db } from "../db/index.js";
@@ -7,7 +8,7 @@ import { folderEntries, resourceShares, sharedFolders, workspaces } from "../db/
 import { AccessDeniedError, listAccessibleFoldersForUser, ResourceNotFoundError } from "../security/access.js";
 import { sanitizeStorageKey, StoragePathError, workspaceStorage, type StoredObject, type WorkspaceStorage } from "../storage/index.js";
 import { withWorkspaceMutation } from "../storage/quota.js";
-import { getOrCreateDefaultWorkspace } from "./default.js";
+import { getOrCreateDefaultWorkspace, isDefaultWorkspace } from "./default.js";
 import { assertFolderAccess, FolderConflictError, folderTree, sameFileRoot, within } from "./folder-access.js";
 import { withOwnerLocks } from "./folder-grants.js";
 
@@ -15,6 +16,10 @@ function folderPath(value: string) {
   const parsed = FolderPathSchema.safeParse(value);
   if (!parsed.success) throw new StoragePathError("Choose a regular folder relative to your personal files.");
   return parsed.data;
+}
+
+function requireOrdinary(path: string) {
+  if (!isHomeFile(path)) throw new StoragePathError("That directory belongs to the computer environment.");
 }
 
 async function ownRoot(userId: string, workspaceId: string) {
@@ -70,6 +75,7 @@ export async function ensureFolder(userId: string, workspaceId: string, rawPath:
       sourceId = source.workspaceId;
     }
     const root = await ownRoot(owner, sourceId);
+    if (isDefaultWorkspace(root)) requireOrdinary(path);
     const tree = await folderTree(root);
     checkFolderDestination(tree, path, true);
     const prior = tree.sources.find((r) => r.path === path);
@@ -83,6 +89,7 @@ export async function ensureFolder(userId: string, workspaceId: string, rawPath:
 
 export async function setFolderEntry(userId: string, folderId: string, raw: string | null) {
   const path = raw === null ? null : folderPath(raw);
+  if (path) requireOrdinary(path);
   const [prior] = await listAccessibleFoldersForUser(userId, db, folderId);
   if (!prior) throw new ResourceNotFoundError("Shared folder not found.");
   const changed = await withOwnerLocks([userId, prior.ownerUserId], async () => {
@@ -109,6 +116,7 @@ export async function deleteEmptyFolder(userId: string, workspaceId: string, raw
   const path = folderPath(rawPath);
   const { id, prefix } = await withWorkspaceMutation(userId, async () => {
     const root = await ownRoot(userId, workspaceId);
+    if (isDefaultWorkspace(root)) requireOrdinary(path);
     const tree = await folderTree(root);
     const record = tree.sources.find((r) => r.path === path);
     if (!record) throw new ResourceNotFoundError("Folder not found.");
@@ -172,8 +180,10 @@ export async function moveFolder(userId: string, workspaceId: string, rawPath: s
   if (within(path, to) || within(to, path)) throw new FolderConflictError("Source and destination overlap.");
   const change = await withWorkspaceMutation(userId, async () => {
     const root = await ownRoot(userId, workspaceId);
+    if (isDefaultWorkspace(root)) requireOrdinary(path);
     const tree = await folderTree(root);
     checkFolderDestination(tree, path, true);
+    if (isDefaultWorkspace(root)) requireOrdinary(to);
     checkFolderDestination(tree, to);
     const moved = tree.sources.filter((r) => within(r.path, path));
     const aliases = tree.entries.filter((r) => within(r.path, path));
@@ -205,6 +215,9 @@ export async function moveFolder(userId: string, workspaceId: string, rawPath: s
       return { ...outcome, moved, aliases, prefix: root.storagePrefix };
     } finally {
       await invalidateWorkspaceArchive(root.storagePrefix);
+      if (isDefaultWorkspace(root) && (isSkillPath(path) || isSkillPath(to))) {
+        await invalidateSkillsIndex(userId, workspaceStorage, root.storagePrefix);
+      }
     }
   });
   await evictSandboxesForWorkspace(workspaceId);

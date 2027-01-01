@@ -1,6 +1,6 @@
+import { CLOUD_HOME, CLOUD_TARGET, parseComputerTarget } from "@helloovo/shared";
 import { setTimeout as delay } from "node:timers/promises";
 import { eq } from "drizzle-orm";
-import { CLOUD_TARGET, parseComputerTarget } from "@helloovo/shared";
 import { db } from "../db/index.js";
 import { backgroundTasks } from "../db/schema.js";
 import {
@@ -13,7 +13,6 @@ import { saveToolArtifact } from "./computer-files.js";
 import { unwrapMcpPayload } from "./execution-helpers.js";
 import type { ManagedSandbox } from "./managed-sandbox.js";
 import { createLiveOutputTail } from "./sandbox.js";
-import { SANDBOX_DEFAULT_MOUNT_PATH } from "./sandbox-sync.js";
 import { commandOutcome, settleTask, type CommandExit, type TaskOutcome } from "./task-completion.js";
 import { formatKeepEndsPreview } from "./tool-output-persistence.js";
 import type { ToolContext } from "./tools.js";
@@ -186,7 +185,7 @@ export function createBackgroundExec(
           const execCall = execInput.adopted
             ? execInput.adopted.promise
             : sbx.exec(execInput.command, {
-                workingDirectory: execInput.cwd ?? SANDBOX_DEFAULT_MOUNT_PATH,
+                workingDirectory: execInput.cwd ?? CLOUD_HOME,
                 timeoutSeconds: Math.ceil(timeoutMs / 1000),
                 signal: taskAbort.signal,
                 onStdout: liveOutput.appendStdout,

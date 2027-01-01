@@ -63,7 +63,7 @@ describe("wave1 grep & glob upgrades", () => {
     await storage.write(`${PREFIX}/.screenshots/info.txt`, "FooBar noise\n");
     await storage.write(`${PREFIX}/node_modules/pkg/index.js`, "FooBar noise\n");
     await storage.write(`${PREFIX}/.git/config`, "FooBar noise\n");
-    await storage.write(`${PREFIX}/skills/demo/SKILL.md`, "FooBar skill\n");
+    await storage.write(`${PREFIX}/.ovo/skills/demo/SKILL.md`, "FooBar skill\n");
     const ctx = makeCtx(storage);
 
     const defaultCase = (await executeFrozenTool(

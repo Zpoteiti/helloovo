@@ -1,3 +1,4 @@
+import { CLOUD_HOME } from "@helloovo/shared";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { config } from "../config.js";
@@ -8,7 +9,7 @@ import { openHomeBlock, sealHomeBlock, sha256Hex } from "../lib/crypto.js";
 import type { WorkspaceStorage } from "../storage/index.js";
 import { getOwnedFileUsage, withWorkspaceMutation } from "../storage/quota.js";
 import { checkMountAccess, computerKey, type ComputerScope } from "./computer-scope.js";
-import { BLOCK_BYTES, HOME_ROOT, homeCommand, MAX_HOME_ENTRIES } from "./home-script.js";
+import { BLOCK_BYTES, homeCommand, MAX_HOME_ENTRIES } from "./home-script.js";
 import type { ComputerLifecycle } from "./managed-sandbox.js";
 import type { SandboxInstance } from "./sandbox.js";
 
@@ -64,7 +65,7 @@ async function batches<T>(list: T[], apply: (item: T, i: number) => Promise<void
 }
 
 export function privateHome(storage: WorkspaceStorage, {
-  limit = config.persistComputerHome ? config.workspaceQuotaBytes : 0, key = config.encryptionKey, store = versions, dir = HOME_ROOT,
+  limit = config.persistComputerHome ? config.workspaceQuotaBytes : 0, key = config.encryptionKey, store = versions, dir = CLOUD_HOME,
 }: { limit?: number; key?: string; store?: HomeVersions; dir?: string } = {}): ComputerLifecycle | undefined {
   if (!limit || !key) return;
   const maxBlocks = Math.ceil((limit + 2048 * MAX_HOME_ENTRIES) / (BLOCK_BYTES / 4)) + 1;

@@ -36,7 +36,7 @@ export function sanitizeToolCallId(id: string): string {
 }
 
 function attachmentNote(filename: string | undefined, mediaType: string): string {
-  return `[Image attachment at /workspaces/default/attachments/${filename ?? "image"} (${mediaType}); this model does not support inline vision.]`;
+  return `[Image attachment at /home/ovo/attachments/${filename ?? "image"} (${mediaType}); this model does not support inline vision.]`;
 }
 
 function pdfNote(filename: string | undefined): string {
@@ -190,7 +190,7 @@ function filterProviderOptions(
  * - strips foreign/unsigned reasoning blocks on provider switch
  * - normalizes toolCallId format
  * - splits tool image parts into a trailing user image block on Chat Completions
- * - degrades images to `/workspaces/default/attachments/` notes on non-VLM models
+ * - degrades images to `/home/ovo/attachments/` notes on non-VLM models
  */
 export function normalizeMessagesForProvider(
   messages: ModelMessage[],

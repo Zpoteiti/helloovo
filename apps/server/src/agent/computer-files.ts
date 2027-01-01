@@ -1,3 +1,4 @@
+import { CLOUD_HOME, homeRelativePath, isHomeFile, SKILLS_DIR } from "@helloovo/shared";
 import { isUtf8 } from "node:buffer";
 import { getRedisClient } from "../infra/redis.js";
 import { sha256Hex } from "../lib/crypto.js";
@@ -6,13 +7,12 @@ import { assertWorkspaceQuota, withWorkspaceMutation } from "../storage/quota.js
 import { sanitizeStorageKey } from "../storage/index.js";
 import { assertFolderWrite, resolveFolderEntry, type FileRoot } from "../workspaces/folder-access.js";
 import { applySmartEdit } from "./edit-format.js";
-import { SANDBOX_DEFAULT_MOUNT_PATH } from "./sandbox-sync.js";
 import type { ToolContext } from "./tools.js";
 import { invalidateWorkspaceArchive } from "./workspace-archive-cache.js";
 
 export function normalizeCloudWorkspacePath(rawPath: string): string {
-  return rawPath.trim().replaceAll("\\", "/").replace(/^\/workspaces\/default(?=\/|$)/, "")
-    .replace(/^\.?\//, "").replace(/^\/+|\/+$/g, "");
+  const clean = rawPath.trim().replaceAll("\\", "/").replace(/\/+/g, "/");
+  return homeRelativePath(clean).split("/").filter(part => part && part !== ".").join("/");
 }
 
 export interface ResolvedCloudWorkspace extends FileRoot {
@@ -32,20 +32,23 @@ export function resolveCloudWorkspaceTarget(
   const mounts = ctx.mountedWorkspaces ?? [];
   const raw = rawPath.trim().replaceAll("\\", "/");
   if (raw.includes("\0") || raw.split("/").includes("..")) return invalidPath;
-  const absolute = /^\/workspaces(?:\/([^/]+))?(?:\/(.*))?$/s.exec(raw);
+  const expanded = homeRelativePath(raw.replace(/\/+/g, "/"));
+  const absolute = expanded.startsWith("/");
   const mount = absolute
-    ? mounts.find(m => m.mountPath === "/workspaces/" + absolute[1])
+    ? mounts.find(m => !m.isDefault && (expanded === m.mountPath || expanded.startsWith(m.mountPath + "/")))
     : mounts.find(m => m.isDefault);
-  if (absolute && !mount && (absolute[1] !== "default" || mounts.length)) {
+  if (absolute && !mount) {
     const paths = mounts.map(m => m.mountPath + (m.writable ? " (rw)" : " (ro)")).join(", ");
     return { ok: false as const, code: "workspace_not_found",
-      message: "Choose an existing mount. Mounted workspaces: " + (paths || SANDBOX_DEFAULT_MOUNT_PATH) };
+      message: "Choose the home directory or an authorized folder. Available paths: " + (paths || CLOUD_HOME) };
   }
   const root = mount ?? {
     workspaceId: ctx.workspaceId, ownerUserId: ctx.userId, isDefault: true,
-    storagePrefix: ctx.workspacePrefix, mountPath: SANDBOX_DEFAULT_MOUNT_PATH, writable: true,
+    storagePrefix: ctx.workspacePrefix, mountPath: CLOUD_HOME, writable: true,
   };
-  const rel = (absolute ? absolute[2] ?? "" : raw).split("/").filter(s => s && s !== ".").join("/");
+  const rel = absolute ? expanded.slice(root.mountPath.length).split("/").filter(p => p && p !== ".").join("/")
+    : normalizeCloudWorkspacePath(raw);
+  if (root.isDefault && rel && rel !== ".ovo" && rel !== SKILLS_DIR && !isHomeFile(rel)) return invalidPath;
   const entry = root.isDefault && resolveFolderEntry(mounts, rel);
   const target: ResolvedCloudWorkspace = {
     ...(entry ? entry.mount : root),
@@ -80,7 +83,7 @@ export async function changeTextFile(
   const target = resolved.target;
   const { ownerUserId, storagePrefix, relPath, displayPath } = target;
   if (!target.writable) return fail("read_only_workspace", "This folder is read-only.");
-  if (!relPath) return fail(invalidPath.code, invalidPath.message);
+  if (!relPath || (target.isDefault && !isHomeFile(relPath))) return fail(invalidPath.code, invalidPath.message);
   const key = targetKey(target);
   const result = await withWorkspaceMutation(ownerUserId, async () => {
     if (ctx.computer || target.folder) await assertFolderWrite(ctx.userId, target, relPath);

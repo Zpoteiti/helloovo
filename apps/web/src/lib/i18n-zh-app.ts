@@ -2,7 +2,6 @@ export const zhApp = {
   "mcp.openSkillFolder": "打开 {name} 的文件夹",
   "computer.reserved": "此名称由 OvO 管理，请换个名称。",
   "computer.discoveryFailed": "技能刷新失败，部分文件夹可能暂时看不到。",
-  "computer.stored": "（原有条目）",
   "computer.openSettings": "打开设置编辑器",
   "automations.resumed": "确认后继续",
   "automations.manual": "手动",

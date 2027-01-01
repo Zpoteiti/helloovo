@@ -69,13 +69,13 @@ describe("cross-device file_transfer & tickets", () => {
   it("handles cloud->cloud copy/move, cloud->device batch pull, device->cloud batch push, and device->device relay cleanup", async () => {
     const storage = new InMemoryWorkspaceStorage();
     const prefix = "users/u1/workspace";
-    await storage.write(`${prefix}/skills/blender/SKILL.md`, "# Blender");
-    await storage.write(`${prefix}/skills/blender/scripts/run.py`, "print(42)");
+    await storage.write(`${prefix}/.ovo/skills/blender/SKILL.md`, "# Blender");
+    await storage.write(`${prefix}/.ovo/skills/blender/scripts/run.py`, "print(42)");
 
     // 1. cloud -> cloud copy & move
     const s2s = await executeFileTransfer(
       { userId: "u1", runId: "r1", workspacePrefix: prefix, storage },
-      { src_device: "cloud", src_path: "skills/blender", dst_device: "cloud", dst_path: "backup/blender" },
+      { src_device: "cloud", src_path: ".ovo/skills/blender", dst_device: "cloud", dst_path: "backup/blender" },
     );
     expect(s2s.transferredFiles).toBe(2);
     expect(s2s).toMatchObject({ src_device: "cloud", dst_device: "cloud" });
@@ -119,7 +119,7 @@ describe("cross-device file_transfer & tickets", () => {
 
     const s2d = await executeFileTransfer(
       { userId: "u1", runId: "r1", workspacePrefix: prefix, storage },
-      { src_device: "cloud", src_path: "skills/blender", dst_device: "laptop", dst_path: "./blender" },
+      { src_device: "cloud", src_path: ".ovo/skills/blender", dst_device: "laptop", dst_path: "./blender" },
       { callDevice, resolveDevice },
     );
     expect(s2d.transferredFiles).toBe(2);

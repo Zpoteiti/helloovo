@@ -64,7 +64,7 @@ try {
   const { workspaceStorage } = await import("../apps/server/src/storage/index.ts");
   const { getUserWorkspaceUsage } = await import("../apps/server/src/storage/quota.ts");
 
-  const users = ["owner", "editor", "viewer", "outsider"];
+  const users = ["owner", "editor", "viewer", "outsider", "home-upgrade"];
   const keys = new Map(users.map((id) => [id, randomUUID()]));
   await db.insert(schema.users).values(users.map((id) => ({ id, name: id, email: id + "@example.invalid" })));
   await db.insert(schema.apiKeys).values([...keys].map(([userId, token]) => ({
@@ -97,7 +97,7 @@ try {
   const child = "含 空格/100%2F +é#?.txt";
   const { id } = await ensure("owner", root, source);
   assert.equal((await ensure("owner", root, source)).id, id);
-  assert.equal((await list("owner", root))[0].name, "private-parent");
+  assert.deepEqual((await list("owner", root)).map(item => item.name), [".ovo", "private-parent"]);
   const share = (shares, code = 200) => send("owner", "PUT", "shares/folder/" + id, { shares }, code);
   const grant = (targetType, targetId, role) => ({ targetType, targetId, role });
   const direct = grant("user", "editor", "editor");
@@ -122,7 +122,7 @@ try {
   await send("editor", "PUT", "shares/folder/" + id, { shares: [] }, 403);
   const entry = (path, code = 200) => send("editor", "PUT", "folders/" + id + "/entry", { path }, code);
   await entry("客户/素材");
-  assert.equal((await list("editor", recipient))[0].name, "客户");
+  assert.deepEqual((await list("editor", recipient)).map(item => item.name), [".ovo", "客户"]);
   assert.equal((await list("editor", recipient, "客户"))[0].folderId, id);
   const linked = await send("editor", "GET", content(recipient, "客户/素材/" + child));
   assert.equal(linked.content, "source");
@@ -306,6 +306,7 @@ try {
   console.log("Multi-part folder restore, repeat reads and revocation during delivery passed.");
   await (await import("./skill-package.mjs")).checkSkillPackage({ dir, send, personal, content, workspaceStorage });
   await (await import("./computer-ownership.mjs")).checkComputerOwnership({ db, schema, send, personal, content });
+  await (await import("./cloud-home.mjs")).checkCloudHome({ api, redis, send, personal, content, list, workspaceStorage });
 } finally {
   redis.disconnect();
   redisServer.kill("SIGTERM");

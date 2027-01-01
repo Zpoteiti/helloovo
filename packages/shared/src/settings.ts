@@ -1,8 +1,9 @@
+import { SETTINGS_REL } from "./home.js";
 import { z } from "zod";
 import { ModelCapabilitySchema, ProviderKindSchema } from "./enums.js";
 import { DreamConfigSchema, HeartbeatConfigSchema, ModelRefSchema } from "./schemas.js";
 
-export const SETTINGS_FILE = "~/.ovo/settings.json";
+export const SETTINGS_FILE = "~/" + SETTINGS_REL;
 export const SETTINGS_KEY_PROMPT = "{prompt}";
 /** One Web decision per change, including legacy tool equivalents of settings edits. */
 export const INTERACTIVE_CHANGES: ReadonlySet<string> = new Set([

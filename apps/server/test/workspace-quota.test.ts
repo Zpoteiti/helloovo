@@ -57,8 +57,8 @@ describe("workspace storage quota", () => {
   it("charges the latest environment, files and skills together and lets an over-quota user shrink a file", async () => {
     const target = "users/u1/workspace/report.txt";
     const { storage } = makeFakeStorage({
-      [target]: "1234", "workspaces/ws-extra/notes": "56", "users/u1/workspace/skills/demo/SKILL.md": "7",
-      "users/u1/workspace/skills/.index.json": "generated", "users/u2/workspace/foreign": "other",
+      [target]: "1234", "workspaces/ws-extra/notes": "56", "users/u1/workspace/.ovo/skills/demo/SKILL.md": "7",
+      "users/u1/workspace/.ovo/skills/.index.json": "generated", "users/u2/workspace/foreign": "other",
       "computers/u1/snapshot": "system", "cache/archives/latest": "compressed",
     });
     dbState.homeBytes = 13;
@@ -144,7 +144,7 @@ describe("workspace storage quota", () => {
     // Put a file in sandbox matching remote bytes without changing baseline via pullAll:
     // add remote file after pullAll so baseline does NOT contain it, then place identical bytes in sandbox.
     store.set("users/u1/workspace/already-synced.txt", Buffer.from("identical bytes", "utf8"));
-    fs.set("/workspaces/default/already-synced.txt", Buffer.from("identical bytes", "utf8"));
+    fs.set("/home/ovo/already-synced.txt", Buffer.from("identical bytes", "utf8"));
 
     const skipPush = await session.pushAll();
     expect(skipPush.pushedFiles).toBe(0);
@@ -160,7 +160,7 @@ describe("workspace storage quota", () => {
       configurable: true,
     });
     try {
-      fs.set("/workspaces/default/too-big.txt", Buffer.from("12345", "utf8")); // 26 + 5 = 31 > 30
+      fs.set("/home/ovo/too-big.txt", Buffer.from("12345", "utf8")); // 26 + 5 = 31 > 30
       const quotaPush = await session.pushAll();
       expect(quotaPush.pushedFiles).toBe(0);
       expect(quotaPush.skippedFiles).toBe(1);

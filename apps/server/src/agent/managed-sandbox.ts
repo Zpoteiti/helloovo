@@ -1,3 +1,4 @@
+import { CLOUD_HOME } from "@helloovo/shared";
 import { config } from "../config.js";
 import { AccessDeniedError, listAccessibleWorkspacesForUser } from "../security/access.js";
 import { invalidateSkillsIndex, shouldInvalidateSkillsForPath } from "../skills/registry.js";
@@ -22,7 +23,6 @@ import {
   type WarmSandboxRecord,
 } from "./sandbox-registry.js";
 import {
-  SANDBOX_DEFAULT_MOUNT_PATH,
   SandboxSyncSession,
   resolveSandboxMountPlans,
 } from "./sandbox-sync.js";
@@ -518,7 +518,7 @@ export function createManagedSandbox(input: {
               const remaining = scope ? await requireComputeTime(scope.userId) : undefined;
               instance = await input.sandboxProvider.create({
                 workspaceId: input.workspaceId,
-                env: { ...(lifecycle && HOME_ENV), OVO_WORKSPACE: SANDBOX_DEFAULT_MOUNT_PATH },
+                env: { ...HOME_ENV },
                 ...(ctrl.warmForThisRun || remaining !== undefined
                   ? { timeoutSeconds: leaseTimeout(ctrl.targetTimeoutSeconds, remaining) } : {}),
                 skipLocalLimit: ctrl.useGlobalCap,
@@ -615,7 +615,7 @@ export function createManagedSandbox(input: {
             await assertAccess(sessionRecord);
             if (!reconnectedWarm && scope) await lifecycle?.restore?.(instance, scope);
             if (scope?.audience === "group") {
-              const mkdir = await instance.exec(`mkdir -p ${SANDBOX_DEFAULT_MOUNT_PATH}`, { workingDirectory: "/" });
+              const mkdir = await instance.exec(`mkdir -p ${CLOUD_HOME}`, { workingDirectory: "/" });
               if (mkdir.exitCode !== 0) throw new Error("Cannot initialize isolated group directory");
             }
             const syncRes = await session.initialize(reconnectedWarm);

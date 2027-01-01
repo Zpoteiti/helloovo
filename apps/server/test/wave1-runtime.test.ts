@@ -153,7 +153,7 @@ describe("wave1 runtime upgrades", () => {
   it("builds deterministic bg log paths and UTF-8-safe tail snippets", () => {
     expect(backgroundExecLogRelPath("abc-123")).toBe(".offload/bg-abc-123.log");
     expect(backgroundExecWorkspaceLogPath("abc-123")).toBe(
-      "/workspaces/default/.offload/bg-abc-123.log",
+      "/home/ovo/.offload/bg-abc-123.log",
     );
 
     const text = "header line\n" + "中文日志🙂".repeat(120) + "\nfinal error line";
@@ -172,7 +172,7 @@ describe("wave1 runtime upgrades", () => {
       status: "running" as const,
       noticeKind: "progress" as const,
       elapsedSeconds: 45,
-      logPath: "/workspaces/default/.offload/bg-bg-exec-1.log",
+      logPath: "/home/ovo/.offload/bg-bg-exec-1.log",
       logTail: 'line 1\nquote "test"',
       steps: 0,
       toolCallCount: 0,
@@ -183,7 +183,7 @@ describe("wave1 runtime upgrades", () => {
     expect(xml).toContain('task_id="bg-exec-1"');
     expect(xml).toContain('kind="exec"');
     expect(xml).toContain('elapsed_seconds="45"');
-    expect(xml).toContain('log_path="/workspaces/default/.offload/bg-bg-exec-1.log"');
+    expect(xml).toContain('log_path="/home/ovo/.offload/bg-bg-exec-1.log"');
     expect(xml).toContain(`log_tail="line 1\\nquote 'test'"`);
     expect(xml).toContain("</background_task_progress>");
 
@@ -192,7 +192,7 @@ describe("wave1 runtime upgrades", () => {
       kind: "exec",
       role: "exec (server)",
       status: "failed",
-      logPath: "/workspaces/default/.offload/bg-bg-exec-2.log",
+      logPath: "/home/ovo/.offload/bg-bg-exec-2.log",
       logTail: "Traceback: boom",
       steps: 1,
       toolCallCount: 1,
@@ -200,7 +200,7 @@ describe("wave1 runtime upgrades", () => {
       errorCode: "exit_1",
       errorMessage: "Command exited with code 1",
     });
-    expect(failedXml).toContain('log_path="/workspaces/default/.offload/bg-bg-exec-2.log"');
+    expect(failedXml).toContain('log_path="/home/ovo/.offload/bg-bg-exec-2.log"');
     expect(failedXml).toContain("Traceback: boom");
 
     enqueueRunWakeup("run-w1", progressNotice);
@@ -261,7 +261,7 @@ describe("wave1 runtime upgrades", () => {
             modelId: null,
             targetDevice: "server",
             status: "running",
-            logPath: "/workspaces/default/.offload/bg-task-hb-1.log",
+            logPath: "/home/ovo/.offload/bg-task-hb-1.log",
             resultSummary: null,
             steps: 0,
             toolCallCount: 0,
@@ -421,7 +421,7 @@ describe("wave1 runtime upgrades", () => {
         steps: 0,
         toolCallCount: 0,
         resultSummary: null,
-        logPath: "/workspaces/default/.offload/bg-task-kill-1.log",
+        logPath: "/home/ovo/.offload/bg-task-kill-1.log",
       },
     ]);
     const noisyRes = await killBackgroundTask("task-kill-1", "user-w1", "conv-w1", {
@@ -438,7 +438,7 @@ describe("wave1 runtime upgrades", () => {
     expect(wakeups[0]).toMatchObject({
       taskId: "task-kill-1",
       status: "cancelled",
-      logPath: "/workspaces/default/.offload/bg-task-kill-1.log",
+      logPath: "/home/ovo/.offload/bg-task-kill-1.log",
     });
   });
 

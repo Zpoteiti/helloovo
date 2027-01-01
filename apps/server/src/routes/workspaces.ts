@@ -1,7 +1,10 @@
+import {
+  homeRelativePath, isHomeFile, SKILLS_DIR,
+  DirectoryAfterSchema, ErrorCodes, FolderEntrySchema, FolderSourceSchema, MoveFolderSchema, detectImageMime, isBinaryBuffer,
+} from "@helloovo/shared";
 import { Hono, type Context } from "hono";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
-import { DirectoryAfterSchema, ErrorCodes, FolderEntrySchema, FolderSourceSchema, MoveFolderSchema, detectImageMime, isBinaryBuffer } from "@helloovo/shared";
 import { db } from "../db/index.js";
 import { folderEntries, sharedFolders, workspaces } from "../db/schema.js";
 import {
@@ -128,8 +131,7 @@ async function loadWorkspaceOrThrow(id: string) {
 
 /** Direct mount IDs and personal entry paths resolve to the same authorized file root. */
 async function fileTarget(userId: string, id: string, path: string, write = false, list = false) {
-  const requested = !path && list ? "" : resolveWorkspacePresignKey("root", path).relativePath;
-  let relativePath = requested;
+  let requested = path;
   let root: FileRoot & { id: string };
   if (id.startsWith("fld_")) {
     const [mount] = await listAccessibleFoldersForUser(userId, db, id);
@@ -138,10 +140,20 @@ async function fileTarget(userId: string, id: string, path: string, write = fals
   } else {
     await assertResourceAccess(userId, "workspace", id, write ? "editor" : "viewer");
     root = await loadWorkspaceOrThrow(id);
-    if (requested && isDefaultWorkspace(root)) {
-      const entry = resolveFolderEntry(await listAccessibleFoldersForUser(userId), requested);
-      if (entry) { root = entry.mount; relativePath = entry.relPath; }
+    if (isDefaultWorkspace(root)) {
+      requested = homeRelativePath(path);
+      if (requested.startsWith("/")) throw new ApiHttpError(400, "invalid_workspace_path", "Use a path inside the cloud home.");
     }
+  }
+  requested = !requested && list ? "" : resolveWorkspacePresignKey("root", requested).relativePath;
+  let relativePath = requested;
+  if (requested && isDefaultWorkspace(root)) {
+    const directory = requested === ".ovo" || requested === SKILLS_DIR;
+    if ((!list || !directory) && !isHomeFile(requested)) {
+      throw new ApiHttpError(400, "invalid_workspace_path", "This path belongs to the assistant or private environment.");
+    }
+    const entry = resolveFolderEntry(await listAccessibleFoldersForUser(userId), requested);
+    if (entry) { root = entry.mount; relativePath = entry.relPath; }
   }
   if (!list && !relativePath) throw new ApiHttpError(400, "invalid_workspace_path", "Choose a file inside this folder.");
   const workspace = { ...root, workspaceId: root.id };
@@ -207,13 +219,18 @@ workspaceRoutes.get("/api/workspaces/:id/files", async (c) => {
     updatedAt?: Date; lastModified?: Date; key?: string; etag?: string;
   }>();
   const child = (name: string) => requested ? requested + "/" + name : name;
+  const personal = isDefaultWorkspace(workspace);
+  if (personal && (!relativePath || relativePath === ".ovo")) {
+    const name = relativePath ? "skills" : ".ovo";
+    if (!query || name.includes(query)) entries.set(name, { name, path: child(name), type: "folder", size: 0 });
+  }
   for (const object of objects) {
     if (!object.key.startsWith(prefix + "/")) continue;
     const remainder = object.key.slice(prefix.length + 1);
     if (!remainder || (!relativePath && remainder.startsWith(".offload/"))) continue;
     if (query && !remainder.toLowerCase().includes(query)) continue;
     const name = remainder.split("/")[0];
-    if (!name || entries.has(name)) continue;
+    if (!name || entries.has(name) || (personal && !isHomeFile(child(name)))) continue;
     const file = name === remainder;
     entries.set(name, {
       name, path: child(name), type: file ? "file" : "folder", size: file ? object.size : 0,

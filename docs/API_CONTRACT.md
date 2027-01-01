@@ -59,7 +59,7 @@ For a settings change, the approval binds the normalized patch, original revisio
 
 ## Cloud computer and files
 
-[Status and terminal schemas](../packages/shared/src/computer.ts) and [folder schemas](../packages/shared/src/folders.ts) are shared between clients and server. All paths below are relative to the selected file root. The API retains the term `workspaces` for backwards compatibility with existing clients.
+[Status and terminal schemas](../packages/shared/src/computer.ts) and [folder schemas](../packages/shared/src/folders.ts) are shared between clients and server. Paths in responses are relative to the selected file root. The [home path contract](../packages/shared/src/home.ts) defines `/home/ovo` as the default mount and initial terminal directory. Personal file endpoints also accept the same paths prefixed by `~/` or `/home/ovo/`. New personal listings always contain `.ovo` and its child `skills`, including on deployments without compute. Private environment roots, service-managed settings and generated skill metadata are unavailable to ordinary file operations. Folder sharing accepts individual packages below `.ovo/skills`. The two containing directories are managed by the service. The API retains the term `workspaces` for backwards compatibility with existing clients.
 
 ### Computer status and terminal
 
@@ -91,7 +91,7 @@ For a settings change, the approval binds the normalized patch, original revisio
 
 ### Skill directories
 
-- `GET /api/skills` returns `{skills, builtin, custom}`. Each [SkillSummary](../packages/shared/src/skills.ts) points to `skills/<id>/SKILL.md` under the caller's default file root. When present, `supportingFileCount` counts all other files in that directory tree. `supportingFiles` previews up to 100 relative paths. The registry indexes up to 200 skills.
+- `GET /api/skills` returns `{skills, builtin, custom}`. Each [SkillSummary](../packages/shared/src/skills.ts) points to `.ovo/skills/<id>/SKILL.md` under the caller's default file root. When present, `supportingFileCount` counts all other files in that directory tree. `supportingFiles` previews up to 100 relative paths. The registry indexes up to 200 skills.
 - `GET /api/skills/:id`, `POST /api/skills` and `PATCH /api/skills/:id` read, create or edit the entry point. A write that expands usage beyond the disk allowance returns HTTP 413 and `quota_exceeded`. Use the workspace file endpoints for supporting files, including binary assets.
 - `DELETE /api/skills/:id` removes the skill and its supporting files. A directory without a root `SKILL.md` returns 404. A failed supporting-file deletion leaves the entry point in place for retry. Earlier deletions may have completed.
 

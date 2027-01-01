@@ -94,7 +94,7 @@ describe("self-config deferred toolset", () => {
       id: b.id,
       name: b.name,
       description: b.description,
-      path: `skills/${b.id}/SKILL.md`,
+      path: `.ovo/skills/${b.id}/SKILL.md`,
       source: "builtin" as const,
       enabled: true,
     }));

@@ -126,7 +126,7 @@ describe("multimodal image attachments & custom vision flag", () => {
         "users/u1/workspace/attachments/1798447036760-image.png",
         "image.png",
       ),
-    ).toBe("/workspaces/default/attachments/1798447036760-image.png");
+    ).toBe("/home/ovo/attachments/1798447036760-image.png");
 
     const read = vi.fn();
     const messages = await hydrateModelMessages(
@@ -140,7 +140,7 @@ describe("multimodal image attachments & custom vision flag", () => {
     const content = messages[0]!.content as Array<{ type: string; text?: string }>;
     expect(
       content.some((p) =>
-        p.text?.includes("/workspaces/default/attachments/1798447036760-shot.png"),
+        p.text?.includes("/home/ovo/attachments/1798447036760-shot.png"),
       ),
     ).toBe(true);
   });

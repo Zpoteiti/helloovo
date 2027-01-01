@@ -1,12 +1,13 @@
+import { isHomeFile, isSkillPath } from "./home.js";
 import { z } from "zod";
 
-const internal = new Set([".offload", ".screenshots", ".sync-cache", ".ovo"]);
+const internal = new Set([".offload", ".screenshots", ".sync-cache"]);
 
 /** Source and entry paths are relative. Keep a single canonical spelling per database key. */
 export const FolderPathSchema = z.string().min(1).max(768).refine((path) => {
   const parts = path.split("/");
   return parts.length <= 48 && new TextEncoder().encode(path).length <= 768 &&
-    parts.every((part) => part && part === part.trim() && part !== "." && part !== ".." &&
+    parts.every((part, i) => (part !== ".ovo" || (i === 0 && isSkillPath(path) && isHomeFile(path))) && part && part === part.trim() && part !== "." && part !== ".." &&
       !internal.has(part) && !/[\\\x00-\x1f\x7f]/.test(part) && new TextEncoder().encode(part).length <= 255);
 }, "Choose a regular folder path relative to the file root.");
 

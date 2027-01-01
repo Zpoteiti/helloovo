@@ -202,7 +202,7 @@ async function check(width, desktop = false) {
     await expect(page.getByRole("link", { name: "Manage skills" })).toBeInViewport({ ratio: 1 });
     await text("SKILL.md").click();
     await expect(text("~/.ovo/skills/guide/SKILL.md")).toBeVisible();
-    await expect(text("Previewing skills/guide/SKILL.md")).toBeVisible();
+    await expect(text("Previewing .ovo/skills/guide/SKILL.md")).toBeVisible();
     await button("Close preview").click();
     await text("templates").click();
     await expect(text("weekly.txt")).toBeVisible();

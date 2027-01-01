@@ -2,7 +2,6 @@ export const enApp = {
   "mcp.openSkillFolder": "Open folder for {name}",
   "computer.reserved": "This name is managed by OvO. Choose another name.",
   "computer.discoveryFailed": "Could not refresh skills. Some folders may be missing.",
-  "computer.stored": "(existing)",
   "computer.openSettings": "Open settings editor",
   "automations.resumed": "Resumed after approval",
   "automations.manual": "Manual",

@@ -11,7 +11,7 @@ import { defaultWorkspacePrefix } from "../apps/server/src/workspaces/default.ts
 export async function checkSkillPackage({ dir, send, personal, content, workspaceStorage }) {
   const user = "outsider", workspace = await personal(user), prefix = defaultWorkspacePrefix(user);
   const repo = join(dir, "source"), checkout = join(dir, "checkout"), cold = join(dir, "restored");
-  const skill = "skills/report";
+  const skill = ".ovo/skills/report", endpoint = "skills/report";
   const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
   const git = (...args) => execFileSync("git", args, { cwd: dir, env });
   git("init", "-q", repo);
@@ -40,18 +40,18 @@ export async function checkSkillPackage({ dir, send, personal, content, workspac
   }
   clearSkillsCacheForTests();
   const [report] = await custom();
-  assert.equal(report.path, "skills/report/SKILL.md");
+  assert.equal(report.path, ".ovo/skills/report/SKILL.md");
   assert.equal(report.supportingFileCount, 4);
   assert.deepEqual(report.supportingFiles, [...files.keys()].slice(0, -1).sort());
-  await send("viewer", "GET", skill, undefined, 404);
-  await send(user, "PATCH", skill, { description: "New description" });
+  await send("viewer", "GET", endpoint, undefined, 404);
+  await send(user, "PATCH", endpoint, { description: "New description" });
   assert.equal((await custom())[0].description, "New description");
 
   // Reconstruct the cold mount only from object storage. Run the fixture's
   // known script after verifying every restored byte of its code and data.
   await mkdir(cold);
   assert.ok(await relaySharedArchive(workspaceStorage, prefix, {
-    remaining: 1024 * 1024, limit: 10000, allowed: path => path !== "skills/.index.json",
+    remaining: 1024 * 1024, limit: 10000, allowed: path => path !== ".ovo/skills/.index.json",
   }, async ({ data }) => {
     execFileSync("tar", ["-xzf", "-", "-C", cold, "--no-same-owner"], { input: data, env });
   }));
@@ -60,7 +60,7 @@ export async function checkSkillPackage({ dir, send, personal, content, workspac
   }
   assert.equal(execFileSync(process.execPath, [join(cold, skill, "scripts/render.mjs")],
     { cwd: cold, env, encoding: "utf8" }).trim(), "Result 00ff8007");
-  await send(user, "DELETE", skill);
+  await send(user, "DELETE", endpoint);
   assert.deepEqual(await custom(), []);
   assert.deepEqual(await workspaceStorage.list(prefix + "/" + skill), []);
   console.log("Local Git skill, offline discovery, binary assets, cold restore and uninstall passed.");

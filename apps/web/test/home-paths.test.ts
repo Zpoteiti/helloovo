@@ -7,36 +7,43 @@ describe("personal computer file view", () => {
   const folder = (path: string) => ({ type: "folder", name: path.split("/").at(-1)!, path });
   it("shows the assistant directory once and never mutates the physical listing", () => {
     const raw = [folder("skills"), folder("project"), folder(".ovo")];
-    expect(homeEntries(raw, "", "(stored)").map(row => row.name)).toEqual([".ovo", "project"]);
+    expect(homeEntries(raw, "").map(row => row.name)).toEqual(["skills", "project", ".ovo"]);
     expect(raw.map(row => row.path)).toEqual(["skills", "project", ".ovo"]);
-    expect(homeEntries([], "", "(stored)").map(row => row.name)).toEqual([".ovo"]);
-    expect(homeEntries([folder("project/skills")], "project", "")).toEqual([folder("project/skills")]);
+    expect(homeEntries([folder(".ovo")], "").map(row => row.name)).toEqual([".ovo"]);
+    expect(homeEntries([], "")).toEqual([]);
+    expect(homeEntries([folder("project/skills")], "project")).toEqual([folder("project/skills")]);
     const incoming = { ...folder("skills"), folderId: "fld_example" };
-    expect(homeEntries([incoming], "", "")).toContainEqual(incoming);
+    expect(homeEntries([incoming], "")).toContainEqual(incoming);
   });
-  it("keeps a pre-existing namesake distinct from a managed entry", () => {
-    const files = homeEntries([folder(".ovo/skills"), { type: "file", name: "settings.json", path: ".ovo/settings.json" }], ".ovo", "(stored)");
-    expect(files.map(file => file.name)).toEqual(["skills", "settings.json", "skills (stored)", "settings.json (stored)"]);
-    expect(files.map(file => file.path)).toEqual(["skills", "~/.ovo/settings.json", ".ovo/skills", ".ovo/settings.json"]);
-    expect(files.map(file => file.shortcut)).toEqual(["skills", "settings", undefined, undefined]);
+  it("keeps namesakes and the real package directory distinct from virtual settings", () => {
+    const files = homeEntries([folder(".ovo/skills")], ".ovo");
+    expect(files.map(file => file.name)).toEqual(["skills", "settings.json"]);
+    expect(files.map(file => file.path)).toEqual([".ovo/skills", "~/.ovo/settings.json"]);
+    expect(files.map(file => file.systemEntry)).toEqual(["directory", "settings"]);
+    expect(homeEntries([folder("skills")], "")).toEqual([folder("skills")]);
+    expect(homeEntries([folder("Recovered/ovo/skills")], "Recovered/ovo")).toEqual([folder("Recovered/ovo/skills")]);
   });
   it("keeps package paths reversible and protects only the reserved entries", () => {
-    for (const item of ["skills/报告/data.csv", "skills/reader/SKILL.md", "project/skills/test.md"]) {
+    for (const item of ["skills/报告/data.csv", ".ovo/skills/reader/SKILL.md", "project/skills/test.md"]) {
       expect(homeDestination(homePath(item))).toBe(item);
+      expect(homeDestination("/home/ovo/" + item)).toBe(item);
     }
     expect(homePath("")).toBe("~");
-    expect(homePath("skills/文档")).toBe("~/.ovo/skills/文档");
-    const raw = [".index.json", ".builtin-manifest.json", "custom.md"].map(name => ({ name, type: "file", path: "skills/" + name }));
-    expect(homeEntries(raw, "skills", "")).toEqual([raw[2]]);
-    expect(homeEntries(raw, "skills/pkg", "")).toEqual(raw);
-    expect(protectedName("skills")).toBe(true);
-    expect(protectedName("skills/.index.json")).toBe(true);
-    expect(protectedName("skills/my-project")).toBe(false);
+    expect(homePath(".ovo/skills/文档")).toBe("~/.ovo/skills/文档");
+    expect(homePath("skills/文档")).toBe("~/skills/文档");
+    const raw = [".index.json", ".builtin-manifest.json", "custom.md"].map(name => ({ name, type: "file", path: ".ovo/skills/" + name }));
+    expect(homeEntries(raw, ".ovo/skills")).toEqual([raw[2]]);
+    expect(homeEntries(raw, ".ovo/skills/pkg")).toEqual(raw);
+    expect(protectedName(".ovo/skills")).toBe(true);
+    expect(protectedName(".ovo/skills/.index.json")).toBe(true);
+    expect(protectedName(".ovo/skills/my-project")).toBe(false);
+    expect(protectedName("skills")).toBe(false);
+    expect(protectedName(".config")).toBe(true);
   });
   it("recognizes only an exact skill link and never treats a link as an arbitrary file path", () => {
     const from = (id?: string) => initialDirectory(new URL(skillsLink(id), "https://example.invalid").searchParams.get("path"));
-    expect(from()).toEqual(["", ".ovo", "skills"]);
-    expect(from("预算")).toEqual(["", ".ovo", "skills", "skills/预算"]);
+    expect(from()).toEqual(["", ".ovo", ".ovo/skills"]);
+    expect(from("预算")).toEqual(["", ".ovo", ".ovo/skills", ".ovo/skills/预算"]);
     for (const id of ["..", "x/y", "x\\y", ".hidden", "../elsewhere"]) expect(from(id)).toEqual([""]);
     expect(initialDirectory("~/.config")).toEqual([""]);
   });

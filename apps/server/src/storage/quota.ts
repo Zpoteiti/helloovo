@@ -1,3 +1,4 @@
+import { SKILLS_INDEX_REL } from "@helloovo/shared";
 import { eq } from "drizzle-orm";
 import { config } from "../config.js";
 import { db } from "../db/index.js";
@@ -48,7 +49,7 @@ export async function getOwnedFileUsage(
   for (const ws of owned) {
     for await (const page of allObjectPages(storage, ws.storagePrefix)) {
       for (const obj of page) {
-        if (obj.key === `${ws.storagePrefix}/skills/.index.json`) continue;
+        if (obj.key === `${ws.storagePrefix}/${SKILLS_INDEX_REL}`) continue;
         if (!Number.isSafeInteger(obj.size) || obj.size < 0) throw new Error("Invalid workspace object size");
         usedBytes += obj.size;
         if (replaced.has(obj.key)) existingBytes += obj.size;

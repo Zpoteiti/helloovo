@@ -2,6 +2,14 @@
 
 New Compose installations use PostgreSQL 19 with pgvector, Redis 8, RustFS and the Node 26 application image. Existing installations can upgrade the application independently. Keep the current PostgreSQL major version pinned until you have a verified database backup and a fresh target volume.
 
+## Cloud home directory
+
+Before the first deployment with migration `0007`, save and close active terminals, finish active runs and stop **all** previous app replicas and workers. Keep backups of PostgreSQL, object storage and the encryption key together. Start a single upgraded replica and wait for readiness before starting the others. Avoid mixed application versions while the storage layout changes.
+
+The first startup queues existing personal file roots once. It moves `skills/` to `.ovo/skills/`, verifies every object before deleting the original, preserves folder identities and retires old runtime and archive state. Ordinary files that previously occupied reserved paths are kept under a unique `Recovered-…` directory. Older private files outside the environment roots stay in the encrypted checkpoint under `.local/share/ovo/recovered-home/`. Existing additional roots keep their authorizations and mounts.
+
+Allow extra startup time and spare storage for copies. A retry resumes the pending migration. If two versions conflict the migration stops with both objects intact. Review both versions before retrying. To roll back across this boundary, restore the matching database and object backups with the old image, and discard runtime and archive caches. New installations have no legacy data to move.
+
 ## One disk allowance
 
 Set `OVO_COMPUTER_DISK_MB=2048` for a 2 GiB disk shared across each owner’s files, skills and last saved environment. Existing data is retained. A write that increases usage above the limit is rejected. An owner can still shrink or remove files. Check existing usage before reducing the limit.

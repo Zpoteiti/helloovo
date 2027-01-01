@@ -19,7 +19,7 @@ describe("S3 object reads", () => {
 
   it("finds skills after a multi-page package without downloading its supporting files", async () => {
     const prefix = "users/test/workspace";
-    const base = prefix + "/skills/";
+    const base = prefix + "/.ovo/skills/";
     const keys = [
       "a/SKILL.md",
       ...Array.from({ length: 2050 }, (_, i) => "a/references/" + String(i).padStart(4, "0") + ".md"),

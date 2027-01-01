@@ -2,7 +2,7 @@
 
 The [product model](PRODUCT.md) defines the direction for Cloud and self-hosting. **1 Agent + 1 Cloud Computer + N Client Computers** describes one person's assistant, its default managed computer and any authorized machines. Self-hosters can omit cloud compute. The [computer guide](USER_COMPUTER.md) covers device selection, concurrent tasks, folder sharing and recovery.
 
-**Accepted design.** One user owns one home directory. The file browser, cloud file tools and new shells will start at `/home/ovo`. Projects are ordinary folders. A folder grant follows its source independently of the recipient's path. The [migration plan](USER_COMPUTER.md#主目录迁移约定) retires workspaces after preserving ownership, files and existing grants. The current implementation still uses workspace IDs and mounts.
+**Accepted design.** One user owns one home directory. The file browser, cloud file tools and new shells start at `/home/ovo`. Projects are ordinary folders. A folder grant follows its source independently of the recipient's path. The [home migration](USER_COMPUTER.md#主目录迁移约定) preserves ownership, files and existing grants. Workspace IDs still identify storage and authorization boundaries.
 
 The [deployment guide](../README.md#self-hosting) covers a new installation. Read [upgrading](UPGRADING.md) before changing database images. The [repository guidelines](../AGENTS.md) list code boundaries and deliberate product cuts.
 
@@ -84,10 +84,10 @@ helloovo/
    - **`call_tool` pre-unwrapping & no forced search**: unwrap real `tool_name`, `ovo_target_device`, and stripped `arguments` **before** `PermissionEngine`, schema validation, HITL cards, and audit logs. If the model already knows an authorized tool name, execute directly without forcing `tool_search`.
    - Service-scoped deduplication (`github__create_issue`) keeps the tool schema static. Computer commands and file tools require `ovo_target_device`. Only `"cloud"` selects cloud execution. Transfers require both `src_device` and `dst_device`. Pairing and renaming still reserve `server`, `cloud` and `sandbox`. MCP discovery and qualified calls may omit a device filter.
    - **Compaction**: **manual `/compact` ONLY** (NO idle warm-cache auto-compaction).
-   - Large tool outputs are offloaded under `/workspaces/default/.offload/` in object storage. Paginated `read_file` is exempt.
+   - Large tool outputs are offloaded under `/home/ovo/.offload/` in object storage. Paginated `read_file` is exempt.
 4. **Cross-Provider `MessageNormalizer` (~60–80 LOC, Phase 1 required!)**:
    - Verified AI SDK 7 gaps: `@ai-sdk/openai-compatible` stringifies multimodal tool results, and replaying foreign/unsigned `reasoning` blocks across providers triggers HTTP 400 errors.
-   - In `prepareStep`, normalize reasoning blocks and tool call IDs across providers. For Chat Completions, move tool images to a trailing user block. For text-only models, reference `/workspaces/default/attachments/`. Omit unspecified `reasoning_effort` and keep reasoning content out of IM replies.
+   - In `prepareStep`, normalize reasoning blocks and tool call IDs across providers. For Chat Completions, move tool images to a trailing user block. For text-only models, reference `/home/ovo/attachments/`. Omit unspecified `reasoning_effort` and keep reasoning content out of IM replies.
 5. **Observability & Billing**:
    - Record usage **solely in `onStepFinish`** to Postgres `usage_ledger` (never double-count with `onFinish`).
    - Propagate **real tool exit/error status** to Langfuse (never mask errors as `success`).
@@ -142,7 +142,7 @@ helloovo/
   - `WorkTraceCard` rendered **above** error banner on failed turns; intermediate text visible alongside collapsible Thinking (`已思考` / `思考中`), synced to IM.
   - User message timestamps + user/agent-settable timezone.
   - **Automations**: Heartbeat = single big prompt + interval picker (`off / 30m / 1h / 2h / 6h`, no name field); Dream = built-in daily toggle + time picker + model selector (no raw cron / prompt / permission mode).
-  - **My computer** opens at `~`. Its [personal directory view](../apps/web/src/components/workspace/homePaths.ts) presents the managed skills at `~/.ovo/skills` and opens the settings editor from `~/.ovo/settings.json`. The default sandbox mount and storage keys remain unchanged. **MCP & Skills** opens on the skill catalog. Each installed package links to its own folder.
+  - **My computer** opens at `~`. Its [personal directory view](../apps/web/src/components/workspace/homePaths.ts) presents the managed skills at `~/.ovo/skills` and opens the settings editor from `~/.ovo/settings.json`. The shell uses the same relative paths under `/home/ovo`. The settings editor remains a protected virtual file. **MCP & Skills** opens on the skill catalog. Each installed package links to its own folder.
   - The file manager provides directory navigation, [folder sharing](FOLDER_SHARING.md), file preview, editing and one disk meter. Files, skills and the latest saved private environment share the same 2 GiB default limit.
   - **Chat** hosts a resizable [side panel](../apps/web/src/components/computer/ComputerPanel.tsx) for multiple independent terminal sessions, files, skill details, background tasks and the desktop Co-Browser. Overview also shows the current conversation’s working plan.
   - **Automations** separates heartbeat, schedules and webhook management from links to past run conversations. See `/automations?tab=history`.

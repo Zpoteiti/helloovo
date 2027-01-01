@@ -57,7 +57,7 @@ describe("workspace-backed skills registry", () => {
     }
     const storage = new InMemoryWorkspaceStorage();
     const ctx = toolCtx(storage);
-    const prefix = ctx.workspacePrefix + "/skills/report/";
+    const prefix = ctx.workspacePrefix + "/.ovo/skills/report/";
     await storage.write(prefix + "SKILL.md", "Prepare report using templates/report.docx");
     await storage.write(prefix + "templates/report.docx", Buffer.from([0x50, 0x4b, 0x03, 0xff]));
     await storage.write(prefix + "assets/logo.png", Buffer.from([0x89, 0x50, 0x4e, 0x47]));
@@ -79,7 +79,7 @@ describe("workspace-backed skills registry", () => {
   it("removes a whole package across pages and leaves its entry point on partial failure", async () => {
     const { purgeStoragePrefix } = await import("../src/workspaces/service.js");
     const storage = new InMemoryWorkspaceStorage();
-    const folder = "users/user-1/workspace/skills/report";
+    const folder = "users/user-1/workspace/.ovo/skills/report";
     const entry = folder + "/SKILL.md";
     const neighbor = folder + "-other/SKILL.md";
     await storage.write(entry, "# Report");
@@ -119,16 +119,16 @@ describe("workspace-backed skills registry", () => {
     const prefix = "users/u1/workspace";
 
     await ensureUserBuiltinSkills("u1", storage, prefix);
-    expect(await storage.exists(`${prefix}/skills/co-browser/SKILL.md`)).toBe(true);
-    expect(await storage.exists(`${prefix}/skills/self-config/SKILL.md`)).toBe(true);
+    expect(await storage.exists(`${prefix}/.ovo/skills/co-browser/SKILL.md`)).toBe(true);
+    expect(await storage.exists(`${prefix}/.ovo/skills/self-config/SKILL.md`)).toBe(true);
 
     const list1 = await listWorkspaceSkills("u1", storage, prefix, { ensureBuiltins: false });
     expect(list1.length).toBe(BUILTIN_SKILLS.length);
     expect(await storage.exists(`${prefix}/${SKILLS_INDEX_REL}`)).toBe(true);
 
     // Simulate untouched file matching previous shipped hash -> auto-upgrades.
-    const manifestKey = `${prefix}/skills/.builtin-manifest.json`;
-    const webSearchKey = `${prefix}/skills/web-search/SKILL.md`;
+    const manifestKey = `${prefix}/.ovo/skills/.builtin-manifest.json`;
+    const webSearchKey = `${prefix}/.ovo/skills/web-search/SKILL.md`;
     const oldContent = "---\nname: \"Old\"\ndescription: \"Old\"\n---\nold body\n";
     const { createHash } = await import("node:crypto");
     const oldHash = createHash("sha256").update(oldContent).digest("hex");
@@ -138,7 +138,7 @@ describe("workspace-backed skills registry", () => {
     await storage.write(manifestKey, JSON.stringify(manifest));
 
     // Simulate user-customized file (differs by >0 bytes from manifest hash) -> NEVER overwritten.
-    const docKey = `${prefix}/skills/documents/SKILL.md`;
+    const docKey = `${prefix}/.ovo/skills/documents/SKILL.md`;
     await storage.write(docKey, "---\nname: \"Documents\"\ndescription: \"Custom\"\n---\nmy edits\n");
 
     clearSkillsCacheForTests();
@@ -155,29 +155,29 @@ describe("workspace-backed skills registry", () => {
     expect(resetDoc).not.toContain("my edits");
   });
 
-  it("scans one level deep, ignores skills/ in default glob/grep, and removes top-level skill tool", async () => {
+  it("scans one level deep, ignores .ovo/skills/ in default glob/grep, and removes top-level skill tool", async () => {
     expect(FROZEN_TOOL_NAMES).not.toContain("skill");
 
     const storage = new InMemoryWorkspaceStorage();
     const prefix = "users/user-1/workspace";
     await storage.write(`${prefix}/notes.md`, "hello blender world");
-    await storage.write(`${prefix}/skills/blender/SKILL.md`, "---\nname: blender\ndescription: 3D\n---\nhello blender skill");
-    await storage.write(`${prefix}/skills/blender/nested/SKILL.md`, "---\nname: nested\ndescription: skip\n---\nnested");
-    await storage.write(`${prefix}/skills/blender/scripts/render.py`, "print('hi')");
+    await storage.write(`${prefix}/.ovo/skills/blender/SKILL.md`, "---\nname: blender\ndescription: 3D\n---\nhello blender skill");
+    await storage.write(`${prefix}/.ovo/skills/blender/nested/SKILL.md`, "---\nname: nested\ndescription: skip\n---\nnested");
+    await storage.write(`${prefix}/.ovo/skills/blender/scripts/render.py`, "print('hi')");
 
     const found = await listWorkspaceSkills("user-1", storage, prefix, { ensureBuiltins: false });
     expect(found.map((s) => s.id)).toEqual(["blender"]);
     expect(found[0]?.supportingFiles).toEqual(["nested/SKILL.md", "scripts/render.py"]);
 
     const block = formatAvailableSkillsBlock(found);
-    expect(block).toContain("<path>skills/blender/SKILL.md</path>");
+    expect(block).toContain("<path>.ovo/skills/blender/SKILL.md</path>");
     expect(block).toContain("read_file");
 
     const groupFiltered = filterSkillsForPrompt({
       skills: [
         ...found,
-        { id: "web-search", name: "Web Search", description: "s", path: "skills/web-search/SKILL.md", source: "builtin" },
-        { id: "self-config", name: "Self-Config", description: "c", path: "skills/self-config/SKILL.md", source: "builtin" },
+        { id: "web-search", name: "Web Search", description: "s", path: ".ovo/skills/web-search/SKILL.md", source: "builtin" },
+        { id: "self-config", name: "Self-Config", description: "c", path: ".ovo/skills/self-config/SKILL.md", source: "builtin" },
       ],
       hasCobrowser: false,
       isGroupChannel: true,
@@ -188,14 +188,14 @@ describe("workspace-backed skills registry", () => {
     const defaultGlob = (await executeFrozenTool(ctx, "glob", { ovo_target_device: "cloud", pattern: "**/*" }, "t1")) as { files: Array<{ path: string }> };
     expect(defaultGlob.files.map((f) => f.path)).toEqual(["notes.md"]);
 
-    const skillsGlob = (await executeFrozenTool(ctx, "glob", { ovo_target_device: "cloud", pattern: "**/*", path: "skills" }, "t2")) as { files: Array<{ path: string }> };
-    expect(skillsGlob.files.some((f) => f.path === "skills/blender/SKILL.md")).toBe(true);
+    const skillsGlob = (await executeFrozenTool(ctx, "glob", { ovo_target_device: "cloud", pattern: "**/*", path: "~/.ovo/skills" }, "t2")) as { files: Array<{ path: string }> };
+    expect(skillsGlob.files.some((f) => f.path === ".ovo/skills/blender/SKILL.md")).toBe(true);
 
     const defaultGrep = (await executeFrozenTool(ctx, "grep", { ovo_target_device: "cloud", pattern: "hello" }, "t3")) as { matches: Array<{ path: string }> };
     expect(defaultGrep.matches.map((m) => m.path)).toEqual(["notes.md"]);
 
-    const skillsGrep = (await executeFrozenTool(ctx, "grep", { ovo_target_device: "cloud", pattern: "hello", path: "skills" }, "t4")) as { matches: Array<{ path: string }> };
-    expect(skillsGrep.matches.some((m) => m.path === "skills/blender/SKILL.md")).toBe(true);
+    const skillsGrep = (await executeFrozenTool(ctx, "grep", { ovo_target_device: "cloud", pattern: "hello", path: "/home/ovo/.ovo/skills" }, "t4")) as { matches: Array<{ path: string }> };
+    expect(skillsGrep.matches.some((m) => m.path === ".ovo/skills/blender/SKILL.md")).toBe(true);
 
     await invalidateSkillsIndex("user-1", storage, prefix);
     expect(await storage.exists(`${prefix}/${SKILLS_INDEX_REL}`)).toBe(false);

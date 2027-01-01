@@ -1,3 +1,4 @@
+import { CLOUD_HOME, type PermissionMode, type TriggerSource } from "@helloovo/shared";
 import { and, count, desc, eq, lt, lte, ne, or, sql } from "drizzle-orm";
 import { db } from "../db/index.js";
 import { backgroundTasks } from "../db/schema.js";
@@ -10,8 +11,6 @@ import {
   subscribeJson,
 } from "../infra/redis.js";
 import { hasActiveRunHandle } from "./active-runs.js";
-import { SANDBOX_DEFAULT_MOUNT_PATH } from "./sandbox-sync.js";
-import type { PermissionMode, TriggerSource } from "@helloovo/shared";
 
 export const MAX_BACKGROUND_TASKS_PER_CONVERSATION = 4;
 export const MAX_BACKGROUND_TASKS_PER_USER = 8;
@@ -40,7 +39,7 @@ export function backgroundExecLogRelPath(taskId: string): string {
 }
 
 export function backgroundExecWorkspaceLogPath(taskId: string): string {
-  return `${SANDBOX_DEFAULT_MOUNT_PATH}/${backgroundExecLogRelPath(taskId)}`;
+  return `${CLOUD_HOME}/${backgroundExecLogRelPath(taskId)}`;
 }
 
 /**

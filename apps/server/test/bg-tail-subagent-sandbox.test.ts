@@ -140,7 +140,7 @@ describe("cross-replica bg exec live tail & subagent shared warm sandbox", () =>
       status: "running",
       steps: 0,
       toolCallCount: 0,
-      logPath: "/workspaces/default/.offload/bg-t-bg-ha.log",
+      logPath: "/home/ovo/.offload/bg-t-bg-ha.log",
       notifyAt: new Date("2026-12-29T00:00:00Z"),
       resultSummary: null,
       errorMessage: null,

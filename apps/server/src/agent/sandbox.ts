@@ -1,3 +1,4 @@
+import { CLOUD_HOME } from "@helloovo/shared";
 import { setTimeout as delay } from "node:timers/promises";
 import { Sandbox, SandboxManager, type Sandbox as OpenSandboxInstance } from "@alibaba-group/opensandbox";
 import type { AppConfig, OpenSandboxNodeConfig } from "../config.js";
@@ -7,7 +8,6 @@ import {
   releaseSandboxNodeReservation,
   tryReserveSandboxNodeSlot,
 } from "./sandbox-registry.js";
-import { SANDBOX_DEFAULT_MOUNT_PATH } from "./sandbox-sync.js";
 import { execdPty, type PtyClient } from "./execd-pty.js";
 
 export function createLiveOutputTail(maxChars = 500_000) {
@@ -286,7 +286,7 @@ class OpenSandboxInstanceHandle implements SandboxInstance {
       const execution = await this.sandbox.commands.run(
         command,
         {
-          workingDirectory: opts.workingDirectory ?? SANDBOX_DEFAULT_MOUNT_PATH,
+          workingDirectory: opts.workingDirectory ?? CLOUD_HOME,
           timeoutSeconds: opts.timeoutSeconds ?? 120,
           envs: opts.env,
         },

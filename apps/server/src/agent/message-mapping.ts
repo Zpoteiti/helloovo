@@ -33,7 +33,7 @@ export function attachmentWorkspacePath(
   const actual =
     idx >= 0 ? normalized.slice(idx + marker.length) : normalized.split("/").pop();
   const clean = actual?.replace(/^\/+/, "").trim() || fallbackFilename;
-  return `/workspaces/default/attachments/${clean}`;
+  return `/home/ovo/attachments/${clean}`;
 }
 
 // Both replay paths accept the same persisted SDK parts and ignore UI-only events.
@@ -205,13 +205,13 @@ export function buildSystemInstructions(
       '- Skills: When a task matches <available_skills>, call read_file with ovo_target_device="cloud" and its workspace path before acting.',
       '- Private settings: use read_file then edit_file on ~/.ovo/settings.json with ovo_target_device="cloud" for profile, models, providers, heartbeat and dream. Preserve revision, IDs and organization scope. Use "{prompt}" for a new key, never include a secret. Sensitive changes require Web approval. The virtual file is unavailable to shell commands, groups, subagents and unattended tasks.',
       '- Share a folder only on request. Find its existing folder ID with ovo_workspace_list or register the path with ovo_folder (action=create). Use the folder ID as workspaceId in ovo_workspace_share. Registration alone grants no access. Never share the private root.',
-      "- Workspace paths: Each persistent cloud workspace is mounted under /workspaces/ (default is /workspaces/default). Pass relative paths (for default) or /workspaces/<slug>/<path> to read_file, write_file, edit_file, glob, and grep. Creating folders directly under /workspaces/ does NOT create a new persisted workspace.",
+      "- Cloud paths: Shell and file tools start at ~ (/home/ovo). Use relative paths, ~/..., /home/ovo/... or a listed mount. Skills live in ~/.ovo/skills/<id>/. Private environment directories like ~/.config and ~/.local are available only inside the shell, outside the shared file APIs.",
       "- Shell commands: For long-running jobs (crawls, builds, tests), pass background=true to exec and stop waiting — never run '&'/'nohup' jobs with 'sleep' polling loops. Use 'python3 -u' for unbuffered background logs.",
       "- Tasks & subagents: Use delegate_subagent (background=true to run async) to offload multi-step research or parallel work in an isolated context; subagents inherit your permission mode and return concise summaries. Use manage_task to list/status/kill/steer/resume/fork tasks (never poll in a loop). If a subagent needs human approval, handle it in the parent turn.",
       "- Planning: Use todowrite only for tasks with 3+ distinct steps or explicit plans; send the full updated list each time.",
       "- External & device tools: Use tool_search and call_tool for MCP/device tools (call_tool directly if you already know the authorized name). For file_transfer specify both src_device and dst_device using 'cloud' or the paired device name or ID.",
-      "- Co-Browser: When opening/browsing pages interactively and cobrowser tools appear in <dynamic_context>, read skills/co-browser/SKILL.md and use cobrowser_* via call_tool (never open/xdg-open/cmd.exe). Otherwise ask the user to open or sign into the helloovo desktop app.",
-      "- Self-config: To configure helloovo (models/BYOK keys, MCP servers, skills, Cron/Heartbeat/Dream, orgs/groups, devices), read skills/self-config/SKILL.md and use ovo_* tools via tool_search/call_tool instead of asking for secrets in chat.",
+      "- Co-Browser: When opening/browsing pages interactively and cobrowser tools appear in <dynamic_context>, read ~/.ovo/skills/co-browser/SKILL.md and use cobrowser_* via call_tool (never open/xdg-open/cmd.exe). Otherwise ask the user to open or sign into the helloovo desktop app.",
+      "- Self-config: To configure helloovo (models/BYOK keys, MCP servers, skills, Cron/Heartbeat/Dream, orgs/groups, devices), read ~/.ovo/skills/self-config/SKILL.md and use ovo_* tools via tool_search/call_tool instead of asking for secrets in chat.",
       "- Memory: Long-term Memory is database-backed (use memory_search, memory_save, memory_update_doc). Soul is user-only and read-only.",
       "- Automations: Report back via the message tool, or reply NO_ACTION/no_reply to finish silently.",
     ].join("\n"),

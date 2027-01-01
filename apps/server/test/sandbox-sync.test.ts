@@ -50,7 +50,7 @@ describe("sandbox workspace sync", () => {
     const first = createFakeSandbox({ id: "skill-source" });
     const sync = new SandboxSyncSession(first.sandbox, storage, [plan]);
     await sync.pullAll();
-    const root = plan.mountPath + "/skills/report/";
+    const root = plan.mountPath + "/.ovo/skills/report/";
     const files = new Map([
       ["SKILL.md", Buffer.from("Run scripts/render.py")],
       ["scripts/render.py", Buffer.from("print('report')")],
@@ -65,7 +65,7 @@ describe("sandbox workspace sync", () => {
     const saved = await sync.pushAll();
     expect(saved.skillsChanged).toBe(true);
     expect(saved.pushedFiles).toBe(files.size);
-    expect([...store.keys()].sort()).toEqual([...files.keys()].map(path => prefix + "/skills/report/" + path).sort());
+    expect([...store.keys()].sort()).toEqual([...files.keys()].map(path => prefix + "/.ovo/skills/report/" + path).sort());
 
     const next = createFakeSandbox({ id: "skill-restored" });
     const cold = new SandboxSyncSession(next.sandbox, storage, [plan]);
@@ -74,7 +74,7 @@ describe("sandbox workspace sync", () => {
     for (const [path, data] of files) expect(next.fs.get(root + path)).toEqual(data);
   });
 
-  it("mounts Default at /workspace and disambiguates duplicate shared workspace names", () => {
+  it("mounts the cloud home at /home/ovo and disambiguates duplicate shared workspace names", () => {
     const workspaces: AccessibleWorkspaceInfo[] = [
       {
         id: "default-1",
@@ -106,7 +106,7 @@ describe("sandbox workspace sync", () => {
     ];
     const plans = resolveSandboxMountPlans(workspaces);
     expect(plans.map((p) => p.mountPath)).toEqual([
-      "/workspaces/default",
+      "/home/ovo",
       "/workspaces/docs-aaaaaa",
       "/workspaces/docs-bbbbbb",
     ]);
@@ -155,7 +155,7 @@ describe("sandbox workspace sync", () => {
       },
     ]);
     expect(namedPlans.map((p) => p.mountPath)).toEqual([
-      "/workspaces/default",
+      "/home/ovo",
       "/workspaces/docs-acme-org",
       "/workspaces/docs-alice",
       "/workspaces/default-bob",
@@ -204,19 +204,19 @@ describe("sandbox workspace sync", () => {
     const session = new SandboxSyncSession(sandbox, storage, plans);
     const pulled = await session.pullAll();
     expect(pulled.pulledFiles).toBe(4);
-    expect(fs.has("/workspaces/default/.offload/big.txt")).toBe(false);
-    expect(fs.get("/workspaces/default/helloworld.ts")?.toString()).toContain("hi");
+    expect(fs.has("/home/ovo/.offload/big.txt")).toBe(false);
+    expect(fs.get("/home/ovo/helloworld.ts")?.toString()).toContain("hi");
     expect(fs.get("/workspaces/team-rw/shared.md")?.toString()).toBe("rw initial");
     expect(fs.get("/workspaces/team-ro/spec.md")?.toString()).toBe("ro initial");
     expect(commands.some((c) => c.includes("chmod -R a-w '/workspaces/team-ro'"))).toBe(true);
 
     // Simulate edits inside sandbox: create, modify, delete, and unauthorized edit in ro mount.
-    fs.set("/workspaces/default/out.txt", Buffer.from("generated"));
-    fs.set("/workspaces/default/helloworld.ts", Buffer.from("console.log('updated');\n"));
-    fs.delete("/workspaces/default/old.txt");
+    fs.set("/home/ovo/out.txt", Buffer.from("generated"));
+    fs.set("/home/ovo/helloworld.ts", Buffer.from("console.log('updated');\n"));
+    fs.delete("/home/ovo/old.txt");
     fs.set("/workspaces/team-rw/shared.md", Buffer.from("rw edited"));
     fs.set("/workspaces/team-ro/spec.md", Buffer.from("should NOT push"));
-    fs.set("/workspaces/default/node_modules/pkg/index.js", Buffer.from("ignore"));
+    fs.set("/home/ovo/node_modules/pkg/index.js", Buffer.from("ignore"));
 
     const pushed = await session.pushAll();
     expect(pushed.pushedFiles).toBe(3);
@@ -246,7 +246,7 @@ describe("sandbox workspace sync", () => {
     const session = new SandboxSyncSession(sandbox, storage, plans);
     await session.pullAll();
     await session.mirrorWrite("users/u1/workspace", "src/new.ts", "export const x = 1;\n");
-    expect(fs.get("/workspaces/default/src/new.ts")?.toString()).toBe("export const x = 1;\n");
+    expect(fs.get("/home/ovo/src/new.ts")?.toString()).toBe("export const x = 1;\n");
   });
 
   it("parses NUL-delimited scans safely and refuses symlinks, oversized reads, and shared conflicts", async () => {
@@ -330,9 +330,9 @@ describe("sandbox workspace sync", () => {
     const { fs, sandbox } = createFakeSandbox();
     const session = new SandboxSyncSession(sandbox, hasHead ? storage : { ...storage, head: undefined }, plans);
     await session.pullAll();
-    fs.delete("/workspaces/default/empty");
-    fs.delete("/workspaces/default/both");
-    fs.set("/workspaces/default/removed", Buffer.from("local edit"));
+    fs.delete("/home/ovo/empty");
+    fs.delete("/home/ovo/both");
+    fs.set("/home/ovo/removed", Buffer.from("local edit"));
     store.delete(`${prefix}/both`);
     store.delete(`${prefix}/removed`);
 
@@ -356,8 +356,8 @@ describe("sandbox workspace sync", () => {
     const session = new SandboxSyncSession(sandbox, storage, plans);
     await session.pullAll();
     expect(await getRedisClient().get(key)).toBe("0");
-    fs.set("/workspaces/default/shared", Buffer.from("ours"));
-    fs.set("/workspaces/default/new", Buffer.from("created"));
+    fs.set("/home/ovo/shared", Buffer.from("ours"));
+    fs.set("/home/ovo/new", Buffer.from("created"));
     store.set(`${prefix}/shared`, Buffer.from("peer"));
     store.set(`${prefix}/external`, Buffer.from("remote"));
     await invalidateWorkspaceArchive(prefix);
@@ -365,8 +365,8 @@ describe("sandbox workspace sync", () => {
     expect(await getWorkspaceArchiveGen(prefix)).toBe(2);
     expect(await getRedisClient().get(key)).toBeNull();
     await session.refreshFromRemote();
-    expect(fs.get("/workspaces/default/external")?.toString()).toBe("remote");
-    expect(fs.get("/workspaces/default/shared")?.toString()).toBe("ours");
+    expect(fs.get("/home/ovo/external")?.toString()).toBe("remote");
+    expect(fs.get("/home/ovo/shared")?.toString()).toBe("ours");
     expect(await getRedisClient().get(key)).toBeNull();
     expect(await session.pushAll()).toMatchObject({ pushedFiles: 0, skippedFiles: 1 });
     expect(store.get(`${prefix}/shared`)?.toString()).toBe("peer");
@@ -386,10 +386,10 @@ describe("sandbox workspace sync", () => {
     await session.pullAll();
     store.set(`${prefix}/external`, Buffer.from("after"));
     await invalidateWorkspaceArchive(prefix);
-    fs.set("/workspaces/default/new", Buffer.from("local"));
+    fs.set("/home/ovo/new", Buffer.from("local"));
     expect(await session.pushAll()).toMatchObject({ pushedFiles: 1, skippedFiles: 0 });
     expect((await session.refreshFromRemote()).pulledFiles).toBe(1);
-    expect(fs.get("/workspaces/default/external")?.toString()).toBe("after");
+    expect(fs.get("/home/ovo/external")?.toString()).toBe("after");
     expect(store.get(`${prefix}/new`)?.toString()).toBe("local");
   });
 
@@ -416,10 +416,10 @@ describe("sandbox workspace sync", () => {
     expect(await session.pullAll()).toMatchObject({ pulledFiles: 1 });
     expect(head).not.toHaveBeenCalled();
     expect(read).not.toHaveBeenCalled();
-    fs.set("/workspaces/default/doc", Buffer.from("ours"));
+    fs.set("/home/ovo/doc", Buffer.from("ours"));
     expect(await session.pushAll()).toMatchObject({ pushedFiles: 1 });
     expect(head).toHaveBeenCalledTimes(1); // pre-write conflict check only
-    fs.set("/workspaces/default/doc", Buffer.from("newer"));
+    fs.set("/home/ovo/doc", Buffer.from("newer"));
     expect(await session.pushAll()).toMatchObject({ pushedFiles: 0, skippedFiles: 1 });
     expect(write).toHaveBeenCalledTimes(1);
     expect(store.get(key)?.toString()).toBe("peer");
@@ -442,10 +442,10 @@ describe("sandbox workspace sync", () => {
     await session.pullAll();
     storage.read = read;
     expect(await getRedisClient().get(`ovo:sandbox:gen:${sandbox.id}:${sha(prefix).slice(0, 16)}`)).toBeNull();
-    expect(fs.get("/workspaces/default/doc")?.toString()).toBe(timing === "before" ? "peer" : "base");
+    expect(fs.get("/home/ovo/doc")?.toString()).toBe(timing === "before" ? "peer" : "base");
     // Reverting to the old list ETag is also a change from the bytes we pulled.
     if (timing === "before") store.set(key, Buffer.from("base"));
-    fs.set("/workspaces/default/doc", Buffer.from("ours"));
+    fs.set("/home/ovo/doc", Buffer.from("ours"));
     expect(await session.pushAll()).toMatchObject({ pushedFiles: 0, skippedFiles: 1 });
     expect(writtenKeys).toEqual([]);
     expect(store.get(key)?.toString()).toBe(timing === "before" ? "base" : "peer");
@@ -554,9 +554,9 @@ describe("sandbox workspace sync", () => {
       });
       await new SandboxSyncSession(sandbox, storage, plans).pullAll();
       read.mockClear();
-      if (difference === "edit") fs.set("/workspaces/default/doc0", Buffer.from("ours"));
-      if (difference === "delete") fs.delete("/workspaces/default/doc0");
-      if (difference === "extra") fs.set("/workspaces/default/extra", Buffer.from("ours"));
+      if (difference === "edit") fs.set("/home/ovo/doc0", Buffer.from("ours"));
+      if (difference === "delete") fs.delete("/home/ovo/doc0");
+      if (difference === "extra") fs.set("/home/ovo/extra", Buffer.from("ours"));
       if (difference === "list-error") storage.list = async () => { throw new Error("R2 unavailable"); };
       if (difference === "over-bytes") {
         const size = SANDBOX_FALLBACK_MAX_FILE_BYTES + 1;
@@ -644,7 +644,7 @@ describe("sandbox workspace sync", () => {
     expect(session.isDirectTransferEnabled).toBe(false);
 
     for (let i = 0; i < 12; i += 1) {
-      fs.set(`/workspaces/default/skills/s${i}/SKILL.md`, Buffer.from(`skill-${i}`, "utf8"));
+      fs.set(`/home/ovo/.ovo/skills/s${i}/SKILL.md`, Buffer.from(`skill-${i}`, "utf8"));
     }
     const pushRes = await session.pushAll();
     expect(pushRes.pushedFiles).toBe(12);

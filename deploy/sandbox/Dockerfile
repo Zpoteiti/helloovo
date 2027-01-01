@@ -30,4 +30,5 @@ ENV HOME=/home/ovo \
     PATH=/home/ovo/.local/bin:${PATH} \
     PIP_USER=1 PIP_BREAK_SYSTEM_PACKAGES=1 PIP_NO_CACHE_DIR=1 PYTHONDONTWRITEBYTECODE=1 \
     NPM_CONFIG_PREFIX=/home/ovo/.local NPM_CONFIG_CACHE=/tmp/ovo-npm
-RUN install -d -m 700 /home/ovo && install -d /workspaces/default
+RUN install -d -m 700 /home/ovo
+WORKDIR /home/ovo

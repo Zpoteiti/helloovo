@@ -24,7 +24,7 @@
 | `/compact` | [sendCommand](#api-28) 带可选指令 | [compactConversation](../apps/server/src/agent/compaction.ts#L318)整理历史并持久化摘要，跟踪遵守用户遥测选择。 |
 | `/undo` | [sendCommand](#api-28) | [撤销](../apps/server/src/routes/conversations.ts#L410)在本话题内寻找末次用户轮次并标记 supersededBySeq。 |
 | `/help` | [sendCommand](#api-28) | [命令帮助](../apps/server/src/routes/conversations.ts#L441)返回说明，不改会话。 |
-| 技能与附件 | [getSkills](#api-72) / [上传](#api-67) → [sendMessage](#api-24) | 默认工作区提供技能文件。附件先写对象存储，发送时引用 storageKey。 |
+| 技能与附件 | [getSkills](#api-72) / [上传](#api-67) → [sendMessage](#api-24) | 个人主目录的 `.ovo/skills/` 提供技能文件。附件先写对象存储，发送时引用 storageKey。 |
 | 审批和提问 | [decideApproval](#api-33) / [回答](#api-34) / [跳过](#api-35) | [恢复流程](../apps/server/src/agent/approval-resume.ts#L235)校验审批、恢复运行。提问按对话和问题 ID 投递。 |
 | 语音 | [useVoiceCall](../apps/web/src/lib/voice/useVoiceCall.ts#L274) → [建连](#api-119) | 浏览器通过 [WebRTC](../apps/web/src/lib/voice/openai-webrtc.ts) 或 [WebSocket](../apps/web/src/lib/voice/gemini-live-ws.ts)处理音频，工具、消息、任务通知、结束状态仍经 OvO。 |
 
