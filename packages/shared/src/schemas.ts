@@ -139,7 +139,7 @@ export type HeartbeatConfig = z.infer<typeof HeartbeatConfigSchema>;
 
 export const DreamConfigSchema = z.object({
   enabled: z.boolean(),
-  timeOfDay: z.string().regex(/^\d{2}:\d{2}$/),
+  timeOfDay: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
   model: ModelRefSchema.nullable().default(null),
 });
 export type DreamConfig = z.infer<typeof DreamConfigSchema>;

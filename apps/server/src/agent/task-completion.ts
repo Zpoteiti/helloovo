@@ -1,6 +1,7 @@
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { db } from "../db/index.js";
 import { backgroundTasks } from "../db/schema.js";
+import { cancelCronJobsOnTaskEvent } from "../scheduler/cron-service.js";
 import { hasActiveVoiceCallAsync } from "../voice/registry.js";
 import { hasActiveRunHandle } from "./active-runs.js";
 import {
@@ -66,8 +67,15 @@ export async function settleTask(
       owner.turnStartedAt && eq(backgroundTasks.startedAt, owner.turnStartedAt),
       eq(backgroundTasks.status, "running"),
     ))
-    .returning({ id: backgroundTasks.id });
-  if (!settled || !wakePending || !delivery) return;
+    .returning({ id: backgroundTasks.id, userId: backgroundTasks.userId });
+  if (!settled) return;
+  await cancelCronJobsOnTaskEvent(settled.userId, {
+    taskId: settled.id,
+    eventType: outcome.status,
+  }).catch((err) => {
+    console.warn(`[tasks] cancel-on-task failed task=${settled.id} status=${outcome.status}`, err);
+  });
+  if (!wakePending || !delivery) return;
 
   if (runId && hasActiveRunHandle(runId)) {
     enqueueRunWakeup(runId, {

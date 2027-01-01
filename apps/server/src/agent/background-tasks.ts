@@ -2,6 +2,7 @@ import type { PermissionMode, TriggerSource } from "@helloovo/shared";
 import { and, count, desc, eq, lt, lte, ne, or, sql } from "drizzle-orm";
 import { db } from "../db/index.js";
 import { backgroundTasks } from "../db/schema.js";
+import { cancelCronJobsOnTaskEvent } from "../scheduler/cron-service.js";
 import {
   REDIS_CHANNELS,
   deleteRedisKeyIfMatch,
@@ -145,6 +146,12 @@ const pendingSteersByTask = new Map<string, string[]>();
 let unregisterTaskHeartbeat: (() => void) | null = null;
 let unsubscribeKillTask: (() => void) | null = null;
 let unsubscribeSteerTask: (() => void) | null = null;
+
+async function cancelCronsForTask(userId: string, taskId: string, eventType: "cancelled" | "failed"): Promise<void> {
+  await cancelCronJobsOnTaskEvent(userId, { taskId, eventType }).catch((err) => {
+    console.warn(`[tasks] cancel-on-task failed task=${taskId} event=${eventType}`, err);
+  });
+}
 
 function taskAliveKey(taskId: string): string {
   return `ovo:task:${taskId}:alive`;
@@ -612,7 +619,7 @@ export async function cancelBackgroundTasksForParentRun(
         eq(backgroundTasks.status, "running"),
       ),
     )
-    .returning({ id: backgroundTasks.id, kind: backgroundTasks.kind, startedAt: backgroundTasks.startedAt });
+    .returning({ id: backgroundTasks.id, userId: backgroundTasks.userId, kind: backgroundTasks.kind, startedAt: backgroundTasks.startedAt });
   for (const row of updated) {
     const turnToken = subagentTurnToken(row);
     removeTaskWakeupsEverywhere(row.id, turnToken);
@@ -620,6 +627,7 @@ export async function cancelBackgroundTasksForParentRun(
       void publishJson(REDIS_CHANNELS.CTRL_KILL_TASK, { taskId: row.id, parentRunId, turnToken });
     }
   }
+  await Promise.all(updated.map((row) => cancelCronsForTask(row.userId, row.id, "cancelled")));
   return updated.length;
 }
 
@@ -935,6 +943,7 @@ export async function killBackgroundTask(
   if (!abortActiveTask(taskId, "cancelled", updated.parentRunId, turnToken)) {
     await publishJson(REDIS_CHANNELS.CTRL_KILL_TASK, { taskId, parentRunId: updated.parentRunId, turnToken });
   }
+  await cancelCronsForTask(updated.userId, updated.id, "cancelled");
   if (quiet) {
     removeTaskWakeupsEverywhere(taskId, turnToken);
   } else {
@@ -1014,6 +1023,7 @@ export async function reapStaleBackgroundTasks(
       updatedAt: now,
     })
     .where(and(or(...rows.map(scannedTask)), eq(backgroundTasks.status, "running")))
-    .returning({ id: backgroundTasks.id });
+    .returning({ id: backgroundTasks.id, userId: backgroundTasks.userId });
+  await Promise.all(updated.map((row) => cancelCronsForTask(row.userId, row.id, "failed")));
   return updated.length;
 }

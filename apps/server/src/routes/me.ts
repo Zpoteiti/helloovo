@@ -358,30 +358,29 @@ meRoutes.patch("/api/me", async (c) => {
   if (body.subagentModel !== undefined) update.subagentModelJson = body.subagentModel;
   if (dedupedFavorites !== undefined) update.favoriteModelsJson = dedupedFavorites;
   if (body.telemetryOptIn !== undefined) update.telemetryOptIn = body.telemetryOptIn;
-  const [userRow] = body.name
-    ? await db.update(users).set({ name: body.name, updatedAt: new Date() }).where(eq(users.id, user.id)).returning(userFields)
-    : await db.select(userFields).from(users).where(eq(users.id, user.id)).limit(1);
-  const [prefs] = await db
-    .insert(userPreferences)
-    .values({
-      userId: user.id,
-      timezone: body.timezone ?? "UTC",
-      language: body.language ?? "en",
-      lastUsedModelJson: body.lastUsedModel ?? null,
-      subagentModelJson: body.subagentModel ?? null,
-      favoriteModelsJson: dedupedFavorites ?? [],
-      telemetryOptIn: body.telemetryOptIn ?? false,
-    })
-    .onConflictDoUpdate({
-      target: userPreferences.userId,
-      set: update,
-    })
-    .returning(preferenceFields);
-  if (body.timezone) {
-    await resyncDreamForUserTimezone(user.id, body.timezone).catch((err) => {
-      console.warn(`[me] dream timezone resync failed user=${user.id}`, err);
-    });
-  }
+  const { userRow, prefs } = await db.transaction(async tx => {
+    const [userRow] = body.name
+      ? await tx.update(users).set({ name: body.name, updatedAt: new Date() }).where(eq(users.id, user.id)).returning(userFields)
+      : await tx.select(userFields).from(users).where(eq(users.id, user.id)).limit(1);
+    const [prefs] = await tx
+      .insert(userPreferences)
+      .values({
+        userId: user.id,
+        timezone: body.timezone ?? "UTC",
+        language: body.language ?? "en",
+        lastUsedModelJson: body.lastUsedModel ?? null,
+        subagentModelJson: body.subagentModel ?? null,
+        favoriteModelsJson: dedupedFavorites ?? [],
+        telemetryOptIn: body.telemetryOptIn ?? false,
+      })
+      .onConflictDoUpdate({
+        target: userPreferences.userId,
+        set: update,
+      })
+      .returning(preferenceFields);
+    if (body.timezone) await resyncDreamForUserTimezone(user.id, body.timezone, tx);
+    return { userRow, prefs };
+  });
   return c.json(profileResponse(userRow ?? user, prefs!));
 });
 

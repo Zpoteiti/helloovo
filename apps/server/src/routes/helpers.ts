@@ -11,6 +11,7 @@ import { CryptoConfigError, DecryptionError } from "../lib/crypto.js";
 import { SandboxDisabledError, SandboxOfflineError } from "../agent/sandbox.js";
 import { WorkspaceQuotaExceededError } from "../storage/quota.js";
 import { FolderConflictError } from "../workspaces/folder-access.js";
+import { SchedulerUnavailable } from "../scheduler/automation-helpers.js";
 
 export class ApiHttpError extends Error {
   constructor(
@@ -42,6 +43,7 @@ export function errorResponse(
 }
 
 export function handleRouteError(c: Context, error: unknown) {
+  if (error instanceof SchedulerUnavailable) return errorResponse(c, 503, ErrorCodes.SCHEDULER_UNAVAILABLE, error.message);
   if (error instanceof ApiHttpError) {
     return errorResponse(c, error.status, error.code, error.message, error.details);
   }

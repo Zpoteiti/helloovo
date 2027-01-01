@@ -107,8 +107,9 @@ The owner’s disk allowance includes files, skill packages and the published en
 ## Automations (Personal only — NO org cron)
 - `GET /api/automations` → `{ now, heartbeat, dream, crons, webhooks, runs }`. The latest 50 owned automation runs include only `id`, `conversationId`, `title`, `triggerSource`, `status`, `createdAt` and `updatedAt`. Open the linked conversation to read messages.
 - `PUT /api/automations/heartbeat` → `HeartbeatConfig`
-- `PUT /api/automations/dream` → `DreamConfig`
-- `POST /api/automations/crons` / `DELETE /api/automations/crons/:id`
+- `PUT /api/automations/dream` → `DreamConfig`. Use `HH:mm` in the account timezone. Both Dream and heartbeat save schedule changes in the preference transaction.
+- `POST /api/automations/crons`, `PATCH /api/automations/crons/:id` and `DELETE /api/automations/crons/:id` change a five-field schedule and its application row atomically. `cancelOnTaskId` matches a personal background task ID or `any`, including completed, failed and cancelled tasks. Disabled jobs have no next run. Renames preserve the thread and different jobs have separate histories.
+- Schedule changes and `POST /api/webhooks/:id` return HTTP 503 with `scheduler_unavailable` if the scheduler cannot accept a required write. A successful webhook response includes the persisted `jobId`.
 - `POST /api/automations/webhooks` / `PATCH /api/automations/webhooks/:id` / `DELETE /api/automations/webhooks/:id`
 
 <!-- BEGIN GENERATED ROUTES -->

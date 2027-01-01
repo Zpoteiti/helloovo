@@ -544,7 +544,10 @@ async function executeRun(runId: string): Promise<void> {
       .where(eq(users.id, run.userId))
       .limit(1);
     const isDreamRun =
-      conversation.kind === "automation" && conversation.title === "Dream";
+      conversation.kind === "automation" &&
+      run.triggerSource === "cron" &&
+      run.sourceRef === "dream" &&
+      (conversation.automationKey == null || conversation.automationKey === "dream");
     const memoryDocs = isGroupChannel
       ? null
       : await getMemoryDocuments(run.userId).catch((err) => { console.warn(`[runtime] failed to load memory documents user=${run.userId}`, err); return null; });

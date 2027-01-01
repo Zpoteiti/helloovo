@@ -64,6 +64,13 @@
       "when": 1798778068405,
       "tag": "0008_custom_endpoint_pricing",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1798778105541,
+      "tag": "0009_automation_threads",
+      "breakpoints": true
     }
   ]
 }
