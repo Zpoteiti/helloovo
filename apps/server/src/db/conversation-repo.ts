@@ -69,6 +69,40 @@ export interface AppendMessageInput {
 }
 
 /**
+ * Append one or more messages within an existing transaction guarded by the
+ * per-conversation advisory lock so callers can commit messages atomically
+ * alongside related state transitions (e.g. queued message handoff).
+ */
+export async function appendMessagesInTx(
+  tx: Pick<Database, "execute" | "select" | "insert">,
+  conversationId: string,
+  items: AppendMessageInput[],
+): Promise<MessageRow[]> {
+  if (items.length === 0) return [];
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtext(${`msg:${conversationId}`}))`,
+  );
+  const [row] = await tx
+    .select({ maxSeq: max(messages.seq) })
+    .from(messages)
+    .where(eq(messages.conversationId, conversationId));
+  const firstSeq = (row?.maxSeq ?? 0) + 1;
+  const inserted = await tx
+    .insert(messages)
+    .values(items.map((item, index) => ({
+      conversationId,
+      seq: firstSeq + index,
+      role: item.role,
+      partsJson: item.partsJson,
+      userId: item.userId ?? null,
+      supersededBySeq: item.supersededBySeq ?? null,
+      isCompactedSummary: item.isCompactedSummary ?? false,
+    })))
+    .returning();
+  return inserted.sort((a, b) => a.seq - b.seq);
+}
+
+/**
  * Append one or more messages atomically in a single transaction guarded by a
  * per-conversation advisory lock so concurrent chat runs, voice turns, and
  * background task notices never race on `messages_conversation_seq_uidx` or
@@ -80,29 +114,7 @@ export async function appendMessagesAtomic(
   database: Pick<Database, "transaction"> = db,
 ): Promise<MessageRow[]> {
   if (items.length === 0) return [];
-  return database.transaction(async (tx) => {
-    await tx.execute(
-      sql`SELECT pg_advisory_xact_lock(hashtext(${`msg:${conversationId}`}))`,
-    );
-    const [row] = await tx
-      .select({ maxSeq: max(messages.seq) })
-      .from(messages)
-      .where(eq(messages.conversationId, conversationId));
-    const firstSeq = (row?.maxSeq ?? 0) + 1;
-    const inserted = await tx
-      .insert(messages)
-      .values(items.map((item, index) => ({
-        conversationId,
-        seq: firstSeq + index,
-        role: item.role,
-        partsJson: item.partsJson,
-        userId: item.userId ?? null,
-        supersededBySeq: item.supersededBySeq ?? null,
-        isCompactedSummary: item.isCompactedSummary ?? false,
-      })))
-      .returning();
-    return inserted.sort((a, b) => a.seq - b.seq);
-  });
+  return database.transaction((tx) => appendMessagesInTx(tx, conversationId, items));
 }
 
 export async function appendMessage(

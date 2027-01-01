@@ -33,7 +33,8 @@ export const SendMessageInputSchema = z.object({
   model: ModelRefSchema.optional(),
   permissionMode: PermissionModeSchema.optional(),
   steer: z.boolean().default(false),
-  interrupt: z.boolean().default(false),
+  // Old clients sent false. Stopping a run has its own explicit API.
+  interrupt: z.literal(false).optional(),
 });
 export type SendMessageInput = z.infer<typeof SendMessageInputSchema>;
 

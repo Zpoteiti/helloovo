@@ -554,7 +554,6 @@ export function ChatPage() {
         ...(selectedModel ? { model: selectedModel } : {}),
         permissionMode: mode,
         steer: false,
-        interrupt: false,
       });
       if (conversationIdRef.current !== sendConversationId) return true;
       if (res.queued) {
@@ -664,7 +663,6 @@ export function ChatPage() {
               ...(model ? { model } : {}),
               permissionMode,
               steer: false,
-              interrupt: false,
             });
           }
           if (conversationIdRef.current === conversationId) navigate(`/c/${newId}`);

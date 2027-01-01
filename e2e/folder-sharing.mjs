@@ -315,6 +315,7 @@ try {
   await send("owner", "DELETE", "workspaces/" + root + "/folders?path=" + encodeURIComponent(packagePath));
   await (await import("./credential-pricing.mjs")).checkPricing(send);
   await (await import("./atomic-schedules.mjs")).checkSchedules(send);
+  await (await import("./pending-delivery.mjs")).checkQueueRecovery();
   await (await import("./agent-settings.mjs")).checkAgentSettings({ api, send });
 
   // A deep directory preceding a sibling must consume just one slot. Paginate

@@ -113,7 +113,6 @@ export function WorkspaceMiniChat({
         attachments: [],
         permissionMode: "build",
         steer: false,
-        interrupt: false,
       });
       if (signal.aborted) return;
       if (res.queued) {

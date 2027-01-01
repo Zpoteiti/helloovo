@@ -16,8 +16,8 @@ import { interruptBackgroundTasksForShutdown, reapStaleBackgroundTasks } from ".
 import {
   interruptActiveRunsForShutdown,
   releaseOwnedRunLeases,
-  reapStaleRuns,
 } from "./agent/runtime.js";
+import { runReaperTask } from "./scheduler/tasks.js";
 import { createSandboxProvider } from "./agent/sandbox.js";
 import { computerKey, checkMountAccess, type ComputerScope } from "./agent/computer-scope.js";
 import { privateHome } from "./agent/computer-home.js";
@@ -183,11 +183,7 @@ void channelManager
   })
   .finally(() => {
     if (config.databaseUrl) {
-      void reapStaleRuns()
-        .then((count) => {
-          if (count > 0) console.log(`[runs] reaped/resumed ${count} interrupted run(s)`);
-        })
-        .catch(() => 0);
+      void runReaperTask().catch(err => console.warn("[runs] startup recovery failed", err));
     }
   });
 

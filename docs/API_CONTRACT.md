@@ -24,7 +24,7 @@ User HTTP endpoints accept a Better Auth session or a valid user API key. Device
 - `POST /api/conversations/side-quest` → `{ parentConversationId?, title? }` (for `/btw`, independent lease)
 - `GET /api/conversations/:id/messages` → `{ messages, pendingApprovals, activeRunId, lastUsedModel, permissionMode, allowOthersPersonalResources }`
 - `PATCH /api/conversations/:id` → `{ permissionMode? }`. Group mirrors reject updates. The legacy read field always returns `false`
-- `POST /api/conversations/:id/messages` → `SendMessageInput` → `{ runId, messageId, queued }`. When queued, `runId` identifies the current run and `messageId` identifies the pending message. A read-only channel mirror returns `403 channel_mirror_readonly`. A new message can supersede a pending approval before dispatch.
+- `POST /api/conversations/:id/messages` → `SendMessageInput` → `{ runId, messageId, queued }`. When queued, `runId` identifies the current run and `messageId` identifies the pending message. Steering appends to the owned run. A queued batch is marked delivered in the same transaction as its user messages and follow-up run. Unclaimed non-channel runs are recoverable after a restart. Use the run cancellation endpoint to stop an active run. Legacy `interrupt: false` is accepted, `true` is rejected. A read-only channel mirror returns `403 channel_mirror_readonly`. A new message can supersede a pending approval before dispatch.
 - `POST /api/conversations/:id/commands` → `{ command: "/new" | "/compact" | "/undo" | "/help", args? }`
 - `POST /api/runs/:runId/cancel` → `{ ok: true }`
 - `GET /api/runs/:runId/stream?after_seq=<n>` → SSE stream of `RunStreamEvent` JSON payloads, in sequence order through the terminal `done` event.

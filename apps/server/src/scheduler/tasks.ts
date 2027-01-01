@@ -9,7 +9,12 @@ import {
   userPreferences,
   type Conversation,
 } from "../db/schema.js";
-import { startAutomationRun, reapStaleRuns } from "../agent/runtime.js";
+import {
+  reapStaleRuns,
+  recoverOrphanedPendingMessages,
+  recoverQueuedRuns,
+  startAutomationRun,
+} from "../agent/runtime.js";
 import { isGroupChannelConversation } from "../channels/formatting.js";
 import {
   DREAM_AUTOMATION_KEY,
@@ -441,5 +446,14 @@ export async function runWebhookTask(
 }
 
 export async function runReaperTask(): Promise<number> {
-  return reapStaleRuns();
+  await recoverQueuedRuns().catch((err) => {
+    console.warn("[reaper] recover queued runs failed", err);
+    return 0;
+  });
+  const reaped = await reapStaleRuns();
+  await recoverOrphanedPendingMessages().catch((err) => {
+    console.warn("[reaper] recover orphaned pending messages failed", err);
+    return 0;
+  });
+  return reaped;
 }

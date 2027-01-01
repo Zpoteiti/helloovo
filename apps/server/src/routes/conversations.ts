@@ -268,7 +268,6 @@ conversationRoutes.post("/api/conversations/:id/messages", async (c) => {
     model: body.model,
     permissionMode: body.permissionMode,
     steer: body.steer,
-    interrupt: body.interrupt,
     triggerSource: "web",
   });
   return c.json({
