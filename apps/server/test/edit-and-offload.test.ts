@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { applySmartEdit, withFileMutationLock } from "../src/agent/edit-format.js";
+import { withWorkspaceMutation } from "../src/storage/quota.js";
+import { applySmartEdit } from "../src/agent/edit-format.js";
 import { formatKeepEndsPreview } from "../src/agent/tool-output-persistence.js";
 
 describe("applySmartEdit", () => {
@@ -89,7 +90,7 @@ describe("applySmartEdit", () => {
   it("serializes concurrent mutations on the same file key", async () => {
     let content = "<a>1</a>\n<b>2</b>\n";
     const readModifyWrite = async (oldText: string, newText: string, delayMs: number) =>
-      withFileMutationLock("ws/index.html", async () => {
+      withWorkspaceMutation("file-owner", async () => {
         const snap = content;
         await new Promise((r) => setTimeout(r, delayMs));
         const res = applySmartEdit(snap, oldText, newText, "index.html");

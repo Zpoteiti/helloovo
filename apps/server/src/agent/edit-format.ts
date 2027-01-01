@@ -313,28 +313,3 @@ export function applySmartEdit(
   }
   return { ok: true, updated, replacements: selected.length };
 }
-
-const fileLocks = new Map<string, Promise<void>>();
-
-/**
- * Serialize concurrent read-modify-write mutations targeting the same file key
- * within this server process so parallel tool calls never silently overwrite each other.
- */
-export async function withFileMutationLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  const prev = fileLocks.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const next = prev.then(() => gate);
-  fileLocks.set(key, next);
-  await prev;
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (fileLocks.get(key) === next) {
-      fileLocks.delete(key);
-    }
-  }
-}

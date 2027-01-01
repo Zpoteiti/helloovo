@@ -676,39 +676,6 @@ export async function evictOneLruWarmSandboxOnNodes(opts: {
   return null;
 }
 
-export async function evictLruWarmSandboxIfNeeded(opts: {
-  maxActive: number;
-  warmTtlSeconds: number;
-  killById: (sandboxId: string, nodeId?: string) => Promise<void>;
-}): Promise<void> {
-  if (opts.maxActive <= 0) return;
-  const now = Date.now();
-  const maxIdleMs = Math.max(opts.warmTtlSeconds, 60) * 1000;
-  const records = await listWarmSandboxRecords();
-  const alive: WarmSandboxRecord[] = [];
-  for (const rec of records) {
-    if (now - rec.lastUsedAt > maxIdleMs) {
-      const guard = `exp-${REPLICA_ID}-${crypto.randomUUID()}`;
-      if (await teardownIdleRecord(rec, guard, opts.killById)) continue;
-    }
-    alive.push(rec);
-  }
-  if (alive.length < opts.maxActive) return;
-
-  alive.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
-  let remaining = alive.length;
-  for (const candidate of alive) {
-    if (remaining < opts.maxActive) return;
-    const guard = `lru-${REPLICA_ID}-${crypto.randomUUID()}`;
-    if (await teardownIdleRecord(candidate, guard, opts.killById)) {
-      remaining -= 1;
-    }
-  }
-  if (remaining >= opts.maxActive) {
-    throw new Error("OpenSandbox max active sandboxes reached");
-  }
-}
-
 export async function sweepIdleWarmSandboxes(opts?: {
   warmTtlSeconds?: number;
   killById?: (sandboxId: string, nodeId?: string) => Promise<void>;

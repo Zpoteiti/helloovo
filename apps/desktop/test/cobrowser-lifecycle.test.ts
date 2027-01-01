@@ -26,7 +26,7 @@ vi.mock("electron", async () => {
     executeJavaScript = vi.fn(async () => true);
     send = vi.fn();
     setWindowOpenHandler = vi.fn();
-    getUserAgent = () => "Mozilla/5.0 Electron/36.4.0";
+    getUserAgent = () => "Mozilla/5.0 helloovo/0.1.0 Electron/36.4.0 Chrome/136";
     setUserAgent = vi.fn();
     getURL = () => "about:blank";
     getTitle = () => "";
@@ -130,6 +130,7 @@ describe("CobrowserManager host window lifecycle", () => {
     const tab = await manager.newTab(auth);
     expect(tab.view.webContents.loadURL).not.toHaveBeenCalled();
     expect(tab.view.webContents.setUserAgent).not.toHaveBeenCalled();
+    expect(tab.view.webContents.getUserAgent()).toBe("Mozilla/5.0 helloovo/0.1.0 Electron/36.4.0 Chrome/136");
     expect(manager.getState().takeoverReason).toBe("login");
     expect(JSON.stringify(manager.getState())).not.toContain("never-forward");
     expect(open).not.toHaveBeenCalled();
