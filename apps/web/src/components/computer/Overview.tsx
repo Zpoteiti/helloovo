@@ -11,7 +11,7 @@ import { skillLabel } from "../../lib/skills";
 import type { TodoItem } from "../../lib/types";
 import { cn, Spinner } from "../ui";
 import { TodoListBody, summarizeTodos } from "../chat/TodoPanel";
-import { useComputerPanel } from "./ComputerPanel";
+import { useComputerPanel } from "./computerPanelContext";
 import { TaskRows, useComputerTasks } from "./TaskList";
 
 const row = "flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] hover:bg-surface2 [&>svg]:size-4 [&>svg]:shrink-0 [&>svg]:text-muted";

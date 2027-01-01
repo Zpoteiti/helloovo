@@ -1,5 +1,5 @@
 import {
-  createContext, lazy, Suspense, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode,
+  lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode,
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation } from "react-router";
@@ -7,7 +7,7 @@ import {
   Activity, Bot, BookOpen, ChevronLeft, ChevronRight, FolderOpen, Globe, Maximize2, Minimize2,
   PanelRightClose, Plus, Square, SquareTerminal, X,
 } from "lucide-react";
-import type { ComputerCommand, ComputerStatus, SubagentThread } from "@helloovo/shared";
+import type { ComputerCommand } from "@helloovo/shared";
 import { api, errorText } from "../../lib/api";
 import { useIsMobile, useClickOutside } from "../../lib/hooks";
 import { homePath, SKILLS_PAGE } from "../workspace/homePaths";
@@ -17,37 +17,14 @@ import { formatDateTime } from "../../lib/format";
 import { Badge, Button, InlineAlert, Spinner, cn } from "../ui";
 import { DeferredMarkdown } from "../DeferredMarkdown";
 
+import { ComputerPanelContext, useComputerPanel, type ComputerPanelTool } from "./computerPanelContext";
 import { TaskList } from "./TaskList";
 import { SubagentView } from "./SubagentView";
 import { BrowserSlot, hasBrowser, useNativeBrowser } from "./BrowserSlot";
 
 const Shell = lazy(() => import("../workspace/ComputerTerminal").then(m => ({ default: m.TerminalShell })));
 const Files = lazy(() => import("../../pages/WorkspacePage").then(m => ({ default: m.ComputerFiles })));
-type Tool =
-  | { kind: "browser" }
-  | { kind: "tasks" }
-  | { kind: "subagent"; thread: SubagentThread }
-  | { kind: "files" }
-  | { kind: "terminal"; session?: string }
-  | { kind: "command"; command: ComputerCommand }
-  | { kind: "skill"; id: string; name: string };
-type Tab = Tool & { key: string; number?: number; detached?: boolean };
-type PanelState = {
-  status?: ComputerStatus;
-  failed: boolean;
-  visible: boolean;
-  show: (tool: Tool) => void;
-  toggleTerminal: () => void;
-  hide: () => void;
-  browser?: () => void;
-};
-const Panel = createContext<PanelState | null>(null);
-
-export function useComputerPanel() {
-  const ctx = useContext(Panel);
-  if (!ctx) throw new Error("ComputerPanel is required");
-  return ctx;
-}
+type Tab = ComputerPanelTool & { key: string; number?: number; detached?: boolean };
 
 function SkillView({ id }: { id: string }) {
   const { t } = useI18n();
@@ -174,7 +151,7 @@ export function ComputerPanel({ userId, children }: { userId?: string; children:
     if (key === active) shell.current?.focus();
     else setActive(key);
   };
-  const show = (tool: Tool) => {
+  const show = (tool: ComputerPanelTool) => {
     if (tool.kind === "tasks") void status.refetch({ cancelRefetch: false });
     const found = tabs.find(tab => {
       if (tab.kind === "terminal" && tool.kind === "terminal") return Boolean(tool.session && tab.session === tool.session);
@@ -249,7 +226,7 @@ export function ComputerPanel({ userId, children }: { userId?: string; children:
     tab.kind === "subagent" ? tab.thread.title || t("nav.subagent") :
     tab.kind === "command" ? tab.command.label : tab.kind === "skill" ? tab.name : t("computer.files");
   const resize = (percent: number) => setRatio(Math.min(72, Math.max(28, percent)));
-  return <Panel.Provider value={{ status: status.data, failed: status.isError, visible: !!selected, show, hide, toggleTerminal, browser }}>
+  return <ComputerPanelContext.Provider value={{ status: status.data, failed: status.isError, visible: !!selected, show, hide, toggleTerminal, browser }}>
     <div ref={frame} data-ovo-cobrowser-trigger={browser ? "1" : undefined} className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
       <div inert={!!selected && overlay} className="flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
       {tabs.length > 0 && <aside aria-label={t("panel.tools")} className={cn("min-h-0 min-w-0 flex-col border-l border-border bg-bg",
@@ -307,5 +284,5 @@ export function ComputerPanel({ userId, children }: { userId?: string; children:
         </div>)}
       </aside>}
     </div>
-  </Panel.Provider>;
+  </ComputerPanelContext.Provider>;
 }

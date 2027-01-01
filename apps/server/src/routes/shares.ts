@@ -122,6 +122,7 @@ shareRoutes.put("/api/shares/:resourceType/:resourceId", async (c) => {
     resourceType,
     resourceId,
     shares: body.shares,
+    onlyIfUnshared: resourceType === "folder" && c.req.header("If-None-Match") === "*",
   });
   if (!res.ok) throwServiceError(res);
   return c.json({ ok: true, shares: res.shares });

@@ -19,7 +19,7 @@ import {
 import { sanitizeStorageKey, workspaceStorage } from "../storage/index.js";
 import { defaultWorkspacePrefix, isDefaultWorkspace } from "../workspaces/default.js";
 import { assertFolderAccess, assertFolderWrite, folderChildren, folderTree, resolveFolderEntry, type FileRoot } from "../workspaces/folder-access.js";
-import { deleteEmptyFolder, ensureFolder, moveFolder, setFolderEntry } from "../workspaces/folders.js";
+import { deleteEmptyFolder, ensureFolder, getOwnedFolder, moveFolder, setFolderEntry } from "../workspaces/folders.js";
 import { withOwnerLocks } from "../workspaces/folder-grants.js";
 import {
   createWorkspace,
@@ -168,6 +168,12 @@ workspaceRoutes.post("/api/workspaces", async (c) => {
   const user = await requireUser(c);
   const body = await parseJsonBody(c, createWorkspaceSchema);
   return c.json(await createWorkspace(user.id, body), 201);
+});
+
+workspaceRoutes.get("/api/workspaces/:id/folders", async (c) => {
+  const user = await requireUser(c);
+  c.header("Cache-Control", "private, no-store");
+  return c.json({ folder: await getOwnedFolder(user.id, c.req.param("id"), c.req.query("path") ?? "") });
 });
 
 workspaceRoutes.post("/api/workspaces/:id/folders", async (c) => {

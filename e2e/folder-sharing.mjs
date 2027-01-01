@@ -128,6 +128,7 @@ try {
   await send("owner", "PUT", content(root, "private-parent/other.txt"), "keep private");
   await send("owner", "PUT", content(root, source + "/" + child), "source");
   await share([org, direct, group]);
+  await send("owner", "PUT", "shares/folder/" + id, { shares: [] }, 412, { "If-None-Match": "*" });
   const incoming = (await workspaces("editor")).find((w) => w.id === id);
   assert(incoming.folder && !incoming.readOnly && !incoming.shareable);
   assert(!JSON.stringify(incoming).includes("private-parent"));

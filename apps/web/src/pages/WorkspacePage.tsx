@@ -8,7 +8,7 @@ import {
 import { api, ApiError, errorText } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { formatBytes } from "../lib/format";
-import { useComputerPanel } from "../components/computer/ComputerPanel";
+import { useComputerPanel } from "../components/computer/computerPanelContext";
 import { useI18n } from "../lib/i18n";
 import type { FileEntry } from "../lib/types";
 import { Badge, Button, EmptyState, InlineAlert, Input, Spinner, cn } from "../components/ui";

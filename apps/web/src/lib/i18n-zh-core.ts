@@ -102,7 +102,6 @@ export const zhCore = {
   "chat.soulCardSave": "保存并继续",
   "chat.soulCardSkip": "暂时跳过",
   "chat.channelReadonly": "只读渠道镜像 —— 回复请在原渠道进行，这里只能处理审批。",
-  "chat.groupShareToggle": "允许群内其他人调用我的个人资源",
   "chat.slashCommands": "命令",
   "chat.slashSkills": "技能",
   "chat.slashNoResults": "没有匹配的命令",

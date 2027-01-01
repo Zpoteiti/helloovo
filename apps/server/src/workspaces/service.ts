@@ -159,6 +159,7 @@ export async function applyResourceShares(input: {
   shares: ReadonlyArray<{ targetType: ShareTargetType; targetId: string; role?: ResourceRole }>;
   onlyTarget?: { targetType: ShareTargetType; targetId: string };
   requireWorkspaceRow?: boolean;
+  onlyIfUnshared?: boolean;
 }): Promise<{ ok: true; shares: Awaited<ReturnType<typeof listResourceSharesDetailed>> } | ServiceFailure> {
   const allowed = await canManageResourceShares(input.actorUserId, input.resourceType, input.resourceId);
   if (!allowed.ok) return serviceFail(allowed.status, allowed.message);
@@ -174,6 +175,9 @@ export async function applyResourceShares(input: {
     return changeFolderGrants({ folderId: input.resourceId, ownerUserId }, async (tx) => {
       const live = await canManageResourceShares(ownerUserId, "folder", input.resourceId, tx);
       if (!live.ok) return serviceFail(live.status, live.message);
+      if (input.onlyIfUnshared && (await listResourceSharesDetailed("folder", input.resourceId, tx)).length) {
+        return serviceFail(412, "Folder permissions changed. Refresh before saving.");
+      }
       const targets = await validateResourceShareTargets(ownerUserId, [...input.shares], tx);
       if (!targets.ok) return serviceFail(403, targets.message);
       await replaceResourceSharesInTx(tx, {

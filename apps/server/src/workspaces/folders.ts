@@ -39,6 +39,15 @@ export async function listOwnedFolders(userId: string): Promise<FolderInfo[]> {
   return rows.map((r) => describe(r.id, r.workspaceId, r.path));
 }
 
+export async function getOwnedFolder(userId: string, workspaceId: string, rawPath: string): Promise<FolderInfo | null> {
+  const path = folderPath(rawPath);
+  const root = await ownRoot(userId, workspaceId);
+  if (isDefaultWorkspace(root)) requireOrdinary(path);
+  const [row] = await db.select({ id: sharedFolders.id, workspaceId: sharedFolders.workspaceId, path: sharedFolders.path })
+    .from(sharedFolders).where(and(eq(sharedFolders.workspaceId, root.id), eq(sharedFolders.path, path))).limit(1);
+  return row ? describe(row.id, row.workspaceId, row.path) : null;
+}
+
 type Tree = Awaited<ReturnType<typeof folderTree>>;
 
 export function checkFolderDestination(tree: Tree, path: string, createSource = false) {

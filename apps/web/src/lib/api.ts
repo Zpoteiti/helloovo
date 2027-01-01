@@ -1,5 +1,5 @@
 import type { CommandOutput } from "@helloovo/shared";
-import type { ComputerStatus, DirectoryPage, FolderInfo, SettingsDocument } from "@helloovo/shared";
+import type { ComputerStatus, DirectoryPage, FolderInfo, FolderLookupResult, SettingsDocument } from "@helloovo/shared";
 import type {
   AccountPasswordStatus,
   AskQuestionAnswers,
@@ -195,14 +195,13 @@ export const api = {
       activeRunId: raw.activeRunId ?? null,
       lastUsedModel: raw.lastUsedModel ?? null,
       permissionMode: raw.permissionMode,
-      allowOthersPersonalResources: raw.allowOthersPersonalResources ?? false,
       kind: raw.kind,
       conversation: raw.conversation,
     };
   },
   patchConversation: (
     conversationId: string,
-    patch: { permissionMode?: PermissionMode; allowOthersPersonalResources?: boolean },
+    patch: { permissionMode?: PermissionMode },
   ) =>
     request<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}`, {
       method: "PATCH",
@@ -525,6 +524,10 @@ export const api = {
 
   // Workspaces
   getWorkspaces: () => getList<Workspace>("/api/workspaces", ["workspaces"]),
+  getFolder: async (id: string, path: string): Promise<FolderInfo | null> =>
+    (await request<FolderLookupResult>(
+      `/api/workspaces/${encodeURIComponent(id)}/folders?path=${encodeURIComponent(path)}`,
+    )).folder ?? null,
   ensureFolder: (id: string, path: string) =>
     request<FolderInfo>(`/api/workspaces/${encodeURIComponent(id)}/folders`, { method: "POST", body: { path } }),
   moveFolder: (id: string, path: string, to: string) =>
@@ -838,10 +841,11 @@ export const api = {
       targetId: string;
       role: "viewer" | "editor" | "operator" | "admin";
     }>,
+    onlyIfUnshared = false,
   ) =>
     request<{ ok: boolean; shares: ResourceShareEntry[] }>(
       `/api/shares/${encodeURIComponent(resourceType)}/${encodeURIComponent(resourceId)}`,
-      { method: "PUT", body: { shares } },
+      { method: "PUT", body: { shares }, ...(onlyIfUnshared && { headers: { "If-None-Match": "*" } }) },
     ),
   getOrgChannelsDetailed: async (orgId: string): Promise<OrgChannelsResponse> => {
     const raw = await request<Partial<OrgChannelsResponse>>(

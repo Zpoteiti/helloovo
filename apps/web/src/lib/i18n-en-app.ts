@@ -135,6 +135,7 @@ export const enApp = {
   "computer.add": "New",
   "computer.accessLost": "You no longer have access to this folder.",
   "computer.shareSaved": "Sharing settings saved",
+  "computer.shareConflict": "Existing sharing settings were found and loaded. Review them before saving.",
   "computer.deleteNotEmpty": "Move or delete the files in this folder first.",
   "computer.linkSaved": "Shortcut saved in My files",
   "computer.filesHint": "Browse files without starting the computer.",

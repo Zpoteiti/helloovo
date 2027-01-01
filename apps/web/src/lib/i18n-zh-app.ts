@@ -135,6 +135,7 @@ export const zhApp = {
   "computer.add": "新建",
   "computer.accessLost": "你已失去此文件夹的访问权限。",
   "computer.shareSaved": "分享设置已保存",
+  "computer.shareConflict": "发现已有共享设置并已加载，请确认后再保存。",
   "computer.deleteNotEmpty": "请先移动或删除文件夹中的内容。",
   "computer.linkSaved": "入口已保存到「我的文件」",
   "computer.filesHint": "浏览文件不会唤醒云电脑。",

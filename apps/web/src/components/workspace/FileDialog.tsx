@@ -32,18 +32,21 @@ export function FileDialog({ action, onClose, onSaved }: {
   const [busy, setBusy] = useState(false);
   const folder = useQuery({
     queryKey: ["folderId", place.id, item?.path],
-    queryFn: () => api.ensureFolder(place.id, item!.path),
+    queryFn: () => api.getFolder(place.id, item!.path),
     enabled: type === "share" && Boolean(item),
     refetchOnWindowFocus: false, gcTime: 0, retry: false,
   });
   if (type === "transfer") return <ResourceTransferDialog open onClose={onClose} resourceType="workspace"
     resourceId={place.id} resourceName={place.name} onTransferred={() => onSaved(t("transfer.workspaceSuccess"))} />;
   if (type === "share" || type === "shareDrive") {
-    if (type === "share" && !folder.data) return <Modal open onClose={onClose} title={t("computer.share")}>
+    if (type === "share" && !folder.isSuccess) return <Modal open onClose={onClose} title={t("computer.share")}>
       {folder.error ? <InlineAlert tone="error">{errorText(folder.error, t("common.error"))}</InlineAlert> : <Spinner />}
     </Modal>;
     return <ResourceShareDialog open onClose={onClose} resourceType={type === "share" ? "folder" : "workspace"}
-      resourceId={type === "share" ? folder.data!.id : place.id} resourceName={item?.name ?? place.name}
+      key={type === "share" ? `${place.id}:${item?.path ?? ""}` : place.id}
+      resourceId={type === "share" ? folder.data?.id ?? "" : place.id} resourceName={item?.name ?? place.name}
+      ensureResourceId={type === "share" && !folder.data
+        ? async () => (await api.ensureFolder(place.id, item!.path)).id : undefined}
       onSaved={() => onSaved(t("computer.shareSaved"))} />;
   }
   const name = movingHome || type === "link" ? homeDestination(value.trim()) : value.trim();

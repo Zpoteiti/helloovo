@@ -244,7 +244,6 @@ export interface MessagesResponse {
   activeRunId?: string | null;
   lastUsedModel?: ModelRef | null;
   permissionMode?: PermissionMode;
-  allowOthersPersonalResources?: boolean;
   kind?: string;
   conversation?: Conversation;
 }

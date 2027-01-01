@@ -137,3 +137,6 @@ export const DreamConfigSchema = z.object({
   model: ModelRefSchema.nullable().default(null),
 });
 export type DreamConfig = z.infer<typeof DreamConfigSchema>;
+
+/** Groups are read-only mirrors and never opt into private resources. */
+export const ConversationPatchSchema = z.object({ permissionMode: PermissionModeSchema.optional() });

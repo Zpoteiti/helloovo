@@ -25,13 +25,7 @@ export class ApiHttpError extends Error {
 }
 
 export function throwServiceError(err: ServiceFailure): never {
-  const code =
-    err.code === "not_found"
-      ? ErrorCodes.NOT_FOUND
-      : err.code === "forbidden"
-        ? ErrorCodes.FORBIDDEN
-        : ErrorCodes.VALIDATION_ERROR;
-  throw new ApiHttpError(err.status, code, err.message);
+  throw new ApiHttpError(err.status, err.code, err.message);
 }
 
 export function errorResponse(

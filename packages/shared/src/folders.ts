@@ -28,6 +28,8 @@ export const FolderInfoSchema = FolderSourceSchema.extend({
   id: z.string(), workspaceId: z.string(), name: z.string(),
 });
 export type FolderInfo = z.infer<typeof FolderInfoSchema>;
+export const FolderLookupResultSchema = z.strictObject({ folder: FolderInfoSchema.nullable() });
+export type FolderLookupResult = z.infer<typeof FolderLookupResultSchema>;
 
 /** Optional metadata for a virtual workspace in GET /api/workspaces. */
 export const FolderMountSchema = z.strictObject({ entryPath: FolderPathSchema.nullable(), version: z.string() });

@@ -4,7 +4,7 @@ import { useI18n } from "../../lib/i18n";
 import type { Device } from "../../lib/types";
 import { useMobileMenu } from "../Layout";
 import { OvOLogo } from "../Logo";
-import { Badge, Switch } from "../ui";
+import { Badge } from "../ui";
 import { DevicesPopover } from "./DevicesPopover";
 import { ComputerActions } from "../computer/Overview";
 import { TodoHeaderTrigger } from "./TodoPanel";
@@ -16,8 +16,6 @@ export function ChatHeader({
   isChannelMirror,
   isGroupMirror,
   isSideQuest,
-  allowOthers,
-  onAllowOthers,
   devices,
   devicesLoading,
   voiceModels = [],
@@ -34,8 +32,6 @@ export function ChatHeader({
   isChannelMirror: boolean;
   isGroupMirror: boolean;
   isSideQuest: boolean;
-  allowOthers: boolean;
-  onAllowOthers: (next: boolean) => void;
   devices: Device[];
   devicesLoading: boolean;
   voiceModels?: VoiceModelOption[];
@@ -134,16 +130,6 @@ export function ChatHeader({
           <div className="mx-auto flex max-w-3xl flex-wrap items-center gap-2.5 text-xs text-muted">
             <Lock className="h-3.5 w-3.5 shrink-0 text-info" />
             <span className="min-w-[200px] flex-1">{t("chat.channelReadonly")}</span>
-            {isGroupMirror ? (
-              <span className="flex items-center gap-2 text-[11px] text-text">
-                {t("chat.groupShareToggle")}
-                <Switch
-                  checked={allowOthers}
-                  onChange={onAllowOthers}
-                  label={t("chat.groupShareToggle")}
-                />
-              </span>
-            ) : null}
           </div>
         </div>
       ) : null}

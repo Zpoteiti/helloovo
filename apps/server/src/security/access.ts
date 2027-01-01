@@ -369,8 +369,8 @@ export function isOrgAdminRole(role: string | null): boolean {
 
 export type ServiceFailure = {
   ok: false;
-  status: 400 | 403 | 404;
-  code: "validation_error" | "forbidden" | "not_found";
+  status: 400 | 403 | 404 | 412;
+  code: "validation_error" | "forbidden" | "not_found" | "conflict";
   message: string;
 };
 
@@ -378,7 +378,7 @@ export function serviceFail(
   status: ServiceFailure["status"],
   message: string,
 ): ServiceFailure {
-  const code = status === 404 ? "not_found" : status === 403 ? "forbidden" : "validation_error";
+  const code = status === 412 ? "conflict" : status === 404 ? "not_found" : status === 403 ? "forbidden" : "validation_error";
   return { ok: false, status, code, message };
 }
 

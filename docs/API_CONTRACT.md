@@ -23,7 +23,7 @@ User HTTP endpoints accept a Better Auth session or a valid user API key. Device
 - `GET /api/conversations` → `{ main, sideQuests, automations, channelMirrors, subagents, unreadAutomations }`. The private `subagents` list contains up to 100 owned conversation summaries, prioritizing active tasks. Each has `id`, `kind`, `title`, `parentConversationId`, `taskId`, `status` and `updatedAt`. Read messages using the usual conversation route. Direct user messages and modifications return `403`
 - `POST /api/conversations/side-quest` → `{ parentConversationId?, title? }` (for `/btw`, independent lease)
 - `GET /api/conversations/:id/messages` → `{ messages, pendingApprovals, activeRunId, lastUsedModel, permissionMode, allowOthersPersonalResources }`
-- `PATCH /api/conversations/:id` → `{ permissionMode?, allowOthersPersonalResources? }`
+- `PATCH /api/conversations/:id` → `{ permissionMode? }`. Group mirrors reject updates. The legacy read field always returns `false`
 - `POST /api/conversations/:id/messages` → `SendMessageInput` → `{ runId, messageId, queued }`. When queued, `runId` identifies the current run and `messageId` identifies the pending message. A read-only channel mirror returns `403 channel_mirror_readonly`. A new message can supersede a pending approval before dispatch.
 - `POST /api/conversations/:id/commands` → `{ command: "/new" | "/compact" | "/undo" | "/help", args? }`
 - `POST /api/runs/:runId/cancel` → `{ ok: true }`
@@ -76,6 +76,7 @@ For a settings change, the approval binds the normalized patch, original revisio
 
 - `GET /api/workspaces` returns `{workspaces}` including the default personal root, additional accessible roots and received folders. Received folder entries include `folder: {entryPath, version}`. The owner's private parent path is withheld. Extra mount names combine a Unicode slug and a stable resource ID suffix. Consult the returned mount path when a folder is renamed.
 - `POST /api/workspaces` accepts `{name}` and creates an additional user-owned root. `orgId` is rejected. The default root cannot be shared or transferred. Existing additional roots retain `POST /api/workspaces/:id/transfer` with `{targetUserId}` and `DELETE /api/workspaces/:id`.
+- `GET /api/workspaces/:id/folders?path=...` returns `{folder: FolderInfo | null}` for an owner without registering a folder. To create the first grants safely, use `If-None-Match: *` on `PUT /api/shares/folder/:id`. Concurrent grants cause HTTP 412.
 - `POST /api/workspaces/:id/folders` with `{path}` creates an empty directory or registers an existing directory. Returns `{id, workspaceId, path, name}`. An editor can create a subdirectory using the received folder ID as the root. Sharing remains owner-controlled.
 - `PATCH /api/workspaces/:id/folders` with `{path,to}` moves an owned source and preserves its ID. `DELETE /api/workspaces/:id/folders?path=...` removes an empty registered source and its grants. Overlaps and unsafe moves return 409.
 - `GET /api/shares/folder/:id` lists grants. `PUT /api/shares/folder/:id` replaces them with `{shares:[{targetType,targetId,role}]}`. Targets are `user`, `org` or `org_group`, with `viewer` or `editor` access. An empty list revokes sharing.
@@ -292,6 +293,7 @@ For a settings change, the approval binds the normalized patch, original revisio
 - `POST /api/workspaces/:id/files/presign`
 - `GET /api/workspaces/:id/files/raw`
 - `DELETE /api/workspaces/:id/folders`
+- `GET /api/workspaces/:id/folders`
 - `PATCH /api/workspaces/:id/folders`
 - `POST /api/workspaces/:id/folders`
 - `POST /api/workspaces/:id/transfer`
