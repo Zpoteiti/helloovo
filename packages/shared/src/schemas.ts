@@ -8,6 +8,9 @@ import {
   ReasoningTierSchema,
 } from "./enums.js";
 
+export const MemoryRollbackSchema = z.strictObject({ doc: z.literal("memory"), version: z.number().int().positive() });
+export type MemoryRollback = z.infer<typeof MemoryRollbackSchema>;
+
 export const ModelRefSchema = z.object({
   credentialId: z.string().min(1),
   modelId: z.string().min(1),

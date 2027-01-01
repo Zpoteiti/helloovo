@@ -16,7 +16,6 @@ import {
   parseMemorySections,
 } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
-import type { MemoryVersion } from "../../lib/types";
 import { DeferredMarkdown } from "../DeferredMarkdown";
 import { DreamCard } from "../automations/DreamCard";
 import {
@@ -60,31 +59,27 @@ export function SettingsMemory() {
   const [soulNotice, setSoulNotice] = useState<string | null>(null);
   const [soulError, setSoulError] = useState<string | null>(null);
 
-  const [confirmRollback, setConfirmRollback] = useState<{
-    doc: "memory" | "soul";
-    version: number;
-  } | null>(null);
-  const [rollingBack, setRollingBack] = useState<string | null>(null);
+  const [confirmRollback, setConfirmRollback] = useState<number | null>(null);
+  const [rollingBack, setRollingBack] = useState<number | null>(null);
   const [versionNotice, setVersionNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (!memory) return;
     if (!editingMemory) setMemoryDraft(memory.memory.content);
-    setSoulDraft(memory.soul.content);
-  }, [memory, editingMemory]);
+  }, [memory?.memory.content, editingMemory]);
+
+  useEffect(() => {
+    if (memory) setSoulDraft(memory.soul.content);
+  }, [memory?.soul.content]);
 
   const sections = useMemo(
     () => parseMemorySections(memory?.memory.content ?? ""),
     [memory?.memory.content],
   );
 
-  const versions = useMemo(() => {
-    const list = [...(memory?.versions ?? [])];
-    return list.sort((a: MemoryVersion, b: MemoryVersion) => {
-      if (a.doc !== b.doc) return String(a.doc ?? "memory").localeCompare(String(b.doc ?? "memory"));
-      return b.version - a.version;
-    });
-  }, [memory?.versions]);
+  const versions = useMemo(() => memory?.versions
+    ?.filter(row => row.docKey === "MEMORY.md" && row.version < memory.memory.version)
+    .sort((a, b) => b.version - a.version) ?? [], [memory]);
 
   const invalidateMemory = () => queryClient.invalidateQueries({ queryKey: ["memory"] });
 
@@ -142,12 +137,12 @@ export function SettingsMemory() {
     }
   };
 
-  const handleRollback = async (doc: "memory" | "soul", version: number) => {
-    setRollingBack(`${doc}-${version}`);
+  const handleRollback = async (version: number) => {
+    setRollingBack(version);
     setVersionNotice(null);
     setMemoryError(null);
     try {
-      await api.rollbackMemory(doc, version);
+      await api.rollbackMemory(version);
       await invalidateMemory();
       setConfirmRollback(null);
       setVersionNotice(t("settings.rollbackDone"));
@@ -372,22 +367,19 @@ export function SettingsMemory() {
             </p>
           ) : (
             versions.map((version) => {
-              const doc: "memory" | "soul" = version.doc === "soul" ? "soul" : "memory";
-              const key = `${doc}-${version.version}`;
-              const isConfirming =
-                confirmRollback?.doc === doc && confirmRollback.version === version.version;
+              const isConfirming = confirmRollback === version.version;
               const preview =
                 version.preview ||
                 (version.content ? version.content.slice(0, 180) : "");
               return (
                 <div
-                  key={version.id ?? key}
+                  key={version.id ?? version.version}
                   className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border bg-surface2/40 px-3 py-2.5"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <Badge tone={doc === "soul" ? "accent" : "default"}>
-                        {doc === "soul" ? t("settings.soulDoc") : t("settings.memoryDoc")}
+                      <Badge tone="default">
+                        {t("settings.memoryDoc")}
                       </Badge>
                       <span className="text-xs font-medium text-text">
                         {t("settings.version", { version: version.version })}
@@ -409,10 +401,10 @@ export function SettingsMemory() {
                       <Button
                         size="sm"
                         variant="danger"
-                        onClick={() => void handleRollback(doc, version.version)}
-                        disabled={rollingBack === key}
+                        onClick={() => void handleRollback(version.version)}
+                        disabled={rollingBack === version.version}
                       >
-                        {rollingBack === key ? (
+                        {rollingBack === version.version ? (
                           <Spinner className="h-3.5 w-3.5" />
                         ) : (
                           <RotateCcw className="h-3.5 w-3.5" />
@@ -427,7 +419,7 @@ export function SettingsMemory() {
                     <Button
                       size="sm"
                       variant="secondary"
-                      onClick={() => setConfirmRollback({ doc, version: version.version })}
+                      onClick={() => setConfirmRollback(version.version)}
                     >
                       <RotateCcw className="h-3.5 w-3.5" />
                       {t("settings.rollback")}

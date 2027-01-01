@@ -164,8 +164,8 @@ export const api = {
     request<unknown>("/api/me/memory/soul", { method: "PUT", body: { content } }),
   putMemory: (content: string) =>
     request<unknown>("/api/me/memory/memory", { method: "PUT", body: { content } }),
-  rollbackMemory: (doc: "memory" | "soul", version: number) =>
-    request<unknown>("/api/me/memory/rollback", { method: "POST", body: { doc, version } }),
+  rollbackMemory: (version: number) =>
+    request<unknown>("/api/me/memory/rollback", { method: "POST", body: { doc: "memory", version } satisfies import("@helloovo/shared").MemoryRollback }),
 
   // Conversations & runs
   getConversations: async (): Promise<ConversationsResponse> => {

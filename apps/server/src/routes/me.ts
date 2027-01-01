@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { and, eq, exists, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { APIError } from "better-auth/api";
-import { ErrorCodes, ModelRefSchema, SaveSettingsSchema } from "@helloovo/shared";
+import { ErrorCodes, MemoryRollbackSchema, ModelRefSchema, SaveSettingsSchema } from "@helloovo/shared";
 import { readSettings, saveSettings, SettingsError } from "../settings/service.js";
 import type { AuthUser } from "../auth/context.js";
 import { auth } from "../auth/index.js";
@@ -235,10 +235,6 @@ const patchMeSchema = z.object({
 });
 
 const memoryPutSchema = z.object({ content: z.string() });
-const rollbackSchema = z.object({
-  doc: z.enum(["memory", "soul"]),
-  version: z.number().int().min(1),
-});
 const deleteMeSchema = z.object({
   confirmEmail: z.string().email(),
 });
@@ -425,11 +421,9 @@ meRoutes.put("/api/me/memory/memory", async (c) => {
 
 meRoutes.post("/api/me/memory/rollback", async (c) => {
   const user = await requireUser(c);
-  const body = await parseJsonBody(c, rollbackSchema);
-  const docKey = body.doc === "soul" ? "SOUL.md" : "MEMORY.md";
+  const body = await parseJsonBody(c, MemoryRollbackSchema);
   const updated = await rollbackMemoryDocument({
     userId: user.id,
-    docKey,
     version: body.version,
   });
   if (!updated) {

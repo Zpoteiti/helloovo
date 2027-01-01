@@ -1,10 +1,15 @@
-import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { isUtf8 } from "node:buffer";
+import { randomUUID } from "node:crypto";
+import type { Stats } from "node:fs";
+import { mkdir, open, readdir, readFile, rename, stat, unlink } from "node:fs/promises";
 import { glob as fsGlob } from "node:fs/promises";
 import path from "node:path";
 import {
   DOC_EXTENSIONS,
   MAX_READ_IMAGE_BYTES,
+  MAX_READ_BYTES,
   MAX_READ_LINES,
+  textPageRange,
   MAX_READ_PDF_BYTES,
   detectImageMime,
   findSimilarNames,
@@ -34,15 +39,39 @@ async function suggestSimilarPaths(roots: Roots, requested: string, opts?: PathO
   }
 }
 
-async function writeAtomic(abs: string, data: string | Uint8Array): Promise<void> {
+async function writeAtomic(abs: string, data: string | Uint8Array, prior?: Stats): Promise<void> {
   await mkdir(path.dirname(abs), { recursive: true });
-  const tmp = `${abs}.${process.pid}.${Date.now()}.tmp`;
+  const old = prior ?? await stat(abs).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== "ENOENT") throw err;
+    return undefined;
+  });
+  const tmp = path.join(path.dirname(abs), ".ovo-" + randomUUID() + ".tmp");
+  const file = await open(tmp, "wx", 0o600);
   try {
-    await writeFile(tmp, data);
+    try {
+      await file.writeFile(data);
+      if (old) {
+        if (process.platform !== "win32") {
+          const current = await file.stat();
+          if (current.uid !== old.uid || current.gid !== old.gid) await file.chown(old.uid, old.gid);
+        }
+        await file.chmod(old.mode & 0o777);
+      }
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    if (old) {
+      const latest = await stat(abs);
+      if (old.ino !== latest.ino || old.ctimeMs !== latest.ctimeMs || old.size !== latest.size) {
+        throw codedError("conflict", "The file changed during the edit. Read it again.");
+      }
+    }
     await rename(tmp, abs);
-  } catch (err) {
-    await unlink(tmp).catch(() => {});
-    throw err;
+  } finally {
+    await unlink(tmp).catch((err: NodeJS.ErrnoException) => {
+      if (err.code !== "ENOENT") console.warn("Temporary file cleanup failed", err.code);
+    });
   }
 }
 
@@ -51,6 +80,44 @@ export interface ReadFileArgs {
   offset?: number;
   limit?: number;
   maxChars?: number;
+}
+
+// Scan newline bytes without decoding or retaining the rest of a large log.
+// A bounded second window also handles a single exceptionally long line.
+async function largeTextPage(abs: string, args: ReadFileArgs) {
+  const file = await open(abs, "r");
+  try {
+    const { size } = await file.stat();
+    const buffer = Buffer.allocUnsafe(256 * 1024);
+    const scan = async (wanted?: number) => {
+      let pos = 0, lines = 0, start = 0;
+      while (pos < size) {
+        const { bytesRead } = await file.read(buffer, 0, Math.min(size - pos, buffer.length), pos);
+        if (!bytesRead) throw codedError("conflict", "The file changed during the read.");
+        const chunk = buffer.subarray(0, bytesRead);
+        for (let lf = chunk.indexOf(10); lf !== -1; lf = chunk.indexOf(10, lf + 1)) {
+          if (lines === wanted) return { start, end: pos + lf, lines };
+          start = pos + lf + 1;
+          lines++;
+        }
+        pos += bytesRead;
+      }
+      return { start, end: size, lines: lines + Number(start < size) };
+    };
+    const { lines } = await scan();
+    const { startIndex } = textPageRange(lines, args);
+    const { start, end } = await scan(startIndex);
+    const length = Math.min(size - start, MAX_READ_BYTES * 2 + MAX_READ_LINES * 2 + 8);
+    const { bytesRead } = await file.read(buffer, 0, length, start);
+    if (bytesRead !== length) throw codedError("conflict", "The file changed during the read.");
+    const partial = start + length < size && end - start < length;
+    return formatTextPage(args.path, buffer.subarray(0, length).toString("utf8"), {
+      offset: args.offset, limit: args.limit, totalLinesHint: lines, lineBase: startIndex,
+      dropLastLine: partial, firstLineBytes: end - start > length ? end - start : undefined,
+    });
+  } finally {
+    await file.close();
+  }
 }
 
 export async function readFileTool(roots: Roots, args: ReadFileArgs, opts?: PathOpts) {
@@ -145,16 +212,13 @@ export async function readFileTool(roots: Roots, args: ReadFileArgs, opts?: Path
     throw codedError("binary_file", `Cannot read binary file: ${args.path}`);
   }
   const page = formatTextPage(args.path, buf.toString("utf8"), {
-    offset: args.offset,
-    limit: args.limit ?? MAX_READ_LINES,
-    totalLinesHint: readBytes < info.size ? null : undefined,
+    offset: args.offset, limit: args.limit, totalLinesHint: readBytes < info.size ? null : undefined,
     dropLastLine: readBytes < info.size,
   });
-  return {
-    ...page,
-    format: "text" as const,
-    truncated: readBytes < info.size || page.truncated,
-  };
+  if (readBytes < info.size && ((args.offset ?? 1) < 0 || page.startLine < (args.offset ?? 1) || !page.truncated)) {
+    return { ...await largeTextPage(abs, args), format: "text" as const };
+  }
+  return { ...page, format: "text" as const };
 }
 
 export async function writeFileTool(roots: Roots, args: { path: string; content: string }, opts?: PathOpts) {
@@ -179,7 +243,10 @@ export async function editFileTool(
       `File exceeds ${Math.round(MAX_EDIT_FILE_BYTES / (1024 * 1024))} MB edit limit: ${args.path}`,
     );
   }
-  const original = await readFile(abs, "utf8");
+  const bytes = await readFile(abs);
+  if (!isUtf8(bytes)) throw codedError("invalid_utf8", "File is not valid UTF-8. It was not changed.");
+  if (isBinaryBuffer(bytes)) throw codedError("binary_file", "Cannot edit a binary file as text.");
+  const original = bytes.toString("utf8");
   const parts = original.split(args.oldString);
   const count = parts.length - 1;
   if (count === 0) throw codedError("edit_not_found", `oldString not found in ${args.path}`);
@@ -187,7 +254,7 @@ export async function editFileTool(
     throw codedError("edit_not_unique", `oldString matched ${count} times; provide more context or replaceAll`);
   }
   const updated = args.replaceAll ? parts.join(args.newString) : original.replace(args.oldString, () => args.newString);
-  await writeAtomic(abs, updated);
+  await writeAtomic(abs, updated, info);
   return { path: args.path, replacements: args.replaceAll ? count : 1 };
 }
 

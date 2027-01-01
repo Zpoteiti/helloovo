@@ -670,7 +670,7 @@ export interface UsageResponse {
 
 export interface MemoryVersion {
   id?: string;
-  doc?: string;
+  docKey: "MEMORY.md";
   version: number;
   createdAt?: string | null;
   preview?: string | null;

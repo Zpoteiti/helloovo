@@ -14,10 +14,10 @@ User HTTP endpoints accept a Better Auth session or a valid user API key. Device
 - `PATCH /api/me` → `{ timezone?, lastUsedModel?, name?, language? }`
 - `GET /api/me/settings` returns the private, non-cacheable [SettingsDocument](../packages/shared/src/settings.ts) exposed to an interactive Agent as `~/.ovo/settings.json`. Organization, personal and shared providers carry separate IDs and management permissions. The read-only `managedOrganizations` list supplies valid organization IDs for new providers. Keys appear as `{secret:<providerId>}`.
 - `PUT /api/me/settings` accepts `{ document, secrets?: { apiKey_0?: string, ... } }` and returns the saved document. Keep the original revision. New keys use `{prompt}` in the document and a separate input for that zero-based provider index. A new endpoint requires a new key. Ownership changes and implicit deletions are rejected. A stale revision returns 409, denied access returns 403, invalid data returns 400. Authorized Web edits and approved Agent edits use the same validation and transaction.
-- `GET /api/me/memory` → `{ soul: { content, version }, memory: { content, version }, versions: [...] }`
+- `GET /api/me/memory` → `{ soul: { content, version }, memory: { content, version }, versions: [...] }`. Only Memory has history. Each version has `docKey: "MEMORY.md"`, a version number, author, creation time and preview.
 - `PUT /api/me/memory/soul` → `{ content }` (user-only; agent tool always rejects)
 - `PUT /api/me/memory/memory` → `{ content }` (creates version snapshot)
-- `POST /api/me/memory/rollback` → `{ doc: "memory", version: number }`
+- `POST /api/me/memory/rollback` → `{ doc: "memory", version: number }`. A rollback creates a new Memory version. Requests for Soul or a missing document key return 400.
 
 ## Conversations & Decoupled Runs
 - `GET /api/conversations` → `{ main, sideQuests, automations, channelMirrors, subagents, unreadAutomations }`. The private `subagents` list contains up to 100 owned conversation summaries, prioritizing active tasks. Each has `id`, `kind`, `title`, `parentConversationId`, `taskId`, `status` and `updatedAt`. Read messages using the usual conversation route. Direct user messages and modifications return `403`
