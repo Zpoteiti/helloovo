@@ -360,6 +360,7 @@ export const conversations = pgTable(
     kind: conversationKindEnum("kind").notNull().default("main"),
     parentConversationId: text("parent_conversation_id"),
     title: text("title"),
+    automationKey: text("automation_key"),
     topicStartSeq: integer("topic_start_seq").notNull().default(0),
     permissionMode: permissionModeEnum("permission_mode")
       .notNull()
@@ -378,6 +379,9 @@ export const conversations = pgTable(
   },
   (table) => [
     index("conversations_owner_kind_idx").on(table.ownerUserId, table.kind),
+    uniqueIndex("conversations_owner_automation_key_uidx")
+      .on(table.ownerUserId, table.automationKey)
+      .where(sql`${table.kind} = 'automation' AND ${table.automationKey} IS NOT NULL`),
   ],
 );
 
@@ -638,6 +642,9 @@ export const modelEndpoints = pgTable(
     }),
     cacheWriteCostPerMillion: numeric("cache_write_cost_per_million", {
       mode: "number",
+    }),
+    customPricingUpdatedAt: timestamp("custom_pricing_updated_at", {
+      withTimezone: true,
     }),
     ...timestamps(),
   },

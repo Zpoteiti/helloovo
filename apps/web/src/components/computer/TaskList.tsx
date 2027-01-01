@@ -5,7 +5,7 @@ import { relativeTime } from "../../lib/format";
 import { runLabel } from "../../lib/runLabels";
 import { useI18n } from "../../lib/i18n";
 import { cn, Spinner } from "../ui";
-import { useComputerPanel } from "./ComputerPanel";
+import { useComputerPanel } from "./computerPanelContext";
 
 export function useComputerTasks() {
   const { status, failed } = useComputerPanel();

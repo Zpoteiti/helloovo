@@ -483,11 +483,3 @@ export function truncateEvaluateValue(
   }
   return { value, truncated: true };
 }
-
-/** Strip Electron / helloovo tokens from the UA. */
-export function normalizeUserAgent(ua: string): string {
-  return ua
-    .replace(/\s*(?:Electron|helloovo)\/[^\s]*/gi, "")
-    .replace(/\s{2,}/g, " ")
-    .trim();
-}

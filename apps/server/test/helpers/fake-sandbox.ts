@@ -69,7 +69,7 @@ export function createFakeSandbox(opts: FakeSandboxOptions = {}) {
       return { exitCode: 0, stdout: "", stderr: "" };
     }
     if (cmd.includes("sha256sum -z -- ")) {
-      const mount = opts.mountRoot ?? "/workspaces/default";
+      const mount = opts.mountRoot ?? "/home/ovo";
       const quoted = cmd.split("sha256sum -z -- ")[1] ?? "";
       const rels = [...quoted.matchAll(/'((?:[^']|'\\'')*)'/g)].map((m) =>
         m[1]!.replace(/'\\''/g, "'"),
@@ -120,7 +120,7 @@ export function createFakeSandbox(opts: FakeSandboxOptions = {}) {
       return { exitCode: 0, stdout: "", stderr: "" };
     }
     if (scanMode === "batched" && cmd.includes("__OVO_SIZES__")) {
-      const mount = cmd.match(/^if \[ -d '([^']+)' \]/)?.[1] ?? opts.mountRoot ?? "/workspaces/default";
+      const mount = cmd.match(/^if \[ -d '([^']+)' \]/)?.[1] ?? opts.mountRoot ?? "/home/ovo";
       const prefix = `${mount}/`;
       const hashes: string[] = [];
       const sizes: string[] = [];

@@ -133,7 +133,7 @@ export function buildTrailingDynamicContext(input: {
       .map((ws) => `${ws.mountPath} (${ws.name}, ${ws.writable ? "read-write" : "read-only"})`)
       .join(", ");
     lines.push(
-      `Synced cloud sandbox workspaces (ONLY these /workspaces/* dirs persist to cloud storage; subfolders under /workspaces/default/ stay inside Default, and mkdir /workspaces/<new> does NOT create a new workspace): ${rendered}`,
+      `Cloud home and authorized mounts (regular files persist under these roots): ${rendered}`,
     );
   }
   if (input.selfConfigToolCount && input.selfConfigToolCount > 0) {

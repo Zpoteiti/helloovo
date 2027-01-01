@@ -128,7 +128,7 @@ function degradedImagePlaceholder(part: Record<string, unknown>): string {
     typeof part.mediaType === "string" && part.mediaType.trim()
       ? part.mediaType.trim()
       : "image/*";
-  return `[Image attachment at /workspaces/default/attachments/${filename} (${mediaType}) — omitted from context to fit window; call read_file on the path if needed.]`;
+  return `[Image attachment at /home/ovo/attachments/${filename} (${mediaType}) — omitted from context to fit window; call read_file on the path if needed.]`;
 }
 
 /**

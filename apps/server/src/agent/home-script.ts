@@ -1,20 +1,20 @@
+import { CLOUD_HOME, ENVIRONMENT_ROOTS } from "@helloovo/shared";
 // Runs only in the guest. Pass arguments as base64 JSON so names and output
 // never become shell fragments. The server never extracts a guest archive.
-export const HOME_ROOT = "/home/ovo";
 export const BLOCK_BYTES = 4 * 1024 * 1024;
 export const MAX_HOME_ENTRIES = 120_000;
 export const HOME_ENV = {
-  HOME: HOME_ROOT, PYTHONUSERBASE: HOME_ROOT + "/.local", PIP_USER: "1",
+  HOME: CLOUD_HOME, PYTHONUSERBASE: CLOUD_HOME + "/.local", PIP_USER: "1",
   PIP_BREAK_SYSTEM_PACKAGES: "1", PIP_NO_CACHE_DIR: "1", PYTHONDONTWRITEBYTECODE: "1",
-  NPM_CONFIG_PREFIX: HOME_ROOT + "/.local", NPM_CONFIG_CACHE: "/tmp/ovo-npm",
-  PATH: HOME_ROOT + "/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+  NPM_CONFIG_PREFIX: CLOUD_HOME + "/.local", NPM_CONFIG_CACHE: "/tmp/ovo-npm",
+  PATH: CLOUD_HOME + "/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 };
 
 export function homeCommand(params: {
   dir: string; tmp: string; limit: number; action: "start" | "restore" | "pack";
   blocks?: number; toolBlocks?: number; previous?: string; known?: string[]; clean?: boolean;
 }) {
-  const args = Buffer.from(JSON.stringify({ ...params, blockSize: BLOCK_BYTES, maxEntries: MAX_HOME_ENTRIES })).toString("base64");
+  const args = Buffer.from(JSON.stringify({ ...params, environmentRoots: ENVIRONMENT_ROOTS, blockSize: BLOCK_BYTES, maxEntries: MAX_HOME_ENTRIES })).toString("base64");
   return "/usr/bin/python3 -IS - '" + args + "' <<'OVO_HOME_PY'\n" + script + "\nOVO_HOME_PY";
 }
 
@@ -48,8 +48,10 @@ excluded = {
     '.config/gcloud', '.config/gh', '.config/glab-cli', '.config/git/credentials',
     '.aws', '.azure', '.kube', '.docker', '.git-credentials', '.netrc', '.npmrc', '.pypirc',
     '.gnupg', '.config/chromium', '.config/google-chrome', '.mozilla', '.local/share/keyrings',
-    '.config/huggingface', '.huggingface', '.config/stripe', '.config/op', '.config/rclone',
+    '.codex/auth.json', '.claude/.credentials.json', '.gemini/oauth_creds.json', '.gemini/google_accounts.json',
+    '.local/share/opencode/auth.json', '.config/huggingface', '.huggingface', '.config/stripe', '.config/op', '.config/rclone',
 }
+private_roots = frozenset(cfg['environmentRoots'])
 def excluded_path(key):
     return key in excluded or (key.startswith('.ssh/') and key != '.ssh/config')
 def collect():
@@ -57,6 +59,7 @@ def collect():
     def visit(folder):
         nonlocal size
         for name in sorted(os.listdir(folder)):
+            if folder == root and name not in private_roots: continue
             path = folder + '/' + name
             key = os.path.relpath(path, root)
             if excluded_path(key) or name == '__pycache__': continue
@@ -194,6 +197,21 @@ else:
     require(0 <= split <= cfg['blocks'])
     if split: Unpack(0, split).restore()
     if cfg['blocks'] > split: Unpack(split, cfg['blocks']).restore()
+    # Older encrypted snapshots could hold arbitrary files. Keep these private,
+    # without overwriting ordinary files or activating old scripts.
+    legacy = [n for n in os.listdir(root) if n not in private_roots] if cfg.get('clean') else []
+    if legacy:
+        target = root
+        for seg in ['.local','share','ovo','recovered-home']:
+            target += '/' + seg
+            require(os.path.realpath(target) == target and not os.path.islink(target))
+            os.makedirs(target, mode=0o700, exist_ok=True)
+        for name in legacy:
+            dest = target + '/' + name
+            if os.path.lexists(dest):
+                import tempfile
+                dest = tempfile.mkdtemp(dir=target) + '/' + name
+            os.rename(root + '/' + name, dest)
     _, size, digest = collect()
     output(size=size, digest=digest)
 `;

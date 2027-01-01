@@ -1,23 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
+import { CronExpressionParser, type CronExpression } from "cron-parser";
 import type { ModelRef, PermissionMode } from "@helloovo/shared";
 
-/**
- * Pure cron / automation guardrails aligned with OpenCode v2 `automation.ts`:
- * - Explicit empty/unknown/no-op update rejection (never silent success)
- * - UTC `now` + timezone-formatted `nextDueAt` alongside ISO UTC `nextRunAt`
- * - Zero-migration `TimerCondition`-style `cancel_on_task_id` matching helpers
- *
- * Storage note (no DB migration required today):
- * `cancelOnTaskId` is persisted inside `automation_jobs.config_json`
- * (`configJson.cancelOnTaskId`). If SQL-level reverse lookup on task
- * completion becomes hot, add this minimal nullable column + partial index:
- *
- *   ALTER TABLE automation_jobs ADD COLUMN cancel_on_task_id text;
- *   CREATE INDEX automation_jobs_cancel_on_task_idx
- *     ON automation_jobs (cancel_on_task_id)
- *     WHERE cancel_on_task_id IS NOT NULL AND enabled = true;
- */
-
+/** Cron previews use the same parser as pg-boss. Cancellation is a property
+ * of the job and refers to the owner's background task ID or "any". */
 export const CRON_UPDATABLE_FIELDS = [
   "name",
   "cronExpression",
@@ -50,30 +36,29 @@ export const WEBHOOK_UPDATABLE_FIELDS = [
 const CRON_UPDATABLE_FIELD_SET = new Set<string>(CRON_UPDATABLE_FIELDS);
 const WEBHOOK_UPDATABLE_FIELD_SET = new Set<string>(WEBHOOK_UPDATABLE_FIELDS);
 
-const MONTH_NAMES: Record<string, number> = {
-  JAN: 1,
-  FEB: 2,
-  MAR: 3,
-  APR: 4,
-  MAY: 5,
-  JUN: 6,
-  JUL: 7,
-  AUG: 8,
-  SEP: 9,
-  OCT: 10,
-  NOV: 11,
-  DEC: 12,
-};
+export class SchedulerUnavailable extends Error {
+  constructor() { super("The scheduler could not save this change. Try again later."); }
+}
 
-const DOW_NAMES: Record<string, number> = {
-  SUN: 0,
-  MON: 1,
-  TUE: 2,
-  WED: 3,
-  THU: 4,
-  FRI: 5,
-  SAT: 6,
-};
+export const HEARTBEAT_AUTOMATION_KEY = "heartbeat";
+export const DREAM_AUTOMATION_KEY = "dream";
+
+export function cronAutomationKey(jobId: string): string {
+  return `cron:${jobId}`;
+}
+
+export function webhookAutomationKey(webhookId: string): string {
+  return `webhook:${webhookId}`;
+}
+
+export function cronConversationTitle(jobId: string, name?: string | null): string {
+  const trimmed = name?.trim();
+  return trimmed ? trimmed : `Cron ${jobId.slice(0, 8)}`;
+}
+
+export function webhookConversationTitle(name: string): string {
+  return `Webhook ${name}`;
+}
 
 const SHORT_WEEKDAY_TO_INDEX: Record<string, number> = {
   Sun: 0,
@@ -86,7 +71,7 @@ const SHORT_WEEKDAY_TO_INDEX: Record<string, number> = {
 };
 
 interface ParsedField {
-  values: Set<number>;
+  values: Set<number | string>;
   wildcard: boolean;
 }
 
@@ -98,139 +83,63 @@ export interface ParsedCronSchedule {
   dayOfWeek: ParsedField;
 }
 
-function parseFieldAtom(
-  raw: string,
-  min: number,
-  max: number,
-  names?: Record<string, number>,
-  mapSevenToZero = false,
-): number | null {
-  const token = raw.trim().toUpperCase();
-  if (!token) return null;
-  let value: number;
-  if (names && token in names) {
-    value = names[token]!;
-  } else if (/^\d+$/.test(token)) {
-    value = Number(token);
-  } else {
-    return null;
+function parseFiveFieldCron(
+  expression: string,
+  tz: string,
+  currentDate?: Date,
+): { ok: true; expression: CronExpression } | { ok: false; error: string } {
+  const trimmed = expression.trim();
+  const fields = trimmed ? trimmed.split(/\s+/) : [];
+  if (fields.length !== 5) {
+    return {
+      ok: false,
+      error: `Expected a 5-field cron expression (minute hour day-of-month month day-of-week), got ${fields.length} field(s).`,
+    };
   }
-  if (!Number.isInteger(value) || value < min || value > max) return null;
-  if (mapSevenToZero && value === 7) return 0;
-  return value;
-}
-
-function parseCronField(
-  rawField: string,
-  label: string,
-  min: number,
-  max: number,
-  names?: Record<string, number>,
-  mapSevenToZero = false,
-): { ok: true; field: ParsedField } | { ok: false; error: string } {
-  const trimmed = rawField.trim();
-  if (!trimmed) {
-    return { ok: false, error: `Cron ${label} field is empty.` };
+  try {
+    const parsed = CronExpressionParser.parse(trimmed, {
+      tz,
+      strict: false,
+      ...(currentDate ? { currentDate } : {}),
+    });
+    return { ok: true, expression: parsed };
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : "Invalid cron expression.",
+    };
   }
-  const values = new Set<number>();
-  const parts = trimmed.split(",");
-  const wildcard = trimmed === "*";
-
-  for (const part of parts) {
-    const stepSplit = part.split("/");
-    if (stepSplit.length > 2) {
-      return { ok: false, error: `Invalid cron ${label} token "${part}".` };
-    }
-    const base = stepSplit[0]!;
-    const stepStr = stepSplit[1];
-    let step = 1;
-    if (stepStr !== undefined) {
-      if (!/^\d+$/.test(stepStr)) {
-        return { ok: false, error: `Invalid cron ${label} step "${part}".` };
-      }
-      step = Number(stepStr);
-      if (step <= 0) {
-        return { ok: false, error: `Cron ${label} step must be > 0 in "${part}".` };
-      }
-    }
-
-    if (base === "*") {
-      const upper = mapSevenToZero ? 6 : max;
-      for (let v = min; v <= upper; v += step) {
-        values.add(v);
-      }
-      continue;
-    }
-
-    const rangeSplit = base.split("-");
-    if (rangeSplit.length > 2) {
-      return { ok: false, error: `Invalid cron ${label} range "${part}".` };
-    }
-    if (rangeSplit.length === 2) {
-      const start = parseFieldAtom(rangeSplit[0]!, min, max, names, false);
-      const end = parseFieldAtom(rangeSplit[1]!, min, max, names, false);
-      if (start === null || end === null || start > end) {
-        return { ok: false, error: `Invalid cron ${label} range "${part}".` };
-      }
-      for (let v = start; v <= end; v += step) {
-        values.add(mapSevenToZero && v === 7 ? 0 : v);
-      }
-      continue;
-    }
-
-    const single = parseFieldAtom(base, min, max, names, mapSevenToZero);
-    if (single === null) {
-      return { ok: false, error: `Invalid cron ${label} value "${part}".` };
-    }
-    if (stepStr !== undefined) {
-      const upper = mapSevenToZero ? 6 : max;
-      for (let v = single; v <= upper; v += step) {
-        values.add(v);
-      }
-    } else {
-      values.add(single);
-    }
-  }
-
-  if (values.size === 0) {
-    return { ok: false, error: `Cron ${label} field "${rawField}" matched no values.` };
-  }
-  return { ok: true, field: { values, wildcard } };
 }
 
 /**
- * Parse and validate a standard 5-field cron expression:
+ * Parse and validate a standard 5-field cron expression using `cron-parser`
+ * (matching pg-boss's scheduler semantics):
  * `minute hour day-of-month month day-of-week`.
  */
 export function parseCronExpression(
   expression: string,
 ): { ok: true; schedule: ParsedCronSchedule } | { ok: false; error: string } {
-  const fields = expression.trim().split(/\s+/);
-  if (fields.length !== 5) {
+  if (typeof expression !== "string") {
     return {
       ok: false,
-      error: `Expected a 5-field cron expression (minute hour day-of-month month day-of-week), got ${fields.filter(Boolean).length} field(s).`,
+      error: "Expected a 5-field cron expression (minute hour day-of-month month day-of-week).",
     };
   }
-  const minute = parseCronField(fields[0]!, "minute", 0, 59);
-  if (!minute.ok) return minute;
-  const hour = parseCronField(fields[1]!, "hour", 0, 23);
-  if (!hour.ok) return hour;
-  const dayOfMonth = parseCronField(fields[2]!, "day-of-month", 1, 31);
-  if (!dayOfMonth.ok) return dayOfMonth;
-  const month = parseCronField(fields[3]!, "month", 1, 12, MONTH_NAMES);
-  if (!month.ok) return month;
-  const dayOfWeek = parseCronField(fields[4]!, "day-of-week", 0, 7, DOW_NAMES, true);
-  if (!dayOfWeek.ok) return dayOfWeek;
+  const parsed = parseFiveFieldCron(expression, "UTC");
+  if (!parsed.ok) return parsed;
+  const { fields } = parsed.expression;
 
   return {
     ok: true,
     schedule: {
-      minute: minute.field,
-      hour: hour.field,
-      dayOfMonth: dayOfMonth.field,
-      month: month.field,
-      dayOfWeek: dayOfWeek.field,
+      minute: { values: new Set(fields.minute.values), wildcard: fields.minute.isWildcard },
+      hour: { values: new Set(fields.hour.values), wildcard: fields.hour.isWildcard },
+      dayOfMonth: { values: new Set(fields.dayOfMonth.values), wildcard: fields.dayOfMonth.isWildcard },
+      month: { values: new Set(fields.month.values), wildcard: fields.month.isWildcard },
+      dayOfWeek: {
+        values: new Set(fields.dayOfWeek.values.map((v) => (v === 7 ? 0 : v))),
+        wildcard: fields.dayOfWeek.isWildcard,
+      },
     },
   };
 }
@@ -239,7 +148,11 @@ export function isValidTimezone(timezone: string): boolean {
   const trimmed = timezone.trim();
   if (!trimmed) return false;
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
+    CronExpressionParser.parse("* * * * *", {
+      tz: trimmed,
+      strict: false,
+      currentDate: new Date(),
+    });
     return true;
   } catch {
     return false;
@@ -355,76 +268,28 @@ export function formatDateTimeInTimezone(date: Date, timezone = "UTC"): string {
   return `${datePart} ${timePart} ${offset} (${resolvedTimezone})`;
 }
 
-function matchesDay(schedule: ParsedCronSchedule, p: WallClockParts): boolean {
-  const domMatch = schedule.dayOfMonth.values.has(p.day);
-  const dowMatch = schedule.dayOfWeek.values.has(p.dayOfWeek);
-  // POSIX/Vixie cron semantics: when both DOM and DOW are restricted, either matches.
-  if (!schedule.dayOfMonth.wildcard && !schedule.dayOfWeek.wildcard) {
-    return domMatch || dowMatch;
-  }
-  return domMatch && dowMatch;
-}
-
-const MINUTE_MS = 60_000;
-const MAX_SEARCH_YEARS = 5;
-
 /**
  * Compute the next UTC instant strictly after `from` that satisfies a 5-field
- * cron expression in the given IANA timezone. Returns `null` if invalid or no
- * match exists within 5 years.
+ * cron expression in the given IANA timezone using `cron-parser` (pg-boss's parser).
+ * Returns `null` if invalid or no occurrence can be computed.
  */
 export function computeNextCronRun(
   cronExpression: string | null | undefined,
   timezone = "UTC",
   from: Date = new Date(),
 ): Date | null {
-  if (!cronExpression) return null;
-  const parsed = parseCronExpression(cronExpression);
+  if (!cronExpression || typeof cronExpression !== "string") return null;
+  if (!(from instanceof Date) || Number.isNaN(from.getTime())) return null;
+  const tz = typeof timezone === "string" ? timezone.trim() : "";
+  if (!tz) return null;
+  const parsed = parseFiveFieldCron(cronExpression, tz, from);
   if (!parsed.ok) return null;
-  if (!isValidTimezone(timezone)) return null;
-
-  const { schedule } = parsed;
-  const { formatter } = createWallClockFormatter(timezone);
-
-  // Start at the next whole minute strictly after `from`.
-  let cursorMs = (Math.floor(from.getTime() / MINUTE_MS) + 1) * MINUTE_MS;
-  const limitMs = cursorMs + MAX_SEARCH_YEARS * 366 * 24 * 60 * MINUTE_MS;
-
-  while (cursorMs <= limitMs) {
-    const candidate = new Date(cursorMs);
-    const p = getWallClockParts(candidate, formatter);
-
-    if (!schedule.month.values.has(p.month)) {
-      // Step in 12h chunks so DST shifts cannot skip the start of the next month.
-      cursorMs += 12 * 60 * MINUTE_MS;
-      continue;
-    }
-
-    if (!matchesDay(schedule, p)) {
-      // Jump up to 6h (keeping minute aligned to :00 when possible) without skipping DST transitions.
-      const minsToNextHour = 60 - p.minute;
-      const minsStep = Math.min(Math.max(minsToNextHour, 1), 30);
-      const jumpHours = Math.min(Math.max(23 - p.hour, 0), 6);
-      cursorMs += (jumpHours > 0 && p.minute === 0 ? jumpHours * 60 : minsStep) * MINUTE_MS;
-      continue;
-    }
-
-    if (!schedule.hour.values.has(p.hour)) {
-      // Cap at 30 minutes so even half-hour DST transitions are never jumped over.
-      const minsToNextHour = 60 - p.minute;
-      cursorMs += Math.min(Math.max(minsToNextHour, 1), 30) * MINUTE_MS;
-      continue;
-    }
-
-    if (!schedule.minute.values.has(p.minute)) {
-      cursorMs += MINUTE_MS;
-      continue;
-    }
-
-    return candidate;
+  try {
+    return parsed.expression.next().toDate();
+  } catch (err) {
+    console.warn(`[cron] failed to compute next run expr="${cronExpression}" tz="${tz}"`, err);
+    return null;
   }
-
-  return null;
 }
 
 /* ── cancel_on_task_id (TimerCondition-style early cancellation) ─────── */
@@ -533,7 +398,7 @@ export function decorateCronJobForModel<T extends CronRowLike>(
   const nextDate =
     row.enabled === false
       ? null
-      : persisted ?? computeNextCronRun(row.cronExpression, timezone, now);
+      : row.cronExpression ? computeNextCronRun(row.cronExpression, timezone, now) : persisted;
 
   return {
     ...row,
@@ -755,14 +620,36 @@ export function buildCronUpdatePatch(
   }
 
   const now = options.now ?? new Date();
-  if (
+  const scheduleChanged =
     changedFields.includes("cronExpression") ||
     changedFields.includes("timezone") ||
-    changedFields.includes("enabled")
-  ) {
-    updates.nextRunAt = effectiveEnabled
-      ? computeNextCronRun(effectiveCronExpression, effectiveTimezone, now)
-      : null;
+    changedFields.includes("enabled");
+  if (effectiveEnabled && scheduleChanged) {
+    if (!effectiveCronExpression || !parseCronExpression(effectiveCronExpression).ok) {
+      return {
+        ok: false,
+        code: "validation_error",
+        message: "Cannot enable a cron job without a valid 5-field cronExpression.",
+      };
+    }
+    if (!isValidTimezone(effectiveTimezone)) {
+      return {
+        ok: false,
+        code: "validation_error",
+        message: `Cannot enable a cron job with invalid timezone "${effectiveTimezone}".`,
+      };
+    }
+    const nextRunAt = computeNextCronRun(effectiveCronExpression, effectiveTimezone, now);
+    if (!nextRunAt) {
+      return {
+        ok: false,
+        code: "validation_error",
+        message: "Cron expression does not produce a valid next run time.",
+      };
+    }
+    updates.nextRunAt = nextRunAt;
+  } else if (scheduleChanged) {
+    updates.nextRunAt = null;
   }
   updates.updatedAt = now;
 

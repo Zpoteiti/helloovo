@@ -19,7 +19,7 @@ describe("S3 object reads", () => {
 
   it("finds skills after a multi-page package without downloading its supporting files", async () => {
     const prefix = "users/test/workspace";
-    const base = prefix + "/skills/";
+    const base = prefix + "/.ovo/skills/";
     const keys = [
       "a/SKILL.md",
       ...Array.from({ length: 2050 }, (_, i) => "a/references/" + String(i).padStart(4, "0") + ".md"),
@@ -44,14 +44,14 @@ describe("S3 object reads", () => {
       return { Body: { transformToByteArray: async () => Buffer.from("Example") } };
     });
     try {
-      const skills = await listWorkspaceSkills("test", storage, prefix, { ensureBuiltins: false, bypassCache: true });
+      const skills = await listWorkspaceSkills("test", storage, prefix, { bypassCache: true });
       expect(pages).toEqual([0, 1000, 2000]);
       expect(reads).toEqual([base + "a/SKILL.md", base + "z/SKILL.md"]);
       expect(skills.map(s => s.id)).toEqual(["a", "z"]);
       expect(skills[0]?.supportingFileCount).toBe(2051);
       expect(skills[0]?.supportingFiles).toHaveLength(100);
       expect(skills[1]?.supportingFiles).toEqual(["scripts/analyze.py"]);
-      expect(await listWorkspaceSkills("test", storage, prefix, { ensureBuiltins: false })).toEqual(skills);
+      expect(await listWorkspaceSkills("test", storage, prefix)).toEqual(skills);
       expect(pages).toHaveLength(3);
     } finally {
       clearSkillsCacheForTests();

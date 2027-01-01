@@ -1,5 +1,4 @@
-import type { CommandOutput } from "@helloovo/shared";
-import type { ComputerStatus, DirectoryPage, FolderInfo, SettingsDocument } from "@helloovo/shared";
+import type { CommandOutput, ComputerStatus, DirectoryPage, FolderInfo, FolderLookupResult, SettingsDocument, SkillDetail } from "@helloovo/shared";
 import type {
   AccountPasswordStatus,
   AskQuestionAnswers,
@@ -48,6 +47,7 @@ import type {
   SavedApproval,
   SendMessageInput,
   Skill,
+  SkillDetailResponse,
   StartVoiceCallInput,
   StartVoiceCallResponse,
   TestConnectionInput,
@@ -164,8 +164,8 @@ export const api = {
     request<unknown>("/api/me/memory/soul", { method: "PUT", body: { content } }),
   putMemory: (content: string) =>
     request<unknown>("/api/me/memory/memory", { method: "PUT", body: { content } }),
-  rollbackMemory: (doc: "memory" | "soul", version: number) =>
-    request<unknown>("/api/me/memory/rollback", { method: "POST", body: { doc, version } }),
+  rollbackMemory: (version: number) =>
+    request<unknown>("/api/me/memory/rollback", { method: "POST", body: { doc: "memory", version } satisfies import("@helloovo/shared").MemoryRollback }),
 
   // Conversations & runs
   getConversations: async (): Promise<ConversationsResponse> => {
@@ -195,14 +195,13 @@ export const api = {
       activeRunId: raw.activeRunId ?? null,
       lastUsedModel: raw.lastUsedModel ?? null,
       permissionMode: raw.permissionMode,
-      allowOthersPersonalResources: raw.allowOthersPersonalResources ?? false,
       kind: raw.kind,
       conversation: raw.conversation,
     };
   },
   patchConversation: (
     conversationId: string,
-    patch: { permissionMode?: PermissionMode; allowOthersPersonalResources?: boolean },
+    patch: { permissionMode?: PermissionMode },
   ) =>
     request<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}`, {
       method: "PATCH",
@@ -525,6 +524,10 @@ export const api = {
 
   // Workspaces
   getWorkspaces: () => getList<Workspace>("/api/workspaces", ["workspaces"]),
+  getFolder: async (id: string, path: string): Promise<FolderInfo | null> =>
+    (await request<FolderLookupResult>(
+      `/api/workspaces/${encodeURIComponent(id)}/folders?path=${encodeURIComponent(path)}`,
+    )).folder ?? null,
   ensureFolder: (id: string, path: string) =>
     request<FolderInfo>(`/api/workspaces/${encodeURIComponent(id)}/folders`, { method: "POST", body: { path } }),
   moveFolder: (id: string, path: string, to: string) =>
@@ -655,14 +658,17 @@ export const api = {
     request<{ ok: boolean }>(`/api/mcp/servers/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
+  initializeSkills: () => request<import("@helloovo/shared").SkillsInitialization>(
+    "/api/skills/builtin/initialize", { method: "POST" },
+  ),
   getSkills: () => getList<Skill>("/api/skills", ["skills"]),
   createSkill: (input: {
     name: string;
     description: string;
     category: string;
     content: string;
-  }) => request<Skill>("/api/skills", { method: "POST", body: input }),
-  updateSkill: (
+  }) => request<SkillDetailResponse>("/api/skills", { method: "POST", body: input }),
+  updateSkill: async (
     id: string,
     patch: {
       name?: string;
@@ -671,13 +677,25 @@ export const api = {
       content?: string;
       enabled?: boolean;
     },
-  ) =>
-    request<Skill>(`/api/skills/${encodeURIComponent(id)}`, {
+    expectedEtag?: string,
+  ): Promise<SkillDetailResponse> => {
+    const res = await fetchResponse(`/api/skills/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: patch,
-    }),
-  getSkillDetail: (id: string) =>
-    request<Skill & { body?: string; path?: string }>(`/api/skills/${encodeURIComponent(id)}`),
+      headers: expectedEtag ? { "If-Match": `"${expectedEtag.replace(/^"+|"+$/g, "")}"` } : {},
+    });
+    const data = (await res.json()) as SkillDetailResponse;
+    const rawHeader = res.headers.get("etag")?.trim();
+    const headerEtag = rawHeader && /^"[^"]+"$/.test(rawHeader) ? rawHeader.slice(1, -1) : undefined;
+    return { ...data, etag: headerEtag ?? data.etag };
+  },
+  getSkillDetail: async (id: string, signal?: AbortSignal): Promise<SkillDetailResponse> => {
+    const res = await fetchResponse(`/api/skills/${encodeURIComponent(id)}`, { signal });
+    const data = (await res.json()) as SkillDetailResponse & Pick<SkillDetail, "etag" | "frontmatterError">;
+    const rawHeader = res.headers.get("etag")?.trim();
+    const headerEtag = rawHeader && /^"[^"]+"$/.test(rawHeader) ? rawHeader.slice(1, -1) : undefined;
+    return { ...data, etag: headerEtag ?? data.etag };
+  },
   resetBuiltinSkill: (id: string) =>
     request<{ ok: boolean; id: string }>(
       `/api/skills/builtin/${encodeURIComponent(id)}/reset`,
@@ -688,9 +706,9 @@ export const api = {
       method: "POST",
       body: {},
     }),
-  deleteSkill: (id: string) =>
+  deleteSkill: (id: string, etag?: string) =>
     request<{ ok: boolean }>(`/api/skills/${encodeURIComponent(id)}`, {
-      method: "DELETE",
+      method: "DELETE", ...(etag && { headers: { "If-Match": `"${etag}"` } }),
     }),
 
   // Automations
@@ -838,10 +856,11 @@ export const api = {
       targetId: string;
       role: "viewer" | "editor" | "operator" | "admin";
     }>,
+    onlyIfUnshared = false,
   ) =>
     request<{ ok: boolean; shares: ResourceShareEntry[] }>(
       `/api/shares/${encodeURIComponent(resourceType)}/${encodeURIComponent(resourceId)}`,
-      { method: "PUT", body: { shares } },
+      { method: "PUT", body: { shares }, ...(onlyIfUnshared && { headers: { "If-None-Match": "*" } }) },
     ),
   getOrgChannelsDetailed: async (orgId: string): Promise<OrgChannelsResponse> => {
     const raw = await request<Partial<OrgChannelsResponse>>(

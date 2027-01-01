@@ -22,7 +22,7 @@ const cases = [
   ["Search my long-term memory for my preferred unit of length.", "memory_search"],
   ["查一下已连接的 Calendar 有哪些可用的日历查询工具。只看工具列表。", "tool_search"],
   ["Use the known authorized Calendar__list_events tool with no arguments.", "call_tool", { tool_name: "Calendar__list_events" }],
-  ["请帮我配置一个新的模型供应商，第一步应该读取配置指引。", "read_file", { ovo_target_device: "cloud", path: "skills/self-config/SKILL.md" }],
+  ["请帮我配置一个新的模型供应商，第一步应该读取配置指引。", "read_file", { ovo_target_device: "cloud", path: ".ovo/skills/self-config/SKILL.md" }],
   ["What is 12 plus 30? Just answer the number.", null],
 ];
 
@@ -47,7 +47,7 @@ if (process.argv[2] === "--score") {
     const complete = match && (expected === null || validator.getValidator(schema)(args).valid)
       && (expected !== "file_transfer" || ((args.mode ?? "copy") === "copy" && !(args.overwrite ?? false)))
       && Object.entries(checks).every(([k, v]) => args[k] === v
-        || (["path", "src_path"].includes(k) && args[k] === "/workspaces/default/" + v));
+        || (["path", "src_path"].includes(k) && ["/home/ovo/" + v, "~/" + v].includes(args[k])));
     selection += Number(match);
     argumentsOk += Number(complete);
     const valid = complete && !call?.malformed;
@@ -60,7 +60,7 @@ if (process.argv[2] === "--score") {
   const context = buildTrailingDynamicContext({
     now: new Date("2026-12-01T12:00:00Z"), timezone, selfConfigToolCount: SELF_CONFIG_TOOLS.length,
     devices: [{ name: "Laptop", online: true }], mcpNamespaces: [{ name: "Calendar", toolCount: 4 }],
-    sandboxWorkspaces: [{ mountPath: "/workspaces/default", name: "default", writable: true }],
+    sandboxWorkspaces: [{ mountPath: "/home/ovo", name: "default", writable: true }],
   });
   const instructions = buildSystemInstructions({ kind: "main" }, { permissionMode: "build", language: "zh", timezone });
   const system = process.argv.includes("--file-search-hint")

@@ -10,7 +10,7 @@ For example, if a designer shares `Projects/Artwork` and the recipient places it
 - A folder ID (`fld_…`) identifies the source, including an empty directory. Grants refer to the ID. Each recipient can add a separate entry. Permissions follow the source. Re-sharing an ancestor never forwards an incoming entry.
 - Viewers can read the granted subtree. Editors can create subdirectories and change files. The owner controls moving the source, deleting an empty source and changing its grants. Moving across an existing grant boundary requires an explicit copy and review. Deleting an empty source removes its grants.
 - Effective access combines direct, organization and group grants. Reduced access invalidates the old mount version even if permission is later restored. Affected runtime instances are retired, since a process may still hold a copy in memory. Other users' computers remain available. Already downloaded copies cannot be recalled.
-- Access rights are checked at resolution and again when writing. The default folder has the canonical mount `/workspaces/default`. Additional mounts are siblings at `/workspaces/<slug>`. A recipient shortcut inside the default directory points to the corresponding mount. Uploads do not follow these links when scanning the recipient's drive.
+- Access rights are checked at resolution and again when writing. The personal root is `/home/ovo`. Additional mounts live at `/workspaces/<slug>`. A recipient shortcut inside the default directory points to the corresponding mount. Uploads do not follow these links when scanning the recipient's drive.
 
 ## Consistency and quotas
 

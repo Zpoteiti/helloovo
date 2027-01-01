@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { and, eq, exists, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { APIError } from "better-auth/api";
-import { ErrorCodes, ModelRefSchema, SaveSettingsSchema } from "@helloovo/shared";
+import { ErrorCodes, MemoryRollbackSchema, ModelRefSchema, SaveSettingsSchema } from "@helloovo/shared";
 import { readSettings, saveSettings, SettingsError } from "../settings/service.js";
 import type { AuthUser } from "../auth/context.js";
 import { auth } from "../auth/index.js";
@@ -235,10 +235,6 @@ const patchMeSchema = z.object({
 });
 
 const memoryPutSchema = z.object({ content: z.string() });
-const rollbackSchema = z.object({
-  doc: z.enum(["memory", "soul"]),
-  version: z.number().int().min(1),
-});
 const deleteMeSchema = z.object({
   confirmEmail: z.string().email(),
 });
@@ -362,30 +358,29 @@ meRoutes.patch("/api/me", async (c) => {
   if (body.subagentModel !== undefined) update.subagentModelJson = body.subagentModel;
   if (dedupedFavorites !== undefined) update.favoriteModelsJson = dedupedFavorites;
   if (body.telemetryOptIn !== undefined) update.telemetryOptIn = body.telemetryOptIn;
-  const [userRow] = body.name
-    ? await db.update(users).set({ name: body.name, updatedAt: new Date() }).where(eq(users.id, user.id)).returning(userFields)
-    : await db.select(userFields).from(users).where(eq(users.id, user.id)).limit(1);
-  const [prefs] = await db
-    .insert(userPreferences)
-    .values({
-      userId: user.id,
-      timezone: body.timezone ?? "UTC",
-      language: body.language ?? "en",
-      lastUsedModelJson: body.lastUsedModel ?? null,
-      subagentModelJson: body.subagentModel ?? null,
-      favoriteModelsJson: dedupedFavorites ?? [],
-      telemetryOptIn: body.telemetryOptIn ?? false,
-    })
-    .onConflictDoUpdate({
-      target: userPreferences.userId,
-      set: update,
-    })
-    .returning(preferenceFields);
-  if (body.timezone) {
-    await resyncDreamForUserTimezone(user.id, body.timezone).catch((err) => {
-      console.warn(`[me] dream timezone resync failed user=${user.id}`, err);
-    });
-  }
+  const { userRow, prefs } = await db.transaction(async tx => {
+    const [userRow] = body.name
+      ? await tx.update(users).set({ name: body.name, updatedAt: new Date() }).where(eq(users.id, user.id)).returning(userFields)
+      : await tx.select(userFields).from(users).where(eq(users.id, user.id)).limit(1);
+    const [prefs] = await tx
+      .insert(userPreferences)
+      .values({
+        userId: user.id,
+        timezone: body.timezone ?? "UTC",
+        language: body.language ?? "en",
+        lastUsedModelJson: body.lastUsedModel ?? null,
+        subagentModelJson: body.subagentModel ?? null,
+        favoriteModelsJson: dedupedFavorites ?? [],
+        telemetryOptIn: body.telemetryOptIn ?? false,
+      })
+      .onConflictDoUpdate({
+        target: userPreferences.userId,
+        set: update,
+      })
+      .returning(preferenceFields);
+    if (body.timezone) await resyncDreamForUserTimezone(user.id, body.timezone, tx);
+    return { userRow, prefs };
+  });
   return c.json(profileResponse(userRow ?? user, prefs!));
 });
 
@@ -425,11 +420,9 @@ meRoutes.put("/api/me/memory/memory", async (c) => {
 
 meRoutes.post("/api/me/memory/rollback", async (c) => {
   const user = await requireUser(c);
-  const body = await parseJsonBody(c, rollbackSchema);
-  const docKey = body.doc === "soul" ? "SOUL.md" : "MEMORY.md";
+  const body = await parseJsonBody(c, MemoryRollbackSchema);
   const updated = await rollbackMemoryDocument({
     userId: user.id,
-    docKey,
     version: body.version,
   });
   if (!updated) {

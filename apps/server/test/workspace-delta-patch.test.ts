@@ -302,10 +302,10 @@ describe("workspace base tarball + ETag delta patch", () => {
     expect(fake.write).not.toHaveBeenCalled();
     expect(fake.del).not.toHaveBeenCalled();
     expect(execCalls.filter((c) => c.startsWith("rm -f -- "))).toEqual([
-      `rm -f -- '/workspaces/default/${deletedRel}'`,
+      `rm -f -- '/home/ovo/${deletedRel}'`,
     ]);
     expect(execCalls.filter((c) => c.includes("sha256sum -z -- "))).toEqual([
-      `cd '/workspaces/default' && sha256sum -z -- '${modifiedRel}'`,
+      `cd '/home/ovo' && sha256sum -z -- '${modifiedRel}'`,
     ]);
     expect(execCalls.some((c) => c.includes("__OVO_SIZES__") || c.includes("tar -czf"))).toBe(false);
   });
@@ -358,14 +358,14 @@ describe("workspace base tarball + ETag delta patch", () => {
     expect(rmCalls).toHaveLength(1);
     const rmCmd = rmCalls[0]!;
     expect(spawnSync("sh", ["-n", "-c", rmCmd], { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" }).status).toBe(0);
-    expect(rmCmd).toContain("'/workspaces/default/dir/old '\\''quoted'\\'' file.md'");
+    expect(rmCmd).toContain("'/home/ovo/dir/old '\\''quoted'\\'' file.md'");
     expect(rmCmd).not.toContain("/etc/passwd");
     expect(rmCmd).not.toContain("/etc/shadow");
     expect(rmCmd).not.toContain("win");
 
     const deltaLog = infoSpy.mock.calls
       .map((args) => args.join(" "))
-      .find((line) => line.includes("[sandbox-sync] delta pull /workspaces/default:"));
+      .find((line) => line.includes("[sandbox-sync] delta pull /home/ovo:"));
     expect(deltaLog).toBeDefined();
     expect(deltaLog).toContain("baseGen=0");
     expect(deltaLog).toContain("currentGen=1");

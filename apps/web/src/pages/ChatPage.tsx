@@ -119,7 +119,6 @@ export function ChatPage() {
   const model = chosenModel === undefined
     ? messagesQuery.data?.lastUsedModel ?? me?.lastUsedModel ?? null : chosenModel;
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("build");
-  const [allowOthers, setAllowOthers] = useState(false);
   const [usage, setUsage] = useState<{ used: number | null; limit: number | null }>({
     used: null,
     limit: null,
@@ -321,7 +320,6 @@ export function ChatPage() {
     setComposerInitial("");
     setChosenModel(undefined);
     setPermissionMode("build");
-    setAllowOthers(false);
     setSendError(null);
     commandInFlightRef.current = false;
     setUsage({ used: null, limit: null });
@@ -351,7 +349,6 @@ export function ChatPage() {
     setApprovals(data.pendingApprovals ?? []);
     if (data.pendingQuestions) setPendingQuestions(data.pendingQuestions);
     if (data.permissionMode) setPermissionMode(data.permissionMode);
-    setAllowOthers(Boolean(data.allowOthersPersonalResources));
   }, [messagesQuery.data]);
 
   // Resume an in-flight run after reload or approval resume.
@@ -473,18 +470,6 @@ export function ChatPage() {
     }
   };
 
-  const handleAllowOthers = async (next: boolean) => {
-    if (!conversationId) return;
-    const prev = allowOthers;
-    setAllowOthers(next);
-    try {
-      await api.patchConversation(conversationId, { allowOthersPersonalResources: next });
-    } catch (error) {
-      setAllowOthers(prev);
-      setSendError(errorText(error, t("common.error")));
-    }
-  };
-
   const pendingMessagesQuery = useQuery({
     queryKey: ["pending-messages", conversationId],
     queryFn: ({ signal }) => api.getPendingMessages(conversationId as string, signal),
@@ -569,7 +554,6 @@ export function ChatPage() {
         ...(selectedModel ? { model: selectedModel } : {}),
         permissionMode: mode,
         steer: false,
-        interrupt: false,
       });
       if (conversationIdRef.current !== sendConversationId) return true;
       if (res.queued) {
@@ -679,7 +663,6 @@ export function ChatPage() {
               ...(model ? { model } : {}),
               permissionMode,
               steer: false,
-              interrupt: false,
             });
           }
           if (conversationIdRef.current === conversationId) navigate(`/c/${newId}`);
@@ -859,8 +842,6 @@ export function ChatPage() {
         isChannelMirror={isChannelMirror}
         isGroupMirror={isGroupMirror}
         isSideQuest={isSideQuest}
-        allowOthers={allowOthers}
-        onAllowOthers={(next) => void handleAllowOthers(next)}
         devices={devicesQuery.data?.devices ?? []}
         devicesLoading={devicesQuery.isLoading}
         voiceModels={isSubagent ? [] : voiceModels}

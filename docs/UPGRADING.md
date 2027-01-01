@@ -2,6 +2,14 @@
 
 New Compose installations use PostgreSQL 19 with pgvector, Redis 8, RustFS and the Node 26 application image. Existing installations can upgrade the application independently. Keep the current PostgreSQL major version pinned until you have a verified database backup and a fresh target volume.
 
+## Cloud home directory
+
+Before the first deployment with migration `0007`, save and close active terminals, finish active runs and stop **all** previous app replicas and workers. Keep backups of PostgreSQL, object storage and the encryption key together. Start a single upgraded replica and wait for readiness before starting the others. Avoid mixed application versions while the storage layout changes.
+
+The first startup queues existing personal file roots once. It moves `skills/` to `.ovo/skills/`, verifies every object before deleting the original, preserves folder identities and retires old runtime and archive state. Ordinary files that previously occupied reserved paths are kept under a unique `Recovered-…` directory. Older private files outside the environment roots stay in the encrypted checkpoint under `.local/share/ovo/recovered-home/`. Existing additional roots keep their authorizations and mounts.
+
+Allow extra startup time and spare storage for copies. A retry resumes the pending migration. If two versions conflict the migration stops with both objects intact. Review both versions before retrying. To roll back across this boundary, restore the matching database and object backups with the old image, and discard runtime and archive caches. New installations have no legacy data to move.
+
 ## One disk allowance
 
 Set `OVO_COMPUTER_DISK_MB=2048` for a 2 GiB disk shared across each owner’s files, skills and last saved environment. Existing data is retained. A write that increases usage above the limit is rejected. An owner can still shrink or remove files. Check existing usage before reducing the limit.
@@ -57,3 +65,5 @@ For a managed PostgreSQL provider, use its backup, branch and major-upgrade proc
 - The [sandbox deployment guide](../deploy/opensandbox/README.md) describes pause retention and writable-layer quotas. An existing storage driver may need separate preparation. Check it before enabling a disk limit.
 - Computer tools require an explicit `ovo_target_device`. A pending legacy approval missing an unambiguous target or settings revision needs a fresh decision. Pairing, organization grants and credential ownership are preserved.
 - The standalone daemon runs on Node 24+. For a source checkout, use Node 26 LTS or Node 24.15+ on the 24.x line. The Electron build tooling requires the newer 24.x patch level. Run `npm ci` with the checked-in lockfile. The OpenTelemetry SDK and API stay on the compatible lines required by the current Langfuse integration. Check with `npm ls --all` before changing these together.
+
+Scripts referencing additional mounts should read the new `mountPath` from `GET /api/workspaces` once after this upgrade. Paths now include a fixed resource suffix and retain Unicode names. Adding another share with the same name will not change an existing mount.

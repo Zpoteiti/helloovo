@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { FolderPathSchema, MoveFolderSchema } from "@helloovo/shared";
-import { filePrecondition } from "../src/routes/workspaces.js";
+import { resolveCloudWorkspaceTarget } from "../src/agent/computer-files.js";
+import { layoutEntries } from "../src/agent/sandbox-layout.js";
+import { upgradedPath } from "../src/workspaces/upgrade-home.js";
+import { resolveWorkspacePresignKey, filePrecondition } from "../src/routes/workspaces.js";
 import { AccessDeniedError, type AccessibleWorkspaceInfo } from "../src/security/access.js";
 import * as access from "../src/security/access.js";
 import { StoragePathError, type WorkspaceStorage } from "../src/storage/index.js";
@@ -20,6 +23,39 @@ const mount: AccessibleWorkspaceInfo = {
 };
 
 describe("shared folder identities and entries", () => {
+  it("has one path vocabulary for file tools, HTTP, and folder identities", () => {
+    const ctx = { workspacePrefix: "users/alice/workspace", userId: "alice", workspaceId: "home" };
+    for (const rel of ["Projects", ".ovo/skills/工作周报", "project/.ovo/config", "Folder/notes..md"]) {
+      for (const form of [rel, "./" + rel, "~/" + rel, "/home/ovo/" + rel]) {
+        expect(FolderPathSchema.parse(form)).toBe(rel);
+        expect(resolveWorkspacePresignKey(ctx.workspacePrefix, form).relativePath).toBe(rel);
+        expect(resolveCloudWorkspaceTarget(ctx, form)).toMatchObject({ ok: true, target: { relPath: rel } });
+      }
+    }
+    for (const path of ["/tmp/a", "/home/ovo2/project", "../x", "dir/../file", "/home/ovo/../other", "x/.."]) {
+      expect(FolderPathSchema.safeParse(path).success, path).toBe(false);
+      expect(() => resolveWorkspacePresignKey(ctx.workspacePrefix, path)).toThrow();
+      expect(resolveCloudWorkspaceTarget(ctx, path).ok, path).toBe(false);
+    }
+  });
+
+  it("mounts maximum-depth and maximum-byte names carried over by the home migration", () => {
+    const backup = "Recovered-" + crypto.randomUUID();
+    const plan = { workspaceId: "a", ownerUserId: "u", storagePrefix: "users/u/workspace",
+      name: "Home", isDefault: true, writable: true, mountPath: "/home/ovo" };
+    for (const top of ["skills", ".config"]) {
+      for (const prev of [[top, ...Array(47).fill("x")].join("/"),
+        [top, "a".repeat(255), "b".repeat(255), "c".repeat(768 - 513 - top.length)].join("/")]) {
+        expect(FolderPathSchema.parse(prev)).toBe(prev);
+        const path = upgradedPath(upgradedPath(prev, backup, "prepare"), backup, "skills");
+        expect(FolderPathSchema.parse(path)).toBe(path);
+        expect(layoutEntries([plan], [{ owner: "u", prefix: plan.storagePrefix, path }]))
+          .toContainEqual(["/home/ovo", path, null]);
+        expect(FolderPathSchema.safeParse(path + "/z").success).toBe(false);
+      }
+    }
+  });
+
   it("rejects all representations of a root and reserved paths before storing grants", () => {
     for (const path of ["", ".", "/", "/root", "../x", "x/../y", "x/.", "x/", "a//x", "a\\x", "\tx", "x ", "a/ x",
       "a/\0x", ".offload", ".ovo/settings.json", "photos/.screenshots/item", ".sync-cache/log", "你".repeat(86),

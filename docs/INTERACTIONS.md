@@ -24,7 +24,7 @@
 | `/compact` | [sendCommand](#api-28) 带可选指令 | [compactConversation](../apps/server/src/agent/compaction.ts#L318)整理历史并持久化摘要，跟踪遵守用户遥测选择。 |
 | `/undo` | [sendCommand](#api-28) | [撤销](../apps/server/src/routes/conversations.ts#L410)在本话题内寻找末次用户轮次并标记 supersededBySeq。 |
 | `/help` | [sendCommand](#api-28) | [命令帮助](../apps/server/src/routes/conversations.ts#L441)返回说明，不改会话。 |
-| 技能与附件 | [getSkills](#api-72) / [上传](#api-67) → [sendMessage](#api-24) | 默认工作区提供技能文件。附件先写对象存储，发送时引用 storageKey。 |
+| 技能与附件 | [getSkills](#api-72) / [上传](#api-67) → [sendMessage](#api-24) | 个人主目录的 `.ovo/skills/` 提供技能文件。附件先写对象存储，发送时引用 storageKey。 |
 | 审批和提问 | [decideApproval](#api-33) / [回答](#api-34) / [跳过](#api-35) | [恢复流程](../apps/server/src/agent/approval-resume.ts#L235)校验审批、恢复运行。提问按对话和问题 ID 投递。 |
 | 语音 | [useVoiceCall](../apps/web/src/lib/voice/useVoiceCall.ts#L274) → [建连](#api-119) | 浏览器通过 [WebRTC](../apps/web/src/lib/voice/openai-webrtc.ts) 或 [WebSocket](../apps/web/src/lib/voice/gemini-live-ws.ts)处理音频，工具、消息、任务通知、结束状态仍经 OvO。 |
 
@@ -104,7 +104,6 @@
 | ChatHeader | [打开导航](../apps/web/src/components/chat/ChatHeader.tsx#L65)、[返回主页](../apps/web/src/components/chat/ChatHeader.tsx#L76) | 本地或父组件 |
 |  | [语音入口](../apps/web/src/components/chat/ChatHeader.tsx#L113) | [getVoiceModels](#api-118) |
 |  | [待办面板](../apps/web/src/components/chat/ChatHeader.tsx#L122) | 本地或父组件 |
-|  | [允许使用个人资源](../apps/web/src/components/chat/ChatHeader.tsx#L146) | [patchConversation](#api-23) |
 | ChatComposerBar | [去模型设置](../apps/web/src/components/chat/ChatComposerBar.tsx#L83) | [getCredentials](#api-39) |
 | Composer | [选择斜杠条目](../apps/web/src/components/chat/Composer.tsx#L452) | [命令表](#命令表) |
 |  | [移除图片](../apps/web/src/components/chat/Composer.tsx#L483)、[移除文件](../apps/web/src/components/chat/Composer.tsx#L516)、[移除命令](../apps/web/src/components/chat/Composer.tsx#L540)、[移除技能](../apps/web/src/components/chat/Composer.tsx#L561) | 本地或父组件 |
@@ -346,6 +345,7 @@
 | [托盘](../apps/desktop/src/main/index.ts#L620) | 左键、打开、切换地址、显隐浏览器、解除配对、退出 | [解除配对确认](../apps/desktop/src/main/index.ts#L1210)后撤销设备并退出登录。提示对话框有[确认键](../apps/desktop/src/main/index.ts#L560)。 |
 | [侧边浏览器](../apps/desktop/src/preload/host-panel.ts#L21) | 拖分隔线、[启动器](../apps/desktop/src/preload/host-panel.ts#L96)、Ctrl 或 Cmd + Shift + B | [快捷键判断](../apps/desktop/src/main/tray-status.ts#L76)与本地窗口控制。 |
 | [工具栏](../apps/desktop/src/main/cobrowser/toolbar-html.ts#L141) | 切换、关闭、新标签、暂停、交还、收起、前进、后退、刷新、地址栏回车与前往 | IPC 交由 [Co-Browser](../apps/desktop/src/main/cobrowser/cobrowser.ts#L452) 操作隔离页面。手动输入可触发接管。 |
+| Google 登录 | 遇到 Google 账号登录时暂停协同，在地址栏旁提供系统浏览器按钮 | 由用户点击后在系统浏览器重新开始。第三方站点从 HTTPS 站点首页重新登录，不复用授权参数，不导入 Cookie。登录态留在系统浏览器。[Google OAuth 政策](https://developers.google.com/identity/protocols/oauth2/policies) |
 | [页面右键](../apps/desktop/src/main/cobrowser/cobrowser.ts#L617) | 发送选区或页面、复制、历史前后、刷新、新标签、系统浏览器打开链接或页面 | 发送到聊天先生成[草稿](../apps/web/src/lib/browserDraft.ts)，用户提交后走普通发送链。 |
 | [Web Push](../apps/web/public/sw.js#L38) | 点击通知 | 聚焦或打开深链。聊天页带审批参数时[重新获取快照](../apps/web/src/pages/ChatPage.tsx#L79)。 |
 | [移动导航](../apps/web/src/components/Layout.tsx#L337) | 横向滑动、遮罩、焦点切换 | 维护抽屉与滚动位置。[点击外部与 Escape](../apps/web/src/lib/hooks.ts#L22)关闭弹层。 |
@@ -388,7 +388,7 @@
 | [conversations:6](../apps/web/src/lib/conversations.ts#L6) | <a id="api-20"></a>[`getConversations`](../apps/web/src/lib/api.ts#L164) | [`GET /api/conversations`](../apps/server/src/routes/conversations.ts#L109) | 查询当前用户会话，按需建主会话并补充渠道镜像信息。[`getOrCreateMainConversation`](../apps/server/src/db/conversation-repo.ts#L41) |
 | [WorkspaceMiniChat:99](../apps/web/src/components/workspace/WorkspaceMiniChat.tsx#L99)、[ChatPage:677](../apps/web/src/pages/ChatPage.tsx#L677) | <a id="api-21"></a>[`createSideQuest`](../apps/web/src/lib/api.ts#L174) | [`POST /api/conversations/side-quest`](../apps/server/src/routes/conversations.ts#L153) | 校验父会话，事务内建支线并按需复制消息。[`cloneConversationMessages`](../apps/server/src/db/conversation-repo.ts#L181) |
 | [ChatPage:73](../apps/web/src/pages/ChatPage.tsx#L73) | <a id="api-22"></a>[`getMessages`](../apps/web/src/lib/api.ts#L179) | [`GET /api/conversations/:id/messages`](../apps/server/src/routes/conversations.ts#L187) | 校验归属，读取消息、待审批、活跃运行和镜像绑定。[`listMessages`](../apps/server/src/db/conversation-repo.ts#L128)、[`findActiveRun`](../apps/server/src/db/conversation-repo.ts#L145) |
-| [ChatPage:479](../apps/web/src/pages/ChatPage.tsx#L479)、[ChatPage:488](../apps/web/src/pages/ChatPage.tsx#L488) | <a id="api-23"></a>[`patchConversation`](../apps/web/src/lib/api.ts#L195) | [`PATCH /api/conversations/:id`](../apps/server/src/routes/conversations.ts#L227) | 验证可写，更新权限模式或个人资源选项。[`findConversationForUser`](../apps/server/src/db/conversation-repo.ts#L23)、[`assertConversationWritable`](../apps/server/src/routes/conversations.ts#L99) |
+| [ChatPage:479](../apps/web/src/pages/ChatPage.tsx#L479)、[ChatPage:488](../apps/web/src/pages/ChatPage.tsx#L488) | <a id="api-23"></a>[`patchConversation`](../apps/web/src/lib/api.ts#L195) | [`PATCH /api/conversations/:id`](../apps/server/src/routes/conversations.ts#L227) | 验证可写，更新权限模式。[`findConversationForUser`](../apps/server/src/db/conversation-repo.ts#L23)、[`assertConversationWritable`](../apps/server/src/routes/conversations.ts#L99) |
 | [WorkspaceMiniChat:109](../apps/web/src/components/workspace/WorkspaceMiniChat.tsx#L109)、[ChatPage:573](../apps/web/src/pages/ChatPage.tsx#L573)、[ChatPage:683](../apps/web/src/pages/ChatPage.tsx#L683) | <a id="api-24"></a>[`sendMessage`](../apps/web/src/lib/api.ts#L203) | [`POST /api/conversations/:id/messages`](../apps/server/src/routes/conversations.ts#L249) | 分派用户消息，写入会话或排队，返回运行 ID 和对应行 ID。[`dispatchUserMessage`](../apps/server/src/agent/runtime.ts#L1761) |
 | [ChatPage:497](../apps/web/src/pages/ChatPage.tsx#L497) | <a id="api-25"></a>[`getPendingMessages`](../apps/web/src/lib/api.ts#L208) | [`GET /api/conversations/:id/pending-messages`](../apps/server/src/routes/conversations.ts#L276) | 读取当前会话待发队列。[`toPendingMessageItem`](../apps/server/src/agent/runtime.ts#L1646) |
 | [ChatPage:518](../apps/web/src/pages/ChatPage.tsx#L518) | <a id="api-26"></a>[`updatePendingMessage`](../apps/web/src/lib/api.ts#L215) | [`PATCH /api/conversations/:id/pending-messages/:pendingId`](../apps/server/src/routes/conversations.ts#L300) | 更新排队正文或 steer 标记，返回权威行。[`findConversationForUser`](../apps/server/src/db/conversation-repo.ts#L23)、[`assertConversationWritable`](../apps/server/src/routes/conversations.ts#L99) |

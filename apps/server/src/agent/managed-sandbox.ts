@@ -1,6 +1,6 @@
+import { CLOUD_HOME } from "@helloovo/shared";
 import { config } from "../config.js";
 import { AccessDeniedError, listAccessibleWorkspacesForUser } from "../security/access.js";
-import { invalidateSkillsIndex, shouldInvalidateSkillsForPath } from "../skills/registry.js";
 import type { WorkspaceStorage } from "../storage/index.js";
 import type { SandboxInstance, SandboxProvider } from "./sandbox.js";
 import {
@@ -22,7 +22,6 @@ import {
   type WarmSandboxRecord,
 } from "./sandbox-registry.js";
 import {
-  SANDBOX_DEFAULT_MOUNT_PATH,
   SandboxSyncSession,
   resolveSandboxMountPlans,
 } from "./sandbox-sync.js";
@@ -192,12 +191,6 @@ export function createManagedSandbox(input: {
     if (ctrl.sandboxEvicted) throw new AccessDeniedError("This computer has been retired.");
   };
 
-  const invalidateSkillsIfNeeded = async (skillsChanged: boolean, prefix?: string) => {
-    if (!skillsChanged) return;
-    const targetPrefix = prefix ?? input.workspacePrefix;
-    await invalidateSkillsIndex(input.userId, input.storage, targetPrefix);
-  };
-
   const killById = async (sandboxId: string, nodeId?: string) => {
     if (input.sandboxProvider.control) return input.sandboxProvider.control("kill", sandboxId, nodeId);
     if (!input.sandboxProvider.connect) return;
@@ -218,11 +211,6 @@ export function createManagedSandbox(input: {
         await assertAccess(record);
         if (ctrl.sandboxEvicted) return;
         const pushed = await session.pushAll();
-        const defaultPlan = session.plans.find((p) => p.isDefault);
-        await invalidateSkillsIfNeeded(
-          Boolean(pushed.skillsChanged),
-          defaultPlan?.storagePrefix,
-        );
         if (pushed.warnings.length > 0) {
           console.warn(`${logPrefix} ${warnLabel} warnings`, pushed.warnings);
         }
@@ -400,7 +388,8 @@ export function createManagedSandbox(input: {
       if (ctrl.sandbox && ctrl.ready) {
         const handle = ctrl.sandbox;
         if (scope) {
-          await ctrl.syncSession?.refreshFromRemote();
+          const refreshed = await ctrl.syncSession?.refreshFromRemote();
+          if (refreshed?.incomplete) throw Object.assign(new Error("Cloud file refresh incomplete."), { code: "sync_failed" });
           await assertAccess();
           await requireComputeTime(scope.userId, handle.id);
           if (!ctrl.ready || ctrl.sandbox !== handle) throw new Error("This computer lease has ended");
@@ -518,7 +507,7 @@ export function createManagedSandbox(input: {
               const remaining = scope ? await requireComputeTime(scope.userId) : undefined;
               instance = await input.sandboxProvider.create({
                 workspaceId: input.workspaceId,
-                env: { ...(lifecycle && HOME_ENV), OVO_WORKSPACE: SANDBOX_DEFAULT_MOUNT_PATH },
+                env: { ...HOME_ENV },
                 ...(ctrl.warmForThisRun || remaining !== undefined
                   ? { timeoutSeconds: leaseTimeout(ctrl.targetTimeoutSeconds, remaining) } : {}),
                 skipLocalLimit: ctrl.useGlobalCap,
@@ -615,7 +604,7 @@ export function createManagedSandbox(input: {
             await assertAccess(sessionRecord);
             if (!reconnectedWarm && scope) await lifecycle?.restore?.(instance, scope);
             if (scope?.audience === "group") {
-              const mkdir = await instance.exec(`mkdir -p ${SANDBOX_DEFAULT_MOUNT_PATH}`, { workingDirectory: "/" });
+              const mkdir = await instance.exec(`mkdir -p ${CLOUD_HOME}`, { workingDirectory: "/" });
               if (mkdir.exitCode !== 0) throw new Error("Cannot initialize isolated group directory");
             }
             const syncRes = await session.initialize(reconnectedWarm);
@@ -716,9 +705,6 @@ export function createManagedSandbox(input: {
       if (!ctrl.ready || ctrl.syncSession !== session) return;
       const targetPrefix = storagePrefix ?? input.workspacePrefix;
       await session.mirrorWrite(targetPrefix, relPath, data);
-      if (targetPrefix === input.workspacePrefix && shouldInvalidateSkillsForPath(relPath)) {
-        await invalidateSkillsIndex(input.userId, input.storage, input.workspacePrefix);
-      }
     },
 
     afterSandboxExec: async () => {
@@ -741,6 +727,7 @@ export function createManagedSandbox(input: {
       await assertAccess();
       if (!ctrl.ready || ctrl.syncSession !== session) return;
       const res = await session.refreshFromRemote();
+      if (res.incomplete) throw Object.assign(new Error("Cloud file refresh incomplete."), { code: "sync_failed" });
       if (res.warnings.length > 0) {
         console.warn(`${logPrefix} refresh warnings`, res.warnings);
       }

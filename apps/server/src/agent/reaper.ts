@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, lt, or } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, like, lt, or } from "drizzle-orm";
 import { db } from "../db/index.js";
 import { agentRuns } from "../db/schema.js";
 import {
@@ -81,7 +81,10 @@ export async function reapStaleRuns(): Promise<number> {
         isNull(agentRuns.leaseExpiresAt),
         or(
           lt(agentRuns.startedAt, cutoff),
-          and(eq(agentRuns.status, "queued"), isNull(agentRuns.startedAt), lt(agentRuns.createdAt, cutoff)),
+          // Unclaimed messages belong to queued-run recovery. Never mark a
+          // large backlog interrupted just because one sweep handles 50 rows.
+          and(eq(agentRuns.status, "queued"), isNull(agentRuns.startedAt), lt(agentRuns.createdAt, cutoff),
+            or(isNotNull(agentRuns.leaseOwner), eq(agentRuns.cancelRequested, true), like(agentRuns.sourceRef, "channel:%"))),
         ),
       ),
     ),

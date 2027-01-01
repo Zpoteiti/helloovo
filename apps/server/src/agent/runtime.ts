@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, inArray, isNull, lte } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, ne, notExists, notLike, or } from "drizzle-orm";
 import { ToolLoopAgent, pruneMessages, stepCountIs, type ModelMessage } from "ai";
 import {
   OVO_TARGET_DEVICE_PARAM,
@@ -22,10 +22,12 @@ import {
   usageLedger,
   userPreferences,
   users,
+  type MessageRow,
 } from "../db/schema.js";
 import {
   appendMessage,
   appendMessagesAtomic,
+  appendMessagesInTx,
   findActiveRun,
   findConversationById,
   listMessages,
@@ -131,7 +133,7 @@ import {
 } from "../notifications/web-push.js";
 import { loadComputerScope } from "./computer-scope.js";
 import { visibleToolInput } from "../settings/virtual-file.js";
-import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
+import { defaultWorkspacePrefix } from "../workspaces/default.js";
 import {
   recordLangfuseErrorSpan,
   runWithDetachedOtelContext,
@@ -145,10 +147,11 @@ import {
   unregisterActiveRun,
   type ActiveRunHandle,
 } from "./active-runs.js";
+import { buildUserMessageParts, handoffPending } from "./pending-delivery.js";
+export { buildUserMessageParts, sortPendingMessageRows, toPendingMessageItem } from "./pending-delivery.js";
 import { claimQueuedRun, finishOwnedRun, renewRunLease } from "./run-lease.js";
 import {
   appendTrailingUserContext,
-  attachmentWorkspacePath,
   buildSystemInstructions,
   hydrateModelMessages,
 } from "./message-mapping.js";
@@ -356,12 +359,8 @@ async function attachDynamicTrailingContext(input: {
         device.online &&
         device.deferredToolGroups.some((group) => group.name === "cobrowser"),
     );
-    const defaultWs = await getOrCreateDefaultWorkspace(input.userId);
     const workspaceSkills = await listWorkspaceSkills(
-      input.userId,
-      workspaceStorage,
-      defaultWs.storagePrefix,
-      { ensureBuiltins: true },
+      input.userId, workspaceStorage, defaultWorkspacePrefix(input.userId),
     ).catch((err) => { console.warn(`[runtime] failed to list workspace skills user=${input.userId}`, err); return []; });
     const availableSkills = filterSkillsForPrompt({
       skills: workspaceSkills,
@@ -408,6 +407,11 @@ function withConversationDispatch<T>(conversationId: string, fn: () => Promise<T
 async function executeRun(runId: string): Promise<void> {
   const run = await claimQueuedRun(runId);
   if (!run) return;
+  return executeClaimedRun(run);
+}
+
+async function executeClaimedRun(run: typeof agentRuns.$inferSelect): Promise<void> {
+  const runId = run.id;
 
   const abort = new AbortController();
   let releaseFreeSlot: (() => Promise<void>) | null = null;
@@ -548,7 +552,10 @@ async function executeRun(runId: string): Promise<void> {
       .where(eq(users.id, run.userId))
       .limit(1);
     const isDreamRun =
-      conversation.kind === "automation" && conversation.title === "Dream";
+      conversation.kind === "automation" &&
+      run.triggerSource === "cron" &&
+      run.sourceRef === "dream" &&
+      (conversation.automationKey == null || conversation.automationKey === "dream");
     const memoryDocs = isGroupChannel
       ? null
       : await getMemoryDocuments(run.userId).catch((err) => { console.warn(`[runtime] failed to load memory documents user=${run.userId}`, err); return null; });
@@ -584,6 +591,7 @@ async function executeRun(runId: string): Promise<void> {
       contextWindow,
       reasoningLevels,
       pricingOverride: override,
+      endpointPricing,
     } = await resolveChatModelCapabilities({
       credential,
       modelId,
@@ -854,8 +862,10 @@ async function executeRun(runId: string): Promise<void> {
         const { metrics, batch } = prepareCompletedStep({
           step,
           modelId,
+          isCustom,
           catalogEntry,
           pricingOverride: override,
+          endpointPricing,
           sourceProvider: credential.provider,
           getToolImages: (callId) => toolImagesByCallId.get(callId),
           userId: run.userId,
@@ -883,7 +893,7 @@ async function executeRun(runId: string): Promise<void> {
           outputTokens: metrics.outputTokens,
           cacheReadTokens: metrics.cacheReadTokens,
           cacheWriteTokens: metrics.cacheWriteTokens,
-          costUsd: metrics.costUsd,
+          costUsd: usingFreeModel ? 0 : metrics.costUsd,
           contextLimit: contextWindow ?? catalogEntry?.contextWindow ?? null,
         });
         // Persist each completed step atomically so restarts/approvals never lose prior tool steps.
@@ -925,37 +935,21 @@ async function executeRun(runId: string): Promise<void> {
             },
           ]).catch((err) => console.warn(`[runtime] failed to persist wakeup notice divider conv=${run.conversationId}`, err));
         }
-        const steeredRows = await claimPendingMessages(run.conversationId, {
-          steerOnly: true,
-        }).catch((err) => { console.warn(`[runtime] failed to claim steered messages conv=${run.conversationId}`, err); return []; });
-        const steeredModelMessages: ModelMessage[] = [];
-        if (steeredRows.length > 0) {
-          const itemsToPersist: AppendMessageInput[] = [];
-          for (const row of steeredRows) {
-            const partsJson = await buildUserMessageParts(
-              row.userId,
-              row.content,
-              Array.isArray(row.attachmentsJson) ? row.attachmentsJson : [],
-            );
-            itemsToPersist.push({ role: "user", userId: row.userId, partsJson });
-          }
-          await persistStepItems(itemsToPersist).catch((err) => {
-            console.warn("[runtime] failed to persist steered message(s)", err);
-          });
-          const rowsToHydrate = steeredRows.map((row, index) => ({
-            id: row.id,
-            conversationId: run.conversationId,
-            seq: 0,
-            role: "user" as const,
-            partsJson: itemsToPersist[index]!.partsJson,
-            supersededBySeq: null,
-            isCompactedSummary: false,
-            userId: row.userId,
-            createdAt: row.createdAt,
-            updatedAt: row.updatedAt,
-          }));
-          steeredModelMessages.push(...await hydrateModelMessages(rowsToHydrate, hydration));
-        }
+        let persistReady = true;
+        await persistChain.catch((err) => {
+          persistReady = false;
+          console.warn(`[runtime] persistChain failed before steered claim run=${runId}`, err);
+        });
+        const steeredMessages = persistReady
+          ? await flushSteeredMessages(run.conversationId, runId).catch((err) => {
+              console.warn(`[runtime] failed to flush steered messages conv=${run.conversationId} run=${runId}`, err);
+              return [] as MessageRow[];
+            })
+          : [];
+        const steeredModelMessages: ModelMessage[] =
+          steeredMessages.length > 0
+            ? await hydrateModelMessages(steeredMessages, hydration)
+            : [];
         const injectedMessages = [...freshWakeups, ...steeredModelMessages];
         let combinedMessages =
           injectedMessages.length > 0
@@ -1249,6 +1243,23 @@ async function executeRun(runId: string): Promise<void> {
   }
 }
 
+function trackRunExecution(runId: string, start: () => Promise<void>): void {
+  runWithDetachedOtelContext(() => {
+    const runPromise = start()
+      .catch((err) => console.error(`[runtime] executeRun failed run=${runId}`, err))
+      .finally(() => {
+        inFlightRunPromises.delete(runId);
+      });
+    inFlightRunPromises.set(runId, runPromise);
+  });
+}
+
+function scheduleRunExecution(runId: string): void {
+  setImmediate(() => {
+    trackRunExecution(runId, () => executeRun(runId));
+  });
+}
+
 async function enqueueRun(
   values: Omit<typeof agentRuns.$inferInsert, "id" | "status">,
 ): Promise<string> {
@@ -1258,16 +1269,7 @@ async function enqueueRun(
     status: "queued",
     ...values,
   });
-  setImmediate(() => {
-    runWithDetachedOtelContext(() => {
-      const runPromise = executeRun(runId)
-        .catch((err) => console.error(`[runtime] executeRun failed run=${runId}`, err))
-        .finally(() => {
-          inFlightRunPromises.delete(runId);
-        });
-      inFlightRunPromises.set(runId, runPromise);
-    });
-  });
+  scheduleRunExecution(runId);
   return runId;
 }
 
@@ -1346,115 +1348,90 @@ async function dispatchWakeupLocked(conversationId: string, notice?: BackgroundT
   });
 }
 
-export interface PendingMessageItem {
-  id: string;
-  content: string;
-  attachments: SendMessageInput["attachments"];
-  steer: boolean;
-  createdAt: string;
+export const QUEUED_RECOVERY_GRACE_MS = 15_000;
+
+export async function flushSteeredMessages(conversationId: string, runId: string): Promise<MessageRow[]> {
+  return (await handoffPending(conversationId, runId))?.messages ?? [];
 }
 
-export function sortPendingMessageRows<T extends { createdAt: Date; id: string }>(
-  rows: T[],
-): T[] {
-  return [...rows].sort(
-    (a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id),
-  );
+export async function drainPendingAndContinue(conversationId: string): Promise<string | null> {
+  const batch = await handoffPending(conversationId);
+  if (!batch) return null;
+  scheduleRunExecution(batch.runId);
+  return batch.runId;
 }
 
-export function toPendingMessageItem(
-  row: typeof pendingMessages.$inferSelect,
-): PendingMessageItem {
-  return {
-    id: row.id,
-    content: row.content,
-    attachments: Array.isArray(row.attachmentsJson) ? row.attachmentsJson : [],
-    steer: row.steer,
-    createdAt: row.createdAt.toISOString(),
-  };
-}
-
-export async function claimPendingMessages(
-  conversationId: string,
-  opts: { steerOnly?: boolean } = {},
-): Promise<Array<typeof pendingMessages.$inferSelect>> {
-  const conds = [
-    eq(pendingMessages.conversationId, conversationId),
-    eq(pendingMessages.status, "pending"),
-  ];
-  if (opts.steerOnly) {
-    conds.push(eq(pendingMessages.steer, true));
+/**
+ * Recover committed queued runs whose post-commit in-process dispatch never
+ * started (e.g. crash right after commit or transient claim error).
+ * Channel inbox runs are excluded because the durable inbox owns their retries.
+ */
+export async function recoverQueuedRuns(): Promise<number> {
+  const cutoff = new Date(Date.now() - QUEUED_RECOVERY_GRACE_MS);
+  const candidates = await db
+    .select({ id: agentRuns.id })
+    .from(agentRuns)
+    .where(
+      and(
+        eq(agentRuns.status, "queued"),
+        isNull(agentRuns.leaseOwner),
+        isNull(agentRuns.leaseExpiresAt),
+        isNull(agentRuns.startedAt),
+        eq(agentRuns.cancelRequested, false),
+        or(isNull(agentRuns.sourceRef), notLike(agentRuns.sourceRef, "channel:%")),
+        lt(agentRuns.createdAt, cutoff),
+      ),
+    )
+    .orderBy(asc(agentRuns.createdAt), asc(agentRuns.id))
+    .limit(50);
+  let recovered = 0;
+  for (const candidate of candidates) {
+    const claimed = await claimQueuedRun(candidate.id);
+    if (!claimed) continue;
+    recovered += 1;
+    trackRunExecution(claimed.id, () => executeClaimedRun(claimed));
   }
-  const claimed = await db
-    .update(pendingMessages)
-    .set({ status: "delivered", updatedAt: new Date() })
-    .where(and(...conds))
-    .returning();
-  return sortPendingMessageRows(claimed);
+  return recovered;
 }
 
-export async function buildUserMessageParts(
-  userId: string,
-  content: string,
-  attachments: SendMessageInput["attachments"] = [],
-): Promise<unknown[]> {
-  const userParts: unknown[] = [];
-  if (content.trim()) userParts.push({ type: "text", text: content });
-  const allowedPrefixes =
-    attachments.length > 0
-      ? (await listAccessibleWorkspacesForUser(userId)).map((ws) => ws.storagePrefix)
-      : [];
-  for (const attachment of attachments) {
-    const wsPath = attachmentWorkspacePath(attachment.storageKey, attachment.filename);
-    const image = attachment.mimeType.startsWith("image/");
-    const detail = `${wsPath} (${attachment.mimeType}, ${attachment.sizeBytes} bytes)`;
-    userParts.push({
-      type: "text",
-      text: image
-        ? `[Image attachment: ${detail} — attached inline when vision is enabled; do not call read_file on it unless you need the file on disk.]`
-        : `[File attachment: ${detail}]`,
-    });
-    if (allowedPrefixes.some((prefix) => attachment.storageKey.startsWith(`${prefix}/`))) {
-      userParts.push({
-        type: image ? "image-ref" : "file-ref",
-        storageKey: attachment.storageKey,
-        filename: attachment.filename,
-        mimeType: attachment.mimeType,
-        sizeBytes: attachment.sizeBytes,
-      });
-    }
-  }
-  return userParts;
-}
-
-async function drainPendingAndContinue(conversationId: string): Promise<void> {
-  if (await findActiveRun(conversationId)) return;
-  const claimed = await claimPendingMessages(conversationId);
-  if (claimed.length === 0) return;
-  const conversation = await findConversationById(conversationId);
-  if (!conversation) return;
-  for (const row of claimed) {
-    const parts = await buildUserMessageParts(
-      row.userId,
-      row.content,
-      Array.isArray(row.attachmentsJson) ? row.attachmentsJson : [],
+/**
+ * Recover pending messages left behind on idle conversations after a crash or
+ * transient handoff error between a run finishing and follow-up creation.
+ */
+export async function recoverOrphanedPendingMessages(): Promise<number> {
+  const activeRunExists = db
+    .select({ id: agentRuns.id })
+    .from(agentRuns)
+    .where(
+      and(
+        eq(agentRuns.conversationId, pendingMessages.conversationId),
+        inArray(agentRuns.status, ["queued", "running", "waiting_approval"]),
+      ),
     );
-    await appendMessage({
-      conversationId,
-      role: "user",
-      partsJson: parts,
-      userId: row.userId,
+  const rows = await db
+    .selectDistinct({ conversationId: pendingMessages.conversationId })
+    .from(pendingMessages)
+    .innerJoin(conversations, eq(conversations.id, pendingMessages.conversationId))
+    .where(
+      and(
+        eq(pendingMessages.status, "pending"),
+        ne(conversations.kind, "channel_mirror"),
+        notExists(activeRunExists),
+      ),
+    )
+    .orderBy(asc(pendingMessages.conversationId))
+    .limit(50);
+  let recovered = 0;
+  for (const { conversationId } of rows) {
+    const runId = await withConversationDispatch(conversationId, () =>
+      drainPendingAndContinue(conversationId),
+    ).catch((err) => {
+      console.warn(`[runtime] orphaned pending recovery failed conv=${conversationId}`, err);
+      return null;
     });
+    if (runId) recovered += 1;
   }
-  const firstPending = claimed[0]!;
-  const lastPending = claimed[claimed.length - 1]!;
-  await enqueueRun({
-    conversationId,
-    userId: firstPending.userId,
-    triggerSource: conversation.kind === "automation" ? "heartbeat" : "web",
-    modelJson: lastPending.modelJson ?? firstPending.modelJson ?? conversation.lastUsedModelJson,
-    permissionMode: conversation.permissionMode,
-  });
+  return recovered;
 }
 
 export { resolveVisionSupport, resolvePdfSupport, unwrapMcpPayload };
@@ -1474,7 +1451,6 @@ type DispatchMessageInput = {
   permissionMode?: PermissionMode;
   triggerSource?: TriggerSource;
   steer?: boolean;
-  interrupt?: boolean;
 };
 
 export function dispatchUserMessage(input: DispatchMessageInput): Promise<DispatchMessageResult> {
@@ -1546,7 +1522,6 @@ async function dispatchMessageLocked(input: DispatchMessageInput): Promise<Dispa
         attachmentsJson: input.attachments ?? [],
         modelJson: input.model ?? null,
         steer: input.steer ?? false,
-        interrupt: input.interrupt ?? false,
       })
       .returning({ id: pendingMessages.id });
     return { runId: active.id, messageId: pendingRow!.id, queued: true };
@@ -1557,21 +1532,28 @@ async function dispatchMessageLocked(input: DispatchMessageInput): Promise<Dispa
     input.content,
     input.attachments ?? [],
   );
-  const userMessage = await appendMessage({
-    conversationId: input.conversationId,
-    role: "user",
-    partsJson: userParts,
-    userId: input.userId,
-  });
-
-  const runId = await enqueueRun({
+  const { message, runId } = await enqueueWithMessage({
     conversationId: input.conversationId,
     userId: input.userId,
     triggerSource: input.triggerSource ?? "web",
     modelJson: input.model ?? conversation.lastUsedModelJson,
     permissionMode: input.permissionMode ?? conversation.permissionMode,
+  }, userParts);
+  return { runId, messageId: message.id, queued: false };
+}
+
+async function enqueueWithMessage(
+  run: Omit<typeof agentRuns.$inferInsert, "id" | "status">, partsJson: unknown[],
+) {
+  const runId = crypto.randomUUID();
+  const message = await db.transaction(async tx => {
+    const [row] = await appendMessagesInTx(tx, run.conversationId, [{ role: "user", userId: run.userId, partsJson }]);
+    if (!row) throw new Error("Cannot queue a run without its message");
+    await tx.insert(agentRuns).values({ id: runId, status: "queued", ...run });
+    return row;
   });
-  return { runId, messageId: userMessage.id, queued: false };
+  scheduleRunExecution(runId);
+  return { runId, message };
 }
 
 export async function startAutomationRun(input: {
@@ -1583,22 +1565,12 @@ export async function startAutomationRun(input: {
   model?: ModelRef | null;
   permissionMode?: PermissionMode;
 }): Promise<string> {
-  if (input.prompt) {
-    await appendMessage({
-      conversationId: input.conversationId,
-      role: "user",
-      partsJson: [{ type: "text", text: input.prompt }],
-      userId: input.userId,
-    });
-  }
-  return enqueueRun({
-    conversationId: input.conversationId,
-    userId: input.userId,
-    triggerSource: input.triggerSource,
-    sourceRef: input.sourceRef ?? null,
-    modelJson: input.model ?? null,
-    permissionMode: input.permissionMode ?? "plan",
-  });
+  const run = {
+    conversationId: input.conversationId, userId: input.userId, triggerSource: input.triggerSource,
+    sourceRef: input.sourceRef ?? null, modelJson: input.model ?? null, permissionMode: input.permissionMode ?? "plan",
+  };
+  if (!input.prompt) return enqueueRun(run);
+  return (await enqueueWithMessage(run, [{ type: "text", text: input.prompt }])).runId;
 }
 
 export async function startChannelRun(input: {

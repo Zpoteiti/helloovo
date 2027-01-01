@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { api } from "./lib/api";
 import { conversationList } from "./lib/conversations";
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation } from "react-router";
 import { RefreshCw } from "lucide-react";
@@ -73,6 +74,19 @@ function AuthGate() {
   useEffect(() => {
     if (needsLayout) void client.prefetchQuery(conversationList);
   }, [client, needsLayout]);
+  const userId = me?.user.id;
+  useEffect(() => {
+    if (!userId) return;
+    // One explicit, idempotent provisioning request per sign-in. Browsing
+    // files and constructing an Agent prompt never install or upgrade tools.
+    void client.fetchQuery({
+      queryKey: ["builtinSetup", userId], queryFn: api.initializeSkills, staleTime: Infinity, retry: 1,
+    }).then(async result => {
+      if (result.changed) await Promise.all(["skills", "files", "computer"].map(
+        key => client.invalidateQueries({ queryKey: [key] }),
+      ));
+    }).catch(error => console.warn("[skills] provisioning failed", error));
+  }, [client, userId]);
   if (isLoading) return <FullScreenLoading />;
   if (isUnauthorized) {
     const returnTo = `${location.pathname}${location.search}`;

@@ -106,14 +106,14 @@ export function WorkspaceFileList({ place, places, entries, selectedPath, owns, 
       {entries.map(file => {
         const shared = file.folderId && places.find(p => p.id === file.folderId);
         const isFolder = file.type === "folder";
-        const [Icon, tone] = file.shortcut === "settings" ? [FileJson, "text-accent"] as const :
-          file.shortcut ? [Folder, "fill-accent/15 text-accent"] as const : file.folderId ? [FolderSymlink, "text-accent"] as const :
+        const [Icon, tone] = file.systemEntry === "settings" ? [FileJson, "text-accent"] as const :
+          file.systemEntry ? [Folder, "fill-accent/15 text-accent"] as const : file.folderId ? [FolderSymlink, "text-accent"] as const :
           isFolder ? [Folder, "fill-amber-400/20 text-amber-500 dark:text-amber-400"] as const : fileIcon(file.name);
         const modified = file.updatedAt ? formatDateTime(file.updatedAt, null, lang) : "";
         const detail = shared ? [shared.ownerName, shared.readOnly ? t("workspace.readOnly") : t("computer.canEdit")].filter(Boolean).join(" · ")
-          : [modified, isFolder || file.shortcut ? "" : formatBytes(file.size)].filter(Boolean).join(" · ");
-        const active = (!file.shortcut && file.path === selectedPath) || file === entry;
-        return <li key={file.shortcut ? "shortcut:" + file.shortcut : "file:" + file.path} className={cn("group relative min-w-0 hover:bg-surface2/60 focus-within:bg-surface2/60",
+          : [modified, isFolder || file.systemEntry ? "" : formatBytes(file.size)].filter(Boolean).join(" · ");
+        const active = (!file.systemEntry && file.path === selectedPath) || file === entry;
+        return <li key={file.path} className={cn("group relative min-w-0 hover:bg-surface2/60 focus-within:bg-surface2/60",
           grid && "rounded-xl border border-border bg-surface", active && "bg-accent/10")}
           onContextMenu={e => { e.preventDefault(); setMenu({ entry: file, x: e.clientX, y: e.clientY }); }}>
           <button type="button" onClick={() => onOpen(file)} title={file.name}
@@ -128,7 +128,7 @@ export function WorkspaceFileList({ place, places, entries, selectedPath, owns, 
             </span>
             {!grid && <>
               <span className="hidden w-36 shrink-0 truncate text-xs text-muted @lg/list:block">{modified || "—"}</span>
-              <span className="hidden w-20 shrink-0 text-right text-xs text-muted tabular-nums @lg/list:block">{isFolder || file.shortcut ? "—" : formatBytes(file.size)}</span>
+              <span className="hidden w-20 shrink-0 text-right text-xs text-muted tabular-nums @lg/list:block">{isFolder || file.systemEntry ? "—" : formatBytes(file.size)}</span>
             </>}
           </button>
           <button type="button" aria-label={t("workspace.moreActions") + " · " + file.name} aria-haspopup="menu"
@@ -142,9 +142,9 @@ export function WorkspaceFileList({ place, places, entries, selectedPath, owns, 
     </ul>
     {menu && entry && <EntryMenu menu={menu} close={close}>
       <button role="menuitem" className={item} onClick={() => onOpen(entry)}>
-        {folder ? <FolderOpen /> : <FileText />}{folder ? t("workspace.openFolder") : entry.shortcut === "settings" ? t("computer.openSettings") : t("workspace.previewFile")}
+        {folder ? <FolderOpen /> : <FileText />}{folder ? t("workspace.openFolder") : entry.systemEntry === "settings" ? t("computer.openSettings") : t("workspace.previewFile")}
       </button>
-      {folder && !readOnly && !entry.shortcut && !entry.folderId && owns && <>
+      {folder && !readOnly && !entry.systemEntry && !entry.folderId && owns && <>
         {action("share", t("computer.share"), <Share2 />)}
         {action("move", t("computer.move"), <Pencil />)}
         {action("delete", t("computer.deleteFolder"), <Trash2 />)}
@@ -153,7 +153,7 @@ export function WorkspaceFileList({ place, places, entries, selectedPath, owns, 
         {action("link", linked.folder.entryPath ? t("computer.moveLink") : t("computer.addLink"), <FolderUp />)}
         {linked.folder.entryPath && action("unlink", t("computer.removeLink"), <Link2Off />)}
       </>}
-      {!folder && !entry.shortcut && place && <>
+      {!folder && !entry.systemEntry && place && <>
         {canAsk && action("ask", t("workspace.askOvo"), <Sparkles />)}
         <a role="menuitem" className={item} href={api.getFileRawUrl(place.id, entry.path, true)}><Download />{t("workspace.downloadFile")}</a>
         {!readOnly && action("delete", t("workspace.deleteFile"), <Trash2 />)}

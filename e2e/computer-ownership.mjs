@@ -42,6 +42,8 @@ export async function checkComputerOwnership({ db, schema, send, personal, conte
 
   const disk = async () => (await get("computer?usage=1")).storage;
   const root = await personal(userId);
+  await send(userId, "POST", "skills/builtin/initialize", {});
+  assert.deepEqual(await send(userId, "POST", "skills/builtin/initialize", {}), { changed: false });
   // An edited official skill takes almost no space. Restoring its full text must honor the same limit.
   await send(userId, "PATCH", "skills/documents", { content: "Edited." });
   const before = await disk(), spare = 8;

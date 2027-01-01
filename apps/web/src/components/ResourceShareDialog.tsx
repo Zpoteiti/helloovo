@@ -24,12 +24,41 @@ const ROLE_OPTIONS_BY_TYPE: Record<
   provider_credential: ["operator", "viewer"],
 };
 
+export async function saveResourceShares(params: {
+  resourceType: ShareableResourceType;
+  resourceId: string;
+  ensureResourceId?: () => Promise<string>;
+  draft: ReadonlyArray<Pick<ResourceShareEntry, "targetType" | "targetId" | "role">>;
+  getShares: typeof api.getResourceShares;
+  putShares: typeof api.putResourceShares;
+}): Promise<
+  | { status: "noop" }
+  | { status: "conflict"; id: string; shares: ResourceShareEntry[] }
+  | { status: "saved"; id: string; shares: ResourceShareEntry[] }
+> {
+  const sharesInput = params.draft.map((item) => ({
+    targetType: item.targetType,
+    targetId: item.targetId,
+    role: item.role,
+  }));
+  let id = params.resourceId;
+  if (!id) {
+    if (!params.ensureResourceId || sharesInput.length === 0) return { status: "noop" };
+    id = await params.ensureResourceId();
+    const existing = await params.getShares(params.resourceType, id);
+    if (existing.length > 0) return { status: "conflict", id, shares: existing };
+  }
+  const { shares } = await params.putShares(params.resourceType, id, sharesInput);
+  return { status: "saved", id, shares };
+}
+
 export function ResourceShareDialog({
   open,
   onClose,
   resourceType,
   resourceId,
   resourceName,
+  ensureResourceId,
   onSaved,
 }: {
   open: boolean;
@@ -37,6 +66,7 @@ export function ResourceShareDialog({
   resourceType: ShareableResourceType;
   resourceId: string;
   resourceName: string;
+  ensureResourceId?: () => Promise<string>;
   onSaved?: () => void;
 }) {
   const { t, lang } = useI18n();
@@ -45,11 +75,15 @@ export function ResourceShareDialog({
   const roles = ROLE_OPTIONS_BY_TYPE[resourceType];
 
   const [edits, setEdits] = useState<ResourceShareEntry[]>();
+  const [resolvedId, setResolvedId] = useState("");
   const [targetType, setTargetType] = useState<"org" | "org_group" | "user">("org");
   const [targetId, setTargetId] = useState("");
   const [role, setRole] = useState<"viewer" | "editor" | "operator" | "admin">(roles[0]!);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const effectiveId = resourceId || resolvedId;
+  const needsEnsure = !effectiveId && Boolean(ensureResourceId);
 
   const targetsQuery = useQuery({
     queryKey: ["shareTargets"],
@@ -59,16 +93,17 @@ export function ResourceShareDialog({
   });
 
   const sharesQuery = useQuery({
-    queryKey: ["shares", resourceType, resourceId],
-    queryFn: () => api.getResourceShares(resourceType, resourceId),
-    enabled: open && Boolean(resourceId),
+    queryKey: ["shares", resourceType, effectiveId],
+    queryFn: () => api.getResourceShares(resourceType, effectiveId),
+    enabled: open && Boolean(effectiveId),
     retry: false,
   });
 
   const draft = edits ?? sharesQuery.data ?? [];
-  const ready = sharesQuery.isSuccess && !sharesQuery.isFetching;
+  const ready = needsEnsure || (sharesQuery.isSuccess && !sharesQuery.isFetching);
   useEffect(() => {
     setEdits(undefined);
+    setResolvedId("");
   }, [open, resourceType, resourceId]);
 
   useEffect(() => {
@@ -116,21 +151,31 @@ export function ResourceShareDialog({
   };
 
   const handleSave = async () => {
+    if (saving || !ready) return;
     setSaving(true);
     setError(null);
     try {
-      const { shares } = await api.putResourceShares(
+      const result = await saveResourceShares({
         resourceType,
-        resourceId,
-        draft.map((item) => ({
-          targetType: item.targetType,
-          targetId: item.targetId,
-          role: item.role,
-        })),
-      );
-      const queryKey = ["shares", resourceType, resourceId];
+        resourceId: effectiveId,
+        ensureResourceId,
+        draft,
+        getShares: api.getResourceShares,
+        putShares: (kind, id, shares) => api.putResourceShares(kind, id, shares, needsEnsure),
+      });
+      if (result.status === "noop") {
+        onClose();
+        return;
+      }
+      const queryKey = ["shares", resourceType, result.id];
       await queryClient.cancelQueries({ queryKey });
-      queryClient.setQueryData(queryKey, shares);
+      queryClient.setQueryData(queryKey, result.shares);
+      if (result.status === "conflict") {
+        setResolvedId(result.id);
+        setEdits(undefined);
+        setError(t("computer.shareConflict"));
+        return;
+      }
       onSaved?.();
       onClose();
     } catch (err) {
@@ -161,7 +206,7 @@ export function ResourceShareDialog({
           <Button variant="ghost" onClick={onClose} disabled={saving}>
             {zh ? "取消" : "Cancel"}
           </Button>
-          <Button variant="primary" onClick={() => void handleSave()} disabled={saving || !ready}>
+          <Button variant="primary" onClick={() => void handleSave()} disabled={saving || !ready || (needsEnsure && draft.length === 0)}>
             {saving ? <Spinner className="h-3.5 w-3.5" /> : <Share2 className="h-3.5 w-3.5" />}
             {zh ? "保存" : "Save"}
           </Button>

@@ -37,7 +37,7 @@ function makeFakeSandbox() {
 }
 
 describe("workspace path normalization for cloud write/edit and sandbox mirror", () => {
-  it("routes /workspaces/default and /workspaces/<slug> properly, blocks unmounted /workspaces/*, and enforces read-only", async () => {
+  it("routes /home/ovo and /workspaces/<slug> properly, blocks unmounted /workspaces/*, and enforces read-only", async () => {
     const { storage, map } = makeFakeStorage();
     const mirrored: Array<{ relPath: string; content: string; storagePrefix?: string }> = [];
     const tools = createFrozenTools({
@@ -53,7 +53,7 @@ describe("workspace path normalization for cloud write/edit and sandbox mirror",
           name: "Default",
           ownerUserId: "u1",
           storagePrefix: "users/u1/ws",
-          mountPath: "/workspaces/default",
+          mountPath: "/home/ovo",
           writable: true,
           isDefault: true,
         },
@@ -91,7 +91,7 @@ describe("workspace path normalization for cloud write/edit and sandbox mirror",
     });
 
     const writeRes = await (tools.write_file as any).execute(
-      { ovo_target_device: "cloud", path: "/workspaces/default/ibkr-docs/fetch_docs.py", content: "print(1)\n" },
+      { ovo_target_device: "cloud", path: "/home/ovo/ibkr-docs/fetch_docs.py", content: "print(1)\n" },
       { toolCallId: "tc1", abortSignal: new AbortController().signal },
     );
     expect(writeRes).toEqual({
@@ -107,7 +107,7 @@ describe("workspace path normalization for cloud write/edit and sandbox mirror",
     });
 
     const editRes = await (tools.edit_file as any).execute(
-      { ovo_target_device: "cloud", path: "/workspaces/default/ibkr-docs/fetch_docs.py", old_text: "1", new_text: "2" },
+      { ovo_target_device: "cloud", path: "/home/ovo/ibkr-docs/fetch_docs.py", old_text: "1", new_text: "2" },
       { toolCallId: "tc2", abortSignal: new AbortController().signal },
     );
     expect(editRes).toEqual({
@@ -162,7 +162,7 @@ describe("workspace path normalization for cloud write/edit and sandbox mirror",
         workspaceId: "ws-def",
         name: "Default",
         storagePrefix: "users/u1/ws",
-        mountPath: "/workspaces/default",
+        mountPath: "/home/ovo",
         writable: true,
         isDefault: true,
       },
@@ -176,10 +176,10 @@ describe("workspace path normalization for cloud write/edit and sandbox mirror",
       },
     ]);
     await session.pullAll();
-    await session.mirrorWrite("users/u1/ws", "/workspaces/default/ibkr-docs/fetch_docs.py", "print(1)\n");
+    await session.mirrorWrite("users/u1/ws", "/home/ovo/ibkr-docs/fetch_docs.py", "print(1)\n");
     await session.mirrorWrite("users/u1/blender", "/workspaces/blender-skills/SKILL.md", "# Blender\n");
     expect(writes).toEqual([
-      { path: "/workspaces/default/ibkr-docs/fetch_docs.py", content: "print(1)\n" },
+      { path: "/home/ovo/ibkr-docs/fetch_docs.py", content: "print(1)\n" },
       { path: "/workspaces/blender-skills/SKILL.md", content: "# Blender\n" },
     ]);
   });

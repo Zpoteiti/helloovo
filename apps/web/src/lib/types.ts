@@ -244,7 +244,6 @@ export interface MessagesResponse {
   activeRunId?: string | null;
   lastUsedModel?: ModelRef | null;
   permissionMode?: PermissionMode;
-  allowOthersPersonalResources?: boolean;
   kind?: string;
   conversation?: Conversation;
 }
@@ -264,6 +263,11 @@ export interface ProviderCredentialEndpoint {
   supportsVision: boolean;
   contextWindow: number | null;
   reasoningLevels: ConcreteReasoningTier[] | null;
+  inputCostPerMillion?: number | null;
+  outputCostPerMillion?: number | null;
+  cacheReadCostPerMillion?: number | null;
+  cacheWriteCostPerMillion?: number | null;
+  customPricingUpdatedAt?: string | null;
   dailyTokenLimit?: number;
   dailyTokensUsed?: number;
 }
@@ -387,7 +391,7 @@ export interface Workspace {
 }
 
 export interface FileEntry {
-  shortcut?: "ovo" | "skills" | "settings";
+  systemEntry?: "directory" | "settings";
   name: string;
   folderId?: string;
   etag?: string;
@@ -467,7 +471,7 @@ export interface McpServer {
   createdAt?: string | null;
 }
 
-export interface Skill extends Pick<SkillSummary, "builtinStatus" | "supportingFiles" | "supportingFileCount"> {
+export interface Skill extends Pick<SkillSummary, "etag" | "builtinStatus" | "supportingFiles" | "supportingFileCount"> {
   id?: string;
   name: string;
   description?: string | null;
@@ -476,6 +480,13 @@ export interface Skill extends Pick<SkillSummary, "builtinStatus" | "supportingF
   source?: "builtin" | "user" | "agent" | string | null;
   content?: string | null;
   enabled?: boolean;
+}
+
+export interface SkillDetailResponse extends Skill {
+  body?: string;
+  path?: string;
+  etag?: string;
+  frontmatterError?: string;
 }
 
 export interface OrgMember {
@@ -670,7 +681,7 @@ export interface UsageResponse {
 
 export interface MemoryVersion {
   id?: string;
-  doc?: string;
+  docKey: "MEMORY.md";
   version: number;
   createdAt?: string | null;
   preview?: string | null;

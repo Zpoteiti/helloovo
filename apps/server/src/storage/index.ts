@@ -64,7 +64,7 @@ export interface WorkspaceStorage {
   /** Scan large prefixes without retaining every page of metadata. */
   listPages?(prefix: string, opts?: ListOptions): AsyncIterable<StoredObject[]>;
   read(key: string): Promise<Buffer | null>;
-  readWithMeta?(key: string): Promise<{ data: Buffer; etag?: string } | null>;
+  readWithMeta?(key: string): Promise<{ data: Buffer; etag?: string; contentType?: string } | null>;
   write(
     key: string,
     data: Uint8Array | Buffer | string,
@@ -247,7 +247,7 @@ export class S3WorkspaceStorage implements WorkspaceStorage {
     return (await this.readWithMeta(key))?.data ?? null;
   }
 
-  async readWithMeta(key: string): Promise<{ data: Buffer; etag?: string } | null> {
+  async readWithMeta(key: string): Promise<{ data: Buffer; etag?: string; contentType?: string } | null> {
     const safeKey = sanitizeStorageKey(key);
     try {
       const response = await this.client.send(
@@ -272,7 +272,7 @@ export class S3WorkspaceStorage implements WorkspaceStorage {
         const bytes = await body.transformToByteArray();
         data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       }
-      return { data, etag: response.ETag?.replace(/^"+|"+$/g, "") || undefined };
+      return { data, contentType: response.ContentType, etag: response.ETag?.replace(/^"+|"+$/g, "") || undefined };
     } catch (error) {
       const name = (error as { name?: string }).name;
       if (name === "NoSuchKey" || name === "NotFound") return null;

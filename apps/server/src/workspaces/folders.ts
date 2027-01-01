@@ -1,5 +1,6 @@
+import { isHomeFile, FolderPathSchema, type FolderInfo } from "@helloovo/shared";
+import { invalidateFileChanges } from "../skills/registry.js";
 import { and, eq, inArray } from "drizzle-orm";
-import { FolderPathSchema, type FolderInfo } from "@helloovo/shared";
 import { evictSandboxesForWorkspace } from "../agent/sandbox-registry.js";
 import { deleteWorkspaceArchiveCache, invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
 import { db } from "../db/index.js";
@@ -7,7 +8,7 @@ import { folderEntries, resourceShares, sharedFolders, workspaces } from "../db/
 import { AccessDeniedError, listAccessibleFoldersForUser, ResourceNotFoundError } from "../security/access.js";
 import { sanitizeStorageKey, StoragePathError, workspaceStorage, type StoredObject, type WorkspaceStorage } from "../storage/index.js";
 import { withWorkspaceMutation } from "../storage/quota.js";
-import { getOrCreateDefaultWorkspace } from "./default.js";
+import { getOrCreateDefaultWorkspace, isDefaultWorkspace } from "./default.js";
 import { assertFolderAccess, FolderConflictError, folderTree, sameFileRoot, within } from "./folder-access.js";
 import { withOwnerLocks } from "./folder-grants.js";
 
@@ -15,6 +16,10 @@ function folderPath(value: string) {
   const parsed = FolderPathSchema.safeParse(value);
   if (!parsed.success) throw new StoragePathError("Choose a regular folder relative to your personal files.");
   return parsed.data;
+}
+
+function requireOrdinary(path: string) {
+  if (!isHomeFile(path)) throw new StoragePathError("That directory belongs to the computer environment.");
 }
 
 async function ownRoot(userId: string, workspaceId: string) {
@@ -32,6 +37,15 @@ export async function listOwnedFolders(userId: string): Promise<FolderInfo[]> {
     .from(sharedFolders).innerJoin(workspaces, eq(workspaces.id, sharedFolders.workspaceId))
     .where(eq(workspaces.ownerUserId, userId)).orderBy(sharedFolders.path);
   return rows.map((r) => describe(r.id, r.workspaceId, r.path));
+}
+
+export async function getOwnedFolder(userId: string, workspaceId: string, rawPath: string): Promise<FolderInfo | null> {
+  const path = folderPath(rawPath);
+  const root = await ownRoot(userId, workspaceId);
+  if (isDefaultWorkspace(root)) requireOrdinary(path);
+  const [row] = await db.select({ id: sharedFolders.id, workspaceId: sharedFolders.workspaceId, path: sharedFolders.path })
+    .from(sharedFolders).where(and(eq(sharedFolders.workspaceId, root.id), eq(sharedFolders.path, path))).limit(1);
+  return row ? describe(row.id, row.workspaceId, row.path) : null;
 }
 
 type Tree = Awaited<ReturnType<typeof folderTree>>;
@@ -70,6 +84,7 @@ export async function ensureFolder(userId: string, workspaceId: string, rawPath:
       sourceId = source.workspaceId;
     }
     const root = await ownRoot(owner, sourceId);
+    if (isDefaultWorkspace(root)) requireOrdinary(path);
     const tree = await folderTree(root);
     checkFolderDestination(tree, path, true);
     const prior = tree.sources.find((r) => r.path === path);
@@ -83,6 +98,7 @@ export async function ensureFolder(userId: string, workspaceId: string, rawPath:
 
 export async function setFolderEntry(userId: string, folderId: string, raw: string | null) {
   const path = raw === null ? null : folderPath(raw);
+  if (path) requireOrdinary(path);
   const [prior] = await listAccessibleFoldersForUser(userId, db, folderId);
   if (!prior) throw new ResourceNotFoundError("Shared folder not found.");
   const changed = await withOwnerLocks([userId, prior.ownerUserId], async () => {
@@ -109,6 +125,7 @@ export async function deleteEmptyFolder(userId: string, workspaceId: string, raw
   const path = folderPath(rawPath);
   const { id, prefix } = await withWorkspaceMutation(userId, async () => {
     const root = await ownRoot(userId, workspaceId);
+    if (isDefaultWorkspace(root)) requireOrdinary(path);
     const tree = await folderTree(root);
     const record = tree.sources.find((r) => r.path === path);
     if (!record) throw new ResourceNotFoundError("Folder not found.");
@@ -168,12 +185,19 @@ export async function moveObjects<T>(
 }
 
 export async function moveFolder(userId: string, workspaceId: string, rawPath: string, rawTo: string): Promise<FolderInfo> {
+  return (await moveFolderTree(userId, workspaceId, rawPath, rawTo)).folder;
+}
+
+/** Both file_transfer and the file manager use one owner-locked rename. */
+export async function moveFolderTree(userId: string, workspaceId: string, rawPath: string, rawTo: string) {
   const path = folderPath(rawPath), to = folderPath(rawTo);
   if (within(path, to) || within(to, path)) throw new FolderConflictError("Source and destination overlap.");
   const change = await withWorkspaceMutation(userId, async () => {
     const root = await ownRoot(userId, workspaceId);
+    if (isDefaultWorkspace(root)) requireOrdinary(path);
     const tree = await folderTree(root);
     checkFolderDestination(tree, path, true);
+    if (isDefaultWorkspace(root)) requireOrdinary(to);
     checkFolderDestination(tree, to);
     const moved = tree.sources.filter((r) => within(r.path, path));
     const aliases = tree.entries.filter((r) => within(r.path, path));
@@ -184,6 +208,7 @@ export async function moveFolder(userId: string, workspaceId: string, rawPath: s
       if (grant) throw new FolderConflictError("Moving across a shared boundary would change access. Copy individual files explicitly.");
     }
     const source = root.storagePrefix + "/" + path, target = root.storagePrefix + "/" + to;
+    if (await workspaceStorage.exists(source)) throw new FolderConflictError("The source is a file.");
     const objects = await workspaceStorage.list(source, { limit: Number.MAX_SAFE_INTEGER });
     if (!objects.length && !moved.length && !aliases.length) throw new ResourceNotFoundError("Folder not found.");
     await checkStorageDestination(root.storagePrefix, to);
@@ -202,17 +227,19 @@ export async function moveFolder(userId: string, workspaceId: string, rawPath: s
     });
     try {
       const outcome = await moveObjects(workspaceStorage, objects, source, target, commit);
-      return { ...outcome, moved, aliases, prefix: root.storagePrefix };
+      return { ...outcome, moved, aliases, prefix: root.storagePrefix,
+        transferredFiles: objects.length, transferredBytes: objects.reduce((n, item) => n + item.size, 0) };
     } finally {
-      await invalidateWorkspaceArchive(root.storagePrefix);
+      await invalidateFileChanges(userId, workspaceStorage, root.storagePrefix, [path, to]);
     }
   });
-  await evictSandboxesForWorkspace(workspaceId);
+  // File edits and ordinary renames are refreshed by generation. Only a
+  // changed grant or shortcut invalidates another computer's mount topology.
   for (const row of change.moved) {
     await evictSandboxesForWorkspace(row.id);
     await deleteWorkspaceArchiveCache(change.prefix + "/" + row.path, workspaceStorage);
   }
   for (const row of change.aliases) await evictSandboxesForWorkspace(row.id, { onlyUserIds: new Set([userId]) });
   if (change.remaining) throw new FolderConflictError("Folder moved. Some original files remain because they changed or could not be removed.");
-  return change.result;
+  return { folder: change.result, transferredFiles: change.transferredFiles, transferredBytes: change.transferredBytes };
 }

@@ -1,3 +1,4 @@
+import { CLOUD_HOME, ENVIRONMENT_ROOTS, SKILLS_DIR, isSkillPath, SKILL_METADATA } from "@helloovo/shared";
 import path from "node:path";
 import { globToRegExp } from "../lib/glob.js";
 import type { SandboxInstance } from "./sandbox.js";
@@ -137,7 +138,7 @@ export function formatWebFetchResult(
 }
 
 /**
- * Determine which normally-skipped directories (`NOISE_DIRS` and root `skills/`)
+ * Determine which normally-skipped directories (`NOISE_DIRS` and root `.ovo/skills/`)
  * were explicitly requested via `path` or a glob/include pattern.
  */
 export function getRequestedNoiseDirs(
@@ -149,11 +150,12 @@ export function getRequestedNoiseDirs(
     if (!raw) return;
     const clean = raw.trim().replace(/\\/g, "/").replace(/^\.?\//, "").replace(/^\/+/, "");
     if (!clean) return;
+    if (isSkillPath(clean)) allowed.add(SKILLS_DIR);
     const parts = clean.split("/");
     for (let i = 0; i < parts.length; i += 1) {
       const seg = parts[i]!;
       if (!seg || /[*?[\]{}]/.test(seg)) break;
-      if (NOISE_DIRS.has(seg) || (i === 0 && seg === "skills")) {
+      if (NOISE_DIRS.has(seg)) {
         allowed.add(seg);
       }
     }
@@ -169,7 +171,7 @@ export function isNoiseWorkspacePath(
 ): boolean {
   const segments = relPath.split("/").filter(Boolean);
   if (segments.length === 0) return false;
-  if (segments[0] === "skills" && !allowDirs?.has("skills")) {
+  if (isSkillPath(relPath) && !allowDirs?.has(SKILLS_DIR)) {
     return true;
   }
   for (const seg of segments) {
@@ -394,6 +396,7 @@ export function shellSingleQuote(value: string): string {
 }
 
 export function buildRgCommand(options: {
+  workingDirectory?: string;
   pattern: string;
   subPath?: string;
   include?: string;
@@ -425,11 +428,13 @@ export function buildRgCommand(options: {
       args.push("-g", `!**/${dir}/**`, "-g", `!${dir}/**`);
     }
   }
-  if (!options.allowDirs?.has("skills")) {
-    args.push("-g", "!skills/**");
-  }
   if (options.include && options.include.trim()) {
     args.push("-g", options.include.trim());
+  }
+  if (!options.workingDirectory || options.workingDirectory === CLOUD_HOME) {
+    for (const name of ENVIRONMENT_ROOTS) args.push("-g", "!/" + name, "-g", "!/" + name + "/**");
+    if (!options.allowDirs?.has(SKILLS_DIR)) args.push("-g", "!/.ovo/**");
+    else for (const name of [".ovo/settings.json", ...SKILL_METADATA]) args.push("-g", "!/" + name);
   }
   args.push("--", options.pattern);
   args.push(options.subPath ? options.subPath : ".");
@@ -527,7 +532,7 @@ export async function tryGrepViaWarmSandbox(
   try {
     const command = buildRgCommand(options);
     const res = await sandbox.exec(command, {
-      workingDirectory: options.workingDirectory ?? "/workspaces/default",
+      workingDirectory: options.workingDirectory ?? CLOUD_HOME,
       timeoutSeconds: options.timeoutSeconds ?? 15,
     });
     if (res.timedOut) return null;

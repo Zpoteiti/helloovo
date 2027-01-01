@@ -1,3 +1,4 @@
+import { upgradeCloudHomes } from "./workspaces/upgrade-home.js";
 import { serve } from "@hono/node-server";
 import { WebSocketServer } from "ws";
 import { app } from "./app.js";
@@ -15,12 +16,11 @@ import { interruptBackgroundTasksForShutdown, reapStaleBackgroundTasks } from ".
 import {
   interruptActiveRunsForShutdown,
   releaseOwnedRunLeases,
-  reapStaleRuns,
 } from "./agent/runtime.js";
+import { runReaperTask } from "./scheduler/tasks.js";
 import { createSandboxProvider } from "./agent/sandbox.js";
 import { computerKey, checkMountAccess, type ComputerScope } from "./agent/computer-scope.js";
 import { privateHome } from "./agent/computer-home.js";
-import { invalidateSkillsIndex } from "./skills/registry.js";
 import { SandboxSyncSession } from "./agent/sandbox-sync.js";
 import {
   setBeforeIdleKillHook,
@@ -92,7 +92,6 @@ if (warmSandboxProvider.connect) {
           shareBaseline: true, userId: record.userId, assertAccess,
         });
         const pushed = await sync.pushAll();
-        if (pushed.skillsChanged) await invalidateSkillsIndex(scope.userId, workspaceStorage, scope.workspacePrefix);
         if (pushed.incomplete) throw new Error("Idle computer still has unsaved changes");
         if (home?.current && !await home.current(handle, scope)) return "retire";
         try {
@@ -115,7 +114,10 @@ if (config.databaseUrl) {
   try {
     // Drizzle reads the latest migration before starting its transaction.
     // Booting several API replicas on an empty database must serialize that read too.
-    await withRedisLock("ovo:db:migrate", runMigrations, { renew: true, waitMs: 300_000 });
+    await withRedisLock("ovo:db:migrate", async verify => {
+      await runMigrations();
+      await upgradeCloudHomes(verify);
+    }, { renew: true, waitMs: 300_000 });
     console.log("[db] migrations applied");
     const freeStatus = await syncGlobalFreeProviderFromEnv();
     if (freeStatus.synced > 0) {
@@ -181,11 +183,7 @@ void channelManager
   })
   .finally(() => {
     if (config.databaseUrl) {
-      void reapStaleRuns()
-        .then((count) => {
-          if (count > 0) console.log(`[runs] reaped/resumed ${count} interrupted run(s)`);
-        })
-        .catch(() => 0);
+      void runReaperTask().catch(err => console.warn("[runs] startup recovery failed", err));
     }
   });
 

@@ -1,11 +1,11 @@
+import { CLOUD_HOME, CLOUD_TARGET, parseComputerTarget } from "@helloovo/shared";
 import { setTimeout as delay } from "node:timers/promises";
 import { eq } from "drizzle-orm";
-import { CLOUD_TARGET, parseComputerTarget } from "@helloovo/shared";
 import { db } from "../db/index.js";
 import { backgroundTasks } from "../db/schema.js";
 import {
   BACKGROUND_EXEC_TIMEOUT_MS, BG_EXEC_LOG_PREVIEW_BYTES, BG_EXEC_LOG_TAIL_BYTES,
-  backgroundExecLogRelPath, backgroundExecWorkspaceLogPath, checkDueBackgroundTaskNotifications,
+  backgroundExecLogRelPath, checkDueBackgroundTaskNotifications,
   clampNotifyAfterSeconds, extractUtf8Tail, registerBackgroundTask, reserveBackgroundTaskSlot,
   setBackgroundTaskNotifyTimer, trackTaskCompletion, unregisterBackgroundTask,
 } from "./background-tasks.js";
@@ -13,7 +13,6 @@ import { saveToolArtifact } from "./computer-files.js";
 import { unwrapMcpPayload } from "./execution-helpers.js";
 import type { ManagedSandbox } from "./managed-sandbox.js";
 import { createLiveOutputTail } from "./sandbox.js";
-import { SANDBOX_DEFAULT_MOUNT_PATH } from "./sandbox-sync.js";
 import { commandOutcome, settleTask, type CommandExit, type TaskOutcome } from "./task-completion.js";
 import { formatKeepEndsPreview } from "./tool-output-persistence.js";
 import type { ToolContext } from "./tools.js";
@@ -58,7 +57,6 @@ export function createBackgroundExec(
         ? new Date(Date.now() + notifyAfterSeconds * 1000)
         : null;
     const logRelPath = backgroundExecLogRelPath(taskId);
-    const workspaceLogPath = backgroundExecWorkspaceLogPath(taskId);
     const commandSummary = execInput.command.trim().replace(/\s+/g, " ").slice(0, 200);
     const reserved = await reserveBackgroundTaskSlot({
       taskId,
@@ -117,7 +115,7 @@ export function createBackgroundExec(
       if (summaryText.length > 0 && !isGroupChannel) {
         try {
           await saveToolArtifact({ storage, workspacePrefix, computer }, logRelPath, summaryText);
-          savedLogPath = workspaceLogPath;
+          savedLogPath = logRelPath;
         } catch (err) {
           console.warn(`[tasks] failed to persist bg exec log task=${taskId}`, err);
           savedLogPath = null;
@@ -186,7 +184,7 @@ export function createBackgroundExec(
           const execCall = execInput.adopted
             ? execInput.adopted.promise
             : sbx.exec(execInput.command, {
-                workingDirectory: execInput.cwd ?? SANDBOX_DEFAULT_MOUNT_PATH,
+                workingDirectory: execInput.cwd ?? CLOUD_HOME,
                 timeoutSeconds: Math.ceil(timeoutMs / 1000),
                 signal: taskAbort.signal,
                 onStdout: liveOutput.appendStdout,
@@ -307,11 +305,11 @@ export function createBackgroundExec(
       ok: true,
       taskId,
       status: "running" as const,
-      ...(!isGroupChannel && { logPath: workspaceLogPath }),
+      ...(!isGroupChannel && { logPath: logRelPath }),
       ...(notifyAt ? { notifyAt: notifyAt.toISOString() } : {}),
       note: "The task is running. Continue other work until the automatic notification." +
         (notifyAt ? " Progress check in " + notifyAfterSeconds + " seconds." : "") +
-        (!isGroupChannel ? " Log destination is " + workspaceLogPath + "." : ""),
+        (!isGroupChannel ? " Read the log with read_file on cloud at " + logRelPath + "." : ""),
     };
   };
 }

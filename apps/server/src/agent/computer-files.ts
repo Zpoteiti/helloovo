@@ -1,18 +1,18 @@
+import { CLOUD_HOME, parseCloudPath, isPlatformArtifact, isHomeFile, SKILLS_DIR } from "@helloovo/shared";
 import { isUtf8 } from "node:buffer";
 import { getRedisClient } from "../infra/redis.js";
 import { sha256Hex } from "../lib/crypto.js";
-import { invalidateSkillsIndex, shouldInvalidateSkillsForPath } from "../skills/registry.js";
+import { invalidateFileChanges } from "../skills/registry.js";
 import { assertWorkspaceQuota, withWorkspaceMutation } from "../storage/quota.js";
 import { sanitizeStorageKey } from "../storage/index.js";
 import { assertFolderWrite, resolveFolderEntry, type FileRoot } from "../workspaces/folder-access.js";
 import { applySmartEdit } from "./edit-format.js";
-import { SANDBOX_DEFAULT_MOUNT_PATH } from "./sandbox-sync.js";
 import type { ToolContext } from "./tools.js";
-import { invalidateWorkspaceArchive } from "./workspace-archive-cache.js";
 
 export function normalizeCloudWorkspacePath(rawPath: string): string {
-  return rawPath.trim().replaceAll("\\", "/").replace(/^\/workspaces\/default(?=\/|$)/, "")
-    .replace(/^\.?\//, "").replace(/^\/+|\/+$/g, "");
+  const path = parseCloudPath(rawPath);
+  if (path === null || path.startsWith("/")) throw new Error("Choose a path inside your home.");
+  return path;
 }
 
 export interface ResolvedCloudWorkspace extends FileRoot {
@@ -27,25 +27,28 @@ const invalidPath = { ok: false as const, code: "invalid_path", message: "Invali
 
 export function resolveCloudWorkspaceTarget(
   ctx: Pick<ToolContext, "workspaceId" | "workspacePrefix" | "userId" | "mountedWorkspaces">,
-  rawPath: string,
+  rawPath: string, readArtifact = false,
 ) {
   const mounts = ctx.mountedWorkspaces ?? [];
-  const raw = rawPath.trim().replaceAll("\\", "/");
-  if (raw.includes("\0") || raw.split("/").includes("..")) return invalidPath;
-  const absolute = /^\/workspaces(?:\/([^/]+))?(?:\/(.*))?$/s.exec(raw);
+  const expanded = parseCloudPath(rawPath);
+  if (expanded === null) return invalidPath;
+  const absolute = expanded.startsWith("/");
   const mount = absolute
-    ? mounts.find(m => m.mountPath === "/workspaces/" + absolute[1])
+    ? mounts.find(m => !m.isDefault && (expanded === m.mountPath || expanded.startsWith(m.mountPath + "/")))
     : mounts.find(m => m.isDefault);
-  if (absolute && !mount && (absolute[1] !== "default" || mounts.length)) {
+  if (absolute && !mount) {
     const paths = mounts.map(m => m.mountPath + (m.writable ? " (rw)" : " (ro)")).join(", ");
     return { ok: false as const, code: "workspace_not_found",
-      message: "Choose an existing mount. Mounted workspaces: " + (paths || SANDBOX_DEFAULT_MOUNT_PATH) };
+      message: "Choose the home directory or an authorized folder. Available paths: " + (paths || CLOUD_HOME) };
   }
   const root = mount ?? {
     workspaceId: ctx.workspaceId, ownerUserId: ctx.userId, isDefault: true,
-    storagePrefix: ctx.workspacePrefix, mountPath: SANDBOX_DEFAULT_MOUNT_PATH, writable: true,
+    storagePrefix: ctx.workspacePrefix, mountPath: CLOUD_HOME, writable: true,
   };
-  const rel = (absolute ? absolute[2] ?? "" : raw).split("/").filter(s => s && s !== ".").join("/");
+  const rel = absolute ? expanded.slice(root.mountPath.length + 1) : expanded;
+  if (isPlatformArtifact(rel)) {
+    if (!readArtifact || !root.isDefault || !/^\.(?:offload|screenshots)\/[^/]+$/.test(rel)) return invalidPath;
+  } else if (root.isDefault && rel && rel !== ".ovo" && rel !== SKILLS_DIR && !isHomeFile(rel)) return invalidPath;
   const entry = root.isDefault && resolveFolderEntry(mounts, rel);
   const target: ResolvedCloudWorkspace = {
     ...(entry ? entry.mount : root),
@@ -63,8 +66,11 @@ function revisionKey(ctx: Pick<ToolContext, "runId" | "userId">, key: string) {
   return "ovo:files:read:" + sha256Hex(JSON.stringify([ctx.userId, ctx.runId, key]));
 }
 
-export async function rememberRead(ctx: ToolContext, key: string, data: Buffer | string) {
-  if (ctx.computer) await getRedisClient().set(revisionKey(ctx, key), sha256Hex(data), "EX", 86400);
+export async function rememberRead(ctx: ToolContext, key: string, data: Buffer | string,
+  correction?: { key: string; path: string }) {
+  const redis = getRedisClient();
+  if (correction) await redis.set(revisionKey(ctx, correction.key), "use:" + correction.path, "EX", 86400);
+  await redis.set(revisionKey(ctx, key), sha256Hex(data), "EX", 86400);
 }
 
 function fail(code: string, message: string) {
@@ -80,13 +86,16 @@ export async function changeTextFile(
   const target = resolved.target;
   const { ownerUserId, storagePrefix, relPath, displayPath } = target;
   if (!target.writable) return fail("read_only_workspace", "This folder is read-only.");
-  if (!relPath) return fail(invalidPath.code, invalidPath.message);
+  if (!relPath || (target.isDefault && !isHomeFile(relPath))) return fail(invalidPath.code, invalidPath.message);
   const key = targetKey(target);
-  const result = await withWorkspaceMutation(ownerUserId, async () => {
+  const result = await withWorkspaceMutation(ownerUserId, async usage => {
     if (ctx.computer || target.folder) await assertFolderWrite(ctx.userId, target, relPath);
     const data = await ctx.storage.read(key);
     if (data && !isUtf8(data)) return fail("invalid_utf8", "File is not valid UTF-8 and was left unchanged: " + filePath);
-    const previous = ctx.computer && await getRedisClient().get(revisionKey(ctx, key));
+    const previous = await getRedisClient().get(revisionKey(ctx, key));
+    if (previous?.startsWith("use:")) {
+      return fail("path_mismatch", "The last read matched a different spelling. Use the exact path: " + previous.slice(4));
+    }
     if (previous && (!data || sha256Hex(data) !== previous)) {
       return fail("conflict", "The file changed after your last read. Read it again before saving.");
     }
@@ -104,38 +113,30 @@ export async function changeTextFile(
       replacements = edit.replacements;
     }
     const bytes = Buffer.byteLength(content);
-    await assertWorkspaceQuota({ ownerUserId, storage: ctx.storage, newBytes: bytes, existingKey: key });
+    await assertWorkspaceQuota({ ownerUserId, storage: ctx.storage, newBytes: bytes, existingKey: key, usage });
     await ctx.storage.write(key, content, "text/plain");
-    await invalidateWorkspaceArchive(storagePrefix);
+    await invalidateFileChanges(ownerUserId, ctx.storage, storagePrefix, [relPath]);
     await rememberRead(ctx, key, content);
     return { ok: true as const, content, bytes, replacements };
   });
   if (!result.ok) return result;
   // Mirroring takes the sandbox sync lock, so release the storage lock first.
-  if (target.isDefault && shouldInvalidateSkillsForPath(relPath)) {
-    await invalidateSkillsIndex(ctx.userId, ctx.storage, storagePrefix);
-  }
   await ctx.onCloudFileWrite?.(relPath, result.content, storagePrefix)
     .catch((err) => console.warn("[tools] failed to mirror saved file", err));
   return { ok: true, path: displayPath, ...("content" in mutation ? { bytes: result.bytes }
     : { replaced: true, ...(mutation.replaceAll && { replacements: result.replacements }) }) };
 }
 
-/** Agent artifacts share the private file quota. Group tasks have no personal drive. */
+/** Only platform-generated artifacts go here. They are never shell files or
+ * part of the personal disk budget and cannot be written through file tools. */
 export async function saveToolArtifact(
   ctx: Pick<ToolContext, "storage" | "workspacePrefix" | "computer">,
   relative: string, value: string | Buffer, mime = "text/plain",
 ) {
   const { computer, storage, workspacePrefix } = ctx;
-  const key = workspacePrefix + "/" + sanitizeStorageKey(relative);
-  if (!computer) return storage.write(key, value, mime);
-  if (computer.audience === "group") throw new Error("No private files in a group");
-  return withWorkspaceMutation(computer.userId, async () => {
-    await assertFolderWrite(computer.userId, {
-      workspaceId: computer.workspaceId, ownerUserId: computer.userId, storagePrefix: workspacePrefix,
-    }, relative);
-    await assertWorkspaceQuota({ ownerUserId: computer.userId, storage, newBytes: Buffer.byteLength(value), existingKey: key });
-    await storage.write(key, value, mime);
-    await invalidateWorkspaceArchive(workspacePrefix);
-  });
+  if (computer?.audience === "group" || (computer && computer.workspacePrefix !== workspacePrefix) ||
+      !/^(?:\.offload\/[a-zA-Z0-9_-]+\.(?:txt|log)|\.screenshots\/[a-zA-Z0-9_-]+\.(?:png|jpg))$/.test(relative)) {
+    throw new Error("Invalid tool artifact destination");
+  }
+  await storage.write(workspacePrefix + "/" + relative, value, mime);
 }

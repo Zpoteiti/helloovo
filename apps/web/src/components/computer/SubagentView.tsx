@@ -8,7 +8,7 @@ import { runLabel } from "../../lib/runLabels";
 import { useI18n } from "../../lib/i18n";
 import { DeferredMarkdown } from "../DeferredMarkdown";
 import { Badge, Button, InlineAlert, Spinner } from "../ui";
-import { useComputerPanel } from "./ComputerPanel";
+import { useComputerPanel } from "./computerPanelContext";
 
 export function SubagentInfo({ thread }: { thread?: SubagentThread }) {
   const { t } = useI18n();

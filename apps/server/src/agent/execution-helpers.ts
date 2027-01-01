@@ -1,17 +1,17 @@
 import { eq } from "drizzle-orm";
 import { visibleToolInput } from "../settings/virtual-file.js";
 import {
-  findProviderPresetForCredential,
+  isCustomModelEndpoint,
   type ConcreteReasoningTier,
   type ProviderKind,
   type ToolResultImage,
 } from "@helloovo/shared";
 import { db } from "../db/index.js";
 import { modelEndpoints, providerCredentials, usageLedger } from "../db/schema.js";
-import { computeUsageCost, findCatalogEntry, resolveUsageRates } from "../models/catalog.js";
+import { computeUsageCost, findCatalogEntry, type UsageCostOverride } from "../models/catalog.js";
 import { parseReasoningLevelsJson } from "../models/connection-test.js";
 import { isSystemFreeCredentialId, recordSystemFreeTokenUsage } from "../models/system-free.js";
-import { fetchPricingOverride } from "./run-resources.js";
+import { fetchPricingOverrideForCredential } from "./run-resources.js";
 import { serializeToolOutputForPersistence } from "./tool-output-persistence.js";
 
 export function resolveVisionSupport(input: {
@@ -72,6 +72,38 @@ export function unwrapMcpPayload(res: unknown): Record<string, unknown> {
   return obj;
 }
 
+function hasConfiguredCost(override: UsageCostOverride | null | undefined): boolean {
+  if (!override) return false;
+  return (
+    override.inputCostPerMillion != null ||
+    override.outputCostPerMillion != null ||
+    override.cacheReadCostPerMillion != null ||
+    override.cacheWriteCostPerMillion != null
+  );
+}
+
+function extractEndpointPricing(
+  row:
+    | {
+        inputCostPerMillion?: number | null;
+        outputCostPerMillion?: number | null;
+        cacheReadCostPerMillion?: number | null;
+        cacheWriteCostPerMillion?: number | null;
+      }
+    | undefined,
+): UsageCostOverride | null {
+  if (!row) return null;
+  const toNum = (v: number | null | undefined) =>
+    typeof v === "number" && Number.isFinite(v) ? v : null;
+  const candidate: UsageCostOverride = {
+    inputCostPerMillion: toNum(row.inputCostPerMillion),
+    outputCostPerMillion: toNum(row.outputCostPerMillion),
+    cacheReadCostPerMillion: toNum(row.cacheReadCostPerMillion),
+    cacheWriteCostPerMillion: toNum(row.cacheWriteCostPerMillion),
+  };
+  return hasConfiguredCost(candidate) ? candidate : null;
+}
+
 export interface ChatModelCapabilities {
   isCustom: boolean;
   catalogEntry: ReturnType<typeof findCatalogEntry>;
@@ -79,19 +111,17 @@ export interface ChatModelCapabilities {
   supportsPdf: boolean;
   contextWindow: number | null;
   reasoningLevels: ConcreteReasoningTier[] | null;
-  pricingOverride: Awaited<ReturnType<typeof fetchPricingOverride>>;
+  pricingOverride: Awaited<ReturnType<typeof fetchPricingOverrideForCredential>>;
+  endpointPricing: UsageCostOverride | null;
 }
 
 export async function resolveChatModelCapabilities(input: {
-  credential: Pick<typeof providerCredentials.$inferSelect, "id" | "provider" | "baseUrl">;
+  credential: Pick<typeof providerCredentials.$inferSelect, "id" | "provider" | "baseUrl"> &
+    Partial<Pick<typeof providerCredentials.$inferSelect, "userId" | "orgId" | "label">>;
   modelId: string;
-  userId: string;
+  userId?: string;
 }): Promise<ChatModelCapabilities> {
-  const preset = findProviderPresetForCredential(
-    input.credential.provider,
-    input.credential.baseUrl,
-  );
-  const isCustom = Boolean(preset?.isCustom);
+  const isCustom = isCustomModelEndpoint(input.credential.provider, input.credential.baseUrl);
   const catalogEntry = isCustom ? undefined : findCatalogEntry(input.modelId);
   const endpointRows = await db
     .select({
@@ -99,6 +129,11 @@ export async function resolveChatModelCapabilities(input: {
       supportsVision: modelEndpoints.supportsVision,
       contextWindow: modelEndpoints.contextWindow,
       reasoningLevelsJson: modelEndpoints.reasoningLevelsJson,
+      inputCostPerMillion: modelEndpoints.inputCostPerMillion,
+      outputCostPerMillion: modelEndpoints.outputCostPerMillion,
+      cacheReadCostPerMillion: modelEndpoints.cacheReadCostPerMillion,
+      cacheWriteCostPerMillion: modelEndpoints.cacheWriteCostPerMillion,
+      customPricingUpdatedAt: modelEndpoints.customPricingUpdatedAt,
     })
     .from(modelEndpoints)
     .where(eq(modelEndpoints.credentialId, input.credential.id));
@@ -131,7 +166,12 @@ export async function resolveChatModelCapabilities(input: {
   const reasoningLevels =
     endpointLevels ??
     (catalogLevels && catalogLevels.length > 0 ? catalogLevels : null);
-  const pricingOverride = await fetchPricingOverride(input.modelId, input.userId);
+  const endpointPricing = isCustom ? extractEndpointPricing(exactEndpoint) : null;
+  const hasExplicitEndpointPricing =
+    isCustom && (endpointPricing !== null || exactEndpoint?.customPricingUpdatedAt != null);
+  const pricingOverride = hasExplicitEndpointPricing
+    ? null
+    : await fetchPricingOverrideForCredential(input.credential, input.modelId);
   return {
     isCustom,
     catalogEntry,
@@ -140,38 +180,30 @@ export async function resolveChatModelCapabilities(input: {
     contextWindow,
     reasoningLevels,
     pricingOverride,
+    endpointPricing,
   };
 }
 
 export function computeStepUsageCost(input: {
   modelId: string;
-  catalogEntry: ReturnType<typeof findCatalogEntry>;
-  pricingOverride: Awaited<ReturnType<typeof fetchPricingOverride>>;
+  isCustom?: boolean;
+  catalogEntry: ReturnType<typeof findCatalogEntry> | null;
+  pricingOverride: Awaited<ReturnType<typeof fetchPricingOverrideForCredential>>;
+  endpointPricing?: UsageCostOverride | null;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
 }): number {
-  if (input.pricingOverride) {
-    const rates = resolveUsageRates({
-      pricing: input.catalogEntry,
-      override: input.pricingOverride,
-      inputTokens: input.inputTokens,
-    });
-    const uncached = Math.max(
-      0,
-      input.inputTokens - input.cacheReadTokens - input.cacheWriteTokens,
-    );
-    return (
-      (uncached * rates.inputCostPerMillion +
-        input.cacheReadTokens * rates.cacheReadCostPerMillion +
-        input.cacheWriteTokens * rates.cacheWriteCostPerMillion +
-        input.outputTokens * rates.outputCostPerMillion) /
-      1_000_000
-    );
-  }
+  const pricing = input.isCustom || (input.catalogEntry === undefined && input.isCustom !== false)
+    ? null : input.catalogEntry;
+  const override = hasConfiguredCost(input.pricingOverride)
+    ? input.pricingOverride
+    : (input.endpointPricing ?? input.pricingOverride ?? null);
   return computeUsageCost({
     modelId: input.modelId,
+    pricing,
+    override,
     inputTokens: input.inputTokens,
     outputTokens: input.outputTokens,
     cacheReadTokens: input.cacheReadTokens,
@@ -397,8 +429,10 @@ export interface CompletedStepLike {
 export function prepareCompletedStep(input: {
   step: CompletedStepLike;
   modelId: string;
-  catalogEntry: ReturnType<typeof findCatalogEntry>;
-  pricingOverride: Awaited<ReturnType<typeof fetchPricingOverride>>;
+  isCustom?: boolean;
+  catalogEntry: ReturnType<typeof findCatalogEntry> | null;
+  pricingOverride: Awaited<ReturnType<typeof fetchPricingOverrideForCredential>>;
+  endpointPricing?: UsageCostOverride | null;
   sourceProvider: ProviderKind;
   getToolImages?: (toolCallId: string) => ToolResultImage[] | undefined;
   userId?: string | null;
@@ -411,8 +445,10 @@ export function prepareCompletedStep(input: {
   const reasoningTokens = usage.outputTokenDetails?.reasoningTokens ?? 0;
   const costUsd = computeStepUsageCost({
     modelId: input.modelId,
+    isCustom: input.isCustom,
     catalogEntry: input.catalogEntry,
     pricingOverride: input.pricingOverride,
+    endpointPricing: input.endpointPricing,
     inputTokens,
     outputTokens,
     cacheReadTokens,

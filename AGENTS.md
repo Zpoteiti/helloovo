@@ -27,7 +27,7 @@ Build workspace packages first whenever `packages/*` changes:
 - **Redis & S3/R2 are mandatory**: `loadConfig()` rejects missing `S3_BUCKET`/keys or `REDIS_URL` whenever `NODE_ENV !== "test"`. Never add in-memory single-replica fallbacks for cross-replica state. Use `apps/server/src/infra/redis.ts` for locks, pub/sub, warm sandbox shared leases (`ovo:sandbox:leases:<id>` + exclusive `teardown`), free-model run slots (`ovo:free:slots:<userId>`), and live task tailing.
 - **Tests are service-free**: Vitest runs with `NODE_ENV=test` and server setup swaps in `InMemoryRedis`, so unit tests need no Postgres/Redis/S3. Server startup auto-runs Drizzle migrations (`runMigrations()`), no separate migrate step needed.
 - **Owner-only workspaces (Plan A)**: Every workspace has a non-null `owner_user_id` charged to that owner's single `OVO_COMPUTER_DISK_MB` pool (2048 MiB by default) together with the published private environment. Platform archives and snapshots are excluded. `workspaces.org_id` is permanently removed; org/team sharing goes exclusively through `resource_shares`. Account deletion must stay blocked while active devices or non-default workspaces remain owned.
-- **Canonical sandbox mount layout**: Default workspace mounts at `/workspaces/default` (`SANDBOX_DEFAULT_MOUNT_PATH`), additional/shared workspaces at `/workspaces/<slug>`. Never reintroduce legacy `/workspace` paths or symlinks.
+- **Canonical sandbox mount layout**: Use `CLOUD_HOME` (`/home/ovo`) for the real home, terminal, Agent and file root. Additional/shared roots mount at `/workspaces/<slug>`. Never reintroduce legacy default mounts or symlink aliases. Follow `packages/shared/src/home.ts` for the file/environment boundary.
 - **R2 single source of truth + delta cold pulls**: Keep workspace files canonical in R2 (no split-brain local Docker volumes). `invalidateWorkspaceArchive()` only increments `gen` and keeps the last tarball pointer as a baseline for ETag delta patching; idle/exit handles compaction.
 - **Credential isolation**: Never inject long-lived API keys, OAuth tokens, or `gh` credentials into sandbox env vars or mounted volumes. MCP OAuth uses Server-Relayed OAuth (no local loopback), isolated per owner.
 - **Prompt cache & time injection**: Keep the static system prompt deterministic. Inject UTC + invoker local time only in trailing `<dynamic_context>`.
@@ -38,7 +38,7 @@ Build workspace packages first whenever `packages/*` changes:
   - IM channels are read-only mirrors for approvals; all HITL approvals resolve in Web UI (via VAPID Web Push deep-links).
 
 ## 4. Deliberate Product Cuts (Do Not Re-Add)
-- No native DeskDive desktop control, `generate_image`/`generate_video`, or `ovo_skill_*` tools (users connect external MCPs; skills live as files in `/workspaces/default/skills/` managed via standard file tools).
+- No native DeskDive desktop control, `generate_image`/`generate_video`, or `ovo_skill_*` tools (users connect external MCPs; skills live as files in `/home/ovo/.ovo/skills/` managed via standard file tools).
 - No `doc-parser` (pass PDFs natively when `supportsPdf` is true; otherwise use sandbox Python).
 - No `smart_auto`, `fast_decision`, Discord OAuth, PAT UI, or monthly budgets.
 - Custom model pricing must not silently fall back to LiteLLM estimates.

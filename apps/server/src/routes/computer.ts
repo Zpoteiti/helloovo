@@ -22,6 +22,9 @@ import { backgroundTasks } from "../db/schema.js";
 import { workspaceStorage } from "../storage/index.js";
 import { getUserWorkspaceUsage } from "../storage/quota.js";
 import { handleRouteError, requireUser } from "./helpers.js";
+import { createTerminalInputQueue } from "./terminal-input-queue.js";
+
+const MAX_TERMINAL_REMOTE_BUFFERED_BYTES = 2_000_000;
 
 export const computerRoutes = new Hono();
 computerRoutes.onError((err, c) => handleRouteError(c, err));
@@ -116,20 +119,27 @@ computerRoutes.get("/ws/computer/terminal", async (c, next) => {
     if (code) notify({ type: "error", code });
     closed = true;
     clearInterval(timer);
+    inputQueue.clear();
     stopMeter?.();
     remote?.close();
     if (viewer?.readyState === 1) viewer.close(code ? 4000 : 1000);
     cleanup = chain.then(() => managed?.cleanup()).catch(() => console.warn("[terminal] failed to release computer"))
       .finally(() => liveViewers.delete(disconnect));
   };
-  const enqueue = (fn: () => Promise<void>) => {
-    if (closed) return;
-    if (++pending > 128) { close("terminal_busy"); return; }
-    chain = chain.then(() => closed ? undefined : fn()).catch((error: unknown) => {
+  const enqueue = (fn: () => Promise<void>): Promise<void> => {
+    if (closed) return Promise.resolve();
+    if (++pending > 128) { close("terminal_busy"); return Promise.resolve(); }
+    const task = chain.then(() => closed ? undefined : fn()).catch((error: unknown) => {
       const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
       close(/^terminal_\w+$/.test(code) || code === "computer_time_exhausted" ? code : "terminal_unavailable");
     }).finally(() => { pending--; });
+    chain = task;
+    return task;
   };
+  const inputQueue = createTerminalInputQueue({
+    dispatch: msg => enqueue(() => input(msg)),
+    onOverflow: () => close("terminal_busy"),
+  });
   const attach = () => {
     if (closed) return;
     const prior = remote;
@@ -242,6 +252,7 @@ computerRoutes.get("/ws/computer/terminal", async (c, next) => {
       if (msg.type === "close") return finish();
       if (msg.type === "save") return;
       if (closed || !remote || remote.readyState !== 1) throw terminalError();
+      if ((remote.bufferedAmount ?? 0) > MAX_TERMINAL_REMOTE_BUFFERED_BYTES) throw terminalError("terminal_busy");
       if (msg.type !== "resize") { lastInput = Date.now(); dirty = true; }
       remote.send(msg.type === "input" ? stdin(msg.data) : JSON.stringify(msg.type === "interrupt"
         ? { type: "signal", signal: "SIGINT" } : msg));
@@ -254,7 +265,7 @@ computerRoutes.get("/ws/computer/terminal", async (c, next) => {
       if (typeof event.data !== "string" || event.data.length > 65536) return close("terminal_protocol");
       try {
         const msg = TerminalInputSchema.parse(JSON.parse(event.data));
-        enqueue(() => input(msg));
+        inputQueue.push(msg);
       } catch { close("terminal_protocol"); }
     },
     onClose() { close(); },

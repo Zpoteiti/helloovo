@@ -28,10 +28,10 @@ describe("compute allowances", () => {
   it("rejects stale file handles after expiry while leaving final storage sync possible", async () => {
     vi.spyOn(getRedisClient(), "eval").mockResolvedValue([60_000, 1]);
     const { sandbox, fs } = createFakeSandbox({ id: "disk" });
-    const file = "/workspaces/default/kept.txt";
+    const file = "/home/ovo/kept.txt";
     const held = timedComputer(sandbox, "owner");
     for (const op of [
-      held.readFile(file), held.writeFile(file, "denied"), held.listFiles("/workspaces/default"),
+      held.readFile(file), held.writeFile(file, "denied"), held.listFiles("/home/ovo"),
       held.exec("true"), held.renew(600),
     ]) await expect(op).rejects.toMatchObject({ status: 429, code: "computer_time_exhausted" });
     expect(fs.has(file)).toBe(false);

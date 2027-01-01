@@ -55,8 +55,7 @@ import {
 } from "./conversation-search.js";
 import {
   resyncDreamForUserTimezone,
-  syncDreamSchedule,
-  syncHeartbeatSchedule,
+  setPersonalSchedule,
 } from "../scheduler/boss.js";
 import {
   createCronJob,
@@ -268,28 +267,26 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       })
       .strict(),
     run: async ({ userId }, body) => {
-      if (body.name) {
-        await db
-          .update(users)
-          .set({ name: body.name, updatedAt: new Date() })
-          .where(eq(users.id, userId));
-      }
-      const update: Record<string, unknown> = { updatedAt: new Date() };
-      if (body.timezone) update.timezone = body.timezone;
-      if (body.language) update.language = body.language;
-      await db
-        .insert(userPreferences)
-        .values({
-          userId,
-          timezone: body.timezone ?? "UTC",
-          language: body.language ?? "en",
-        })
-        .onConflictDoUpdate({ target: userPreferences.userId, set: update });
-      if (body.timezone) {
-        await resyncDreamForUserTimezone(userId, body.timezone).catch((err) => {
-          console.warn(`[self-tools] dream timezone resync failed user=${userId}`, err);
-        });
-      }
+      await db.transaction(async tx => {
+        if (body.name) {
+          await tx
+            .update(users)
+            .set({ name: body.name, updatedAt: new Date() })
+            .where(eq(users.id, userId));
+        }
+        const update: Record<string, unknown> = { updatedAt: new Date() };
+        if (body.timezone) update.timezone = body.timezone;
+        if (body.language) update.language = body.language;
+        await tx
+          .insert(userPreferences)
+          .values({
+            userId,
+            timezone: body.timezone ?? "UTC",
+            language: body.language ?? "en",
+          })
+          .onConflictDoUpdate({ target: userPreferences.userId, set: update });
+        if (body.timezone) await resyncDreamForUserTimezone(userId, body.timezone, tx);
+      });
       return { ok: true, updated: body };
     },
   }),
@@ -778,7 +775,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       action: z.enum(["create", "move", "delete_empty", "place", "unmount"]),
       workspaceId: z.string().min(1).optional().describe("Use an owned root or editable folder ID for create. Move and delete_empty require an owned root."),
       folderId: z.string().min(1).optional().describe("Received folder ID from ovo_workspace_list for place or unmount."),
-      path: FolderPathSchema.optional().describe("Relative source path, or your desired personal entry path for place."),
+      path: FolderPathSchema.optional().describe("Home path (~/Projects, /home/ovo/Projects or Projects), or relative to the selected file root. For place, choose an entry in your home."),
       to: FolderPathSchema.optional().describe("Destination relative to the same file root for move."),
     }),
     run: async ({ userId, isGroupChannel }, { action, workspaceId, folderId, path, to }) => {
@@ -921,14 +918,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
     description: "Configure the user's periodic Heartbeat check (interval, enabled, prompt, quietHours).",
     schema: HeartbeatConfigSchema,
     run: async ({ userId }, body) => {
-      await db
-        .insert(userPreferences)
-        .values({ userId, heartbeatJson: body })
-        .onConflictDoUpdate({
-          target: userPreferences.userId,
-          set: { heartbeatJson: body, updatedAt: new Date() },
-        });
-      await syncHeartbeatSchedule(userId, body.interval);
+      await setPersonalSchedule(userId, body);
       return { ok: true, heartbeat: body };
     },
   }),
@@ -938,19 +928,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
     description: "Configure the user's daily Dream memory consolidation schedule.",
     schema: DreamConfigSchema,
     run: async ({ userId }, body) => {
-      await db
-        .insert(userPreferences)
-        .values({ userId, dreamJson: body })
-        .onConflictDoUpdate({
-          target: userPreferences.userId,
-          set: { dreamJson: body, updatedAt: new Date() },
-        });
-      const [tzPrefs] = await db
-        .select({ timezone: userPreferences.timezone })
-        .from(userPreferences)
-        .where(eq(userPreferences.userId, userId))
-        .limit(1);
-      await syncDreamSchedule(userId, { ...body, timezone: tzPrefs?.timezone ?? "UTC" });
+      await setPersonalSchedule(userId, body);
       return { ok: true, dream: body };
     },
   }),

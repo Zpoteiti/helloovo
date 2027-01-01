@@ -88,25 +88,74 @@ describe("privateHome integration (linux)", () => {
     const fake = createFakeStorage(), store = memoryVersions(), sc = scopeOf(nextId("u"));
     const [a, b] = await Promise.all([makeNode(fake.storage, store, "node-a"), makeNode(fake.storage, store, "node-b")]);
     await a.home.restore(a.sandbox, sc);
-    await Promise.all([".local/bin", ".cache", "bin"].map((d) => mkdir(join(a.dir, d), { recursive: true })));
+    await Promise.all([".local/bin", ".cache", ".local/links"].map((d) => mkdir(join(a.dir, d), { recursive: true })));
     await writeFile(join(a.dir, ".local/bin/tool"), "#!/bin/sh\necho hi\n");
     await chmod(join(a.dir, ".local/bin/tool"), 0o755);
     await writeFile(join(a.dir, ".cache/skip"), "cache");
     const ephemeral = [".config/gcloud/credentials.db", ".config/gh/hosts.yml", ".aws/credentials", ".ssh/id_ed25519",
-      ".git-credentials", ".netrc", ".config/chromium/Profile/Cookies", ".npmrc"];
+      ".git-credentials", ".netrc", ".config/chromium/Profile/Cookies", ".npmrc", ".codex/auth.json", ".local/share/opencode/auth.json"];
     for (const file of ephemeral) {
       await mkdir(join(a.dir, file, ".."), { recursive: true });
       await writeFile(join(a.dir, file), "temporary session");
     }
     await Promise.all([
-      symlink("../.local/bin/tool", join(a.dir, "bin/tool")), symlink("/usr/bin/python3", join(a.dir, "py")),
-      symlink("/etc/passwd", join(a.dir, "escape")), symlink("../../etc/passwd", join(a.dir, "rel-escape")),
+      symlink("../bin/tool", join(a.dir, ".local/links/tool")), symlink("/usr/bin/python3", join(a.dir, ".local/py")),
+      symlink("/etc/passwd", join(a.dir, ".local/escape")), symlink("../../../etc/passwd", join(a.dir, ".local/rel-escape")),
     ]);
     await a.home.checkpoint(a.sandbox, sc);
     await b.home.restore(b.sandbox, sc);
     expect([await readFile(join(b.dir, ".local/bin/tool"), "utf8"), (await stat(join(b.dir, ".local/bin/tool"))).mode & 0o777]).toEqual(["#!/bin/sh\necho hi\n", 0o755]);
-    expect([await readlink(join(b.dir, "bin/tool")), await readlink(join(b.dir, "py"))]).toEqual(["../.local/bin/tool", "/usr/bin/python3"]);
-    for (const p of [".cache/skip", "escape", "rel-escape", ...ephemeral]) await expect(lstat(join(b.dir, p))).rejects.toMatchObject({ code: "ENOENT" });
+    expect([await readlink(join(b.dir, ".local/links/tool")), await readlink(join(b.dir, ".local/py"))]).toEqual(["../bin/tool", "/usr/bin/python3"]);
+    for (const p of [".cache/skip", ".local/escape", ".local/rel-escape", ...ephemeral]) await expect(lstat(join(b.dir, p))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("never checkpoints files, skills or private settings a second time", async () => {
+    const fake = createFakeStorage(), store = memoryVersions(), sc = scopeOf(nextId("u"));
+    const first = await makeNode(fake.storage, store, "source", 32);
+    await first.home.restore(first.sandbox, sc);
+    await mkdir(join(first.dir, ".ovo/skills/local"), { recursive: true });
+    await writeFile(join(first.dir, ".ovo/skills/local/SKILL.md"), "x".repeat(500));
+    await writeFile(join(first.dir, ".ovo/settings.json"), "untrusted");
+    await writeFile(join(first.dir, "report.md"), "x".repeat(500));
+    await first.home.checkpoint(first.sandbox, sc);
+    expect(await store.read(sc.userId)).toBeUndefined();
+    await mkdir(join(first.dir, ".config"));
+    await writeFile(join(first.dir, ".config/example"), "private");
+    await first.home.checkpoint(first.sandbox, sc);
+    expect((await store.read(sc.userId))?.sizeBytes).toBe(7);
+    const cold = await makeNode(fake.storage, store, "cold", 32);
+    await cold.home.restore(cold.sandbox, sc);
+    expect(await readdir(cold.dir)).toEqual([".config"]);
+    expect(await readFile(join(cold.dir, ".config/example"), "utf8")).toBe("private");
+  });
+
+  it("keeps old private home files encrypted and away from live packages and user files", async () => {
+    const fake = createFakeStorage(), store = memoryVersions(), sc = scopeOf(nextId("u"));
+    const first = await makeNode(fake.storage, store, "old");
+    await first.home.restore(first.sandbox, sc);
+    await mkdir(join(first.dir, ".ovo/skills/legacy"), { recursive: true });
+    await writeFile(join(first.dir, ".ovo/skills/legacy/SKILL.md"), "private, not installed");
+    await writeFile(join(first.dir, "note"), "private");
+    // Reproduce the old collector with a private archive containing these two roots.
+    const oldGuest: SandboxInstance = { ...first.sandbox, async exec(cmd, opts) {
+      const match = PY_CMD.exec(cmd);
+      if (!match) return first.sandbox.exec(cmd, opts);
+      const settings = JSON.parse(Buffer.from(match[1]!, "base64").toString());
+      if (settings.action !== "pack") throw new Error("Unexpected operation");
+      settings.environmentRoots = [".ovo", "note"];
+      return runPy(Buffer.from(JSON.stringify(settings)).toString("base64"), EXPECTED_PY);
+    } };
+    await first.home.checkpoint(oldGuest, sc);
+    const before = (await store.read(sc.userId))!;
+    const next = await makeNode(fake.storage, store, "new");
+    await next.home.restore(next.sandbox, sc);
+    const recovered = join(next.dir, ".local/share/ovo/recovered-home");
+    expect(await readdir(next.dir)).toEqual([".local"]);
+    expect(await readFile(join(recovered, "note"), "utf8")).toBe("private");
+    expect(await readFile(join(recovered, ".ovo/skills/legacy/SKILL.md"), "utf8")).toBe("private, not installed");
+    await writeFile(join(next.dir, "note"), "new public content");
+    await next.home.checkpoint(next.sandbox, sc);
+    expect((await store.read(sc.userId))?.sizeBytes).toBe(before.sizeBytes);
   });
 
   it("restores only program blocks to scheduled tasks and never publishes their private scratch files", async () => {
@@ -116,7 +165,7 @@ describe("privateHome integration (linux)", () => {
     await user.home.restore(user.sandbox, account);
     const programs = [".local/bin/run", ".local/lib/node_modules/example/package.json",
       ".local/lib/python3.14/site-packages/tool/__init__.py"];
-    const privateFiles = [".config/auth.json", ".ssh/config", ".local/share/client/state", ".env", ".profile"];
+    const privateFiles = [".config/auth.json", ".ssh/config", ".local/share/client/state", ".config/.env", ".profile"];
     for (const file of [...programs, ...privateFiles]) {
       await mkdir(join(user.dir, file, ".."), { recursive: true });
       await writeFile(join(user.dir, file), file);
@@ -145,26 +194,27 @@ describe("privateHome integration (linux)", () => {
     const store = memoryVersions(), u = nextId("u"), sc = scopeOf(u);
     const [a, b] = await Promise.all([makeNode(fake.storage, store, "node-a"), makeNode(fake.storage, store, "node-b")]);
     await a.home.restore(a.sandbox, sc);
-    await Promise.all([writeFile(join(a.dir, "a.bin"), Buffer.alloc(BLOCK_BYTES, 7)), writeFile(join(a.dir, "z.txt"), "v1")]);
+    await mkdir(join(a.dir, ".config"));
+    await Promise.all([writeFile(join(a.dir, ".config/a.bin"), Buffer.alloc(BLOCK_BYTES, 7)), writeFile(join(a.dir, ".config/z.txt"), "v1")]);
     await a.home.checkpoint(a.sandbox, sc);
     const v1 = await store.read(u);
     expect([v1?.manifest.blocks.length, fake.writtenKeys.length]).toEqual([2, 2]);
     await a.home.checkpoint(a.sandbox, sc);
     expect(fake.writtenKeys).toHaveLength(2);
-    await writeFile(join(a.dir, "z.txt"), "v2-updated");
+    await writeFile(join(a.dir, ".config/z.txt"), "v2-updated");
     await a.home.checkpoint(a.sandbox, sc);
     const v2 = await store.read(u);
     expect([v2?.manifest.blocks[0], fake.writtenKeys.length]).toEqual([v1?.manifest.blocks[0], 3]);
     expect(v2?.manifest.prior?.revision).toBe(v1?.revision);
     expect(fake.store.has(homePrefix(u) + v1?.manifest.blocks[1])).toBe(true);
-    await Promise.all([writeFile(join(a.dir, "a.bin"), Buffer.alloc(BLOCK_BYTES, 9)), writeFile(join(a.dir, "z.txt"), "v3-interrupted")]);
+    await Promise.all([writeFile(join(a.dir, ".config/a.bin"), Buffer.alloc(BLOCK_BYTES, 9)), writeFile(join(a.dir, ".config/z.txt"), "v3-interrupted")]);
     failAt = writes + 2;
     await expect(a.home.checkpoint(a.sandbox, sc)).rejects.toThrow("upload broken");
     expect([(await store.read(u))?.revision, fake.store.size]).toEqual([v2?.revision, 4]);
     await b.home.restore(b.sandbox, sc);
-    expect([(await stat(join(b.dir, "a.bin"))).size, await readFile(join(b.dir, "z.txt"), "utf8")]).toEqual([BLOCK_BYTES, "v2-updated"]);
+    expect([(await stat(join(b.dir, ".config/a.bin"))).size, await readFile(join(b.dir, ".config/z.txt"), "utf8")]).toEqual([BLOCK_BYTES, "v2-updated"]);
     failAt = -1;
-    await Promise.all([rm(join(a.dir, "a.bin")), writeFile(join(a.dir, "z.txt"), "v4-clean")]);
+    await Promise.all([rm(join(a.dir, ".config/a.bin")), writeFile(join(a.dir, ".config/z.txt"), "v4-clean")]);
     await a.home.checkpoint(a.sandbox, sc);
     expect(fake.deletedKeys).toContain(homePrefix(u) + v1?.manifest.blocks[1]);
     expect(fake.store.size).toBe(3);
@@ -175,11 +225,11 @@ describe("privateHome integration (linux)", () => {
     const store = memoryVersions(), sc = scopeOf(nextId("u"));
     const a = await makeNode(fake.storage, store, "node-a", 1024);
     await a.home.restore(a.sandbox, sc);
-    await writeFile(join(a.dir, "tool"), "a".repeat(24));
+    await writeFile(join(a.dir, ".profile"), "a".repeat(24));
     await a.home.checkpoint(a.sandbox, sc);
     const published = await store.read(sc.userId);
     expect(published?.sizeBytes).toBe(24);
-    await writeFile(join(a.dir, "tool"), "b".repeat(25));
+    await writeFile(join(a.dir, ".profile"), "b".repeat(25));
     await expect(a.home.checkpoint(a.sandbox, sc)).rejects.toMatchObject({ code: "home_quota" });
     expect(await store.read(sc.userId)).toEqual(published);
     await fake.storage.delete("owned-files/notes.txt");
@@ -192,20 +242,20 @@ describe("privateHome integration (linux)", () => {
     const [a, b, c, d] = await Promise.all([makeNode(fake.storage, store, "node-a", 1024), makeNode(fake.storage, store, "node-b", 1024),
       makeNode(fake.storage, store, "node-c", 1024), makeNode(fake.storage, store, "node-d", 4)]);
     await a.home.restore(a.sandbox, sc1);
-    await writeFile(join(a.dir, "f.txt"), Buffer.alloc(2048, 1));
+    await writeFile(join(a.dir, ".profile"), Buffer.alloc(2048, 1));
     await expect(a.home.checkpoint(a.sandbox, sc1)).rejects.toMatchObject({ code: "home_quota" });
     expect(await store.read(u1)).toBeUndefined();
-    await writeFile(join(a.dir, "f.txt"), "v1");
+    await writeFile(join(a.dir, ".profile"), "v1");
     await a.home.checkpoint(a.sandbox, sc1);
     await b.home.restore(b.sandbox, sc1);
-    await writeFile(join(a.dir, "f.txt"), "v2-node-a");
+    await writeFile(join(a.dir, ".profile"), "v2-node-a");
     await a.home.checkpoint(a.sandbox, sc1);
     const revA = (await store.read(u1))?.revision;
     expect(await a.home.current(a.sandbox, sc1)).toBe(true);
     expect(await b.home.current(b.sandbox, sc1)).toBe(false);
     await b.home.checkpoint(b.sandbox, sc1);
     expect(await b.home.current(b.sandbox, sc1)).toBe(false);
-    await writeFile(join(b.dir, "f.txt"), "v2-stale-node-b");
+    await writeFile(join(b.dir, ".profile"), "v2-stale-node-b");
     await expect(b.home.checkpoint(b.sandbox, sc1)).rejects.toMatchObject({ code: "home_conflict" });
     expect((await store.read(u1))?.revision).toBe(revA);
     await c.home.restore(c.sandbox, scopeOf(u1, "group"));
@@ -220,14 +270,14 @@ describe("privateHome integration (linux)", () => {
     fake.store.set(homePrefix(u2) + hash, blob);
     expect(await store.publish({ ...vAlice, userId: u2, revision: "stolen" }, null)).toBe(true);
     await expect(c.home.restore(c.sandbox, sc2)).rejects.toThrow();
-    await expect(lstat(join(c.dir, "f.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(lstat(join(c.dir, ".profile"))).rejects.toMatchObject({ code: "ENOENT" });
   });
   it("defends publication against revocation, restored timestamps and changed base defaults", async () => {
     const fake = createFakeStorage(), store = memoryVersions(), sc = scopeOf(nextId("u"));
     const a = await makeNode(fake.storage, store, "node-a");
     const b = await makeNode(fake.storage, store, "node-b");
     await a.home.restore(a.sandbox, sc);
-    const file = join(a.dir, "profile");
+    const file = join(a.dir, ".profile");
     const when = new Date("2020-01-01T12:00:00Z");
     await writeFile(file, "before");
     await utimes(file, when, when);
@@ -240,8 +290,8 @@ describe("privateHome integration (linux)", () => {
     expect((await store.read(sc.userId))?.revision).toBe(before?.revision);
     await a.home.checkpoint(a.sandbox, sc);
     expect((await store.read(sc.userId))?.revision).not.toBe(before?.revision);
-    await writeFile(join(b.dir, "profile"), "image default");
+    await writeFile(join(b.dir, ".profile"), "image default");
     await b.home.restore(b.sandbox, sc);
-    expect(await readFile(join(b.dir, "profile"), "utf8")).toBe("change");
+    expect(await readFile(join(b.dir, ".profile"), "utf8")).toBe("change");
   });
 });

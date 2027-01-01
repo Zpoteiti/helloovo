@@ -432,8 +432,10 @@ async function executeSubagentTurn(input: {
       const { metrics, batch: itemsToPersist } = prepareCompletedStep({
         step,
         modelId: subModelId,
+        isCustom: caps.isCustom,
         catalogEntry: caps.catalogEntry,
         pricingOverride: caps.pricingOverride,
+        endpointPricing: caps.endpointPricing,
         sourceProvider: subCred.provider,
         userId: ctx.userId,
       });

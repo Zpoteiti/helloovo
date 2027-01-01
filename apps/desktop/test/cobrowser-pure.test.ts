@@ -6,7 +6,6 @@ import {
   buildWaitConditionExpression,
   condenseAxTree,
   isCobrowserAction,
-  normalizeUserAgent,
   parseRefFromPayload,
   planAction,
   truncateEvaluateValue,
@@ -146,9 +145,6 @@ describe("AX tree condensation with refs + bounds", () => {
     );
     expect(buildSelectorValidityExpression("#a")).toContain("return true");
     expect(truncateEvaluateValue({ a: "0123456789" }, 12).truncated).toBe(true);
-    expect(normalizeUserAgent("Mozilla/5.0 helloovo/0.1.0 Electron/36.4.0 Chrome/136")).toBe(
-      "Mozilla/5.0 Chrome/136",
-    );
   });
 });
 

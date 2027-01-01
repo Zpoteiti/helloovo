@@ -202,7 +202,7 @@ async function check(width, desktop = false) {
     await expect(page.getByRole("link", { name: "Manage skills" })).toBeInViewport({ ratio: 1 });
     await text("SKILL.md").click();
     await expect(text("~/.ovo/skills/guide/SKILL.md")).toBeVisible();
-    await expect(text("Previewing skills/guide/SKILL.md")).toBeVisible();
+    await expect(text("Previewing .ovo/skills/guide/SKILL.md")).toBeVisible();
     await button("Close preview").click();
     await text("templates").click();
     await expect(text("weekly.txt")).toBeVisible();
@@ -211,7 +211,14 @@ async function check(width, desktop = false) {
     await expect(page.getByRole("heading", { name: "My Skills", exact: true })).toBeVisible();
     await shot("skills");
     await button("Edit").first().click();
-    await expect(page.getByRole("dialog").locator("textarea")).toHaveValue(/Use the latest workbook/);
+    const editor = page.getByRole("dialog");
+    await expect(editor.getByRole("textbox", { name: "Description", exact: true })).toHaveValue("Write reports");
+    await expect(editor.getByRole("textbox", { name: "Instructions (Markdown)", exact: true })).toHaveValue(/Use the latest workbook/);
+    await expect(button("Save", editor)).toBeDisabled();
+    await editor.getByRole("textbox", { name: "Description", exact: true }).fill("Write weekly reports\nusing the workbook");
+    await expect(button("Save", editor)).toBeEnabled();
+    await editor.getByRole("textbox", { name: "Description", exact: true }).fill("Write reports");
+    await expect(button("Save", editor)).toBeDisabled();
     await button("Cancel", page.getByRole("dialog")).click();
     const confirmations = [];
     for (const name of ["Delete", "Reset all built-ins"]) {

@@ -15,10 +15,10 @@ const todos = [
   { content: "Read the source data", status: "completed", priority: "medium" },
   { content: "Check the quarterly totals", status: "in_progress", priority: "high" },
 ];
-const docs = ["Projects", "Receipts", "skills", "Quarterly report.xlsx", "Readme.md", "Design review.pdf", "Team notes.txt", "年度工作计划.docx"];
+const docs = ["Projects", "Receipts", ".ovo", "Quarterly report.xlsx", "Readme.md", "Design review.pdf", "Team notes.txt", "年度工作计划.docx"];
 const listing = (items, path = "") => ({ entries: items.map((name, i) => ({
-  name, path: path + name, updatedAt: ago(3 + i * 200), type: name.includes(".") ? "file" : "folder",
-  ...(name.includes(".") && { size: 2302 * (i + 1), etag: "file-" + i, contentType: "text/plain" }),
+  name, path: path + name, updatedAt: ago(3 + i * 200), type: name !== ".ovo" && name.includes(".") ? "file" : "folder",
+  ...(name !== ".ovo" && name.includes(".") && { size: 2302 * (i + 1), etag: "file-" + i, contentType: "text/plain" }),
 })) });
 
 export async function panelFixture() {
@@ -46,8 +46,8 @@ export async function panelFixture() {
     const route = pathname.slice(5);
     const directory = searchParams.get("path");
     const folders = new Map([
-      [".ovo", []], ["skills", ["guide", ".index.json", ".builtin-manifest.json"]],
-      ["skills/guide", ["SKILL.md", "templates"]], ["skills/guide/templates", ["weekly.txt"]],
+      [".ovo", ["skills"]], [".ovo/skills", ["guide", ".index.json", ".builtin-manifest.json"]],
+      [".ovo/skills/guide", ["SKILL.md", "templates"]], [".ovo/skills/guide/templates", ["weekly.txt"]],
     ]);
     const entries = directory ? listing(folders.get(directory) ?? ["Forecast.md", "Results.csv", "Drafts"], directory + "/") : listing(docs);
     const user = { id: "qa", name: "Test User" };
@@ -67,9 +67,10 @@ export async function panelFixture() {
       "approvals/saved": { savedApprovals: [] },
       "me/settings": { language: "en", managedOrganizations: [], providers: [] },
       "mcp/servers": { servers: [] },
+      "skills/builtin/initialize": { changed: false },
       skills: { skills: [{ id: "guide", name: "Reporting", description: "Write reports", enabled: true, source: "user", supportingFileCount: 1 },
         { id: "archived", name: "Old skill", enabled: false }] },
-      "skills/guide": { id: "guide", name: "Reporting", path: "skills/guide/SKILL.md", body: "# Reporting guide\n\nUse the latest workbook." },
+      "skills/guide": { id: "guide", name: "Reporting", description: "Write reports", etag: "fixture-version-1", path: ".ovo/skills/guide/SKILL.md", body: "# Reporting guide\n\nUse the latest workbook." },
       computer: { state: "warm", idleSeconds: 300, terminals: [...sessions.values()], tasks,
         storage: { usedBytes: 18271234, limitBytes: 2 * 1024 ** 3, environmentPersistent: true, savedAt: ago(3) } },
       automations: { crons: [], webhooks: [], runs: [{ id: "daily-run", conversationId: "daily", title: "Daily review",

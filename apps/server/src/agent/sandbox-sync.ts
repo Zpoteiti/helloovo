@@ -1,6 +1,8 @@
+import { ARTIFACT_ROOTS as SKIP_TOP_DIRS, CLOUD_HOME, ENVIRONMENT_ROOTS, parseCloudPath, isHomeFile, SKILL_METADATA, SKILLS_DIR } from "@helloovo/shared";
 import path from "node:path";
 import { config } from "../config.js";
 import { getRedisClient, withRedisLock } from "../infra/redis.js";
+import { affectsSkills, invalidateFileChanges } from "../skills/registry.js";
 import { sha256Hex } from "../lib/crypto.js";
 import { getUserWorkspaceUsage, withWorkspaceMutation } from "../storage/quota.js";
 import { assertFolderWrite, within } from "../workspaces/folder-access.js";
@@ -11,7 +13,6 @@ import {
   getOrBuildWorkspaceArchive,
   getWorkspaceArchiveGen,
   getWorkspaceArchivePointer,
-  invalidateWorkspaceArchive,
   manifestKeyForGen,
   setWorkspaceArchivePointer,
   type WorkspaceArchivePointer,
@@ -41,9 +42,9 @@ const CURL_RETRY_DELAYS_MS = [150, 400] as const;
 const ARCHIVE_COMPACT_MIN_DELTA_COUNT = 20;
 const ARCHIVE_COMPACT_MAX_DELTA_RATIO = 0.15;
 const DELTA_EXEC_BATCH_SIZE = 200;
+const LARGE_SECTION = "__OVO_OVERSIZED__";
 const SIZE_SECTION_MARKER = "__OVO_SIZES__";
 
-const SKIP_TOP_DIRS = [".offload", ".screenshots", ".sync-cache"];
 const SKIP_PUSH_SEGMENTS = new Set([
   ...SKIP_TOP_DIRS,
   "node_modules",
@@ -56,7 +57,6 @@ const CURL_TRANSIENT_FAILURE_CODES = new Set([7, 28, 35, 52, 55, 56]);
 const CURL_FATAL_FAILURE_CODES = new Set([6, 60, 127]);
 
 export const SANDBOX_WORKSPACES_ROOT = "/workspaces";
-export const SANDBOX_DEFAULT_MOUNT_PATH = "/workspaces/default";
 
 export interface SandboxMountPlan {
   workspaceId: string;
@@ -71,52 +71,18 @@ export interface SandboxMountPlan {
 }
 
 export function slugifyWorkspaceName(name: string): string {
-  return (
-    name
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 48) || "workspace"
-  );
+  const clean = name.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{N}\p{M}_-]+/gu, "-").replace(/^-+|-+$/g, "");
+  return Array.from(clean).slice(0, 48).join("") || "workspace";
 }
 
-/**
- * Map every accessible workspace as a sibling under `/workspaces/`:
- * - Personal Default workspace -> `/workspaces/default`
- * - Additional owned, org, or shared workspaces -> `/workspaces/<slug>`
- *   (appending org/owner name slug, then short id, on collisions or `"default"`).
- */
-export function resolveSandboxMountPlans(
-  workspaces: AccessibleWorkspaceInfo[],
-): SandboxMountPlan[] {
-  const slugCounts = new Map<string, number>();
-  for (const ws of workspaces) {
-    if (ws.isDefault) continue;
-    const slug = slugifyWorkspaceName(ws.name);
-    slugCounts.set(slug, (slugCounts.get(slug) ?? 0) + 1);
-  }
-
+/** Each non-home mount is a pure function of its own name and identity.
+ * New shares, display names and access-list ordering cannot move its peers. */
+export function resolveSandboxMountPlans(workspaces: AccessibleWorkspaceInfo[]): SandboxMountPlan[] {
   const usedPaths = new Set<string>();
   return workspaces.map((ws) => {
-    let mountPath = SANDBOX_DEFAULT_MOUNT_PATH;
-    if (!ws.isDefault) {
-      const baseSlug = slugifyWorkspaceName(ws.name);
-      const ownerLabel = (ws.ownerName ?? "").trim();
-      const ownerSlug = slugifyWorkspaceName(ownerLabel);
-      const shortId = `${baseSlug}-${ws.id.slice(0, 6).toLowerCase()}`;
-      let slug = baseSlug;
-      if (baseSlug === "default" || (slugCounts.get(baseSlug) ?? 0) > 1) {
-        slug = ownerLabel ? `${baseSlug}-${ownerSlug}` : shortId;
-      }
-      mountPath = `${SANDBOX_WORKSPACES_ROOT}/${slug}`;
-      if (usedPaths.has(mountPath)) {
-        mountPath = `${SANDBOX_WORKSPACES_ROOT}/${shortId}`;
-      }
-      for (let n = 2; usedPaths.has(mountPath); n += 1) {
-        mountPath = `${SANDBOX_WORKSPACES_ROOT}/${shortId}-${n}`;
-      }
-    }
+    const mountPath = ws.isDefault ? CLOUD_HOME :
+      `${SANDBOX_WORKSPACES_ROOT}/${slugifyWorkspaceName(ws.name)}-${sha256Hex(ws.id).slice(0, 12)}`;
+    if (usedPaths.has(mountPath)) throw new Error("Duplicate computer mount");
     usedPaths.add(mountPath);
     return {
       workspaceId: ws.id,
@@ -132,9 +98,9 @@ export function resolveSandboxMountPlans(
   });
 }
 
-function isSkippedRelPath(relPath: string, mode: "pull" | "push"): boolean {
+function isSkippedRelPath(plan: SandboxMountPlan, relPath: string, mode: "pull" | "push"): boolean {
   const normalized = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
-  if (!normalized || normalized.includes("\0") || normalized === "skills/.index.json") return true;
+  if (!normalized || normalized.includes("\0") || (plan.isDefault && !isHomeFile(normalized))) return true;
   if (mode === "pull" && SKIP_TOP_DIRS.some((dir) => normalized === dir || normalized.startsWith(`${dir}/`))) {
     return true;
   }
@@ -204,29 +170,39 @@ function buildCurlConfigWriteSnippet(cfgVar: string, lines: string): string {
   ].join("\n");
 }
 
-function buildFindFilesSnippet(maxFileBytes: number, limit: number): string {
-  return [
-    `find . -type f`,
-    `-not -path './.offload/*' -not -path './.screenshots/*' -not -path './.sync-cache/*'`,
-    `-not -path '*/node_modules/*' -not -path '*/.git/*'`,
-    `-not -path '*/__pycache__/*' -not -path '*/.venv/*'`,
-    `-not -path './skills/.index.json'`,
-    `-size -${maxFileBytes + 1}c`,
-    `-print0 2>/dev/null | head -z -n ${limit}`,
-  ].join(" ");
+// Prune before hashing, file counts and tar input. A large Python install must
+// neither exhaust the file limit nor appear in a signed personal file archive.
+function buildFindFilesSnippet(mount: string, maxFileBytes: number, limit: number, reportLarge = false): string {
+  const skip = [
+    ...SKIP_TOP_DIRS.map(name => `-path './${name}'`),
+    ...["node_modules", ".git", "__pycache__", ".venv"].map(name => `-name '${name}'`),
+  ];
+  if (mount === CLOUD_HOME) {
+    skip.push(...[...ENVIRONMENT_ROOTS, ...SKILL_METADATA].map(name => `-path './${name}'`),
+      `\\( -path './.ovo/*' ! -path './${SKILLS_DIR}' ! -path './${SKILLS_DIR}/*' \\)`);
+  }
+  const scan = `find . \\( ${skip.join(" -o ")} \\) -prune -o -type f`;
+  const regular = `-size -${maxFileBytes + 1}c -print0`;
+  return reportLarge ? `${scan} \\( ${regular} -o -fprint0 "$large" \\)` : `${scan} ${regular} | head -z -n ${limit}`;
 }
 
 function buildBatchedScanCommand(mountPath: string, maxFileBytes: number): string {
+  const limit = SANDBOX_MAX_FILES_PER_WORKSPACE + 1;
   return [
     `if [ -d ${shellQuote(mountPath)} ]; then`,
     `cd ${shellQuote(mountPath)} &&`,
-    `lst=$(mktemp) && trap 'rm -f "$lst"' EXIT &&`,
-    `${buildFindFilesSnippet(maxFileBytes, SANDBOX_MAX_FILES_PER_WORKSPACE + 1)} > "$lst" &&`,
+    `lst=$(mktemp) && large=$(mktemp) && trap 'rm -f "$lst" "$large" "$lst.all"' EXIT &&`,
+    `${buildFindFilesSnippet(mountPath, maxFileBytes, limit, true)} > "$lst.all" && head -z -n ${limit} "$lst.all" > "$lst" &&`,
     `xargs -0 -r sha256sum -z < "$lst" 2>/dev/null &&`,
     `printf '\\0${SIZE_SECTION_MARKER}\\0' &&`,
-    `xargs -0 -r stat --printf='%s\\0%n\\0' < "$lst" 2>/dev/null;`,
+    `xargs -0 -r stat --printf='%s\\0%n\\0' < "$lst" 2>/dev/null &&`,
+    `printf '\\0${LARGE_SECTION}\\0' && head -z -n ${limit} "$large";`,
     `else exit 1; fi`,
   ].join(" ");
+}
+
+function largePaths(output: string) {
+  return (output.split(`\0${LARGE_SECTION}\0`)[1] ?? "").split("\0").filter(Boolean).map(p => p.replace(/^\.\//, ""));
 }
 
 function jitteredRetryDelayMs(attempt: number): number {
@@ -334,7 +310,7 @@ export function parseBatchedScanOutput(stdout: string): Array<{
   const hashes = new Map(
     parseSha256ZOutput(stdout.slice(0, markerIdx)).map((r) => [r.relPath, r.hash]),
   );
-  const sizeFields = stdout.slice(markerIdx + markerToken.length).split("\0");
+  const sizeFields = stdout.slice(markerIdx + markerToken.length).split(`\0${LARGE_SECTION}\0`, 1)[0]!.split("\0");
   const records: Array<{ hash: string; size: number; relPath: string }> = [];
   for (let i = 0; i + 1 < sizeFields.length; i += 2) {
     const relPath = sizeFields[i + 1]!.replace(/^\.\//, "");
@@ -511,7 +487,10 @@ export class SandboxSyncSession {
   initialize(warm: boolean): Promise<SyncSummary> {
     return this.sync(async () => {
       const result = await (!warm ? this.pullAll() : this.options.shareBaseline ? this.refreshUnlocked() : this.attachWarm());
-      if (this.options.userId) await syncLayout(this.sandbox, this.plans);
+      if (result.incomplete) throw Object.assign(new Error("Could not restore all cloud files. No command was started."), {
+        code: "sync_failed", warnings: result.warnings,
+      });
+      if (this.options.userId) await syncLayout(this.sandbox, this.plans, !warm);
       return result;
     }, !warm);
   }
@@ -556,7 +535,7 @@ export class SandboxSyncSession {
     let gen = 0;
     const loaded = await relaySharedArchive(this.storage, plan.storagePrefix, {
       remaining: this.maxTotalBytes() - total.value, limit: SANDBOX_MAX_FILES_PER_WORKSPACE,
-      allowed: rel => isSafeDeltaRelPath(rel) && !isSkippedRelPath(rel, "pull"),
+      allowed: rel => isSafeDeltaRelPath(rel) && !isSkippedRelPath(plan, rel, "pull") && !this.insideEntry(plan, rel),
       authorize: this.options.assertAccess,
     }, async ({ manifest, data }) => {
       gen = manifest.gen;
@@ -697,7 +676,7 @@ export class SandboxSyncSession {
         etag: normalizeEtag(obj.etag),
         relPath: obj.key.startsWith(prefixWithSlash) ? obj.key.slice(prefixWithSlash.length) : "",
       }))
-      .filter((item) => isSafeDeltaRelPath(item.relPath) && !this.insideEntry(plan, item.relPath) && !isSkippedRelPath(item.relPath, "pull"));
+      .filter((item) => isSafeDeltaRelPath(item.relPath) && !this.insideEntry(plan, item.relPath) && !isSkippedRelPath(plan, item.relPath, "pull"));
 
     let truncated = objects.length >= SANDBOX_MAX_FILES_PER_WORKSPACE * 2;
     if (candidates.length > SANDBOX_MAX_FILES_PER_WORKSPACE) {
@@ -875,7 +854,7 @@ export class SandboxSyncSession {
       `tarfile=$(mktemp)`,
       `lst=$(mktemp)`,
       `trap 'rm -f "$cfg" "$tarfile" "$lst"' EXIT`,
-      `cd ${shellQuote(plan.mountPath)} && ${buildFindFilesSnippet(SANDBOX_MAX_FILE_BYTES, SANDBOX_MAX_FILES_PER_WORKSPACE)} > "$lst" &&`,
+      `cd ${shellQuote(plan.mountPath)} && ${buildFindFilesSnippet(plan.mountPath, SANDBOX_MAX_FILE_BYTES, SANDBOX_MAX_FILES_PER_WORKSPACE)} > "$lst" &&`,
       `[ -s "$lst" ] && tar -czf "$tarfile" --null -T "$lst" &&`,
       `curl ${buildCurlCommonFlags(CURL_ARCHIVE_MAX_TIME_SECONDS).join(" ")} -K "$cfg" --upload-file "$tarfile" -o /dev/null`,
     ].join("\n");
@@ -1077,7 +1056,8 @@ export class SandboxSyncSession {
     summary: SyncSummary,
   ): Promise<boolean> {
     const manifest = await this.readManifest(pointer);
-    if (!manifest || !archiveFits(manifest, maxTotalBytes - totalBytesRef.value)) return false;
+    if (!manifest || !archiveFits(manifest, maxTotalBytes - totalBytesRef.value) ||
+        Object.keys(manifest.files).some(rel => isSafeDeltaRelPath(rel) && (isSkippedRelPath(plan, rel, "pull") || this.insideEntry(plan, rel)))) return false;
 
     let objects: Awaited<ReturnType<SyncStorage["list"]>>;
     try {
@@ -1224,6 +1204,7 @@ export class SandboxSyncSession {
     }
 
     const complete = !truncated && !missingHashForCompact && baseline.size === eligible.length;
+    if (!complete) summary.incomplete = true;
     await this.markSynced(plan.storagePrefix, complete ? currentGen : null);
     const changedOrDeleted = deltaPull.length + toDelete.length;
     const shouldCompact =
@@ -1254,8 +1235,14 @@ export class SandboxSyncSession {
     const objects = await this.storage
       .list(plan.storagePrefix, { limit: SANDBOX_MAX_FILES_PER_WORKSPACE * 2 })
       .catch((err) => { console.warn(`[sandbox-sync] list failed prefix=${plan.storagePrefix}`, err); return null; });
-    const picked = this.selectPullCandidates(objects ?? [], plan, totalBytesRef, maxTotalBytes, summary);
-    let truncated = !objects || picked.truncated;
+    if (!objects) {
+      summary.incomplete = true;
+      summary.warnings.push(`${plan.mountPath}: cannot list files. Restore aborted.`);
+      await this.markSynced(plan.storagePrefix, null);
+      return;
+    }
+    const picked = this.selectPullCandidates(objects, plan, totalBytesRef, maxTotalBytes, summary);
+    let truncated = picked.truncated;
     let directPullSucceeded = false;
 
     if (!this.needsRelay(plan) && this.isDirectTransferEnabled && picked.selected.length > 0) {
@@ -1302,7 +1289,7 @@ export class SandboxSyncSession {
       }
       const relayTruncated = await this.pullPlanServerRelayed(
         plan,
-        picked.selected,
+        picked.eligible,
         baseline,
         totalBytesRef,
         summary,
@@ -1313,6 +1300,10 @@ export class SandboxSyncSession {
       );
     }
     const complete = !truncated && baseline.size === picked.selected.length;
+    if (!complete && (picked.truncated || this.options.userId || baseline.size !== picked.selected.length)) {
+      summary.incomplete = true;
+      summary.warnings.push(`${plan.mountPath}: restored ${baseline.size} of ${picked.selected.length} selected files. Check storage and limits.`);
+    }
     await this.markSynced(plan.storagePrefix, complete ? currentGen : null);
     if (directPullSucceeded && complete && baseline.size > 0) {
       console.info(
@@ -1363,7 +1354,7 @@ export class SandboxSyncSession {
         if (pointer.gen === currentGen) {
           const manifest = await this.readManifest(pointer);
           if (manifest && archiveFits(manifest, maxTotalBytes - totalBytesRef.value)
-            && Object.keys(manifest.files).every(isSafeDeltaRelPath)
+            && Object.keys(manifest.files).every(rel => isSafeDeltaRelPath(rel) && !isSkippedRelPath(plan, rel, "pull") && !this.insideEntry(plan, rel))
             && (await this.downloadArchiveDirect(pointer.archiveKey, plan.mountPath, summary)) === "ok") {
             for (const [relPath, entry] of Object.entries(manifest.files)) {
               const etag = normalizeEtag(entry.etag);
@@ -1401,7 +1392,7 @@ export class SandboxSyncSession {
       await this.applyReadOnlyIfNeeded(plan);
     }
 
-    this.pulled = true;
+    this.pulled = !summary.incomplete;
     return summary;
   }
 
@@ -1420,6 +1411,7 @@ export class SandboxSyncSession {
       this.plans.map((p) => `mkdir -p ${shellQuote(p.mountPath)}`).join(" && "),
       { workingDirectory: "/", timeoutSeconds: 15 },
     );
+    const budget = { value: 0 };
     for (const plan of this.plans) {
       const baseline = new Map<string, BaselineEntry>();
       this.baselines.set(plan.mountPath, baseline);
@@ -1427,20 +1419,30 @@ export class SandboxSyncSession {
         buildBatchedScanCommand(plan.mountPath, SANDBOX_MAX_FILE_BYTES),
         { workingDirectory: "/", timeoutSeconds: 60 },
       );
-      if (scanRes.exitCode === 0) {
-        for (const rec of parseBatchedScanOutput(scanRes.stdout)) {
-          baseline.set(rec.relPath, { hash: rec.hash, size: rec.size });
-        }
+      const records = parseBatchedScanOutput(scanRes.stdout);
+      if (scanRes.exitCode !== 0 || records.length > SANDBOX_MAX_FILES_PER_WORKSPACE || largePaths(scanRes.stdout).length) {
+        summary.incomplete = true;
+        summary.warnings.push(`${plan.mountPath}: cannot verify all files on the running computer.`);
+        await this.markSynced(plan.storagePrefix, null);
+        continue;
       }
+      for (const rec of records) baseline.set(rec.relPath, { hash: rec.hash, size: rec.size });
       const currentGen = await getWorkspaceArchiveGen(plan.storagePrefix);
       const syncedGen = await getSandboxSyncedGen(this.sandbox.id, plan.storagePrefix);
       if (syncedGen === null || currentGen > syncedGen) {
-        await this.pullExternalUpdatesForPlan(plan, baseline, currentGen, summary, false);
+        await this.pullExternalUpdatesForPlan(plan, baseline, currentGen, summary, budget, false);
       } else {
+        for (const item of baseline.values()) budget.value += item.size;
+        if (budget.value > this.maxTotalBytes()) {
+          summary.incomplete = true;
+          summary.warnings.push(`${plan.mountPath}: running computer exceeds the total sync limit.`);
+          await this.markSynced(plan.storagePrefix, null);
+          continue;
+        }
         this.pulledGens.set(plan.storagePrefix, syncedGen);
       }
     }
-    this.pulled = true;
+    this.pulled = !summary.incomplete;
     return summary;
   }
 
@@ -1461,7 +1463,7 @@ export class SandboxSyncSession {
     }
     return this.sync(async () => {
       const result = await this.refreshUnlocked();
-      if (this.options.userId) await syncLayout(this.sandbox, this.plans);
+      if (this.options.userId) await syncLayout(this.sandbox, this.plans, false);
       return result;
     });
   }
@@ -1469,16 +1471,20 @@ export class SandboxSyncSession {
   private async refreshUnlocked(): Promise<SyncSummary> {
     const summary = newSummary();
     if (!this.pulled) return summary;
+    const budget = { value: 0 };
     for (const plan of this.plans) {
       const currentGen = await getWorkspaceArchiveGen(plan.storagePrefix);
       const syncedGen = await getSandboxSyncedGen(this.sandbox.id, plan.storagePrefix);
-      if (currentGen === syncedGen && currentGen === this.pulledGens.get(plan.storagePrefix)) continue;
+      if (currentGen === syncedGen && currentGen === this.pulledGens.get(plan.storagePrefix)) {
+        for (const item of this.baselines.get(plan.mountPath)?.values() ?? []) budget.value += item.size;
+        continue;
+      }
       let baseline = this.baselines.get(plan.mountPath);
       if (!baseline) {
         baseline = new Map();
         this.baselines.set(plan.mountPath, baseline);
       }
-      await this.pullExternalUpdatesForPlan(plan, baseline, currentGen, summary);
+      await this.pullExternalUpdatesForPlan(plan, baseline, currentGen, summary, budget);
     }
     return summary;
   }
@@ -1488,6 +1494,7 @@ export class SandboxSyncSession {
     baseline: Map<string, BaselineEntry>,
     currentGen: number,
     summary: SyncSummary,
+    budget: { value: number },
     confirmed = true,
   ): Promise<void> {
     const objects = await this.storage
@@ -1496,7 +1503,10 @@ export class SandboxSyncSession {
         console.warn(`[sandbox-sync] refresh list failed prefix=${plan.storagePrefix}`, err);
         return null;
       });
-    if (!objects) return this.markSynced(plan.storagePrefix, null);
+    if (!objects) {
+      await this.markSynced(plan.storagePrefix, null);
+      throw Object.assign(new Error("Cannot refresh the cloud file list."), { code: "sync_failed" });
+    }
     // On cold attachWarm(), seed manifest ETags so unchanged files skip re-download.
     const hasMissingBaselineEtag = [...baseline.values()].some((e) => !e.etag);
     const manifest = hasMissingBaselineEtag
@@ -1505,26 +1515,26 @@ export class SandboxSyncSession {
     const removed = new Set(baseline.keys());
     let unmatched = 0;
     const pulledBefore = summary.pulledFiles;
-    const prefixWithSlash = `${plan.storagePrefix}/`;
+    const { eligible, truncated } = this.selectPullCandidates(objects, plan, budget, this.maxTotalBytes(), summary);
+    if (truncated) {
+      summary.incomplete = true;
+      summary.warnings.push(`${plan.mountPath}: refresh exceeds the file count or byte limit.`);
+      await this.markSynced(plan.storagePrefix, null);
+      return;
+    }
     const toFetch: PullCandidate[] = [];
-    for (const obj of objects) {
-      const relPath = obj.key.startsWith(prefixWithSlash) ? obj.key.slice(prefixWithSlash.length) : "";
-      if (!isSafeDeltaRelPath(relPath) || isSkippedRelPath(relPath, "pull") || this.insideEntry(plan, relPath)) continue;
-      const etag = normalizeEtag(obj.etag);
+    for (const item of eligible) {
+      const { relPath, etag } = item;
       const prev = baseline.get(relPath);
       removed.delete(relPath);
-      if (prev && prev.size === obj.size) {
+      if (prev && prev.size === item.size) {
         if (etag && prev.etag === etag) continue;
         if (!prev.etag && matchesManifest(prev, etag, manifest?.files[relPath])) {
           prev.etag = etag;
           continue;
         }
       }
-      if (obj.size > SANDBOX_MAX_FILE_BYTES) {
-        unmatched++;
-        continue;
-      }
-      toFetch.push({ key: obj.key, size: obj.size, etag, relPath });
+      toFetch.push(item);
     }
 
     // Disk-derived baselines include unpublished local additions. A truncated
@@ -1554,7 +1564,7 @@ export class SandboxSyncSession {
     // Local additions, edits and deletions all need pushAll's conflict check.
     const safeToPull = toFetch.filter(({ relPath }) => localHashes.get(relPath) === baseline.get(relPath)?.hash);
 
-    const totalBytesRef = { value: 0 };
+    const totalBytesRef = { value: budget.value - safeToPull.reduce((sum, item) => sum + item.size, 0) };
     if (safeToPull.length > 0) {
       const canDirect = await this.ensureDirectTransferProbed(summary);
       let pulledOk = false;
@@ -1596,10 +1606,11 @@ export class SandboxSyncSession {
   // Teardown has no session baseline. Trust an ETag only when the previous
   // manifest also matches the local bytes. Bound extra reads to a small delta.
   private async verifyIdleSnapshot(
-    prefix: string,
+    plan: SandboxMountPlan,
     baseline: Map<string, BaselineEntry>,
     pointer: WorkspaceArchivePointer | null,
   ): Promise<boolean> {
+    const prefix = plan.storagePrefix;
     const limit = SANDBOX_MAX_FILES_PER_WORKSPACE * 2;
     const objects = await this.storage.list(prefix, { limit });
     if (objects.length >= limit) return false;
@@ -1609,7 +1620,7 @@ export class SandboxSyncSession {
     const pending: Array<{ key: string; hash: string }> = [];
     for (const { key, size, etag } of objects) {
       const rel = key.startsWith(`${prefix}/`) ? key.slice(prefix.length + 1) : "";
-      if (!rel || isSkippedRelPath(rel, "pull")) continue;
+      if (!rel || isSkippedRelPath(plan, rel, "pull")) continue;
       const entry = baseline.get(rel);
       if (!entry || entry.size !== size) return false;
       matched++;
@@ -1649,7 +1660,7 @@ export class SandboxSyncSession {
       }
       if (baseline.size === 0 || baseline.size > SANDBOX_MAX_FILES_PER_WORKSPACE) continue;
       try {
-        if (!await this.verifyIdleSnapshot(plan.storagePrefix, baseline, pointer)) continue;
+        if (!await this.verifyIdleSnapshot(plan, baseline, pointer)) continue;
       } catch (err) {
         console.warn(`[sandbox-sync] idle verification failed prefix=${plan.storagePrefix}`, err);
         continue;
@@ -1679,12 +1690,9 @@ export class SandboxSyncSession {
     if (!this.pulled) return;
     const plan = this.plansByPrefix.get(storagePrefix);
     if (!plan || !plan.writable) return;
-    let cleanRel = relPath.replace(/\\/g, "/").trim();
-    const mountPrefix = plan.mountPath.replace(/\/+$/, "");
-    if (cleanRel === mountPrefix) return;
-    if (cleanRel.startsWith(`${mountPrefix}/`)) cleanRel = cleanRel.slice(mountPrefix.length + 1);
-    cleanRel = cleanRel.replace(/^\.?\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
-    if (!cleanRel || cleanRel.includes("..") || isSkippedRelPath(cleanRel, "pull")) return;
+    let cleanRel = parseCloudPath(relPath, plan.isDefault);
+    if (cleanRel?.startsWith(plan.mountPath + "/")) cleanRel = cleanRel.slice(plan.mountPath.length + 1);
+    if (!cleanRel || !isSafeDeltaRelPath(cleanRel) || isSkippedRelPath(plan, cleanRel, "pull")) return;
     const bytes = typeof data === "string" ? Buffer.from(data, "utf8") : data;
     if (bytes.byteLength > SANDBOX_MAX_FILE_BYTES) return;
     if (this.options.userId) {
@@ -1787,6 +1795,8 @@ export class SandboxSyncSession {
     await this.ensureDirectTransferProbed(summary, { allowRetryMissingTools: true });
     const maxTotalBytes = this.maxTotalBytes();
     let reservedBytes = 0;
+    let uploadsSafe = true;
+    const removals: (() => Promise<void>)[] = [];
     for (const plan of this.plans) {
       if (!plan.writable) continue;
       const prefix = plan.storagePrefix;
@@ -1799,6 +1809,7 @@ export class SandboxSyncSession {
       });
       if (scan.exitCode !== 0) {
         summary.incomplete = true;
+        uploadsSafe = false;
         summary.warnings.push(`${plan.mountPath}: push scan failed (exit ${scan.exitCode})`);
         await this.markSynced(prefix, null);
         continue;
@@ -1806,6 +1817,15 @@ export class SandboxSyncSession {
       const records = parseBatchedScanOutput(scan.stdout);
       let truncated = records.length > SANDBOX_MAX_FILES_PER_WORKSPACE;
       const seen = new Set<string>();
+      const oversized = largePaths(scan.stdout);
+      for (const rel of oversized) {
+        seen.add(rel);
+        if (!baseline.has(rel)) uploadsSafe = false;
+        summary.skippedFiles++;
+      }
+      if (oversized.length) summary.warnings.push(
+        `${plan.mountPath}/${oversized[0]}: ${oversized.length} file(s) over ${maxSize / 1024 / 1024} MiB were not saved.`,
+      );
       const candidates = records.slice(0, SANDBOX_MAX_FILES_PER_WORKSPACE).filter(({ hash, size, relPath }) => {
         if (this.insideEntry(plan, relPath)) {
           summary.warnings.push("An incoming folder entry was replaced on disk. Those files were not uploaded.");
@@ -1813,8 +1833,10 @@ export class SandboxSyncSession {
           truncated = true;
           return false;
         }
-        if (!isSafeDeltaRelPath(relPath) || isSkippedRelPath(relPath, "push") || /[\n\r]/.test(relPath)) {
+        if (!isSafeDeltaRelPath(relPath) || isSkippedRelPath(plan, relPath, "push") || /[\n\r]/.test(relPath)) {
           summary.skippedFiles++;
+          uploadsSafe = false;
+          summary.warnings.push(`${plan.mountPath}: unsupported path omitted. Check for reserved names and invalid characters.`);
           return false;
         }
         seen.add(relPath);
@@ -1826,8 +1848,12 @@ export class SandboxSyncSession {
         }
         return true;
       });
-      const missing = truncated ? [] : [...baseline.keys()].filter((rel) => !seen.has(rel) && !this.insideEntry(plan, rel) && !isSkippedRelPath(rel, "push"));
+      const missing = truncated ? [] : [...baseline.keys()].filter((rel) => !seen.has(rel) && !this.insideEntry(plan, rel) && !isSkippedRelPath(plan, rel, "push"));
       const deletes = await this.confirmDeletes(plan, missing, summary);
+      if (truncated) {
+        uploadsSafe = false;
+        summary.warnings.push(`${plan.mountPath}: scan incomplete or over the ${SANDBOX_MAX_FILES_PER_WORKSPACE} file limit.`);
+      }
       if (truncated || summary.skippedFiles > skippedBefore) {
         summary.incomplete = true;
         await this.markSynced(prefix, null);
@@ -1840,12 +1866,14 @@ export class SandboxSyncSession {
         const actor = this.options.userId;
         if (actor) await assertFolderWrite(actor, plan, [...candidates.map((c) => c.relPath), ...deletes]);
         let used = candidates.length ? (await getUserWorkspaceUsage(plan.ownerUserId, this.storage)).usedBytes : 0;
-        let changed = false;
+        const changes: string[] = [];
         const committed = (path: string) => {
-          changed = true;
-          if (plan.isDefault && (path === "skills" || path.startsWith("skills/"))) summary.skillsChanged = true;
+          changes.push(path);
+          if (affectsSkills(plan.ownerUserId, prefix, path)) summary.skillsChanged = true;
         };
-        const skip = (rel: string, warning: string) => {
+        const invalidate = () => invalidateFileChanges(plan.ownerUserId, this.storage, prefix, changes.splice(0));
+        const skip = (rel: string, warning: string, blocksRemoval = true) => {
+          if (blocksRemoval) uploadsSafe = false;
           summary.skippedFiles++;
           summary.incomplete = true;
           summary.warnings.push(`${plan.mountPath}/${rel}: ${warning}`);
@@ -1863,7 +1891,7 @@ export class SandboxSyncSession {
               let copy: string | undefined;
               if (remote.status === "conflict") {
                 if (!actor) {
-                  skip(relPath, "conflict detected; kept newer remote copy");
+                  skip(relPath, "conflict detected; kept newer remote copy", !baseline.has(relPath));
                   continue;
                 }
                 copy = conflictPath(relPath, hash);
@@ -1915,35 +1943,53 @@ export class SandboxSyncSession {
         };
         const concurrency = Math.min(PUSH_CONCURRENCY, candidates.length);
         await Promise.all(Array.from({ length: concurrency }, worker));
-        if (!truncated) for (const rel of deletes) {
-          const prev = baseline.get(rel);
-          if (!prev) continue;
-          const key = `${prefix}/${rel}`;
-          try {
-            const remote = await this.checkRemoteConflict(key, null, prev);
-            if (remote.status !== "ok") {
-              skip(rel, "skipped delete because remote copy changed");
-              if (actor) baseline.delete(rel); // Refresh the peer's version on next use.
-              continue;
+        // A shell move appears as creation plus deletion, possibly on different
+        // mounts. Commit no removals until every upload has a durable copy.
+        if (deletes.length) removals.push(() => withWorkspaceMutation(plan.ownerUserId, async () => {
+          await this.options.assertAccess?.();
+          if (actor) await assertFolderWrite(actor, plan, deletes);
+          let removed = false;
+          for (const rel of deletes) {
+            const prev = baseline.get(rel);
+            if (!prev) continue;
+            const key = `${prefix}/${rel}`;
+            try {
+              const remote = await this.checkRemoteConflict(key, null, prev);
+              if (remote.status !== "ok") {
+                skip(rel, "skipped delete because remote copy changed");
+                if (actor) baseline.delete(rel); // Refresh the peer's version on next use.
+                continue;
+              }
+              if (remote.existingSize !== null) {
+                await this.storage.delete(key, remote.etag ?? undefined);
+                summary.deletedFiles++;
+                removed = true;
+                committed(rel);
+              }
+              baseline.delete(rel);
+            } catch (error) {
+              skip(rel, `failed to delete (${error instanceof Error ? error.message : String(error)})`);
             }
-            if (remote.existingSize !== null) {
-              await this.storage.delete(key, remote.etag ?? undefined);
-              summary.deletedFiles++;
-              committed(rel);
-            }
-            baseline.delete(rel);
-          } catch (error) {
-            skip(rel, `failed to delete (${error instanceof Error ? error.message : String(error)})`);
           }
-        }
+          if (removed) {
+            const gen = await invalidate();
+            await this.markSynced(prefix, uploadsSafe && this.pulledGens.get(prefix) === gen - 1 ? gen : null);
+          } else if (!uploadsSafe) await this.markSynced(prefix, null);
+        }));
         const complete = !truncated && summary.skippedFiles === skippedBefore;
-        if (changed) {
-          const nextGen = await invalidateWorkspaceArchive(prefix);
+        if (changes.length) {
+          const nextGen = await invalidate();
           const current = this.pulledGens.get(prefix) === nextGen - 1;
           await this.markSynced(prefix, complete && current ? nextGen : null);
         } else if (!complete) await this.markSynced(prefix, null);
       });
     }
+    if (uploadsSafe) {
+      for (const commit of removals) {
+        if (!uploadsSafe) break;
+        await commit();
+      }
+    } else if (removals.length) summary.warnings.push("File deletions deferred until all new files are saved.");
     return summary;
   }
 }

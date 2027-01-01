@@ -163,7 +163,17 @@ export async function saveSettings(
       };
       if (Object.keys(updates).length) await tx.insert(userPreferences).values({ userId, ...updates })
         .onConflictDoUpdate({ target: userPreferences.userId, set: { ...updates, updatedAt: new Date() } });
-      return readSettings(userId, tx);
+      const saved = await readSettings(userId, tx);
+      if (changed.some(k => ["timezone", "heartbeat", "dream"].includes(k))) {
+        const scheduler = await import("../scheduler/boss.js");
+        if (changed.includes("heartbeat")) await scheduler.syncHeartbeatSchedule(userId, saved.heartbeat?.interval ?? "off", tx);
+        if (changed.includes("dream") || (changed.includes("timezone") && saved.dream?.enabled)) {
+          await scheduler.syncDreamSchedule(userId, {
+            enabled: saved.dream?.enabled ?? false, timeOfDay: saved.dream?.timeOfDay ?? "03:00", timezone: saved.timezone,
+          }, tx);
+        }
+      }
+      return saved;
     }, { isolationLevel: "serializable" }).catch((error: unknown) => {
       const cause = error instanceof Error && error.cause ? error.cause : error;
       if (typeof cause === "object" && cause && "code" in cause && ["40001", "40P01"].includes(String(cause.code))) {
@@ -171,15 +181,6 @@ export async function saveSettings(
       }
       throw error;
     });
-    if (preview.changed.some((k) => ["timezone", "heartbeat", "dream"].includes(k))) {
-      const scheduler = await import("../scheduler/boss.js");
-      if (preview.changed.includes("heartbeat")) await scheduler.syncHeartbeatSchedule(userId, saved.heartbeat?.interval ?? "off");
-      if (preview.changed.includes("timezone") || preview.changed.includes("dream")) {
-        await scheduler.syncDreamSchedule(userId, {
-          enabled: saved.dream?.enabled ?? false, timeOfDay: saved.dream?.timeOfDay ?? "03:00", timezone: saved.timezone,
-        });
-      }
-    }
     return saved;
   });
 }

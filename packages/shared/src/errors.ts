@@ -14,6 +14,7 @@ export const ErrorCodes = {
   RESERVED_DEVICE_NAME: "reserved_device_name",
   DEVICE_OFFLINE: "device_offline",
   DEVICE_AMBIGUOUS: "device_ambiguous",
+  SCHEDULER_UNAVAILABLE: "scheduler_unavailable",
   SANDBOX_DISABLED: "sandbox_disabled",
   SANDBOX_OFFLINE: "sandbox_offline",
   CAPABILITY_MISMATCH: "capability_mismatch",

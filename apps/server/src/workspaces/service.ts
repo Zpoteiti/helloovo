@@ -77,6 +77,7 @@ export async function purgeStoragePrefix(
   prefix: string,
   storage: WorkspaceStorage = workspaceStorage,
   deleteLast?: string,
+  deleteLastEtag?: string,
 ): Promise<{ deleted: number; failed: number }> {
   const attempted = new Set<string>();
   // Leave a package's entry point discoverable if deleting a page fails.
@@ -104,7 +105,8 @@ export async function purgeStoragePrefix(
     if (objects.length < 1000) break;
   }
   if (deleteLast && deferred && !failed) {
-    await storage.delete(deleteLast);
+    if (deleteLastEtag) await storage.delete(deleteLast, deleteLastEtag);
+    else await storage.delete(deleteLast);
     deleted++;
   }
   if (failed > 0) {
@@ -159,6 +161,7 @@ export async function applyResourceShares(input: {
   shares: ReadonlyArray<{ targetType: ShareTargetType; targetId: string; role?: ResourceRole }>;
   onlyTarget?: { targetType: ShareTargetType; targetId: string };
   requireWorkspaceRow?: boolean;
+  onlyIfUnshared?: boolean;
 }): Promise<{ ok: true; shares: Awaited<ReturnType<typeof listResourceSharesDetailed>> } | ServiceFailure> {
   const allowed = await canManageResourceShares(input.actorUserId, input.resourceType, input.resourceId);
   if (!allowed.ok) return serviceFail(allowed.status, allowed.message);
@@ -174,6 +177,9 @@ export async function applyResourceShares(input: {
     return changeFolderGrants({ folderId: input.resourceId, ownerUserId }, async (tx) => {
       const live = await canManageResourceShares(ownerUserId, "folder", input.resourceId, tx);
       if (!live.ok) return serviceFail(live.status, live.message);
+      if (input.onlyIfUnshared && (await listResourceSharesDetailed("folder", input.resourceId, tx)).length) {
+        return serviceFail(412, "Folder permissions changed. Refresh before saving.");
+      }
       const targets = await validateResourceShareTargets(ownerUserId, [...input.shares], tx);
       if (!targets.ok) return serviceFail(403, targets.message);
       await replaceResourceSharesInTx(tx, {

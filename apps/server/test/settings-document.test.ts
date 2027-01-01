@@ -76,7 +76,13 @@ describe("virtual settings path", () => {
     expect(await executeFrozenTool(context({ permissionMode: "plan" }), "write_file", file, "w")).toMatchObject({ ok: false });
     expect(readSettings).not.toHaveBeenCalled();
     expect(isSettingsFile("/workspaces/default/.ovo/settings.json")).toBe(false);
+    expect(isSettingsFile("/home/ovo/.ovo/settings.json")).toBe(true);
+    expect(isSettingsFile(".ovo/settings.json")).toBe(true);
+    expect(isSettingsFile("/home/ovo-other/.ovo/settings.json")).toBe(false);
     expect(isSettingsFile("~/.ovo/tmp/../settings.json")).toBe(true);
+    expect(await executeFrozenTool(context(), "read_file",
+      { ...file, path: "~/.ovo/tmp/../settings.json" }, "blocked")).toMatchObject({ ok: false, error: { code: "invalid_path" } });
+    expect(readSettings).not.toHaveBeenCalled();
   });
   it("reads a virtual page and edits a preference without provisioning compute or writing files", async () => {
     const ctx = context();

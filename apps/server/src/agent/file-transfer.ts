@@ -1,20 +1,20 @@
+import { isHomeFile, CLOUD_TARGET, parseComputerTarget } from "@helloovo/shared";
 import path from "node:path";
-import { CLOUD_TARGET, parseComputerTarget } from "@helloovo/shared";
 import {
   TRANSFER_MAX_FILES, TRANSFER_MAX_FILE_BYTES, TRANSFER_MAX_TOTAL_BYTES,
   closeTransferBatch, issueTransferTicketAsync, type TransferTicketInput,
 } from "../mcp/transfer-tickets.js";
 import { callDeviceTool, unwrapMcpJsonResult } from "../mcp/device-gateway.js";
-import { invalidateSkillsIndex, shouldInvalidateSkillsForPath } from "../skills/registry.js";
+import { invalidateFileChanges } from "../skills/registry.js";
 import { sanitizeStorageKey, type WorkspaceStorage } from "../storage/index.js";
 import { assertWorkspaceQuota } from "../storage/quota.js";
 import { assertFolderAccess, assertFolderWrite, within, type FileRoot } from "../workspaces/folder-access.js";
+import { moveFolderTree } from "../workspaces/folders.js";
 import { withOwnerLocks } from "../workspaces/folder-grants.js";
 import { isSettingsFile } from "../settings/virtual-file.js";
 import { resolveCloudWorkspaceTarget, targetKey, type ResolvedCloudWorkspace } from "./computer-files.js";
 import { checkDevice } from "./device-target.js";
 import type { ToolContext } from "./tools.js";
-import { invalidateWorkspaceArchive } from "./workspace-archive-cache.js";
 
 export interface FileTransferInput {
   src_device: string;
@@ -90,7 +90,7 @@ async function inspect(storage: WorkspaceStorage, src: ResolvedCloudWorkspace) {
   const objects = await storage.list(key, { limit: TRANSFER_MAX_FILES + 2 });
   const files: Item[] = [];
   for (const obj of objects) {
-    if (!obj.key.startsWith(key + "/") || obj.key === src.storagePrefix + "/skills/.index.json") continue;
+    if (!obj.key.startsWith(key + "/") || (src.isDefault && !isHomeFile(obj.key.slice(src.storagePrefix.length + 1)))) continue;
     const etag = obj.etag ?? (await metadata(storage, obj.key))?.etag;
     if (storage.head && !etag) fail("conflict", "A source file was removed.");
     files.push({ key: obj.key, relPath: obj.key.slice(key.length + 1), size: obj.size, etag });
@@ -103,7 +103,7 @@ function cloud(ctx: TransferContext, raw: string, write: boolean) {
   if (!resolved.ok) fail(resolved.code, resolved.message);
   const root = resolved.target;
   if (!ctx.mountedWorkspaces?.length && ctx.ownerUserId) root.ownerUserId = ctx.ownerUserId;
-  if (!root.relPath || isSettingsFile(raw) || root.relPath === "skills/.index.json") {
+  if (!root.relPath || isSettingsFile(raw) || (root.isDefault && !isHomeFile(root.relPath))) {
     fail("invalid_path", "Choose a file or directory inside a mounted folder.");
   }
   if (write && !root.writable) fail("read_only_workspace", "This folder is read-only.");
@@ -136,6 +136,15 @@ export async function executeFileTransfer(
       else await assertFolderAccess(userId, root);
     }
   };
+  if (moving && from && to && from.workspaceId && from.workspaceId === to.workspaceId &&
+      !from.folder && !to.folder && from.ownerUserId === userId && to.ownerUserId === userId) {
+    await assertFolderAccess(userId, from, true);
+    if (!await metadata(storage, targetKey(from))) {
+      const { transferredFiles, transferredBytes } = await moveFolderTree(userId, from.workspaceId, from.relPath, to.relPath);
+      return { ok: true, kind: "dir", mode, transferredFiles, transferredBytes,
+        src_device: CLOUD_TARGET, dst_device: CLOUD_TARGET, src_path: from.displayPath, dst_path: to.displayPath };
+    }
+  }
   if (from) await guard(from, moving ? [from.relPath] : undefined);
   if (to) await guard(to, [to.relPath]);
   const resolve = (target: string, operation: string): Promise<Device> => deps.resolveDevice
@@ -203,10 +212,7 @@ export async function executeFileTransfer(
     }
   };
   const invalidate = async (root: ResolvedCloudWorkspace) => {
-    await invalidateWorkspaceArchive(root.storagePrefix);
-    if (root.isDefault && shouldInvalidateSkillsForPath(root.relPath)) {
-      await invalidateSkillsIndex(root.ownerUserId, storage, root.storagePrefix);
-    }
+    await invalidateFileChanges(root.ownerUserId, storage, root.storagePrefix, [root.relPath]);
   };
   const removeSource = async (root: ResolvedCloudWorkspace) => {
     await guard(root, [root.relPath, ...files.map(f => f.key.slice(root.storagePrefix.length + 1))]);

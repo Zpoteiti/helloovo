@@ -197,6 +197,7 @@ export interface DeviceProbeServerResult {
 export type CoBrowserTakeoverState = "cooperative" | "human_takeover";
 
 export interface CoBrowserTabInfo {
+  signInSite?: string;
   id: string;
   url: string;
   title: string;

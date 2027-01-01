@@ -102,7 +102,6 @@ export const enCore = {
   "chat.soulCardSave": "Save & continue",
   "chat.soulCardSkip": "Skip for now",
   "chat.channelReadonly": "Read-only channel mirror — replies happen in the original conversation. Only approvals can be acted on here.",
-  "chat.groupShareToggle": "Allow others in this group to trigger my personal resources",
   "chat.slashCommands": "Commands",
   "chat.slashSkills": "Skills",
   "chat.slashNoResults": "No matching commands",

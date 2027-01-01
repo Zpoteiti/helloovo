@@ -4,7 +4,7 @@ import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   ErrorCodes,
-  PermissionModeSchema,
+  ConversationPatchSchema,
   SendMessageInputSchema,
   type RunStreamEvent,
 } from "@helloovo/shared";
@@ -55,11 +55,6 @@ export const conversationRoutes = new Hono();
 const sideQuestSchema = z.object({
   parentConversationId: z.string().optional(),
   title: z.string().max(200).optional(),
-});
-
-const patchConversationSchema = z.object({
-  permissionMode: PermissionModeSchema.optional(),
-  allowOthersPersonalResources: z.boolean().optional(),
 });
 
 const patchPendingMessageSchema = z
@@ -221,7 +216,7 @@ conversationRoutes.get("/api/conversations/:id/messages", async (c) => {
     activeRunId: activeRun?.id ?? null,
     lastUsedModel: conversation.lastUsedModelJson ?? null,
     permissionMode: conversation.permissionMode,
-    allowOthersPersonalResources: conversation.allowOthersPersonalResources,
+    allowOthersPersonalResources: false,
     kind: conversation.kind,
     conversation,
     channelBinding: binding
@@ -245,12 +240,9 @@ conversationRoutes.patch("/api/conversations/:id", async (c) => {
     throw new ApiHttpError(404, "not_found", "Conversation not found");
   }
   assertConversationWritable(conversation);
-  const body = await parseJsonBody(c, patchConversationSchema);
+  const body = await parseJsonBody(c, ConversationPatchSchema);
   const updates: Record<string, unknown> = { updatedAt: new Date() };
   if (body.permissionMode) updates.permissionMode = body.permissionMode;
-  if (body.allowOthersPersonalResources !== undefined) {
-    updates.allowOthersPersonalResources = body.allowOthersPersonalResources;
-  }
   const [updated] = await db
     .update(conversations)
     .set(updates)
@@ -276,7 +268,6 @@ conversationRoutes.post("/api/conversations/:id/messages", async (c) => {
     model: body.model,
     permissionMode: body.permissionMode,
     steer: body.steer,
-    interrupt: body.interrupt,
     triggerSource: "web",
   });
   return c.json({

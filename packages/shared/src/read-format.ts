@@ -128,33 +128,7 @@ function formatByteSize(bytes: number): string {
     : `${Math.max(1, Math.ceil(bytes / 1024))} KB`;
 }
 
-/**
- * Format text content in OpenCode's style: 1-based `<line>: <content>`,
- * 50 KB page cap, oversized single-line excerpt, negative tail offsets,
- * and explicit continuation hints.
- */
-export function formatTextPage(
-  filePath: string,
-  text: string,
-  options: {
-    offset?: number;
-    limit?: number;
-    /** Explicit total line count, or `null` when unknown (e.g. byte-capped read). */
-    totalLinesHint?: number | null;
-    dropLastLine?: boolean;
-  } = {},
-): FormattedTextPage {
-  const normalized = text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
-  const rawLines = normalized.split("\n");
-  if (options.dropLastLine) rawLines.pop();
-  const lines =
-    !options.dropLastLine && rawLines.length > 0 && rawLines[rawLines.length - 1] === ""
-      ? rawLines.slice(0, -1)
-      : rawLines;
-  const totalLines =
-    options.totalLinesHint === null
-      ? undefined
-      : (options.totalLinesHint ?? lines.length);
+export function textPageRange(size: number, options: { offset?: number; limit?: number }) {
   const requestedOffset =
     typeof options.offset === "number" && Number.isFinite(options.offset)
       ? Math.trunc(options.offset)
@@ -169,6 +143,54 @@ export function formatTextPage(
     ),
   );
 
+  let startIndex: number;
+  let pastEnd = false;
+  if (requestedOffset < 0) {
+    startIndex = Math.max(0, size + requestedOffset);
+  } else if (requestedOffset <= 1) {
+    startIndex = 0;
+  } else if (requestedOffset > size) {
+    pastEnd = true;
+    startIndex = Math.max(0, size - Math.min(limit, 100));
+  } else {
+    startIndex = requestedOffset - 1;
+  }
+
+  return { requestedOffset, startIndex, pastEnd, limit };
+}
+
+/**
+ * Format text content in OpenCode's style: 1-based `<line>: <content>`,
+ * 50 KB page cap, oversized single-line excerpt, negative tail offsets,
+ * and explicit continuation hints.
+ */
+export function formatTextPage(
+  filePath: string,
+  text: string,
+  options: {
+    offset?: number;
+    limit?: number;
+    /** Explicit total line count, or `null` when unknown (e.g. byte-capped read). */
+    totalLinesHint?: number | null;
+    dropLastLine?: boolean;
+    /** Lines preceding a bounded window from a large file. */
+    lineBase?: number;
+    firstLineBytes?: number;
+  } = {},
+): FormattedTextPage {
+  const normalized = text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  const rawLines = normalized.split("\n");
+  if (options.dropLastLine) rawLines.pop();
+  const lines =
+    !options.dropLastLine && rawLines.length > 0 && rawLines[rawLines.length - 1] === ""
+      ? rawLines.slice(0, -1)
+      : rawLines;
+  const totalLines =
+    options.totalLinesHint === null
+      ? undefined
+      : (options.totalLinesHint ?? lines.length);
+  const base = options.lineBase ?? 0;
+  const { requestedOffset, startIndex, pastEnd, limit } = textPageRange(totalLines ?? base + lines.length, options);
   if (lines.length === 0) {
     return {
       ok: true,
@@ -182,31 +204,18 @@ export function formatTextPage(
     };
   }
 
-  let startIndex: number;
-  let pastEnd = false;
-  if (requestedOffset < 0) {
-    startIndex = Math.max(0, lines.length + requestedOffset);
-  } else if (requestedOffset <= 1) {
-    startIndex = 0;
-  } else if (requestedOffset > lines.length) {
-    pastEnd = true;
-    startIndex = Math.max(0, lines.length - Math.min(limit, 100));
-  } else {
-    startIndex = requestedOffset - 1;
-  }
-
   const outLines: string[] = [];
   let bytesUsed = 0;
   let endIndex = startIndex - 1;
   let next: number | undefined;
 
-  for (let i = startIndex; i < lines.length; i += 1) {
+  for (let i = startIndex; i < base + lines.length; i += 1) {
     if (outLines.length >= limit) {
       next = i + 1;
       break;
     }
-    const lineText = lines[i]!;
-    const lineBytes = byteLengthUtf8(lineText);
+    const lineText = lines[i - base]!;
+    const lineBytes = i === base && options.firstLineBytes !== undefined ? options.firstLineBytes : byteLengthUtf8(lineText);
     if (lineBytes > MAX_READ_BYTES) {
       if (outLines.length > 0) {
         next = i + 1;
@@ -217,7 +226,7 @@ export function formatTextPage(
         `${i + 1}: [line ${i + 1} is ${formatByteSize(lineBytes)}; only its first ${EXCERPT_CHARS} characters are shown below]\n${excerpt}`,
       );
       endIndex = i;
-      if (i + 1 < lines.length) next = i + 2;
+      if (i + 1 < base + lines.length) next = i + 2;
       break;
     }
     const cost = lineBytes + (outLines.length > 0 ? 1 : 0);
@@ -232,6 +241,7 @@ export function formatTextPage(
 
   const startLine = startIndex + 1;
   const endLine = Math.max(startLine, endIndex + 1);
+  if (totalLines !== undefined && endLine < totalLines) next ??= endLine + 1;
   const rangeLabel =
     totalLines !== undefined
       ? `Read file ${filePath}, lines ${startLine}-${endLine} of ${totalLines}`

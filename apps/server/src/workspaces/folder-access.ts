@@ -1,3 +1,4 @@
+import { isHomeFile } from "@helloovo/shared";
 import { and, eq } from "drizzle-orm";
 import type { FolderMount } from "@helloovo/shared";
 import { db } from "../db/index.js";
@@ -111,5 +112,9 @@ export function assertNoFolderOverlap(tree: Awaited<ReturnType<typeof folderTree
 /** Call under the source owner's mutation lock. One authorization check for the entire batch. */
 export async function assertFolderWrite(userId: string, root: FileRoot, relativePath: string | readonly string[]) {
   await assertFolderAccess(userId, root, true);
-  assertNoFolderOverlap(await folderTree(root), typeof relativePath === "string" ? [relativePath] : relativePath);
+  const paths = typeof relativePath === "string" ? [relativePath] : relativePath;
+  if (root.storagePrefix === defaultWorkspacePrefix(root.ownerUserId) && paths.some(name => !isHomeFile(sanitizeStorageKey(name)))) {
+    throw new FolderConflictError("Choose a regular file in your home directory.");
+  }
+  assertNoFolderOverlap(await folderTree(root), paths);
 }

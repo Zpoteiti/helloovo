@@ -64,7 +64,7 @@ try {
   const { workspaceStorage } = await import("../apps/server/src/storage/index.ts");
   const { getUserWorkspaceUsage } = await import("../apps/server/src/storage/quota.ts");
 
-  const users = ["owner", "editor", "viewer", "outsider"];
+  const users = ["owner", "editor", "viewer", "outsider", "home-upgrade"];
   const keys = new Map(users.map((id) => [id, randomUUID()]));
   await db.insert(schema.users).values(users.map((id) => ({ id, name: id, email: id + "@example.invalid" })));
   await db.insert(schema.apiKeys).values([...keys].map(([userId, token]) => ({
@@ -87,17 +87,40 @@ try {
     assert.equal(res.status, expected, user + " " + method + " " + url + ": " + res.status + " " + text.slice(0, 170));
     return res.headers.get("content-type")?.includes("application/json") ? JSON.parse(text) : text;
   };
+  const memory = (method = "GET", suffix = "", body, code = 200) => send("owner", method, "me/memory" + suffix, body, code);
+  const original = await memory();
+  const soul = await memory("PUT", "/soul", { content: "Custom voice" });
+  const first = await memory("PUT", "/memory", { content: "Original notes" });
+  assert.equal(first.version, soul.version);
+  await memory("PUT", "/memory", { content: "Changed notes" });
+  await memory("POST", "/rollback", { doc: "soul", version: first.version }, 400);
+  await memory("POST", "/rollback", { version: first.version }, 400);
+  const saved = await memory();
+  assert.equal(saved.memory.content, "Changed notes");
+  assert(saved.versions.every(v => v.docKey === "MEMORY.md"));
+  assert(saved.versions.some(v => v.version === original.memory.version));
+  await memory("POST", "/rollback", { doc: "memory", version: first.version });
+  const restored = await memory();
+  assert.equal(restored.memory.content, "Original notes");
+  assert.equal(restored.soul.content, "Custom voice");
+  assert.equal(restored.soul.version, soul.version);
+  assert.equal(restored.memory.version, saved.memory.version + 1);
+  console.log("Memory-only rollback preserved the independent Soul document.");
   const workspaces = async (user) => (await send(user, "GET", "workspaces")).workspaces;
   const personal = async (user) => (await workspaces(user)).find((w) => w.isDefault).id;
   const list = async (user, id, path = "") => (await send(user, "GET", "workspaces/" + id + "/files?path=" + encodeURIComponent(path))).entries;
   const content = (id, path) => "workspaces/" + id + "/files/content?path=" + encodeURIComponent(path);
   const root = await personal("owner"), recipient = await personal("editor");
   const ensure = (user, id, path, code = 200) => send(user, "POST", "workspaces/" + id + "/folders", { path }, code);
+  const emptyHome = "users/editor/workspace/.ovo/skills";
+  assert.equal((await workspaceStorage.list(emptyHome)).length, 0);
+  assert.deepEqual(await send("editor", "GET", "skills"), { builtin: [], custom: [], skills: [] });
+  assert.equal((await workspaceStorage.list(emptyHome)).length, 0);
   const source = "private-parent/设计 稿";
   const child = "含 空格/100%2F +é#?.txt";
   const { id } = await ensure("owner", root, source);
   assert.equal((await ensure("owner", root, source)).id, id);
-  assert.equal((await list("owner", root))[0].name, "private-parent");
+  assert.deepEqual((await list("owner", root)).map(item => item.name), [".ovo", "private-parent"]);
   const share = (shares, code = 200) => send("owner", "PUT", "shares/folder/" + id, { shares }, code);
   const grant = (targetType, targetId, role) => ({ targetType, targetId, role });
   const direct = grant("user", "editor", "editor");
@@ -109,6 +132,7 @@ try {
   await send("owner", "PUT", content(root, "private-parent/other.txt"), "keep private");
   await send("owner", "PUT", content(root, source + "/" + child), "source");
   await share([org, direct, group]);
+  await send("owner", "PUT", "shares/folder/" + id, { shares: [] }, 412, { "If-None-Match": "*" });
   const incoming = (await workspaces("editor")).find((w) => w.id === id);
   assert(incoming.folder && !incoming.readOnly && !incoming.shareable);
   assert(!JSON.stringify(incoming).includes("private-parent"));
@@ -122,7 +146,7 @@ try {
   await send("editor", "PUT", "shares/folder/" + id, { shares: [] }, 403);
   const entry = (path, code = 200) => send("editor", "PUT", "folders/" + id + "/entry", { path }, code);
   await entry("客户/素材");
-  assert.equal((await list("editor", recipient))[0].name, "客户");
+  assert.deepEqual((await list("editor", recipient)).map(item => item.name), [".ovo", "客户"]);
   assert.equal((await list("editor", recipient, "客户"))[0].folderId, id);
   const linked = await send("editor", "GET", content(recipient, "客户/素材/" + child));
   assert.equal(linked.content, "source");
@@ -215,6 +239,32 @@ try {
     return result;
   };
   const execFolder = (args) => tool("owner", "ovo_folder", { workspaceId: root, ...args });
+  const registry = await import("../apps/server/src/agent/sandbox-registry.ts");
+  const evicted = [];
+  const register = (runId, userId, mount) => registry.registerActiveSandbox({
+    runId, userId, mountedWorkspaceIds: new Set([mount]), evict: async () => { evicted.push(runId); },
+  });
+  register("personal-shell", "owner", root);
+  const privateDir = await execFolder({ action: "create", path: "Projects" });
+  assert.equal((await execFolder({ action: "move", path: "Projects", to: "Renamed projects" })).folderId, privateDir.folderId);
+  assert.deepEqual(evicted, []);
+  const { executeFileTransfer } = await import("../apps/server/src/agent/file-transfer.ts");
+  const move = (from, to) => executeFileTransfer({
+    userId: "owner", workspaceId: root, workspacePrefix: "users/owner/workspace", storage: workspaceStorage, runId: randomUUID(),
+  }, { mode: "move", src_device: "cloud", src_path: from, dst_device: "cloud", dst_path: to });
+  assert.equal((await move("~/Renamed projects", "/home/ovo/Empty")).transferredFiles, 0);
+  assert.equal((await ensure("owner", root, "~/Empty")).id, privateDir.folderId);
+  assert.equal((await execFolder({ action: "create", path: "/home/ovo/Empty" })).folderId, privateDir.folderId);
+  await send("owner", "PUT", content(root, "~/Empty/.ovo/notes..md"), "canary");
+  const moved = await move("Empty", "~/Projects");
+  assert.equal(moved.transferredFiles, 1);
+  assert.equal(moved.transferredBytes, 6);
+  const readMoved = await send("owner", "GET", content(root, "/home/ovo/Projects/.ovo/notes..md"));
+  assert.equal(readMoved.content, "canary");
+  assert.equal(readMoved.path, "Projects/.ovo/notes..md");
+  assert.equal((await ensure("owner", root, "Projects")).id, privateDir.folderId);
+  await send("owner", "GET", content(root, "/tmp/a"), undefined, 400);
+  assert.deepEqual(evicted, []);
   const newly = await execFolder({ action: "create", path: "new folder" });
   const items = await tool("owner", "ovo_workspace_list", {});
   assert(items.ownedFolders.some((r) => r.id === newly.folderId));
@@ -227,7 +277,10 @@ try {
   assert.equal((await grants()).length, 2);
   await tool("editor", "ovo_folder", { action: "place", folderId: newly.folderId, path: "Client/Design" });
   assert.equal((await list("editor", recipient, "Client"))[0].folderId, newly.folderId);
+  register("shared-shell", "editor", newly.folderId);
   assert.equal((await execFolder({ action: "move", path: "new folder", to: "renamed" })).folderId, newly.folderId);
+  assert.deepEqual(evicted, ["shared-shell"]);
+  registry.unregisterActiveSandbox("personal-shell");
   await tool("editor", "ovo_folder", { action: "unmount", folderId: newly.folderId });
   await editGrant({ action: "revoke", targetType: "user", targetId: "editor" });
   assert.deepEqual((await grants()).map((r) => r.targetId), ["team"]);
@@ -239,6 +292,30 @@ try {
   assert.equal((await workspaces("editor")).some((w) => w.id === newly.folderId), false);
   assert.notEqual((await ensure("owner", root, "renamed")).id, newly.folderId);
   console.log("Private tool discovery, concurrent point edits, stable moves, unmount and empty folder deletion passed.");
+  const packagePath = ".ovo/skills/周报";
+  const item = await ensure("owner", root, "~/" + packagePath);
+  await send("owner", "PUT", content(root, packagePath + "/SKILL.md"), "---\nname: Weekly\nlicense: MIT\n---\n\nTest");
+  await send("owner", "PUT", "shares/folder/" + item.id, { shares: [direct] });
+  const findSkill = async () => (await send("owner", "GET", "skills")).custom.find(s => s.id === "周报");
+  const beforeEdit = await findSkill();
+  assert.ok(beforeEdit.etag);
+  const [activeMount] = await listAccessibleFoldersForUser("editor", db, item.id);
+  const { changeTextFile } = await import("../apps/server/src/agent/computer-files.ts");
+  const edit = await changeTextFile({
+    userId: "editor", storage: workspaceStorage, runId: randomUUID(), workspacePrefix: "users/editor/workspace",
+    mountedWorkspaces: [{ ...activeMount, workspaceId: item.id, mountPath: "/workspaces/周报-1" }],
+  }, "/workspaces/周报-1/SKILL.md", { content: "---\nname: Updated\nlicense: MIT\n---\n\nTest" });
+  assert.equal(edit.ok, true);
+  assert.equal((await findSkill()).name, "Updated");
+  const route = "skills/" + encodeURIComponent("周报");
+  await send("owner", "PATCH", route, { content: "Stale" }, 412, { "If-Match": beforeEdit.etag });
+  await send("owner", "DELETE", route, undefined, 412, { "If-Match": beforeEdit.etag });
+  await send("owner", "PUT", "shares/folder/" + item.id, { shares: [] });
+  await send("owner", "DELETE", route, undefined, 200, { "If-Match": (await findSkill()).etag });
+  await send("owner", "DELETE", "workspaces/" + root + "/folders?path=" + encodeURIComponent(packagePath));
+  await (await import("./credential-pricing.mjs")).checkPricing(send);
+  await (await import("./atomic-schedules.mjs")).checkSchedules(send);
+  await (await import("./pending-delivery.mjs")).checkQueueRecovery();
   await (await import("./agent-settings.mjs")).checkAgentSettings({ api, send });
 
   // A deep directory preceding a sibling must consume just one slot. Paginate
@@ -306,6 +383,7 @@ try {
   console.log("Multi-part folder restore, repeat reads and revocation during delivery passed.");
   await (await import("./skill-package.mjs")).checkSkillPackage({ dir, send, personal, content, workspaceStorage });
   await (await import("./computer-ownership.mjs")).checkComputerOwnership({ db, schema, send, personal, content });
+  await (await import("./cloud-home.mjs")).checkCloudHome({ api, redis, send, personal, content, list, workspaceStorage });
 } finally {
   redis.disconnect();
   redisServer.kill("SIGTERM");

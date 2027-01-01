@@ -7,18 +7,18 @@ import { sanitizeApproval } from "../src/routes/helpers.js";
 import { resolveMirrorFallbackReply } from "../src/agent/runtime.js";
 
 describe("trace 11c5b629 bugfixes", () => {
-  it("strips leading /workspaces/default/ mount prefix without touching relative workspace folders", () => {
-    expect(normalizeCloudWorkspacePath("/workspaces/default/skills/composio/SKILL.md")).toBe(
-      "skills/composio/SKILL.md",
+  it("strips leading /home/ovo/ mount prefix without touching relative workspace folders", () => {
+    expect(normalizeCloudWorkspacePath("/home/ovo/.ovo/skills/composio/SKILL.md")).toBe(
+      ".ovo/skills/composio/SKILL.md",
     );
-    expect(normalizeCloudWorkspacePath("/workspaces/default")).toBe("");
-    expect(normalizeCloudWorkspacePath("/workspaces/default/")).toBe("");
-    expect(normalizeCloudWorkspacePath("skills/composio/SKILL.md")).toBe(
-      "skills/composio/SKILL.md",
+    expect(normalizeCloudWorkspacePath("/home/ovo")).toBe("");
+    expect(normalizeCloudWorkspacePath("/home/ovo/")).toBe("");
+    expect(normalizeCloudWorkspacePath(".ovo/skills/composio/SKILL.md")).toBe(
+      ".ovo/skills/composio/SKILL.md",
     );
     expect(normalizeCloudWorkspacePath("./notes/todo.md")).toBe("notes/todo.md");
     expect(normalizeCloudWorkspacePath("workspace/notes.md")).toBe("workspace/notes.md");
-    expect(normalizeCloudWorkspacePath("\\workspaces\\default\\a\\b.txt")).toBe("a/b.txt");
+    expect(normalizeCloudWorkspacePath("\\home\\ovo\\a\\b.txt")).toBe("a/b.txt");
   });
 
   it("sanitizes OpenSandbox metadata labels to valid K8s label values", () => {

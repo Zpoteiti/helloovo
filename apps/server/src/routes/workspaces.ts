@@ -1,7 +1,10 @@
+import {
+  parseCloudPath, isPlatformArtifact, isHomeFile, SKILLS_DIR,
+  DirectoryAfterSchema, ErrorCodes, FolderEntrySchema, FolderSourceSchema, MoveFolderSchema, detectImageMime, isBinaryBuffer,
+} from "@helloovo/shared";
 import { Hono, type Context } from "hono";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
-import { DirectoryAfterSchema, ErrorCodes, FolderEntrySchema, FolderSourceSchema, MoveFolderSchema, detectImageMime, isBinaryBuffer } from "@helloovo/shared";
 import { db } from "../db/index.js";
 import { folderEntries, sharedFolders, workspaces } from "../db/schema.js";
 import {
@@ -14,21 +17,17 @@ import {
   transferResourceSharesOwnerInTx,
 } from "../security/ownership-transfer.js";
 import { sanitizeStorageKey, workspaceStorage } from "../storage/index.js";
-import { defaultWorkspacePrefix, isDefaultWorkspace } from "../workspaces/default.js";
+import { isDefaultWorkspace } from "../workspaces/default.js";
 import { assertFolderAccess, assertFolderWrite, folderChildren, folderTree, resolveFolderEntry, type FileRoot } from "../workspaces/folder-access.js";
-import { deleteEmptyFolder, ensureFolder, moveFolder, setFolderEntry } from "../workspaces/folders.js";
+import { deleteEmptyFolder, ensureFolder, getOwnedFolder, moveFolder, setFolderEntry } from "../workspaces/folders.js";
 import { withOwnerLocks } from "../workspaces/folder-grants.js";
 import {
   createWorkspace,
   deleteWorkspace,
   listEnrichedWorkspaces,
 } from "../workspaces/service.js";
-import {
-  invalidateSkillsIndex,
-  shouldInvalidateSkillsForPath,
-} from "../skills/registry.js";
+import { invalidateFileChanges } from "../skills/registry.js";
 import { evictSandboxesForWorkspace } from "../agent/sandbox-registry.js";
-import { invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
 import { assertWorkspaceQuota, withWorkspaceMutation } from "../storage/quota.js";
 import { ApiHttpError, handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
 
@@ -61,13 +60,12 @@ export const WORKSPACE_PRESIGN_TTL_SECONDS = 300;
  */
 export function resolveWorkspacePresignKey(
   storagePrefix: string,
-  rawPath: string,
+  rawPath: string, home = true,
 ): { key: string; relativePath: string } {
-  const raw = typeof rawPath === "string" ? rawPath.trim() : "";
-  if (!raw || raw.includes("\0")) {
-    throw new ApiHttpError(400, "invalid_workspace_path", "path is required");
+  const normalizedRel = typeof rawPath === "string" && parseCloudPath(rawPath, home);
+  if (!normalizedRel || normalizedRel.startsWith("/")) {
+    throw new ApiHttpError(400, "invalid_workspace_path", "Choose a file inside your home.");
   }
-  const normalizedRel = raw.replace(/\\/g, "/").replace(/^\/+/, "");
   const prefix = sanitizeStorageKey(storagePrefix);
   const key = sanitizeStorageKey(`${prefix}/${normalizedRel}`);
   const requiredPrefix = `${prefix}/`;
@@ -128,8 +126,6 @@ async function loadWorkspaceOrThrow(id: string) {
 
 /** Direct mount IDs and personal entry paths resolve to the same authorized file root. */
 async function fileTarget(userId: string, id: string, path: string, write = false, list = false) {
-  const requested = !path && list ? "" : resolveWorkspacePresignKey("root", path).relativePath;
-  let relativePath = requested;
   let root: FileRoot & { id: string };
   if (id.startsWith("fld_")) {
     const [mount] = await listAccessibleFoldersForUser(userId, db, id);
@@ -138,10 +134,22 @@ async function fileTarget(userId: string, id: string, path: string, write = fals
   } else {
     await assertResourceAccess(userId, "workspace", id, write ? "editor" : "viewer");
     root = await loadWorkspaceOrThrow(id);
-    if (requested && isDefaultWorkspace(root)) {
-      const entry = resolveFolderEntry(await listAccessibleFoldersForUser(userId), requested);
-      if (entry) { root = entry.mount; relativePath = entry.relPath; }
+  }
+  const home = isDefaultWorkspace(root);
+  const requested = list && parseCloudPath(path, home) === "" ? "" :
+    resolveWorkspacePresignKey(root.storagePrefix, path, home).relativePath;
+  let relativePath = requested;
+  if (isPlatformArtifact(requested)) {
+    if (write || list || !isDefaultWorkspace(root) || !/^\.(?:screenshots|offload)\/[^/]+$/.test(requested)) {
+      throw new ApiHttpError(400, "invalid_workspace_path", "Reserved for assistant output.");
     }
+  } else if (requested && isDefaultWorkspace(root)) {
+    const directory = requested === ".ovo" || requested === SKILLS_DIR;
+    if ((!list || !directory) && !isHomeFile(requested)) {
+      throw new ApiHttpError(400, "invalid_workspace_path", "This path belongs to the assistant or private environment.");
+    }
+    const entry = resolveFolderEntry(await listAccessibleFoldersForUser(userId), requested);
+    if (entry) { root = entry.mount; relativePath = entry.relPath; }
   }
   if (!list && !relativePath) throw new ApiHttpError(400, "invalid_workspace_path", "Choose a file inside this folder.");
   const workspace = { ...root, workspaceId: root.id };
@@ -160,6 +168,12 @@ workspaceRoutes.post("/api/workspaces", async (c) => {
   const user = await requireUser(c);
   const body = await parseJsonBody(c, createWorkspaceSchema);
   return c.json(await createWorkspace(user.id, body), 201);
+});
+
+workspaceRoutes.get("/api/workspaces/:id/folders", async (c) => {
+  const user = await requireUser(c);
+  c.header("Cache-Control", "private, no-store");
+  return c.json({ folder: await getOwnedFolder(user.id, c.req.param("id"), c.req.query("path") ?? "") });
 });
 
 workspaceRoutes.post("/api/workspaces/:id/folders", async (c) => {
@@ -207,13 +221,18 @@ workspaceRoutes.get("/api/workspaces/:id/files", async (c) => {
     updatedAt?: Date; lastModified?: Date; key?: string; etag?: string;
   }>();
   const child = (name: string) => requested ? requested + "/" + name : name;
+  const personal = isDefaultWorkspace(workspace);
+  if (personal && (!relativePath || relativePath === ".ovo")) {
+    const name = relativePath ? "skills" : ".ovo";
+    if (!query || name.includes(query)) entries.set(name, { name, path: child(name), type: "folder", size: 0 });
+  }
   for (const object of objects) {
     if (!object.key.startsWith(prefix + "/")) continue;
     const remainder = object.key.slice(prefix.length + 1);
-    if (!remainder || (!relativePath && remainder.startsWith(".offload/"))) continue;
+    if (!remainder || (!relativePath && isPlatformArtifact(remainder))) continue;
     if (query && !remainder.toLowerCase().includes(query)) continue;
     const name = remainder.split("/")[0];
-    if (!name || entries.has(name)) continue;
+    if (!name || entries.has(name) || (personal && !isHomeFile(child(name)))) continue;
     const file = name === remainder;
     entries.set(name, {
       name, path: child(name), type: file ? "file" : "folder", size: file ? object.size : 0,
@@ -269,7 +288,7 @@ function sendWorkspaceRawBody(c: Context, relPath: string, data: Uint8Array) {
 workspaceRoutes.get("/api/attachments/raw", async (c) => {
   const user = await requireUser(c);
   const key = (c.req.query("key") ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
-  if (!key || key.includes("..") || key.includes("\0")) {
+  if (!key || key.split("/").includes("..") || key.includes("\0")) {
     throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, "Invalid attachment key");
   }
   const accessible = await listAccessibleWorkspacesForUser(user.id);
@@ -377,7 +396,7 @@ async function mutateFile(c: Context, id: string, deleting: boolean) {
   const expected = filePrecondition(c.req.header("if-match"), c.req.header("if-none-match"), deleting);
   const contentType = c.req.header("content-type") ?? "application/octet-stream";
   const buffer = deleting ? null : await readBoundedBody(c.req.raw, MAX_UPLOAD_BYTES);
-  const etag = await withWorkspaceMutation(workspace.ownerUserId, async () => {
+  const etag = await withWorkspaceMutation(workspace.ownerUserId, async usage => {
     await assertFolderWrite(user.id, workspace, relativePath);
     const conflict = new ApiHttpError(412, "precondition_failed", "This file changed. Refresh to see the current version.");
     if (expected !== undefined && workspaceStorage.head) {
@@ -388,7 +407,7 @@ async function mutateFile(c: Context, id: string, deleting: boolean) {
     try {
       if (buffer) {
         await assertWorkspaceQuota({
-          ownerUserId: workspace.ownerUserId, storage: workspaceStorage, newBytes: buffer.byteLength, existingKey: key,
+          ownerUserId: workspace.ownerUserId, storage: workspaceStorage, newBytes: buffer.byteLength, existingKey: key, usage,
         });
         if (workspaceStorage.writeWithMeta) {
           written = (await workspaceStorage.writeWithMeta(key, buffer, contentType, expected)).etag;
@@ -399,11 +418,7 @@ async function mutateFile(c: Context, id: string, deleting: boolean) {
       if (status === 412 || status === 409) throw conflict;
       throw error;
     }
-    await invalidateWorkspaceArchive(workspace.storagePrefix);
-    const base = defaultWorkspacePrefix(workspace.ownerUserId);
-    if (key.startsWith(base + "/") && shouldInvalidateSkillsForPath(key.slice(base.length + 1))) {
-      await invalidateSkillsIndex(workspace.ownerUserId, workspaceStorage, base);
-    }
+    await invalidateFileChanges(workspace.ownerUserId, workspaceStorage, workspace.storagePrefix, [relativePath]);
     return written;
   });
   if (etag) c.header("ETag", '"' + etag + '"');

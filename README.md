@@ -14,6 +14,7 @@ Open **My computer** to browse files, share a folder, follow a background task o
 
 - [Folder sharing](docs/FOLDER_SHARING.md) lets recipients choose where a folder appears. File storage is charged to its owner.
 - [Channel delivery](docs/CHANNEL_DELIVERY.md) keeps private and group audiences separate. Approvals happen in the Web app.
+- Shells, file tools and My computer share `/home/ovo`. Skill packages live in `~/.ovo/skills`. For an existing deployment, [prepare the home directory upgrade](docs/UPGRADING.md#cloud-home-directory) before restarting.
 - Personal and organization model providers are available through settings and a virtual `~/.ovo/settings.json`. Keys are entered separately. A deployment can optionally offer limited onboarding models.
 - [Architecture](docs/ARCHITECTURE.md) and [API contracts](docs/API_CONTRACT.md) cover the server, Web app, desktop and daemon.
 

@@ -14,17 +14,17 @@ User HTTP endpoints accept a Better Auth session or a valid user API key. Device
 - `PATCH /api/me` → `{ timezone?, lastUsedModel?, name?, language? }`
 - `GET /api/me/settings` returns the private, non-cacheable [SettingsDocument](../packages/shared/src/settings.ts) exposed to an interactive Agent as `~/.ovo/settings.json`. Organization, personal and shared providers carry separate IDs and management permissions. The read-only `managedOrganizations` list supplies valid organization IDs for new providers. Keys appear as `{secret:<providerId>}`.
 - `PUT /api/me/settings` accepts `{ document, secrets?: { apiKey_0?: string, ... } }` and returns the saved document. Keep the original revision. New keys use `{prompt}` in the document and a separate input for that zero-based provider index. A new endpoint requires a new key. Ownership changes and implicit deletions are rejected. A stale revision returns 409, denied access returns 403, invalid data returns 400. Authorized Web edits and approved Agent edits use the same validation and transaction.
-- `GET /api/me/memory` → `{ soul: { content, version }, memory: { content, version }, versions: [...] }`
+- `GET /api/me/memory` → `{ soul: { content, version }, memory: { content, version }, versions: [...] }`. Only Memory has history. Each version has `docKey: "MEMORY.md"`, a version number, author, creation time and preview.
 - `PUT /api/me/memory/soul` → `{ content }` (user-only; agent tool always rejects)
 - `PUT /api/me/memory/memory` → `{ content }` (creates version snapshot)
-- `POST /api/me/memory/rollback` → `{ doc: "memory", version: number }`
+- `POST /api/me/memory/rollback` → `{ doc: "memory", version: number }`. A rollback creates a new Memory version. Requests for Soul or a missing document key return 400.
 
 ## Conversations & Decoupled Runs
 - `GET /api/conversations` → `{ main, sideQuests, automations, channelMirrors, subagents, unreadAutomations }`. The private `subagents` list contains up to 100 owned conversation summaries, prioritizing active tasks. Each has `id`, `kind`, `title`, `parentConversationId`, `taskId`, `status` and `updatedAt`. Read messages using the usual conversation route. Direct user messages and modifications return `403`
 - `POST /api/conversations/side-quest` → `{ parentConversationId?, title? }` (for `/btw`, independent lease)
 - `GET /api/conversations/:id/messages` → `{ messages, pendingApprovals, activeRunId, lastUsedModel, permissionMode, allowOthersPersonalResources }`
-- `PATCH /api/conversations/:id` → `{ permissionMode?, allowOthersPersonalResources? }`
-- `POST /api/conversations/:id/messages` → `SendMessageInput` → `{ runId, messageId, queued }`. When queued, `runId` identifies the current run and `messageId` identifies the pending message. A read-only channel mirror returns `403 channel_mirror_readonly`. A new message can supersede a pending approval before dispatch.
+- `PATCH /api/conversations/:id` → `{ permissionMode? }`. Group mirrors reject updates. The legacy read field always returns `false`
+- `POST /api/conversations/:id/messages` → `SendMessageInput` → `{ runId, messageId, queued }`. When queued, `runId` identifies the current run and `messageId` identifies the pending message. Steering appends to the owned run. A queued batch is marked delivered in the same transaction as its user messages and follow-up run. Unclaimed non-channel runs are recoverable after a restart. Use the run cancellation endpoint to stop an active run. Legacy `interrupt: false` is accepted, `true` is rejected. A read-only channel mirror returns `403 channel_mirror_readonly`. A new message can supersede a pending approval before dispatch.
 - `POST /api/conversations/:id/commands` → `{ command: "/new" | "/compact" | "/undo" | "/help", args? }`
 - `POST /api/runs/:runId/cancel` → `{ ok: true }`
 - `GET /api/runs/:runId/stream?after_seq=<n>` → SSE stream of `RunStreamEvent` JSON payloads, in sequence order through the terminal `done` event.
@@ -42,11 +42,11 @@ For a settings change, the approval binds the normalized patch, original revisio
 - `GET /api/models/catalog?capability=chat|fast_decision|voice_realtime` → LiteLLM-synced catalog entries
 - `GET /api/models/credentials` → `{ personal: [...], orgs: [{ orgId, orgName, credentials: [...] }], global: [...] }` (NEVER returns plaintext `apiKey`; for `isSystemFree` global rows, each entry in `endpoints[]` includes per-model `dailyTokenLimit` and `dailyTokensUsed`)
 - `POST /api/models/credentials` → `CreateProviderCredentialInput`
-- `PATCH /api/models/credentials/:id` → partial update (optional new `apiKey`)
+- `PATCH /api/models/credentials/:id` → partial update (optional new `apiKey`). Custom model entries persist input, output and cache rates on the exact credential and model, including organization credentials. Omit all four `*CostPerMillion` fields to keep the current rates. Explicit nulls clear prices. The API includes `customPricingUpdatedAt` to distinguish a cleared price from a legacy entry. No public catalog fallback is applied to an unknown provider rate. The numeric ledger records zero estimated cost in that case.
 - `DELETE /api/models/credentials/:id` → `{ ok: true }`
 - `POST /api/models/test-connection` → `TestConnectionInput` → `{ ok: boolean, latencyMs, message }` (NEVER saves or mutates DB)
-- `GET /api/models/pricing-overrides` → `{ overrides: [...] }` (global catalog pricing overrides)
-- `PUT /api/models/pricing-overrides` → upsert override scoped to last editor
+- `GET /api/models/pricing-overrides` → `{ overrides: [...] }` (personal overrides scoped by provider and model)
+- `PUT /api/models/pricing-overrides` → upsert a personal override for one provider and model
 - `DELETE /api/models/pricing-overrides/:id` → delete own override
 - `GET /api/usage?days=30&orgId=&bucket=day` → `{ bucket, totals, dailyHeatmap, series, byModel, bySource, byUser }`. UTC dates use Monday as the start of each week. The daily heatmap includes request counts for each date. Only an explicit organization scope returns a member breakdown.
 
@@ -59,7 +59,7 @@ For a settings change, the approval binds the normalized patch, original revisio
 
 ## Cloud computer and files
 
-[Status and terminal schemas](../packages/shared/src/computer.ts) and [folder schemas](../packages/shared/src/folders.ts) are shared between clients and server. All paths below are relative to the selected file root. The API retains the term `workspaces` for backwards compatibility with existing clients.
+[Status and terminal schemas](../packages/shared/src/computer.ts) and [folder schemas](../packages/shared/src/folders.ts) are shared between clients and server. Paths in responses are relative to the selected file root. The [home path contract](../packages/shared/src/home.ts) defines `/home/ovo` as the default mount and initial terminal directory. Personal file and folder endpoints, `ovo_folder` and Agent file tools accept the same relative paths or paths prefixed by `~/` or `/home/ovo/`. Parent segments and unrelated absolute paths are rejected. A file name can contain two consecutive periods. A look-alike read returns the actual `path` and `useExactPath`. Editing the mistaken spelling in that run returns `path_mismatch`. New personal listings always contain `.ovo` and its child `skills`, including on deployments without compute. Private environment roots, service-managed settings and generated skill metadata are unavailable to ordinary file operations. Folder sharing accepts individual packages below `.ovo/skills`. The two containing directories are managed by the service. The API retains the term `workspaces` for backwards compatibility with existing clients.
 
 ### Computer status and terminal
 
@@ -74,8 +74,9 @@ For a settings change, the approval binds the normalized patch, original revisio
 
 ### File ownership and grants
 
-- `GET /api/workspaces` returns `{workspaces}` including the default personal root, additional accessible roots and received folders. Received folder entries include `folder: {entryPath, version}`. The owner's private parent path is withheld.
+- `GET /api/workspaces` returns `{workspaces}` including the default personal root, additional accessible roots and received folders. Received folder entries include `folder: {entryPath, version}`. The owner's private parent path is withheld. Extra mount names combine a Unicode slug and a stable resource ID suffix. Consult the returned mount path when a folder is renamed.
 - `POST /api/workspaces` accepts `{name}` and creates an additional user-owned root. `orgId` is rejected. The default root cannot be shared or transferred. Existing additional roots retain `POST /api/workspaces/:id/transfer` with `{targetUserId}` and `DELETE /api/workspaces/:id`.
+- `GET /api/workspaces/:id/folders?path=...` returns `{folder: FolderInfo | null}` for an owner without registering a folder. To create the first grants safely, use `If-None-Match: *` on `PUT /api/shares/folder/:id`. Concurrent grants cause HTTP 412.
 - `POST /api/workspaces/:id/folders` with `{path}` creates an empty directory or registers an existing directory. Returns `{id, workspaceId, path, name}`. An editor can create a subdirectory using the received folder ID as the root. Sharing remains owner-controlled.
 - `PATCH /api/workspaces/:id/folders` with `{path,to}` moves an owned source and preserves its ID. `DELETE /api/workspaces/:id/folders?path=...` removes an empty registered source and its grants. Overlaps and unsafe moves return 409.
 - `GET /api/shares/folder/:id` lists grants. `PUT /api/shares/folder/:id` replaces them with `{shares:[{targetType,targetId,role}]}`. Targets are `user`, `org` or `org_group`, with `viewer` or `editor` access. An empty list revokes sharing.
@@ -89,11 +90,14 @@ For a settings change, the approval binds the normalized patch, original revisio
 - `POST /api/workspaces/:id/files/presign` accepts `{path,confirmed:true}` for a user-confirmed five-minute GET link. Received folders reject this operation. A public URL for an internal S3 endpoint is not implied.
 - `GET` and `PUT /api/internal/device-transfer/:ticket` require the designated device bearer token, a live grant, matching owner, direction and size, and a single-use ticket valid for five minutes. File objects are checked against the version at issuance. A batch is limited to 500 files, 10 MiB per file and 50 MiB total. A device-to-device relay uses temporary objects. A cloud-to-device move requires delivery receipts and matching final counts before conditional source removal.
 
+The owner’s disk allowance includes files, skill packages and the published environment. Generated indexes, transient tool output, screenshots and checkpoint data are excluded. A large tool result includes a `readWith` hint for `read_file` on `cloud`. Paths under `.offload/` and `.screenshots/` are private, read-only artifact identifiers unavailable to shell commands.
+
 ### Skill directories
 
-- `GET /api/skills` returns `{skills, builtin, custom}`. Each [SkillSummary](../packages/shared/src/skills.ts) points to `skills/<id>/SKILL.md` under the caller's default file root. When present, `supportingFileCount` counts all other files in that directory tree. `supportingFiles` previews up to 100 relative paths. The registry indexes up to 200 skills.
-- `GET /api/skills/:id`, `POST /api/skills` and `PATCH /api/skills/:id` read, create or edit the entry point. A write that expands usage beyond the disk allowance returns HTTP 413 and `quota_exceeded`. Use the workspace file endpoints for supporting files, including binary assets.
-- `DELETE /api/skills/:id` removes the skill and its supporting files. A directory without a root `SKILL.md` returns 404. A failed supporting-file deletion leaves the entry point in place for retry. Earlier deletions may have completed.
+- `POST /api/skills/builtin/initialize` returns `{changed}`. The signed-in client calls this idempotent endpoint at startup. It provisions missing first-install packages and upgrades pristine copies. A previously installed package deleted through any file interface stays removed until reset.
+- `GET /api/skills` returns `{skills, builtin, custom}`. Each [SkillSummary](../packages/shared/src/skills.ts) points to `.ovo/skills/<id>/SKILL.md` under the caller's default file root. When present, `supportingFileCount` counts all other files in that directory tree. `supportingFiles` previews up to 100 relative paths. The list and detail reads never install or update skills. The registry covers all packages. Only prompt injection is capped at 200 enabled skills.
+- `GET /api/skills/:id`, `POST /api/skills` and `PATCH /api/skills/:id` read, create or edit the entry point. Unicode IDs are URL-encoded. The detail includes `etag` and an optional `frontmatterError`. PATCH accepts `If-Match`. The Web editor sends the last ETag and preserves its draft on HTTP 412. Invalid UTF-8 and malformed YAML cannot be overwritten by a structured edit. A write that expands usage beyond the disk allowance returns HTTP 413 and `quota_exceeded`. Use the workspace file endpoints for supporting files, including binary assets.
+- `DELETE /api/skills/:id` removes the skill and its supporting files. The editor includes `If-Match` for the entry point. A stale tag returns 412 before removing supporting files. A directory without a root `SKILL.md` returns 404. A failed supporting-file deletion leaves the entry point in place for retry. Earlier deletions may have completed.
 
 ## MCP Servers (Personal vs Org Shared separated in UI)
 - `GET /api/mcp/servers?scope=personal|<orgId>` → list (never leaks other users' OAuth tokens)
@@ -103,8 +107,9 @@ For a settings change, the approval binds the normalized patch, original revisio
 ## Automations (Personal only — NO org cron)
 - `GET /api/automations` → `{ now, heartbeat, dream, crons, webhooks, runs }`. The latest 50 owned automation runs include only `id`, `conversationId`, `title`, `triggerSource`, `status`, `createdAt` and `updatedAt`. Open the linked conversation to read messages.
 - `PUT /api/automations/heartbeat` → `HeartbeatConfig`
-- `PUT /api/automations/dream` → `DreamConfig`
-- `POST /api/automations/crons` / `DELETE /api/automations/crons/:id`
+- `PUT /api/automations/dream` → `DreamConfig`. Use `HH:mm` in the account timezone. Both Dream and heartbeat save schedule changes in the preference transaction.
+- `POST /api/automations/crons`, `PATCH /api/automations/crons/:id` and `DELETE /api/automations/crons/:id` change a five-field schedule and its application row atomically. `cancelOnTaskId` matches a personal background task ID or `any`, including completed, failed and cancelled tasks. Disabled jobs have no next run. Renames preserve the thread and different jobs have separate histories.
+- Schedule changes and `POST /api/webhooks/:id` return HTTP 503 with `scheduler_unavailable` if the scheduler cannot accept a required write. A successful webhook response includes the persisted `jobId`.
 - `POST /api/automations/webhooks` / `PATCH /api/automations/webhooks/:id` / `DELETE /api/automations/webhooks/:id`
 
 <!-- BEGIN GENERATED ROUTES -->
@@ -269,6 +274,7 @@ For a settings change, the approval binds the normalized patch, original revisio
 - `GET /api/skills/:id`
 - `PATCH /api/skills/:id`
 - `POST /api/skills/builtin/:id/reset`
+- `POST /api/skills/builtin/initialize`
 - `POST /api/skills/builtin/reset-all`
 
 ### `voice.ts`
@@ -292,6 +298,7 @@ For a settings change, the approval binds the normalized patch, original revisio
 - `POST /api/workspaces/:id/files/presign`
 - `GET /api/workspaces/:id/files/raw`
 - `DELETE /api/workspaces/:id/folders`
+- `GET /api/workspaces/:id/folders`
 - `PATCH /api/workspaces/:id/folders`
 - `POST /api/workspaces/:id/folders`
 - `POST /api/workspaces/:id/transfer`

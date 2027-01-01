@@ -20,7 +20,6 @@ import {
   releaseWarmSandboxTeardownGuard,
   getActiveWarmLeaseCount,
   sweepIdleWarmSandboxes,
-  evictLruWarmSandboxIfNeeded,
   evictOneLruWarmSandboxOnNodes,
   getSandboxNodeLoads,
   releaseSandboxNodeReservation,
@@ -73,6 +72,22 @@ function makeFakeStorage(): WorkspaceStorage {
 
 function makeFakeProvider(opts: { warmTtlSeconds?: number; maxActive?: number } = {}) {
   return createFakeSandboxProvider(opts);
+}
+
+// Exercise production Redis reservations and per-node eviction. Only stub node I/O.
+function allocateSlot(maxActive: number, killed: string[]) {
+  const node = new OpenSandboxProvider({
+    id: "test-cap", domain: "https://sandbox.example.com", image: "example",
+    maxActive, warmTtlSeconds: 60, cpu: "1", memory: "1Gi",
+  });
+  vi.spyOn(node, "ensureReachable").mockResolvedValue(undefined);
+  vi.spyOn(node, "create").mockResolvedValue({ ...makeFakeSandboxInstance("allocated").instance, nodeId: node.nodeId });
+  return new OpenSandboxPoolProvider([node]).create({
+    workspaceId: "ws-default", skipLocalLimit: true,
+    evictIdleOnNodes: nodeIds => evictOneLruWarmSandboxOnNodes({
+      nodeIds, warmTtlSeconds: 60, killById: async id => { killed.push(id); },
+    }),
+  });
 }
 
 describe("warm sandbox registry and lifecycle", () => {
@@ -392,24 +407,28 @@ describe("warm sandbox registry and lifecycle", () => {
     expect(created[0]!.kill).toHaveBeenCalledTimes(1);
   });
 
-  it("evictLruWarmSandboxIfNeeded prunes expired idle, skips busy, evicts oldest idle, and throws only when all busy", async () => {
+  it("node capacity enforcement prunes expired idle, skips busy, evicts oldest idle, and throws only when all busy", async () => {
     const now = Date.now();
     const expiredIdle = makeRecord({
+      nodeId: "test-cap",
       sandboxId: "sbx-exp-idle",
       conversationId: "conv-exp-idle",
       lastUsedAt: now - 120_000,
     });
     const expiredBusy = makeRecord({
+      nodeId: "test-cap",
       sandboxId: "sbx-exp-busy",
       conversationId: "conv-exp-busy",
       lastUsedAt: now - 120_000,
     });
     const oldestIdle = makeRecord({
+      nodeId: "test-cap",
       sandboxId: "sbx-old-idle",
       conversationId: "conv-old-idle",
       lastUsedAt: now - 30_000,
     });
     const newestIdle = makeRecord({
+      nodeId: "test-cap",
       sandboxId: "sbx-new-idle",
       conversationId: "conv-new-idle",
       lastUsedAt: now - 5_000,
@@ -424,13 +443,7 @@ describe("warm sandbox registry and lifecycle", () => {
     await releaseWarmSandboxLock(newestIdle.sandboxId, "r4");
 
     const killed: string[] = [];
-    await evictLruWarmSandboxIfNeeded({
-      maxActive: 3,
-      warmTtlSeconds: 60,
-      killById: async (id) => {
-        killed.push(id);
-      },
-    });
+    expect((await allocateSlot(3, killed)).id).toBe("allocated");
 
     // Expired idle pruned; expired busy kept; 3 remain >= maxActive (3), so oldest idle evicted.
     expect(killed).toEqual(["sbx-exp-idle", "sbx-old-idle"]);
@@ -441,15 +454,7 @@ describe("warm sandbox registry and lifecycle", () => {
 
     // Lock the remaining idle sandbox so ALL maxActive (2) entries are busy -> must throw.
     expect(await acquireWarmSandboxLock("sbx-new-idle", "r5")).toBe(true);
-    await expect(
-      evictLruWarmSandboxIfNeeded({
-        maxActive: 2,
-        warmTtlSeconds: 60,
-        killById: async (id) => {
-          killed.push(id);
-        },
-      }),
-    ).rejects.toThrow("OpenSandbox max active sandboxes reached");
+    await expect(allocateSlot(2, killed)).rejects.toThrow("OpenSandbox max active sandboxes reached");
     expect(killed).toEqual(["sbx-exp-idle", "sbx-old-idle"]);
   });
 
@@ -574,19 +579,19 @@ describe("warm sandbox registry and lifecycle", () => {
       workspaceId: "ws-default",
       workspacePrefix: "users/user-1/workspace",
       storage,
-      sandboxProvider: capProvider.provider,
+      sandboxProvider: {
+        ...capProvider.provider,
+        create: async opts => ({ ...await capProvider.provider.create(opts), nodeId: "test-cap" }),
+      },
       registerRunId: "run-eph-1",
     });
     const sEph = await ephManaged.getSandbox();
     expect(sEph.id).toBe("sbx-1");
     expect(await getWarmSandboxForConversation("conv-eph-cap")).toBeNull();
-    await expect(
-      evictLruWarmSandboxIfNeeded({
-        maxActive: 1,
-        warmTtlSeconds: 900,
-        killById: async () => undefined,
-      }),
-    ).rejects.toThrow("OpenSandbox max active sandboxes reached");
+    const evicted: string[] = [];
+    await expect(allocateSlot(1, evicted)).rejects.toThrow("OpenSandbox max active sandboxes reached");
+    expect(evicted).toEqual([]);
+    expect(await getActiveWarmLeaseCount(sEph.id)).toBe(1);
     await ephManaged.cleanup();
     expect(capProvider.created[0]!.kill).toHaveBeenCalledTimes(1);
 
