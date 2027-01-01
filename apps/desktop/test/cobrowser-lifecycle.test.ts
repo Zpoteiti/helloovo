@@ -121,6 +121,37 @@ function makeWindow() {
 }
 
 describe("CobrowserManager host window lifecycle", () => {
+  it("hands Google login to the human without navigating, exporting credentials, or invoking a browser automatically", async () => {
+    const open = vi.fn();
+    const manager = new CobrowserManager({ openExternalUrl: open });
+    manager.attach(makeWindow());
+    manager.setVisible(true);
+    const auth = "https://accounts.google.com/o/oauth2/v2/auth?state=never-forward#fragment";
+    const tab = await manager.newTab(auth);
+    expect(tab.view.webContents.loadURL).not.toHaveBeenCalled();
+    expect(tab.view.webContents.setUserAgent).not.toHaveBeenCalled();
+    expect(manager.getState().takeoverReason).toBe("login");
+    expect(JSON.stringify(manager.getState())).not.toContain("never-forward");
+    expect(open).not.toHaveBeenCalled();
+    manager.openInSystemBrowser();
+    expect(open).toHaveBeenCalledExactlyOnceWith("https://accounts.google.com");
+    manager.handBack();
+    expect(manager.getTabs().find(t => t.active)?.signInSite).toBeUndefined();
+    vi.spyOn(tab.view.webContents, "getURL").mockReturnValue("https://app.example.org/authorize?state=private");
+    const preventDefault = vi.fn();
+    const emit = (url: string, isMainFrame = true) =>
+      tab.view.webContents.emit("will-redirect", { url, isMainFrame, preventDefault });
+    emit("https://accounts.google.com.example.org/login");
+    emit(auth, false);
+    expect(preventDefault).not.toHaveBeenCalled();
+    emit(auth);
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(open).toHaveBeenCalledTimes(1);
+    manager.openInSystemBrowser();
+    expect(open).toHaveBeenLastCalledWith("https://app.example.org");
+    expect(open).toHaveBeenCalledTimes(2);
+  });
+
   it("routes a toolbar Collapse click through the preload without losing tabs or a paused takeover", async () => {
     const manager = new CobrowserManager();
     const win = makeWindow();

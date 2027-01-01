@@ -346,6 +346,7 @@
 | [托盘](../apps/desktop/src/main/index.ts#L620) | 左键、打开、切换地址、显隐浏览器、解除配对、退出 | [解除配对确认](../apps/desktop/src/main/index.ts#L1210)后撤销设备并退出登录。提示对话框有[确认键](../apps/desktop/src/main/index.ts#L560)。 |
 | [侧边浏览器](../apps/desktop/src/preload/host-panel.ts#L21) | 拖分隔线、[启动器](../apps/desktop/src/preload/host-panel.ts#L96)、Ctrl 或 Cmd + Shift + B | [快捷键判断](../apps/desktop/src/main/tray-status.ts#L76)与本地窗口控制。 |
 | [工具栏](../apps/desktop/src/main/cobrowser/toolbar-html.ts#L141) | 切换、关闭、新标签、暂停、交还、收起、前进、后退、刷新、地址栏回车与前往 | IPC 交由 [Co-Browser](../apps/desktop/src/main/cobrowser/cobrowser.ts#L452) 操作隔离页面。手动输入可触发接管。 |
+| Google 登录 | 遇到 Google 账号登录时暂停协同，在地址栏旁提供系统浏览器按钮 | 由用户点击后在系统浏览器重新开始。第三方站点从 HTTPS 站点首页重新登录，不复用授权参数，不导入 Cookie。登录态留在系统浏览器。[Google OAuth 政策](https://developers.google.com/identity/protocols/oauth2/policies) |
 | [页面右键](../apps/desktop/src/main/cobrowser/cobrowser.ts#L617) | 发送选区或页面、复制、历史前后、刷新、新标签、系统浏览器打开链接或页面 | 发送到聊天先生成[草稿](../apps/web/src/lib/browserDraft.ts)，用户提交后走普通发送链。 |
 | [Web Push](../apps/web/public/sw.js#L38) | 点击通知 | 聚焦或打开深链。聊天页带审批参数时[重新获取快照](../apps/web/src/pages/ChatPage.tsx#L79)。 |
 | [移动导航](../apps/web/src/components/Layout.tsx#L337) | 横向滑动、遮罩、焦点切换 | 维护抽屉与滚动位置。[点击外部与 Escape](../apps/web/src/lib/hooks.ts#L22)关闭弹层。 |
