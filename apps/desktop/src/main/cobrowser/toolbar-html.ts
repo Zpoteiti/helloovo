@@ -27,6 +27,8 @@ export function buildCobrowserToolbarHtml(): string {
   #pause { border-color: #b45309; color: #fde68a; background: #3b2408; }
   #resume { border-color: #0f766e; color: #99f6e4; background: #0b2b29; }
   #external { max-width: 50%; text-overflow: ellipsis; overflow: hidden; }
+  #bar:has(.sign-in) .brand { display: none; }
+  #bar:has(.sign-in) #status { white-space: normal; line-height: 12px; max-height: 24px; }
   #external.sign-in { color: #99f6e4; background: #0b2b29; border-color: #0f766e; }
   #collapse { border-color: #475569; }
   #tabs { flex: 1 1 auto; display: flex; align-items: center; gap: 4px; overflow-x: auto; overflow-y: hidden; min-width: 0; }
@@ -41,6 +43,10 @@ export function buildCobrowserToolbarHtml(): string {
   #status.human { color: #fde68a; font-weight: 700; }
   /* Keep both controls reachable at the minimum 15% panel width. */
   @media (max-width: 320px) { .brand { display: none; } }
+  @media (max-width: 350px) {
+    #bar:has(.sign-in) #back, #bar:has(.sign-in) #forward, #bar:has(.sign-in) #reload { display: none; }
+    #bar:has(.sign-in) button { padding-inline: 4px; }
+  }
   @media (max-width: 180px) {
     #bar { padding-inline: 3px; }
     .row { gap: 2px; }
@@ -52,7 +58,7 @@ export function buildCobrowserToolbarHtml(): string {
   <div id="bar">
     <div class="row">
       <span class="brand">helloovo · Co-Browser</span>
-      <span id="status">Ready</span>
+      <span id="status" role="status">Ready</span>
       <button id="pause" type="button" title="Pause agent control and take over">Pause</button>
       <button id="resume" type="button" title="Hand control back to the agent" hidden>Resume</button>
       <button id="collapse" type="button" title="Collapse Co-Browser">Collapse</button>
@@ -136,15 +142,17 @@ export function buildCobrowserToolbarHtml(): string {
       } else {
         statusEl.textContent = "No active tab";
       }
+      statusEl.title = signIn ? statusEl.textContent : "";
       tabsEl.textContent = "";
       for (var j = 0; j < state.tabs.length; j += 1) {
         var tab = state.tabs[j];
         var tabEl = document.createElement("div");
         tabEl.className = "tab" + (tab.active ? " active" : "");
-        tabEl.title = (tab.title || tab.url || tab.id);
+        var tabLabel = tab.signInSite || tab.title || (tab.url !== "about:blank" && tab.url) || (zh ? "新标签页" : "New tab");
+        tabEl.title = tabLabel;
         var titleEl = document.createElement("span");
         titleEl.className = "tab-title";
-        titleEl.textContent = (tab.title || tab.url || "New tab").slice(0, 80);
+        titleEl.textContent = tabLabel.slice(0, 80);
         var closeEl = document.createElement("button");
         closeEl.type = "button";
         closeEl.className = "tab-close";

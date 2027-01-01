@@ -70,7 +70,7 @@ export async function panelFixture() {
       "skills/builtin/initialize": { changed: false },
       skills: { skills: [{ id: "guide", name: "Reporting", description: "Write reports", enabled: true, source: "user", supportingFileCount: 1 },
         { id: "archived", name: "Old skill", enabled: false }] },
-      "skills/guide": { id: "guide", name: "Reporting", path: ".ovo/skills/guide/SKILL.md", body: "# Reporting guide\n\nUse the latest workbook." },
+      "skills/guide": { id: "guide", name: "Reporting", description: "Write reports", etag: "fixture-version-1", path: ".ovo/skills/guide/SKILL.md", body: "# Reporting guide\n\nUse the latest workbook." },
       computer: { state: "warm", idleSeconds: 300, terminals: [...sessions.values()], tasks,
         storage: { usedBytes: 18271234, limitBytes: 2 * 1024 ** 3, environmentPersistent: true, savedAt: ago(3) } },
       automations: { crons: [], webhooks: [], runs: [{ id: "daily-run", conversationId: "daily", title: "Daily review",
