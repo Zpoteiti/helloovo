@@ -6,9 +6,11 @@ import {
   ModelCapabilitySchema,
   PermissionModeSchema,
   ProviderKindSchema,
+  isReservedCloudTarget,
   ReasoningTierSchema,
-  findProviderPresetForCredential,
 } from "@helloovo/shared";
+import { readProviderSettings, resolveAccessibleChatModelRef } from "../settings/providers.js";
+import { checkDevice } from "./device-target.js";
 import { config } from "../config.js";
 import { db } from "../db/index.js";
 import {
@@ -19,11 +21,8 @@ import {
   invitations,
   mcpServers,
   members,
-  modelEndpoints,
   orgGroups,
   organizations,
-  providerCredentials,
-  resourceShares,
   userPreferences,
   users,
 } from "../db/schema.js";
@@ -39,21 +38,16 @@ import {
 } from "../mcp/service.js";
 import {
   callDeviceTool,
-  createAmbiguousDeviceError,
-  getOnlineDeviceSnapshot,
   isDeviceOnline,
   refreshDeviceLocalMcpTools,
-  resolveConnectedDevice,
   unwrapMcpJsonResult,
   updateLiveDeviceName,
 } from "../mcp/device-gateway.js";
 import { registerDeviceOAuthRelayState, startMcpOAuth } from "../mcp/oauth.js";
-import { findCatalogEntry } from "../models/catalog.js";
 import {
   createProviderCredential,
   deleteProviderCredential,
 } from "../models/credentials-service.js";
-import { parseReasoningLevelsJson } from "../models/connection-test.js";
 import { scoreToolSearchMatch } from "./tool-search.js";
 import {
   readConversation,
@@ -61,8 +55,7 @@ import {
 } from "./conversation-search.js";
 import {
   resyncDreamForUserTimezone,
-  syncDreamSchedule,
-  syncHeartbeatSchedule,
+  setPersonalSchedule,
 } from "../scheduler/boss.js";
 import {
   createCronJob,
@@ -74,7 +67,6 @@ import {
   decorateCronJobsForModel,
 } from "../scheduler/automation-helpers.js";
 import {
-  canAccessModelCredential,
   canManageResourceShares,
   getOrgRole,
   listAccessibleDeviceIds,
@@ -83,6 +75,7 @@ import {
   requireOrgAdminRole,
 } from "../security/access.js";
 import { resolveSandboxMountPlans } from "./sandbox-sync.js";
+import { deleteEmptyFolder, ensureFolder, listOwnedFolders, moveFolder, setFolderEntry } from "../workspaces/folders.js";
 import {
   applyResourceShares,
   createWorkspace,
@@ -90,6 +83,7 @@ import {
   listEnrichedWorkspaces,
 } from "../workspaces/service.js";
 import {
+  FolderPathSchema,
   ResourceRoleSchema,
   ShareTargetTypeSchema,
 } from "@helloovo/shared";
@@ -153,17 +147,6 @@ async function listUserOrgIds(userId: string): Promise<string[]> {
   return rows.map((row) => row.orgId);
 }
 
-async function requireOwnedOrOrgAdmin(
-  userId: string,
-  ownerUserId: string | null,
-  orgId: string | null,
-  message: string,
-): Promise<{ ok: true } | ReturnType<typeof fail>> {
-  if (ownerUserId === userId) return { ok: true };
-  if (orgId && (await requireOrgAdminRole(userId, orgId))) return { ok: true };
-  return fail("forbidden", message);
-}
-
 async function requireOptionalOrgAdmin(
   userId: string,
   orgId?: string,
@@ -171,89 +154,6 @@ async function requireOptionalOrgAdmin(
   if (!orgId) return { ok: true };
   if (await requireOrgAdminRole(userId, orgId)) return { ok: true };
   return fail("forbidden", "Organization owner/admin role required");
-}
-
-function validateModelReasoning(
-  modelId: string,
-  requested?: z.infer<typeof ReasoningTierSchema>,
-  options?: {
-    isCustom?: boolean;
-    endpointReasoningLevels?: readonly Exclude<z.infer<typeof ReasoningTierSchema>, "provider-default">[] | null;
-  },
-):
-  | { ok: true; reasoning: z.infer<typeof ReasoningTierSchema> }
-  | ReturnType<typeof fail> {
-  const reasoning = requested ?? "provider-default";
-  if (reasoning === "provider-default") return { ok: true, reasoning };
-  if (options?.endpointReasoningLevels && options.endpointReasoningLevels.length > 0) {
-    if (!options.endpointReasoningLevels.includes(reasoning)) {
-      return fail(
-        "validation_error",
-        `Reasoning "${reasoning}" not supported by ${modelId}. Allowed: ${options.endpointReasoningLevels.join(", ")}`,
-      );
-    }
-    return { ok: true, reasoning };
-  }
-  if (options?.isCustom) {
-    return fail(
-      "validation_error",
-      `Reasoning "${reasoning}" is not configured for custom model ${modelId}. Allowed: provider-default`,
-    );
-  }
-  const allowed = findCatalogEntry(modelId)?.reasoningLevels ?? [];
-  if (allowed.length > 0 && !allowed.includes(reasoning)) {
-    return fail(
-      "validation_error",
-      `Reasoning "${reasoning}" not supported by ${modelId}. Allowed: ${allowed.join(", ")}`,
-    );
-  }
-  return { ok: true, reasoning };
-}
-
-async function resolveAccessibleChatModelRef(
-  userId: string,
-  credentialId: string,
-  modelId: string,
-  requestedReasoning?: z.infer<typeof ReasoningTierSchema>,
-) {
-  const [cred] = await db
-    .select()
-    .from(providerCredentials)
-    .where(eq(providerCredentials.id, credentialId))
-    .limit(1);
-  if (!cred) return fail("not_found", "Credential not found");
-  if (cred.capability !== "chat") {
-    return fail("capability_mismatch", `Credential capability is ${cred.capability}, expected chat`);
-  }
-  if (!(await canAccessModelCredential(userId, cred))) {
-    return fail("forbidden", "Credential is not accessible");
-  }
-  const isCustom = Boolean(
-    findProviderPresetForCredential(cred.provider, cred.baseUrl)?.isCustom,
-  );
-  const [ep] = await db
-    .select({ reasoningLevelsJson: modelEndpoints.reasoningLevelsJson })
-    .from(modelEndpoints)
-    .where(
-      and(
-        eq(modelEndpoints.credentialId, cred.id),
-        eq(modelEndpoints.modelId, modelId),
-      ),
-    )
-    .limit(1);
-  const reasoningRes = validateModelReasoning(modelId, requestedReasoning, {
-    isCustom,
-    endpointReasoningLevels: parseReasoningLevelsJson(ep?.reasoningLevelsJson),
-  });
-  if (!reasoningRes.ok) return reasoningRes;
-  return {
-    ok: true as const,
-    ref: {
-      credentialId: cred.id,
-      modelId,
-      reasoning: (reasoningRes as { ok: true; reasoning: z.infer<typeof ReasoningTierSchema> }).reasoning,
-    },
-  };
 }
 
 function slugifyOrg(name: string): string {
@@ -309,31 +209,11 @@ async function resolveOwnedOnlineDevice(
   userId: string,
   targetDevice: string,
 ): Promise<{ ok: true; deviceId: string; deviceName: string } | { ok: false; code: string; message: string }> {
-  const allowedDeviceIds = await listAccessibleDeviceIds(userId);
-  const resolved = resolveConnectedDevice(targetDevice, allowedDeviceIds, userId);
-  if (resolved.status === "ambiguous") {
-    return {
-      ok: false,
-      code: "device_ambiguous",
-      message: createAmbiguousDeviceError(targetDevice, resolved.candidates).message,
-    };
+  const device = await checkDevice(userId, targetDevice, "mcp");
+  if (device.ownerUserId !== userId) {
+    return { ok: false, code: "forbidden", message: "Only the device owner may manage local MCP servers" };
   }
-  if (resolved.status !== "ok") {
-    return {
-      ok: false,
-      code: "device_offline",
-      message: `Device "${targetDevice}" is offline or not accessible`,
-    };
-  }
-  const conn = getOnlineDeviceSnapshot(resolved.device.deviceId);
-  if (!conn || conn.userId !== userId) {
-    return {
-      ok: false,
-      code: "forbidden",
-      message: "Only the device owner may inspect or modify local MCP servers",
-    };
-  }
-  return { ok: true, deviceId: resolved.device.deviceId, deviceName: resolved.device.name };
+  return { ok: true, deviceId: device.id, deviceName: device.name };
 }
 
 const LOCAL_MCP_BASE_SHAPE = {
@@ -387,28 +267,26 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       })
       .strict(),
     run: async ({ userId }, body) => {
-      if (body.name) {
-        await db
-          .update(users)
-          .set({ name: body.name, updatedAt: new Date() })
-          .where(eq(users.id, userId));
-      }
-      const update: Record<string, unknown> = { updatedAt: new Date() };
-      if (body.timezone) update.timezone = body.timezone;
-      if (body.language) update.language = body.language;
-      await db
-        .insert(userPreferences)
-        .values({
-          userId,
-          timezone: body.timezone ?? "UTC",
-          language: body.language ?? "en",
-        })
-        .onConflictDoUpdate({ target: userPreferences.userId, set: update });
-      if (body.timezone) {
-        await resyncDreamForUserTimezone(userId, body.timezone).catch((err) => {
-          console.warn(`[self-tools] dream timezone resync failed user=${userId}`, err);
-        });
-      }
+      await db.transaction(async tx => {
+        if (body.name) {
+          await tx
+            .update(users)
+            .set({ name: body.name, updatedAt: new Date() })
+            .where(eq(users.id, userId));
+        }
+        const update: Record<string, unknown> = { updatedAt: new Date() };
+        if (body.timezone) update.timezone = body.timezone;
+        if (body.language) update.language = body.language;
+        await tx
+          .insert(userPreferences)
+          .values({
+            userId,
+            timezone: body.timezone ?? "UTC",
+            language: body.language ?? "en",
+          })
+          .onConflictDoUpdate({ target: userPreferences.userId, set: update });
+        if (body.timezone) await resyncDreamForUserTimezone(userId, body.timezone, tx);
+      });
       return { ok: true, updated: body };
     },
   }),
@@ -416,25 +294,10 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
   defineSelfTool({
     name: "ovo_models_list",
     description:
-      "List all accessible provider credentials across Personal and joined organizations (no API keys returned), plus lastUsedModel and favoriteModels.",
+      "List personal, organization and shared providers with credential IDs, scope, organization and canManage. Includes model preferences. Never returns API keys.",
     schema: EMPTY_SCHEMA,
     run: async ({ userId }) => {
-      const orgIds = await listUserOrgIds(userId);
-      const cond = [eq(providerCredentials.userId, userId)];
-      if (orgIds.length > 0) cond.push(inArray(providerCredentials.orgId, orgIds));
-      const rows = await db
-        .select({
-          id: providerCredentials.id,
-          label: providerCredentials.label,
-          provider: providerCredentials.provider,
-          capability: providerCredentials.capability,
-          baseUrl: providerCredentials.baseUrl,
-          modelIds: providerCredentials.modelIdsJson,
-          orgId: providerCredentials.orgId,
-        })
-        .from(providerCredentials)
-        .where(or(...cond))
-        .orderBy(desc(providerCredentials.createdAt));
+      const { providers } = await readProviderSettings(userId);
       const [prefs] = await db
         .select({
           lastUsedModelJson: userPreferences.lastUsedModelJson,
@@ -446,7 +309,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
         .limit(1);
       return {
         ok: true,
-        credentials: rows,
+        credentials: providers,
         lastUsedModel: prefs?.lastUsedModelJson ?? null,
         subagentModel: prefs?.subagentModelJson ?? null,
         favoriteModels: prefs?.favoriteModelsJson ?? [],
@@ -571,6 +434,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       }
       const created = await createProviderCredential({
         userId,
+        createdByUserId: userId,
         orgId: body.orgId ?? null,
         label: body.label,
         provider: body.provider,
@@ -630,7 +494,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       if (targetDevice) {
         const dev = await resolveOwnedOnlineDevice(userId, targetDevice);
         if (!dev.ok) return fail(dev.code, dev.message);
-        const raw = await callDeviceTool(dev.deviceId, "local_mcp_list", {});
+        const raw = await callDeviceTool(dev.deviceId, "local_mcp_list", {}, userId);
         return { ok: true, targetDevice: dev.deviceName, ...unwrapMcpJsonResult(raw) };
       }
       const orgIds = await listUserOrgIds(userId);
@@ -678,7 +542,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
         const raw = await callDeviceTool(
           dev.deviceId,
           "local_mcp_upsert",
-          mergeDeviceMcpPayload(body, secretValues),
+          mergeDeviceMcpPayload(body, secretValues), userId,
         );
         await refreshDeviceLocalMcpTools(dev.deviceId);
         const parsed = unwrapMcpJsonResult(raw);
@@ -699,7 +563,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
               redirectUrl,
               state,
               ttlMs,
-            });
+            }, userId);
             const startParsed = unwrapMcpJsonResult(startRaw);
             if (typeof startParsed.authUrl === "string" && startParsed.authUrl) {
               authorizeUrl = startParsed.authUrl;
@@ -817,7 +681,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
         const raw = await callDeviceTool(
           dev.deviceId,
           "local_mcp_upsert",
-          mergeDeviceMcpPayload({ ...body, name: body.name, transport: body.transport, disabled }, secretValues),
+          mergeDeviceMcpPayload({ ...body, name: body.name, transport: body.transport, disabled }, secretValues), userId,
         );
         await refreshDeviceLocalMcpTools(dev.deviceId);
         return { ok: true, targetDevice: dev.deviceName, ...unwrapMcpJsonResult(raw) };
@@ -874,7 +738,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
         }
         const dev = await resolveOwnedOnlineDevice(userId, targetDevice);
         if (!dev.ok) return fail(dev.code, dev.message);
-        const raw = await callDeviceTool(dev.deviceId, "local_mcp_remove", { name: body.name });
+        const raw = await callDeviceTool(dev.deviceId, "local_mcp_remove", { name: body.name }, userId);
         await refreshDeviceLocalMcpTools(dev.deviceId);
         return { ok: true, targetDevice: dev.deviceName, ...unwrapMcpJsonResult(raw) };
       }
@@ -894,26 +758,54 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
   defineSelfTool({
     name: "ovo_workspace_list",
     description:
-      "List all accessible personal and shared cloud workspaces along with their actual sandbox mount path (/workspaces/default or /workspaces/<slug>), owner, role, writable flag, and isDefault.",
+      "List personal files, shared folders, actual /workspaces/<slug> paths, access and entry locations. ownedFolders lists source paths and stable folder IDs for sharing.",
     schema: EMPTY_SCHEMA,
-    run: async ({ userId }) => ({
-      ok: true,
-      workspaces: await listEnrichedWorkspaces(userId),
+    run: async ({ userId, isGroupChannel }) => {
+      if (isGroupChannel) return fail("forbidden", "File management requires a private chat.");
+      const [workspaces, ownedFolders] = await Promise.all([listEnrichedWorkspaces(userId), listOwnedFolders(userId)]);
+      return { ok: true, workspaces, ownedFolders };
+    },
+  }),
+
+  defineSelfTool({
+    name: "ovo_folder",
+    description:
+      "Manage a cloud folder. create registers an existing folder or creates an empty one and returns its stable folderId. Use this ID as workspaceId in ovo_workspace_share or ovo_workspace_shares_list. move preserves grants. delete_empty removes an empty source. place and unmount set or remove your own entry for a received folder without moving or deleting the owner's files.",
+    schema: z.strictObject({
+      action: z.enum(["create", "move", "delete_empty", "place", "unmount"]),
+      workspaceId: z.string().min(1).optional().describe("Use an owned root or editable folder ID for create. Move and delete_empty require an owned root."),
+      folderId: z.string().min(1).optional().describe("Received folder ID from ovo_workspace_list for place or unmount."),
+      path: FolderPathSchema.optional().describe("Home path (~/Projects, /home/ovo/Projects or Projects), or relative to the selected file root. For place, choose an entry in your home."),
+      to: FolderPathSchema.optional().describe("Destination relative to the same file root for move."),
     }),
+    run: async ({ userId, isGroupChannel }, { action, workspaceId, folderId, path, to }) => {
+      if (isGroupChannel) return fail("forbidden", "File management requires a private chat.");
+      if (action === "place" || action === "unmount") {
+        if (!folderId || workspaceId || to || (action === "place") !== Boolean(path)) {
+          return fail("validation_error", "Use folderId plus path for place, or just folderId for unmount.");
+        }
+        return setFolderEntry(userId, folderId, path ?? null);
+      }
+      if (!workspaceId || !path || folderId || (action === "move") !== Boolean(to)) {
+        return fail("validation_error", "Use workspaceId and path. Include to only for a move.");
+      }
+      if (action === "delete_empty") return deleteEmptyFolder(userId, workspaceId, path);
+      const folder = to ? await moveFolder(userId, workspaceId, path, to) : await ensureFolder(userId, workspaceId, path);
+      return { ok: true, folderId: folder.id, folder };
+    },
   }),
 
   defineSelfTool({
     name: "ovo_workspace_shares_list",
     description:
-      "List current share entries (targetType, targetId, label, role) for a workspace the user can manage.",
+      "List grants for your folder or workspace. Supply the stable folder ID as workspaceId to inspect just that folder.",
     schema: z.object({ workspaceId: z.string().min(1) }).strict(),
-    run: async ({ userId }, body) => {
-      const allowed = await canManageResourceShares(userId, "workspace", body.workspaceId);
-      if (!allowed.ok) {
-        return fail(allowed.status === 404 ? "not_found" : "forbidden", allowed.message);
-      }
-      const shares = await listResourceSharesDetailed("workspace", body.workspaceId);
-      return { ok: true, workspaceId: body.workspaceId, shares };
+    run: async ({ userId, isGroupChannel }, { workspaceId }) => {
+      if (isGroupChannel) return fail("forbidden", "File management requires a private chat.");
+      const kind = workspaceId.startsWith("fld_") ? "folder" : "workspace";
+      const allowed = await canManageResourceShares(userId, kind, workspaceId);
+      if (!allowed.ok) return fail(allowed.status === 404 ? "not_found" : "forbidden", allowed.message);
+      return { ok: true, workspaceId, shares: await listResourceSharesDetailed(kind, workspaceId) };
     },
   }),
 
@@ -945,67 +837,41 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
   defineSelfTool({
     name: "ovo_workspace_share",
     description:
-      "Share (action='upsert') or revoke sharing (action='revoke') of a non-default workspace with a user (by targetId or targetEmail), org, or org_group.",
-    schema: z
-      .object({
-        workspaceId: z.string().min(1),
-        action: z.enum(["upsert", "revoke"]),
-        targetType: ShareTargetTypeSchema,
-        targetId: z.string().min(1).optional(),
-        targetEmail: z.string().email().optional().describe("Optional user email when targetType='user'."),
-        role: ResourceRoleSchema.optional().describe("Required/defaults to 'viewer' when action='upsert'."),
-      })
-      .strict(),
-    run: async ({ userId }, body) => {
-      let resolvedTargetId = body.targetId?.trim() ?? "";
-      if (!resolvedTargetId && body.targetType === "user" && body.targetEmail) {
-        const [u] = await db
-          .select({ id: users.id })
-          .from(users)
-          .where(eq(users.email, body.targetEmail.trim().toLowerCase()))
-          .limit(1);
-        if (!u) return fail("not_found", "Target user not found");
-        resolvedTargetId = u.id;
+      "Grant or revoke one user's, organization's or group's access. Use the stable folder ID returned by ovo_folder as workspaceId for viewer/editor access. A non-default workspace ID shares a whole drive. You cannot reshare a received folder.",
+    schema: z.strictObject({
+      workspaceId: z.string().min(1),
+      action: z.enum(["upsert", "revoke"]),
+      targetType: ShareTargetTypeSchema,
+      targetId: z.string().trim().min(1).optional(),
+      targetEmail: z.string().email().optional().describe("Instead of targetId for a user in your organization."),
+      role: ResourceRoleSchema.optional().describe("Defaults to viewer on upsert. Folders support viewer or editor."),
+    }),
+    run: async ({ userId, isGroupChannel }, body) => {
+      if (isGroupChannel) return fail("forbidden", "File management requires a private chat.");
+      const { workspaceId, targetType, targetEmail } = body;
+      const resourceType = workspaceId.startsWith("fld_") ? "folder" : "workspace";
+      const allowed = await canManageResourceShares(userId, resourceType, workspaceId);
+      if (!allowed.ok) return fail(allowed.status === 404 ? "not_found" : "forbidden", allowed.message);
+      let targetId = body.targetId;
+      if (targetEmail && (targetId || targetType !== "user")) {
+        return fail("validation_error", "Use a recipient ID or one user email.");
       }
-      if (!resolvedTargetId) {
-        return fail("validation_error", "targetId (or targetEmail for user) is required");
+      if (targetEmail) {
+        const orgIds = await listUserOrgIds(userId);
+        const [peer] = orgIds.length ? await db.select({ id: users.id }).from(users)
+          .innerJoin(members, eq(members.userId, users.id))
+          .where(and(eq(users.email, targetEmail.toLowerCase()), inArray(members.organizationId, orgIds))).limit(1) : [];
+        if (!peer) return fail("not_found", "Target user not found in your organizations.");
+        targetId = peer.id;
       }
-      const existing = await db
-        .select({
-          targetType: resourceShares.targetType,
-          targetId: resourceShares.targetId,
-          role: resourceShares.role,
-        })
-        .from(resourceShares)
-        .where(
-          and(
-            eq(resourceShares.resourceType, "workspace"),
-            eq(resourceShares.resourceId, body.workspaceId),
-          ),
-        );
-      const nextShares = existing
-        .filter((s) => !(s.targetType === body.targetType && s.targetId === resolvedTargetId))
-        .map((s) => ({
-          targetType: s.targetType,
-          targetId: s.targetId,
-          role: s.role,
-        }));
-      if (body.action === "upsert") {
-        nextShares.push({
-          targetType: body.targetType,
-          targetId: resolvedTargetId,
-          role: body.role ?? "viewer",
-        });
-      }
+      if (!targetId) return fail("validation_error", "Target ID or user email required.");
+      const onlyTarget = { targetType, targetId };
       const res = await applyResourceShares({
-        actorUserId: userId,
-        resourceType: "workspace",
-        resourceId: body.workspaceId,
-        shares: nextShares,
-        requireWorkspaceRow: true,
+        actorUserId: userId, resourceType, resourceId: workspaceId, onlyTarget, requireWorkspaceRow: true,
+        shares: body.action === "upsert" ? [{ ...onlyTarget, role: body.role ?? "viewer" }] : [],
       });
       if (!res.ok) return fail(res.code, res.message);
-      return { ok: true, workspaceId: body.workspaceId, shares: res.shares };
+      return { ok: true, workspaceId, shares: res.shares };
     },
   }),
 
@@ -1052,14 +918,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
     description: "Configure the user's periodic Heartbeat check (interval, enabled, prompt, quietHours).",
     schema: HeartbeatConfigSchema,
     run: async ({ userId }, body) => {
-      await db
-        .insert(userPreferences)
-        .values({ userId, heartbeatJson: body })
-        .onConflictDoUpdate({
-          target: userPreferences.userId,
-          set: { heartbeatJson: body, updatedAt: new Date() },
-        });
-      await syncHeartbeatSchedule(userId, body.interval);
+      await setPersonalSchedule(userId, body);
       return { ok: true, heartbeat: body };
     },
   }),
@@ -1069,19 +928,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
     description: "Configure the user's daily Dream memory consolidation schedule.",
     schema: DreamConfigSchema,
     run: async ({ userId }, body) => {
-      await db
-        .insert(userPreferences)
-        .values({ userId, dreamJson: body })
-        .onConflictDoUpdate({
-          target: userPreferences.userId,
-          set: { dreamJson: body, updatedAt: new Date() },
-        });
-      const [tzPrefs] = await db
-        .select({ timezone: userPreferences.timezone })
-        .from(userPreferences)
-        .where(eq(userPreferences.userId, userId))
-        .limit(1);
-      await syncDreamSchedule(userId, { ...body, timezone: tzPrefs?.timezone ?? "UTC" });
+      await setPersonalSchedule(userId, body);
       return { ok: true, dream: body };
     },
   }),
@@ -1498,7 +1345,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
       const manager = await loadChannelManager();
       await manager.stopConnection(row.id);
       if (row.orgId === null && row.channelType === "wechat_ilink") {
-        wechatQrManager.clearSessionsForUser(userId);
+        await wechatQrManager.clearSessionsForUser(userId);
       }
       await db.delete(channelConnections).where(eq(channelConnections.id, row.id));
       return {
@@ -1541,6 +1388,7 @@ const SELF_TOOL_REGISTRY: readonly SelfToolSpec[] = [
     description: "Rename a device owned by the current user.",
     schema: z.object({ deviceId: z.string().min(1), name: z.string().trim().min(1).max(80) }).strict(),
     run: async ({ userId }, body) => {
+      if (isReservedCloudTarget(body.name)) return fail("reserved_device_name", "Choose a different device name.");
       const [existing] = await db
         .select()
         .from(devices)

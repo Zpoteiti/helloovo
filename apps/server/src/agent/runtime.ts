@@ -1,8 +1,7 @@
-import { and, desc, eq, gt, inArray, isNull, lte } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, ne, notExists, notLike, or } from "drizzle-orm";
 import { ToolLoopAgent, pruneMessages, stepCountIs, type ModelMessage } from "ai";
 import {
   OVO_TARGET_DEVICE_PARAM,
-  isReservedCloudTarget,
   type ModelRef,
   type PermissionMode,
   type RunStreamEvent,
@@ -18,23 +17,24 @@ import {
   deviceStatusEvents,
   devices,
   mcpServers,
-  pendingApprovals,
   pendingMessages,
   savedApprovals,
   usageLedger,
   userPreferences,
   users,
+  type MessageRow,
 } from "../db/schema.js";
 import {
   appendMessage,
   appendMessagesAtomic,
+  appendMessagesInTx,
   findActiveRun,
   findConversationById,
   listMessages,
+  type AppendMessageInput,
 } from "../db/conversation-repo.js";
 import {
-  approvalManager,
-  approvalSignaturePayload,
+  requestRunApproval,
   cancelPendingApprovalsForConversation,
 } from "./approvals.js";
 import {
@@ -53,31 +53,21 @@ import {
   mapSavedApprovalRows,
 } from "./tool-context.js";
 import {
-  BACKGROUND_EXEC_TIMEOUT_MS,
-  BG_EXEC_LOG_PREVIEW_BYTES,
-  BG_EXEC_LOG_TAIL_BYTES,
   MAX_BACKGROUND_WAKEUP_DEPTH,
-  backgroundExecLogRelPath,
-  backgroundExecWorkspaceLogPath,
   buildBackgroundTaskNoticeParts,
   cancelBackgroundTasksForParentRun,
-  checkDueBackgroundTaskNotifications,
-  clampNotifyAfterSeconds,
   clearRunWakeups,
   countWakeupDepth,
   drainRunWakeups,
   enqueueRunWakeup,
-  extractUtf8Tail,
   formatBackgroundTaskNotice,
-  registerBackgroundTask,
-  reserveBackgroundTaskSlot,
-  setBackgroundTaskNotifyTimer,
-  unregisterBackgroundTask,
   type BackgroundTaskNotice,
-  type BackgroundTaskStatus,
 } from "./background-tasks.js";
-import { formatKeepEndsPreview } from "./tool-output-persistence.js";
-import type { SandboxExecResult } from "./sandbox.js";
+import {
+  claimTaskCompletions,
+  freshTaskNotices,
+  taskCompletionNotice,
+} from "./task-completion.js";
 import {
   createManageTasksHandler,
   createRunSubagentHandler,
@@ -101,18 +91,17 @@ import {
   isReplicaAlive,
   publishJson,
   subscribeJson,
+  withRedisLock,
 } from "../infra/redis.js";
 import {
   SELF_CONFIG_TOOLS,
-  searchSelfConfigTools,
 } from "./self-tools.js";
 import {
   filterSkillsForPrompt,
   listWorkspaceSkills,
 } from "../skills/registry.js";
-import { createLiveOutputTail, createSandboxProvider } from "./sandbox.js";
+import { createSandboxProvider } from "./sandbox.js";
 import {
-  SANDBOX_DEFAULT_MOUNT_PATH,
   resolveSandboxMountPlans,
   type SandboxMountPlan,
 } from "./sandbox-sync.js";
@@ -124,12 +113,12 @@ import {
   releaseSystemFreeRunSlotByRunId,
   renewSystemFreeRunSlot,
 } from "../models/system-free.js";
+import { createBackgroundExec } from "./background-exec.js";
+import { activeTerminals } from "./terminals.js";
 import { workspaceStorage } from "../storage/index.js";
-import { signApprovalPayload } from "../lib/crypto.js";
 import {
   INTERNAL_DEVICE_RPC_TOOLS,
   getOnlineDeviceSnapshot,
-  listDeviceTools,
 } from "../mcp/device-gateway.js";
 import {
   buildTrailingDynamicContext,
@@ -139,11 +128,12 @@ import { listAccessibleDeviceIds, listAccessibleWorkspacesForUser } from "../sec
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
 import { getMemoryDocuments } from "../memory/service.js";
 import {
-  buildApprovalDeepLink,
   buildConversationDeepLink,
   sendPushToUser,
 } from "../notifications/web-push.js";
-import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
+import { loadComputerScope } from "./computer-scope.js";
+import { visibleToolInput } from "../settings/virtual-file.js";
+import { defaultWorkspacePrefix } from "../workspaces/default.js";
 import {
   recordLangfuseErrorSpan,
   runWithDetachedOtelContext,
@@ -155,19 +145,20 @@ import {
   listActiveRunHandles,
   registerActiveRun,
   unregisterActiveRun,
+  type ActiveRunHandle,
 } from "./active-runs.js";
+import { buildUserMessageParts, handoffPending } from "./pending-delivery.js";
+export { buildUserMessageParts, sortPendingMessageRows, toPendingMessageItem } from "./pending-delivery.js";
+import { claimQueuedRun, finishOwnedRun, renewRunLease } from "./run-lease.js";
 import {
   appendTrailingUserContext,
-  attachmentWorkspacePath,
   buildSystemInstructions,
   hydrateModelMessages,
 } from "./message-mapping.js";
 import { isGroupChannelConversation } from "../channels/formatting.js";
-import { READ_CHANNEL_ATTACHMENT_TOOL } from "../channels/attachments.js";
 import {
   resolveChatCredential,
   resolveModelRef,
-  searchCloudToolsForUser,
   validateReasoningForModel,
 } from "./run-resources.js";
 import { reapStaleRuns } from "./reaper.js";
@@ -178,26 +169,9 @@ import {
   estimateMessagesTokens,
   isContextOverflowError,
 } from "./context-budget.js";
-import { scoreToolSearchMatch } from "./tool-search.js";
 
-const LEASE_DURATION_MS = 60_000;
 const LEASE_HEARTBEAT_MS = 20_000;
-const APPROVAL_TIMEOUT_MS = 10 * 60_000;
-const REMOTE_EXEC_BUFFER_MAX_CHARS = 500_000;
-
-export interface RunBackgroundExecInput {
-  command: string;
-  cwd?: string;
-  timeoutSeconds: number;
-  targetDevice: string | null;
-  toolCallId: string;
-  notifyAfterSeconds?: number;
-  adopted?: {
-    promise: Promise<SandboxExecResult>;
-    abort: AbortController;
-    getOutput?: () => string;
-  };
-}
+export type { RunBackgroundExecInput, RunBackgroundExecResult } from "./background-exec.js";
 
 export function isWarmSandboxEligibleRun(
   triggerSource: TriggerSource,
@@ -210,16 +184,6 @@ export function isWarmSandboxEligibleRun(
     (triggerSource === "heartbeat" &&
       (conversationKind === "main" || conversationKind === "side_quest"))
   );
-}
-
-export interface RunBackgroundExecResult {
-  ok: boolean;
-  taskId?: string;
-  status?: "running";
-  logPath?: string;
-  notifyAt?: string | null;
-  note?: string;
-  error?: { code: string; message: string };
 }
 
 export function resolveMirrorFallbackReply(input: {
@@ -267,6 +231,9 @@ async function attachDynamicTrailingContext(input: {
   sandboxWorkspaces?: SandboxMountPlan[];
 }): Promise<ModelMessage[]> {
   try {
+    if (input.isGroupChannel) {
+      return appendTrailingUserContext(input.history, buildTrailingDynamicContext({ timezone: "UTC" }));
+    }
     const eventWindowEnd = new Date();
     const allowedDeviceIds = await listAccessibleDeviceIds(input.userId);
     let deviceEvents: DeviceStatusEventLike[] = [];
@@ -392,12 +359,8 @@ async function attachDynamicTrailingContext(input: {
         device.online &&
         device.deferredToolGroups.some((group) => group.name === "cobrowser"),
     );
-    const defaultWs = await getOrCreateDefaultWorkspace(input.userId);
     const workspaceSkills = await listWorkspaceSkills(
-      input.userId,
-      workspaceStorage,
-      defaultWs.storagePrefix,
-      { ensureBuiltins: true },
+      input.userId, workspaceStorage, defaultWorkspacePrefix(input.userId),
     ).catch((err) => { console.warn(`[runtime] failed to list workspace skills user=${input.userId}`, err); return []; });
     const availableSkills = filterSkillsForPrompt({
       skills: workspaceSkills,
@@ -406,6 +369,8 @@ async function attachDynamicTrailingContext(input: {
     });
 
     const dynamicContext = buildTrailingDynamicContext({
+      agentTerminals: (await activeTerminals(input.userId))
+        .filter(t => t.controller === "agent" && t.conversationId === input.conversationId).map(t => t.id),
       deviceEvents,
       timezone: input.timezone,
       mcpNamespaces,
@@ -433,16 +398,20 @@ function isShutdownAbort(signal: AbortSignal): boolean {
   return signal.aborted && signal.reason === SHUTDOWN_ABORT_REASON;
 }
 
+// Serialize the idle check, queue handoff and run insertion across replicas.
+// The lock is never held for model execution or an interactive wait.
+function withConversationDispatch<T>(conversationId: string, fn: () => Promise<T>) {
+  return withRedisLock(`ovo:conversation:dispatch:${conversationId}`, fn, { retryMs: 25 });
+}
+
 async function executeRun(runId: string): Promise<void> {
-  const [run] = await db
-    .select()
-    .from(agentRuns)
-    .where(eq(agentRuns.id, runId))
-    .limit(1);
+  const run = await claimQueuedRun(runId);
   if (!run) return;
-  if (run.status === "cancelled" || run.status === "interrupted") return;
-  const conversation = await findConversationById(run.conversationId);
-  if (!conversation) return;
+  return executeClaimedRun(run);
+}
+
+async function executeClaimedRun(run: typeof agentRuns.$inferSelect): Promise<void> {
+  const runId = run.id;
 
   const abort = new AbortController();
   let releaseFreeSlot: (() => Promise<void>) | null = null;
@@ -450,63 +419,50 @@ async function executeRun(runId: string): Promise<void> {
   let telemetryOptInForTrace = false;
   let enteredLangfuseTrace = false;
   const leaseTimer = setInterval(() => {
-    void db
-      .update(agentRuns)
-      .set({ leaseExpiresAt: new Date(Date.now() + LEASE_DURATION_MS), updatedAt: new Date() })
-      .where(and(eq(agentRuns.id, runId), eq(agentRuns.leaseOwner, REPLICA_ID)))
-      .catch((err) => console.warn(`[runtime] lease renew failed run=${runId}`, err));
-    if (renewFreeSlot) {
-      void renewFreeSlot().catch((err) => console.warn(`[runtime] free slot renew failed run=${runId}`, err));
-    }
+    if (abort.signal.aborted) return;
+    void renewRunLease(runId).then(async (owned) => {
+      if (getActiveRunHandle(runId)?.abort !== abort) return;
+      if (!owned || owned.cancelRequested) {
+        abort.abort(new Error(owned ? "cancelled" : "lease_lost"));
+        return;
+      }
+      await renewFreeSlot?.();
+    }).catch((err) => console.warn(`[runtime] lease renew failed run=${runId}`, err));
   }, LEASE_HEARTBEAT_MS);
-  leaseTimer.unref?.();
+  leaseTimer.unref();
+  const handle: ActiveRunHandle = { abort, leaseTimer };
+  registerActiveRun(runId, handle);
 
   let lastAssistantText = "";
-  const sandboxProvider = createSandboxProvider();
-  const defaultWs = await getOrCreateDefaultWorkspace(run.userId);
-  const workspacePrefix = defaultWs.storagePrefix;
-  const managedSandbox = createManagedSandbox({
-    userId: run.userId,
-    conversationId: run.conversationId,
-    warm: isWarmSandboxEligibleRun(run.triggerSource, conversation.kind),
-    workspaceId: defaultWs.id,
-    workspacePrefix,
-    storage: workspaceStorage,
-    sandboxProvider,
-    registerRunId: runId,
-    logPrefix: "[sandbox-sync]",
-  });
-  registerActiveRun(runId, {
-    abort,
-    leaseTimer,
-    killSandbox: managedSandbox.forceKill,
-  });
-
+  let finishedHere = false;
+  let cleanupSandbox: (() => Promise<void>) | undefined;
+  let conversationInfo: Pick<typeof conversations.$inferSelect, "title" | "kind"> | undefined;
   const finish = async (
     status: "completed" | "failed" | "cancelled" | "interrupted",
     error?: { code: string; message: string },
   ) => {
-    unregisterActiveRun(runId);
-    clearRunWakeups(runId);
-    await managedSandbox.cleanup();
+    await cleanupSandbox?.().catch((err) => console.warn(`[runtime] sandbox cleanup failed run=${runId}`, err));
     // Free the per-user free-model slot before flipping DB status to terminal
     // or emitting SSE `done` so immediate follow-ups never race the lock.
     if (releaseFreeSlot) {
+      renewFreeSlot = null;
       await releaseFreeSlot().catch((err) => console.warn(`[runtime] free slot release failed run=${runId}`, err));
     }
-    await db
-      .update(agentRuns)
-      .set({
-        status,
-        leaseOwner: null,
-        leaseExpiresAt: null,
-        finishedAt: new Date(),
-        errorCode: error?.code ?? null,
-        errorMessage: error?.message ?? null,
-        updatedAt: new Date(),
-      })
-      .where(eq(agentRuns.id, runId))
-      .catch((err) => console.warn(`[runtime] failed to persist terminal run status run=${runId} status=${status}`, err));
+    const committed = await withConversationDispatch(run.conversationId, async () => {
+      const terminal = await finishOwnedRun(runId, status, error);
+      // Publish done only after a queued successor is visible to the client's refresh.
+      if (terminal && !isShutdownAbort(abort.signal)) {
+        await drainPendingAndContinue(run.conversationId)
+          .catch(err => console.warn(`[runtime] drain pending failed conv=${run.conversationId}`, err));
+      }
+      return terminal;
+    }).catch((err) => console.warn(`[runtime] failed to persist terminal run status run=${runId} status=${status}`, err));
+    unregisterActiveRun(runId);
+    clearRunWakeups(runId);
+    if (!committed) return;
+    finishedHere = true;
+    if (committed !== status) error = undefined;
+    status = committed;
     if (error) {
       emit(runId, { type: "error", code: error.code, message: error.message });
     }
@@ -516,7 +472,7 @@ async function executeRun(runId: string): Promise<void> {
     // unless an action requires HITL approval (handled separately below).
     if (status === "completed" && run.triggerSource === "web") {
       void sendPushToUser(run.userId, {
-        title: conversation.title?.trim() || "OvO",
+        title: conversationInfo?.title?.trim() || "OvO",
         body: "New reply from OvO",
         url: buildConversationDeepLink(run.conversationId),
         tag: `conv:${run.conversationId}`,
@@ -524,10 +480,17 @@ async function executeRun(runId: string): Promise<void> {
         conversationId: run.conversationId,
       });
     }
+    if (run.sourceRef?.startsWith("channel:") && ["im", "approval_resume"].includes(run.triggerSource)) {
+      await import("../channels/inbox.js")
+        .then(({ recordChannelResult }) => recordChannelResult(run, status, lastAssistantText))
+        .catch(() => console.warn("[runtime] channel result not persisted", runId));
+      return;
+    }
     // Deliver replies back to IM channels when the run was not started by
     // ingress.ts (e.g. durable approval_resume or post-restart wakeup runs).
+    if (!conversationInfo) return;
     const mirrorReply = resolveMirrorFallbackReply({
-      conversationKind: conversation.kind,
+      conversationKind: conversationInfo.kind,
       triggerSource: run.triggerSource,
       sourceRef: run.sourceRef,
       status,
@@ -537,7 +500,7 @@ async function executeRun(runId: string): Promise<void> {
     if (mirrorReply) {
       void import("../channels/manager.js")
         .then(({ channelManager }) =>
-          channelManager.sendToConversation(run.conversationId, mirrorReply),
+          channelManager.sendToConversation(run.conversationId, mirrorReply, run.userId),
         )
         .catch((err) => {
           console.warn("[runtime] failed to deliver channel_mirror resume reply", err);
@@ -546,16 +509,36 @@ async function executeRun(runId: string): Promise<void> {
   };
 
   try {
-    await db
-      .update(agentRuns)
-      .set({
-        status: "running",
-        leaseOwner: REPLICA_ID,
-        leaseExpiresAt: new Date(Date.now() + LEASE_DURATION_MS),
-        startedAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(eq(agentRuns.id, runId));
+    const conversation = await findConversationById(run.conversationId);
+    if (!conversation) throw new Error("Conversation not found");
+    const authorizedAudience = async () => {
+      if (conversation.kind !== "channel_mirror") return true;
+      const inbox = await import("../channels/inbox.js");
+      return run.sourceRef?.startsWith("channel:")
+        ? inbox.isChannelRunAuthorized(run)
+        : inbox.isChannelMemberAuthorized(run.conversationId, run.userId);
+    };
+    if (!await authorizedAudience()) throw new Error("Channel authorization was revoked");
+    conversationInfo = conversation;
+    const sandboxProvider = createSandboxProvider();
+    const isGroupChannel = isGroupChannelConversation(conversation);
+    const computer = await loadComputerScope(run, isGroupChannel, conversation.kind === "automation");
+    abort.signal.throwIfAborted();
+    const { workspaceId, workspacePrefix, plans: sandboxPlans } = computer;
+    const managedSandbox = createManagedSandbox({
+      userId: run.userId,
+      conversationId: run.conversationId,
+      warm: isWarmSandboxEligibleRun(run.triggerSource, conversation.kind),
+      computer,
+      workspaceId,
+      workspacePrefix,
+      storage: workspaceStorage,
+      sandboxProvider,
+      registerRunId: runId,
+      logPrefix: "[sandbox-sync]",
+    });
+    handle.killSandbox = managedSandbox.forceKill;
+    cleanupSandbox = managedSandbox.cleanup;
 
     const [preference] = await db
       .select()
@@ -568,9 +551,11 @@ async function executeRun(runId: string): Promise<void> {
       .from(users)
       .where(eq(users.id, run.userId))
       .limit(1);
-    const isGroupChannel = isGroupChannelConversation(conversation);
     const isDreamRun =
-      conversation.kind === "automation" && conversation.title === "Dream";
+      conversation.kind === "automation" &&
+      run.triggerSource === "cron" &&
+      run.sourceRef === "dream" &&
+      (conversation.automationKey == null || conversation.automationKey === "dream");
     const memoryDocs = isGroupChannel
       ? null
       : await getMemoryDocuments(run.userId).catch((err) => { console.warn(`[runtime] failed to load memory documents user=${run.userId}`, err); return null; });
@@ -586,24 +571,18 @@ async function executeRun(runId: string): Promise<void> {
     );
     const usingFreeModel = isSystemFreeCredentialId(credential.id);
     if (usingFreeModel) {
-      releaseFreeSlot = await acquireSystemFreeRunSlot(run.userId, new Date(), {
-        runId,
-      });
+      releaseFreeSlot = await acquireSystemFreeRunSlot(
+        run.userId,
+        credential.id,
+        modelId,
+        new Date(),
+        { runId },
+      );
       renewFreeSlot = async () => {
-        await renewSystemFreeRunSlot(run.userId, runId);
+        await renewSystemFreeRunSlot(run.userId, credential.id, modelId, runId);
       };
     }
-    const languageModel = createLanguageModel(
-      {
-        id: credential.id,
-        provider: credential.provider,
-        capability: credential.capability,
-        baseUrl: credential.baseUrl,
-        encryptedApiKey: credential.encryptedApiKey,
-      },
-      modelId,
-      { capability: "chat" },
-    );
+    const languageModel = createLanguageModel(credential, modelId, { capability: "chat" });
     const {
       isCustom,
       catalogEntry,
@@ -612,15 +591,14 @@ async function executeRun(runId: string): Promise<void> {
       contextWindow,
       reasoningLevels,
       pricingOverride: override,
+      endpointPricing,
     } = await resolveChatModelCapabilities({
       credential,
       modelId,
       userId: run.userId,
     });
 
-    const accessibleWorkspaces = await listAccessibleWorkspacesForUser(run.userId);
-    const accessiblePrefixes = accessibleWorkspaces.map((ws) => ws.storagePrefix);
-    const sandboxPlans = resolveSandboxMountPlans(accessibleWorkspaces);
+    const accessiblePrefixes = sandboxPlans.map((ws) => ws.storagePrefix);
     const savedApprovalRows = await db
       .select({
         toolPattern: savedApprovals.toolPattern,
@@ -633,12 +611,12 @@ async function executeRun(runId: string): Promise<void> {
     const initialMessageRows = await listMessages(run.conversationId, {
       minSeq: activeTopicStartSeq,
     });
-    const hydratedHistory = await hydrateModelMessages(initialMessageRows, {
+    const hydration = {
       storage: workspaceStorage,
       supportsVision,
-      canReadKey: (key) =>
-        accessiblePrefixes.some((prefix) => key.startsWith(`${prefix}/`)),
-    });
+      canReadKey: (key: string) => accessiblePrefixes.some((prefix) => key.startsWith(`${prefix}/`)),
+    };
+    const hydratedHistory = await hydrateModelMessages(initialMessageRows, hydration);
     const effectiveReasoning = validateReasoningForModel(
       modelId,
       modelRef?.reasoning,
@@ -658,29 +636,8 @@ async function executeRun(runId: string): Promise<void> {
     const effectiveContextWindow = contextWindow ?? catalogEntry?.contextWindow ?? null;
     let lastStepInputTokens = 0;
     let autoCompactedInRun = false;
-    const reloadHistoryWithContext = async () => {
-      const reloaded = await hydrateModelMessages(
-        await listMessages(run.conversationId, { minSeq: activeTopicStartSeq }),
-        {
-        storage: workspaceStorage,
-        supportsVision,
-        canReadKey: (key) =>
-          accessiblePrefixes.some((prefix) => key.startsWith(`${prefix}/`)),
-      });
-      return attachDynamicTrailingContext({
-        history: reloaded,
-        conversationId: run.conversationId,
-        userId: run.userId,
-        lastDeviceEventAt: conversation.lastDeviceEventAt,
-        timezone: preference?.timezone ?? "UTC",
-        isGroupChannel,
-        defaultSubagentModel: defaultSubagentModelLabel,
-        sandboxWorkspaces:
-          sandboxProvider.enabled && sandboxPlans.length > 0 ? sandboxPlans : undefined,
-      });
-    };
-    let history = await attachDynamicTrailingContext({
-      history: hydratedHistory,
+    const withContext = (history: ModelMessage[]) => attachDynamicTrailingContext({
+      history,
       conversationId: run.conversationId,
       userId: run.userId,
       lastDeviceEventAt: conversation.lastDeviceEventAt,
@@ -689,6 +646,26 @@ async function executeRun(runId: string): Promise<void> {
       defaultSubagentModel: defaultSubagentModelLabel,
       sandboxWorkspaces: sandboxProvider.enabled && sandboxPlans.length > 0 ? sandboxPlans : undefined,
     });
+    const reloadHistoryWithContext = async () => {
+      const rows = await listMessages(run.conversationId, { minSeq: activeTopicStartSeq });
+      return withContext(await hydrateModelMessages(rows, hydration));
+    };
+    const autoCompact = async () => {
+      const result = await compactConversation(run.conversationId, run.userId, {
+        languageModel,
+        keepRecentExchanges: 8,
+        source: "auto",
+        abortSignal: abort.signal,
+      });
+      if (result.compacted) {
+        autoCompactedInRun = true;
+        if (typeof result.summarySeq === "number") {
+          activeTopicStartSeq = Math.max(activeTopicStartSeq, result.summarySeq);
+        }
+      }
+      return result;
+    };
+    let history = await withContext(hydratedHistory);
     if (effectiveContextWindow && effectiveContextWindow > 0) {
       let latestBoundaryAt = 0;
       for (const row of initialMessageRows) {
@@ -719,17 +696,8 @@ async function executeRun(runId: string): Promise<void> {
         : estimateMessagesTokens(hydratedHistory);
       if (projectedInputTokens >= effectiveContextWindow * 0.85) {
         try {
-          const compacted = await compactConversation(run.conversationId, run.userId, {
-            languageModel,
-            keepRecentExchanges: 8,
-            source: "auto",
-            abortSignal: abort.signal,
-          });
+          const compacted = await autoCompact();
           if (compacted.compacted) {
-            autoCompactedInRun = true;
-            if (typeof compacted.summarySeq === "number") {
-              activeTopicStartSeq = Math.max(activeTopicStartSeq, compacted.summarySeq);
-            }
             history = await reloadHistoryWithContext();
             console.log(
               `[runtime] pre-flight auto-compacted conversation=${run.conversationId} projected=${projectedInputTokens} limit=${effectiveContextWindow} summarized=${compacted.summarizedCount ?? 0} kept=${compacted.keptCount ?? 0} llm=${Boolean(compacted.usedLlm)}`,
@@ -752,28 +720,39 @@ async function executeRun(runId: string): Promise<void> {
       userId: run.userId,
       conversationId: run.conversationId,
       isGroupChannel,
+      isChannel: conversation.kind === "channel_mirror",
       onWorkspacesChanged: async () => {
+        if (isGroupChannel || managedSandbox.getWarmSandbox()) return;
         const refreshed = await listAccessibleWorkspacesForUser(run.userId);
         const freshPlans = resolveSandboxMountPlans(refreshed);
         sandboxPlans.splice(0, sandboxPlans.length, ...freshPlans);
       },
     });
-    const mappedSavedApprovals = mapSavedApprovalRows(savedApprovalRows);
+    const mappedSavedApprovals = isGroupChannel ? [] : mapSavedApprovalRows(savedApprovalRows);
     const unattended = isUnattendedTrigger(run.triggerSource);
-    const subagentHandlerDeps = {
+    const sharedToolContext = {
       conversationId: run.conversationId,
       userId: run.userId,
       runId,
       permissionMode: run.permissionMode,
       unattended,
       triggerSource: run.triggerSource,
-      workspaceId: defaultWs.id,
+      computer,
+      workspaceId,
       workspacePrefix,
       mountedWorkspaces: sandboxPlans,
       storage: workspaceStorage,
       sandboxProvider,
       savedApprovals: mappedSavedApprovals,
       isGroupChannel,
+      getSandbox: managedSandbox.getSandbox,
+      onCloudFileWrite: managedSandbox.onCloudFileWrite,
+      afterSandboxExec: managedSandbox.afterSandboxExec,
+      ...sharedCallbacks,
+    };
+    const subagentHandlerDeps = {
+      ...sharedToolContext,
+      onBackgroundWakeup: triggerBackgroundWakeupRun,
       userDefaultSubagentModel: preference?.subagentModelJson ?? null,
       parent: {
         credential,
@@ -781,180 +760,22 @@ async function executeRun(runId: string): Promise<void> {
         reasoning: effectiveReasoning,
       },
       parentAbortSignal: abort.signal,
-      getSandbox: managedSandbox.getSandbox,
-      onCloudFileWrite: managedSandbox.onCloudFileWrite,
-      afterSandboxExec: managedSandbox.afterSandboxExec,
-      callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
-      onBackgroundWakeup: (convId: string) => triggerBackgroundWakeupRun(convId),
     };
     const ctx: ToolContext = {
-      runId,
-      conversationId: run.conversationId,
-      userId: run.userId,
-      permissionMode: run.permissionMode,
-      unattended,
-      triggerSource: run.triggerSource,
-      workspaceId: defaultWs.id,
-      workspacePrefix,
-      mountedWorkspaces: sandboxPlans,
-      storage: workspaceStorage,
-      sandboxProvider,
+      ...sharedToolContext,
       isVisionModel: supportsVision,
       supportsPdf,
-      isGroupChannel,
       isDreamRun,
-      savedApprovals: mappedSavedApprovals,
-      getSandbox: managedSandbox.getSandbox,
       getWarmSandbox: managedSandbox.getWarmSandbox,
       invalidateSandbox: managedSandbox.invalidateSandbox,
-      onCloudFileWrite: managedSandbox.onCloudFileWrite,
-      afterSandboxExec: managedSandbox.afterSandboxExec,
       emit: (payload) => emit(runId, payload),
       recordToolImages: (toolCallId, images) => {
         toolImagesByCallId.set(toolCallId, images);
       },
-      requestApproval: async (approvalInput) => {
-        const approvalId = crypto.randomUUID();
-        const expiresAt = new Date(Date.now() + APPROVAL_TIMEOUT_MS);
-        const argsWithSecretMeta: Record<string, unknown> = approvalInput.requiresSecret
-          ? {
-              ...approvalInput.args,
-              requiresSecret: true,
-              secretFields: approvalInput.secretFields ?? ["apiKey"],
-            }
-          : approvalInput.args;
-        const payload = approvalSignaturePayload({
-          runId,
-          toolCallId: approvalInput.toolCallId,
-          toolName: approvalInput.toolName,
-          targetDevice: approvalInput.targetDevice ?? null,
-          argumentsJson: argsWithSecretMeta,
-          requiredApproverUserId: run.userId,
-          expiresAt,
-        });
-        const signature = signApprovalPayload(payload);
-        await db.insert(pendingApprovals).values({
-          id: approvalId,
-          runId,
-          conversationId: run.conversationId,
-          toolCallId: approvalInput.toolCallId,
-          toolName: approvalInput.toolName,
-          targetDevice: approvalInput.targetDevice ?? null,
-          argumentsJson: argsWithSecretMeta,
-          requiredApproverUserId: run.userId,
-          hmacSignature: signature,
-          status: "pending",
-          expiresAt,
-        });
-        await db
-          .update(agentRuns)
-          .set({ status: "waiting_approval", updatedAt: new Date() })
-          .where(eq(agentRuns.id, runId));
-        emit(runId, {
-          type: "approval_required",
-          approvalId,
-          toolCallId: approvalInput.toolCallId,
-          toolName: approvalInput.toolName,
-          targetDevice: approvalInput.targetDevice ?? null,
-          argsSummary: argsWithSecretMeta,
-          requiredApproverUserId: run.userId,
-          expiresAt: expiresAt.toISOString(),
-        });
-        void sendPushToUser(run.userId, {
-          title: "OvO · Approval required",
-          body: approvalInput.requiresSecret
-            ? `Tap to enter secret for ${approvalInput.toolName}`
-            : approvalInput.targetDevice
-              ? `${approvalInput.toolName} on ${approvalInput.targetDevice}`
-              : approvalInput.toolName,
-          url: buildApprovalDeepLink(run.conversationId, approvalId),
-          tag: `approval:${approvalId}`,
-          kind: "approval",
-          approvalId,
-          conversationId: run.conversationId,
-          requireInteraction: true,
-        });
-        void (async () => {
-          try {
-            const { channelManager } = await import("../channels/manager.js");
-            await channelManager.notifyApproval({
-              id: approvalId,
-              runId,
-              conversationId: run.conversationId,
-              toolCallId: approvalInput.toolCallId,
-              toolName: approvalInput.toolName,
-              targetDevice: approvalInput.targetDevice ?? null,
-              argumentsJson: approvalInput.args,
-              requiredApproverUserId: run.userId,
-              hmacSignature: signature,
-              status: "pending",
-              decidedByUserId: null,
-              decisionReason: null,
-              secretValuesEncrypted: null,
-              expiresAt,
-              resolvedAt: null,
-              createdAt: new Date(),
-            });
-          } catch {
-            // IM approval dispatch is best-effort; Web approval always works.
-          }
-        })();
-        const decision = await approvalManager.waitForDecision(
-          approvalId,
-          run.conversationId,
-          APPROVAL_TIMEOUT_MS,
-          abort.signal,
-        );
-        const cancelledOrSuperseded =
-          abort.signal.aborted ||
-          decision.reason === "superseded_by_new_message" ||
-          decision.reason === "run_interrupted";
-        const status = decision.approved
-          ? "approved"
-          : cancelledOrSuperseded
-            ? "cancelled"
-            : decision.reason === "approval_timeout"
-              ? "expired"
-              : "rejected";
-        const [clearedPending] = await db
-          .update(pendingApprovals)
-          .set({
-            status,
-            decisionReason: decision.reason ?? null,
-            secretValuesEncrypted: null,
-            resolvedAt: new Date(),
-          })
-          .where(and(eq(pendingApprovals.id, approvalId), eq(pendingApprovals.status, "pending")))
-          .returning({ id: pendingApprovals.id });
-        if (!clearedPending && decision.secretValues) {
-          await db
-            .update(pendingApprovals)
-            .set({ secretValuesEncrypted: null })
-            .where(eq(pendingApprovals.id, approvalId));
-        }
-        if (!cancelledOrSuperseded) {
-          await db
-            .update(agentRuns)
-            .set({ status: "running", updatedAt: new Date() })
-            .where(
-              and(
-                eq(agentRuns.id, runId),
-                eq(agentRuns.status, "waiting_approval"),
-                eq(agentRuns.cancelRequested, false),
-              ),
-            );
-          emit(runId, {
-            type: "approval_resolved",
-            approvalId,
-            status,
-            decidedByUserId: decision.approved ? run.userId : null,
-          });
-        }
-        return {
-          approved: decision.approved,
-          reason: decision.reason,
-          secretValues: decision.secretValues,
-        };
+      requestApproval: async (input) => {
+        const decision = await requestRunApproval(run, input, abort.signal);
+        return decision.approved && !await authorizedAudience()
+          ? { approved: false, reason: "Channel authorization was revoked" } : decision;
       },
       requestQuestion: async (questionInput) => {
         const questionId = crypto.randomUUID();
@@ -972,19 +793,19 @@ async function executeRun(runId: string): Promise<void> {
         const waitSignal = questionInput.abortSignal
           ? AbortSignal.any([abort.signal, questionInput.abortSignal])
           : abort.signal;
-        emit(runId, {
-          type: "ask_question_requested",
-          questionId,
-          conversationId: run.conversationId,
-          toolCallId: questionInput.toolCallId,
-          questions: questionInput.questions,
-          requiredUserId: run.userId,
-          expiresAt: record.expiresAt,
-        });
         const resolution = await askQuestionManager.registerAndWait(
           record,
           ASK_QUESTION_TIMEOUT_MS,
           waitSignal,
+          () => emit(runId, {
+            type: "ask_question_requested",
+            questionId,
+            conversationId: run.conversationId,
+            toolCallId: questionInput.toolCallId,
+            questions: questionInput.questions,
+            requiredUserId: run.userId,
+            expiresAt: record.expiresAt,
+          }),
         );
         if (!resolution.emittedByHandler) {
           emit(runId, {
@@ -1004,386 +825,8 @@ async function executeRun(runId: string): Promise<void> {
           reason: resolution.reason ?? null,
         };
       },
-      callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
-      mcpSearchTools: async (query, targetDevice) => {
-        const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
-        const deviceTools = await listDeviceTools(
-          query,
-          targetDevice,
-          allowedDeviceIds,
-          run.userId,
-        );
-        const cloudTools = await searchCloudToolsForUser(run.userId, query);
-        const channelTools: Array<{
-          name: string;
-          description?: string;
-          inputSchema?: unknown;
-        }> = [];
-        if (conversation.kind === "channel_mirror") {
-          const haystack = `${READ_CHANNEL_ATTACHMENT_TOOL.name} ${READ_CHANNEL_ATTACHMENT_TOOL.description}`;
-          if (scoreToolSearchMatch(haystack, query) > 0) {
-            channelTools.push({
-              name: READ_CHANNEL_ATTACHMENT_TOOL.name,
-              description: READ_CHANNEL_ATTACHMENT_TOOL.description,
-              inputSchema: READ_CHANNEL_ATTACHMENT_TOOL.inputSchema,
-            });
-          }
-        }
-        const selfConfigTools = isGroupChannel
-          ? []
-          : searchSelfConfigTools(query).map((tool) => ({
-              name: tool.name,
-              description: tool.description,
-              inputSchema: tool.inputSchema,
-            }));
-        return [
-          ...selfConfigTools,
-          ...channelTools,
-          ...deviceTools.map((tool) => ({
-            name: tool.qualifiedName,
-            description: tool.description,
-            inputSchema: tool.inputSchema,
-            deviceId: tool.deviceId,
-            deviceName: tool.deviceName,
-            ownerName: tool.ownerName,
-          })),
-          ...cloudTools,
-        ];
-      },
-      resolveMcpTool: sharedCallbacks.resolveMcpTool,
-      mcpCallTool: sharedCallbacks.mcpCallTool,
-      sendExternalMessage: sharedCallbacks.sendExternalMessage,
       runSubagent: createRunSubagentHandler(subagentHandlerDeps),
-      runBackgroundExec: async (execInput: RunBackgroundExecInput): Promise<RunBackgroundExecResult> => {
-        const target = execInput.targetDevice ?? "server";
-        const isCloud = isReservedCloudTarget(execInput.targetDevice);
-        if (isCloud && !sandboxProvider.enabled) {
-          return {
-            ok: false,
-            error: {
-              code: "sandbox_disabled",
-              message: "Cloud sandbox is not configured; pass ovo_target_device for a paired device.",
-            },
-          };
-        }
-        const taskId = crypto.randomUUID();
-        const notifyAfterSeconds = clampNotifyAfterSeconds(execInput.notifyAfterSeconds);
-        const notifyAt =
-          notifyAfterSeconds !== null
-            ? new Date(Date.now() + notifyAfterSeconds * 1000)
-            : null;
-        const logRelPath = backgroundExecLogRelPath(taskId);
-        const workspaceLogPath = backgroundExecWorkspaceLogPath(taskId);
-        const commandSummary = execInput.command.trim().replace(/\s+/g, " ").slice(0, 200);
-        const reserved = await reserveBackgroundTaskSlot({
-          taskId,
-          conversationId: run.conversationId,
-          parentRunId: runId,
-          userId: run.userId,
-          kind: "exec",
-          role: "Shell Exec",
-          label: commandSummary || "exec",
-          targetDevice: target,
-          commandSummary,
-          notifyAt,
-          permissionMode: run.permissionMode,
-          triggerSource: run.triggerSource,
-        });
-        if (!reserved.ok) {
-          return {
-            ok: false,
-            error: { code: reserved.code, message: reserved.message },
-          };
-        }
-        const taskAbort = execInput.adopted?.abort ?? new AbortController();
-        // Synchronously hold a sandbox lease before returning so parent run cleanup
-        // never tears down or nulls syncSession while this cloud command runs.
-        const releaseSandboxLease = isCloud ? managedSandbox.holdLease() : null;
-        const timeoutMs = Math.min(BACKGROUND_EXEC_TIMEOUT_MS, execInput.timeoutSeconds * 1000);
-        const liveOutput = createLiveOutputTail(REMOTE_EXEC_BUFFER_MAX_CHARS);
-        registerBackgroundTask({
-          taskId,
-          conversationId: run.conversationId,
-          parentRunId: runId,
-          userId: run.userId,
-          abort: taskAbort,
-          getLogTail: () => {
-            const joined = execInput.adopted?.getOutput?.() || liveOutput.joined();
-            return joined ? extractUtf8Tail(joined, BG_EXEC_LOG_TAIL_BYTES) : "";
-          },
-        });
-        if (notifyAfterSeconds !== null) {
-          const timer = setTimeout(() => {
-            void checkDueBackgroundTaskNotifications({ taskId }).catch((err) => { console.warn(`[tasks] notify check failed task=${taskId}`, err); return 0; });
-          }, notifyAfterSeconds * 1000);
-          timer.unref?.();
-          setBackgroundTaskNotifyTimer(taskId, timer);
-        }
-        const convId = run.conversationId;
-        const finishExec = async (
-          finalStatus: BackgroundTaskStatus,
-          summaryText: string,
-          errorCode: string | null,
-          errorMessage: string | null,
-        ) => {
-          unregisterBackgroundTask(taskId);
-          let savedLogPath: string | null = null;
-          if (summaryText.length > 0) {
-            try {
-              await workspaceStorage.write(`${workspacePrefix}/${logRelPath}`, summaryText, "text/plain");
-              savedLogPath = workspaceLogPath;
-            } catch (err) {
-              console.warn(`[tasks] failed to persist bg exec log task=${taskId}`, err);
-              savedLogPath = null;
-            }
-          }
-          if (finalStatus === "cancelled") {
-            await db
-              .update(backgroundTasks)
-              .set({
-                status: "cancelled",
-                errorCode,
-                errorMessage,
-                ...(savedLogPath ? { logPath: savedLogPath } : {}),
-                notifyAt: null,
-                wakePending: false,
-                finishedAt: new Date(),
-                updatedAt: new Date(),
-              })
-              .where(and(eq(backgroundTasks.id, taskId), eq(backgroundTasks.status, "running")))
-              .catch((err) => console.warn(`[tasks] failed to mark cancelled task=${taskId}`, err));
-            return;
-          }
-          let finalSummary = summaryText;
-          if (Buffer.byteLength(summaryText, "utf8") > BG_EXEC_LOG_PREVIEW_BYTES) {
-            finalSummary = savedLogPath
-              ? formatKeepEndsPreview(summaryText, savedLogPath, {
-                  headBytes: 1024,
-                  tailBytes: 4000,
-                })
-              : extractUtf8Tail(summaryText, 6000);
-          }
-          const logTail = summaryText
-            ? extractUtf8Tail(summaryText, BG_EXEC_LOG_TAIL_BYTES)
-            : null;
-          const [settled] = await db
-            .update(backgroundTasks)
-            .set({
-              status: finalStatus,
-              resultSummary: finalSummary || null,
-              logPath: savedLogPath,
-              notifyAt: null,
-              errorCode,
-              errorMessage,
-              wakePending: true,
-              finishedAt: new Date(),
-              updatedAt: new Date(),
-            })
-            .where(and(eq(backgroundTasks.id, taskId), eq(backgroundTasks.status, "running")))
-            .returning({ id: backgroundTasks.id });
-          if (!settled) return;
-          const notice: BackgroundTaskNotice = {
-            taskId,
-            kind: "exec",
-            role: `exec (${target})`,
-            status: finalStatus,
-            logPath: savedLogPath,
-            logTail,
-            steps: 1,
-            toolCallCount: 1,
-            summary: finalSummary,
-            errorCode,
-            errorMessage,
-          };
-          if (hasActiveRunHandle(runId)) {
-            enqueueRunWakeup(runId, notice);
-          } else if (await hasActiveVoiceCallAsync(convId)) {
-            // Leave wakePending=true so the active voice call owns completion delivery.
-          } else {
-            await triggerBackgroundWakeupRun(convId).catch((err) => {
-              console.warn("[tasks] exec wakeup run failed", err);
-            });
-          }
-        };
-
-        void (async () => {
-          let activeRemoteJobId: string | null = null;
-          try {
-            if (isCloud) {
-              const sbx = await ctx.getSandbox();
-              await sbx.renew(Math.ceil(timeoutMs / 1000) + 120).catch((err) => console.warn(`[tasks] sandbox renew failed task=${taskId}`, err));
-              let onAbort: (() => void) | undefined;
-              const abortPromise = new Promise<never>((_, reject) => {
-                onAbort = () =>
-                  reject(Object.assign(new Error("cancelled"), { code: "cancelled" }));
-                if (taskAbort.signal.aborted) {
-                  onAbort();
-                  return;
-                }
-                taskAbort.signal.addEventListener("abort", onAbort, { once: true });
-              });
-              const execCall = execInput.adopted
-                ? execInput.adopted.promise
-                : sbx.exec(execInput.command, {
-                    workingDirectory: execInput.cwd ?? SANDBOX_DEFAULT_MOUNT_PATH,
-                    timeoutSeconds: Math.ceil(timeoutMs / 1000),
-                    signal: taskAbort.signal,
-                    onStdout: liveOutput.appendStdout,
-                    onStderr: liveOutput.appendStderr,
-                  });
-              let res;
-              try {
-                res = await Promise.race([execCall, abortPromise]);
-              } finally {
-                if (onAbort) taskAbort.signal.removeEventListener("abort", onAbort);
-              }
-              await ctx.afterSandboxExec?.().catch((err) => console.warn(`[tasks] post-exec sandbox sync failed task=${taskId}`, err));
-              const combined = [
-                `exit_code: ${res.exitCode}`,
-                res.stdout ? `stdout:\n${res.stdout}` : "",
-                res.stderr ? `stderr:\n${res.stderr}` : "",
-              ]
-                .filter(Boolean)
-                .join("\n\n");
-              await finishExec(
-                res.exitCode === 0 ? "completed" : "failed",
-                combined,
-                res.exitCode === 0 ? null : `exit_${res.exitCode}`,
-                res.exitCode === 0 ? null : `Command exited with code ${res.exitCode}`,
-              );
-              return;
-            }
-            const startedRaw = await sharedCallbacks.callDeviceBuiltin!(
-              target,
-              "exec",
-              {
-                command: execInput.command,
-                ...(execInput.cwd ? { cwd: execInput.cwd } : {}),
-                background: true,
-                timeoutMs,
-              },
-            );
-            const started = unwrapMcpPayload(startedRaw);
-            const jobId = typeof started.jobId === "string" ? started.jobId : null;
-            if (!jobId) {
-              await finishExec("failed", "", "missing_job_id", "Device did not return a background jobId");
-              return;
-            }
-            activeRemoteJobId = jobId;
-            await db
-              .update(backgroundTasks)
-              .set({ remoteJobId: jobId, updatedAt: new Date() })
-              .where(eq(backgroundTasks.id, taskId))
-              .catch((err) => console.warn(`[tasks] failed to record remoteJobId task=${taskId}`, err));
-            let outOffset = 0;
-            let errOffset = 0;
-            const deadline = Date.now() + timeoutMs + 30_000;
-            let delayMs = 1500;
-            let consecutivePollErrors = 0;
-            const MAX_CONSECUTIVE_POLL_ERRORS = 5;
-            for (;;) {
-              if (taskAbort.signal.aborted) {
-                await sharedCallbacks
-                  .callDeviceBuiltin!(target, "exec_kill", { jobId })
-                  .catch(() => undefined);
-                await finishExec("cancelled", "", "cancelled", "Background exec was cancelled");
-                return;
-              }
-              if (Date.now() > deadline) {
-                await sharedCallbacks
-                  .callDeviceBuiltin!(target, "exec_kill", { jobId })
-                  .catch(() => undefined);
-                await finishExec("failed", liveOutput.joined(), "timeout", "Background exec timed out");
-                return;
-              }
-              await new Promise((r) => setTimeout(r, delayMs));
-              delayMs = Math.min(5000, Math.round(delayMs * 1.4));
-              let pollRaw: unknown;
-              try {
-                pollRaw = await sharedCallbacks.callDeviceBuiltin!(
-                  target,
-                  "exec_poll",
-                  { jobId, offset: { stdout: outOffset, stderr: errOffset } },
-                );
-                consecutivePollErrors = 0;
-              } catch (pollErr) {
-                consecutivePollErrors += 1;
-                if (consecutivePollErrors < MAX_CONSECUTIVE_POLL_ERRORS) {
-                  continue;
-                }
-                await sharedCallbacks
-                  .callDeviceBuiltin!(target, "exec_kill", { jobId })
-                  .catch(() => undefined);
-                const msg = pollErr instanceof Error ? pollErr.message : String(pollErr);
-                await finishExec(
-                  "failed",
-                  liveOutput.joined().trim(),
-                  "poll_failed",
-                  `Failed polling remote exec after ${consecutivePollErrors} attempts: ${msg}`,
-                );
-                return;
-              }
-              const poll = unwrapMcpPayload(pollRaw) as {
-                status?: string;
-                exitCode?: number | null;
-                stdout?: string;
-                stderr?: string;
-                offsets?: { stdout?: number; stderr?: number };
-              };
-              if (poll.stdout) liveOutput.appendStdout(poll.stdout);
-              if (poll.stderr) liveOutput.appendStderr(poll.stderr);
-              if (typeof poll.offsets?.stdout === "number") outOffset = poll.offsets.stdout;
-              if (typeof poll.offsets?.stderr === "number") errOffset = poll.offsets.stderr;
-              if (poll.status === "exited") {
-                const code = typeof poll.exitCode === "number" ? poll.exitCode : 0;
-                const combined = [
-                  `exit_code: ${code}`,
-                  liveOutput.stdout ? `stdout:\n${liveOutput.stdout}` : "",
-                  liveOutput.stderr ? `stderr:\n${liveOutput.stderr}` : "",
-                ]
-                  .filter(Boolean)
-                  .join("\n\n");
-                await finishExec(
-                  code === 0 ? "completed" : "failed",
-                  combined,
-                  code === 0 ? null : `exit_${code}`,
-                  code === 0 ? null : `Command exited with code ${code}`,
-                );
-                return;
-              }
-            }
-          } catch (error) {
-            if (activeRemoteJobId) {
-              await sharedCallbacks
-                .callDeviceBuiltin!(target, "exec_kill", { jobId: activeRemoteJobId })
-                .catch(() => undefined);
-            }
-            if (taskAbort.signal.aborted) {
-              await finishExec("cancelled", "", "cancelled", "Background exec was cancelled");
-              return;
-            }
-            const msg = error instanceof Error ? error.message : String(error);
-            await finishExec("failed", "", "exec_error", msg);
-          } finally {
-            if (releaseSandboxLease) {
-              await releaseSandboxLease().catch((err) => {
-                console.warn(`[tasks] sandbox lease release failed task=${taskId}`, err);
-              });
-            }
-          }
-        })();
-
-        return {
-          ok: true,
-          taskId,
-          status: "running" as const,
-          logPath: workspaceLogPath,
-          ...(notifyAt ? { notifyAt: notifyAt.toISOString() } : {}),
-          note: notifyAt
-            ? `Background exec launched on ${target} (progress check scheduled in ${notifyAfterSeconds}s). Continue with other work; you will be automatically notified. Full logs will be saved to ${workspaceLogPath} when complete. Use manage_task only to inspect output or kill it.`
-            : `Background exec launched on ${target}. Continue with other work; you will be automatically notified when it finishes. Full logs will be saved to ${workspaceLogPath} when complete. Use manage_task only to inspect output or kill it.`,
-        };
-      },
+      runBackgroundExec: createBackgroundExec(sharedToolContext, managedSandbox, triggerBackgroundWakeupRun, abort.signal),
       manageTasks: createManageTasksHandler(subagentHandlerDeps),
     };
 
@@ -1392,13 +835,7 @@ async function executeRun(runId: string): Promise<void> {
     let totalSteps = 0;
     let persistedSteps = 0;
     let persistChain: Promise<void> = Promise.resolve();
-    const persistStepItems = (
-      items: Array<{
-        role: "user" | "assistant" | "tool" | "system_divider";
-        partsJson: unknown[];
-        userId?: string | null;
-      }>,
-    ): Promise<void> => {
+    const persistStepItems = (items: AppendMessageInput[]): Promise<void> => {
       if (items.length === 0) return persistChain;
       persistChain = persistChain.then(async () => {
         await appendMessagesAtomic(run.conversationId, items);
@@ -1425,8 +862,10 @@ async function executeRun(runId: string): Promise<void> {
         const { metrics, batch } = prepareCompletedStep({
           step,
           modelId,
+          isCustom,
           catalogEntry,
           pricingOverride: override,
+          endpointPricing,
           sourceProvider: credential.provider,
           getToolImages: (callId) => toolImagesByCallId.get(callId),
           userId: run.userId,
@@ -1454,7 +893,7 @@ async function executeRun(runId: string): Promise<void> {
           outputTokens: metrics.outputTokens,
           cacheReadTokens: metrics.cacheReadTokens,
           cacheWriteTokens: metrics.cacheWriteTokens,
-          costUsd: metrics.costUsd,
+          costUsd: usingFreeModel ? 0 : metrics.costUsd,
           contextLimit: contextWindow ?? catalogEntry?.contextWindow ?? null,
         });
         // Persist each completed step atomically so restarts/approvals never lose prior tool steps.
@@ -1471,51 +910,11 @@ async function executeRun(runId: string): Promise<void> {
         // Active voice calls own background task completion delivery via /notices.
         const dbNotices = (await hasActiveVoiceCallAsync(run.conversationId))
           ? []
-          : await db
-              .update(backgroundTasks)
-              .set({ wakePending: false, updatedAt: new Date() })
-              .where(
-                and(
-                  eq(backgroundTasks.conversationId, run.conversationId),
-                  eq(backgroundTasks.wakePending, true),
-                  inArray(backgroundTasks.status, [
-                    "completed",
-                    "failed",
-                    "cancelled",
-                    "interrupted",
-                  ]),
-                ),
-              )
-              .returning()
-              .catch((err) => { console.warn(`[tasks] failed to claim background notices conv=${run.conversationId}`, err); return []; });
-        const fresh: BackgroundTaskNotice[] = [];
-        for (const notice of memNotices) {
-          const wakeupKey = `${notice.taskId}:${notice.noticeKind ?? "completed"}`;
-          if (seenWakeupIds.has(wakeupKey)) continue;
-          seenWakeupIds.add(wakeupKey);
-          fresh.push(notice);
-        }
-        for (const row of dbNotices) {
-          const wakeupKey = `${row.id}:completed`;
-          if (seenWakeupIds.has(wakeupKey)) continue;
-          seenWakeupIds.add(wakeupKey);
-          fresh.push({
-            taskId: row.id,
-            kind: row.kind,
-            role: row.role ?? "Subagent",
-            modelId: row.modelId,
-            status: row.status as BackgroundTaskStatus,
-            logPath: row.logPath ?? null,
-            logTail: row.resultSummary
-              ? extractUtf8Tail(row.resultSummary, BG_EXEC_LOG_TAIL_BYTES)
-              : null,
-            steps: row.steps,
-            toolCallCount: row.toolCallCount,
-            summary: row.resultSummary ?? "",
-            errorCode: row.errorCode,
-            errorMessage: row.errorMessage,
-          });
-        }
+          : await claimTaskCompletions(run.conversationId, run.userId).catch((err) => {
+              console.warn(`[tasks] failed to claim background notices conv=${run.conversationId}`, err);
+              return [];
+            });
+        const fresh = freshTaskNotices([...memNotices, ...dbNotices.map(taskCompletionNotice)], seenWakeupIds);
         const freshWakeups: ModelMessage[] = [];
         if (fresh.length > 0) {
           if (
@@ -1536,55 +935,21 @@ async function executeRun(runId: string): Promise<void> {
             },
           ]).catch((err) => console.warn(`[runtime] failed to persist wakeup notice divider conv=${run.conversationId}`, err));
         }
-        const steeredRows = await claimPendingMessages(run.conversationId, {
-          steerOnly: true,
-        }).catch((err) => { console.warn(`[runtime] failed to claim steered messages conv=${run.conversationId}`, err); return []; });
-        const steeredModelMessages: ModelMessage[] = [];
-        if (steeredRows.length > 0) {
-          const itemsToPersist: Array<{
-            role: "user";
-            partsJson: unknown[];
-            userId: string;
-          }> = [];
-          const rowsToHydrate: Array<typeof pendingMessages.$inferSelect & { partsJson: unknown[] }> = [];
-          for (const row of steeredRows) {
-            const parts = await buildUserMessageParts(
-              row.userId,
-              row.content,
-              Array.isArray(row.attachmentsJson) ? row.attachmentsJson : [],
-            );
-            itemsToPersist.push({
-              role: "user",
-              partsJson: parts,
-              userId: row.userId,
-            });
-            rowsToHydrate.push({ ...row, partsJson: parts });
-          }
-          await persistStepItems(itemsToPersist).catch((err) => {
-            console.warn("[runtime] failed to persist steered message(s)", err);
-          });
-          const hydratedSteers = await hydrateModelMessages(
-            rowsToHydrate.map((row) => ({
-              id: row.id,
-              conversationId: run.conversationId,
-              seq: 0,
-              role: "user" as const,
-              partsJson: row.partsJson,
-              supersededBySeq: null,
-              isCompactedSummary: false,
-              userId: row.userId,
-              createdAt: row.createdAt,
-              updatedAt: row.updatedAt,
-            })) as Parameters<typeof hydrateModelMessages>[0],
-            {
-              storage: workspaceStorage,
-              supportsVision,
-              canReadKey: (key) =>
-                accessiblePrefixes.some((prefix) => key.startsWith(`${prefix}/`)),
-            },
-          );
-          steeredModelMessages.push(...hydratedSteers);
-        }
+        let persistReady = true;
+        await persistChain.catch((err) => {
+          persistReady = false;
+          console.warn(`[runtime] persistChain failed before steered claim run=${runId}`, err);
+        });
+        const steeredMessages = persistReady
+          ? await flushSteeredMessages(run.conversationId, runId).catch((err) => {
+              console.warn(`[runtime] failed to flush steered messages conv=${run.conversationId} run=${runId}`, err);
+              return [] as MessageRow[];
+            })
+          : [];
+        const steeredModelMessages: ModelMessage[] =
+          steeredMessages.length > 0
+            ? await hydrateModelMessages(steeredMessages, hydration)
+            : [];
         const injectedMessages = [...freshWakeups, ...steeredModelMessages];
         let combinedMessages =
           injectedMessages.length > 0
@@ -1601,18 +966,9 @@ async function executeRun(runId: string): Promise<void> {
           if (!autoCompactedInRun && projectedStepTokens >= effectiveContextWindow * 0.85) {
             await persistChain.catch((err) => console.warn(`[runtime] persistChain failed before compaction run=${runId}`, err));
             try {
-              const compacted = await compactConversation(run.conversationId, run.userId, {
-                languageModel,
-                keepRecentExchanges: 8,
-                source: "auto",
-                abortSignal: abort.signal,
-              });
+              const compacted = await autoCompact();
               if (compacted.compacted) {
-                autoCompactedInRun = true;
                 lastStepInputTokens = 0;
-                if (typeof compacted.summarySeq === "number") {
-                  activeTopicStartSeq = Math.max(activeTopicStartSeq, compacted.summarySeq);
-                }
                 combinedMessages = await reloadHistoryWithContext();
                 console.log(
                   `[runtime] auto-compacted conversation=${run.conversationId} summarized=${compacted.summarizedCount ?? 0} kept=${compacted.keptCount ?? 0} llm=${Boolean(compacted.usedLlm)}`,
@@ -1622,18 +978,14 @@ async function executeRun(runId: string): Promise<void> {
               console.warn("[runtime] auto-compaction failed", err);
             }
           }
-          if (lastStepInputTokens >= effectiveContextWindow * 0.8 || projectedStepTokens >= effectiveContextWindow * 0.8) {
-            if (!autoCompactedInRun || lastStepInputTokens > 0) {
-              const degraded = degradeOlderInlineImages(combinedMessages, {
-                keepLastUserImages: 1,
-              });
-              combinedMessages = pruneMessages({
-                messages: degraded.messages,
-                reasoning: "before-last-message",
-                toolCalls: "before-last-3-messages",
-                emptyMessages: "remove",
-              });
-            }
+          if (!autoCompactedInRun || lastStepInputTokens > 0) {
+            const degraded = degradeOlderInlineImages(combinedMessages, { keepLastUserImages: 1 });
+            combinedMessages = pruneMessages({
+              messages: degraded.messages,
+              reasoning: "before-last-message",
+              toolCalls: "before-last-3-messages",
+              emptyMessages: "remove",
+            });
           }
         }
         return {
@@ -1711,7 +1063,7 @@ async function executeRun(runId: string): Promise<void> {
                   toolCallId: toolCall.toolCallId,
                   toolName: toolCall.toolName,
                   targetDevice,
-                  args: toolCall.input ?? {},
+                  args: visibleToolInput(toolCall.toolName, toolCall.input) ?? {},
                 });
                 break;
               }
@@ -1783,19 +1135,7 @@ async function executeRun(runId: string): Promise<void> {
           let didCompact = false;
           if (!autoCompactedInRun) {
             try {
-              const compacted = await compactConversation(run.conversationId, run.userId, {
-                languageModel,
-                keepRecentExchanges: 8,
-                source: "auto",
-                abortSignal: abort.signal,
-              });
-              didCompact = compacted.compacted;
-              if (didCompact) {
-                autoCompactedInRun = true;
-                if (typeof compacted.summarySeq === "number") {
-                  activeTopicStartSeq = Math.max(activeTopicStartSeq, compacted.summarySeq);
-                }
-              }
+              didCompact = (await autoCompact()).compacted;
             } catch (err) {
               console.warn("[runtime] overflow retry compaction failed", err);
             }
@@ -1897,11 +1237,27 @@ async function executeRun(runId: string): Promise<void> {
     if (releaseFreeSlot) {
       await releaseFreeSlot().catch((err) => console.warn(`[runtime] free slot release failed run=${runId}`, err));
     }
-    if (!isShutdownAbort(abort.signal)) {
-      await drainPendingAndContinue(run.conversationId).catch((err) => console.warn(`[runtime] drain pending failed conv=${run.conversationId}`, err));
+    if (finishedHere && !isShutdownAbort(abort.signal)) {
       await triggerBackgroundWakeupRun(run.conversationId).catch((err) => console.warn(`[runtime] background wakeup failed conv=${run.conversationId}`, err));
     }
   }
+}
+
+function trackRunExecution(runId: string, start: () => Promise<void>): void {
+  runWithDetachedOtelContext(() => {
+    const runPromise = start()
+      .catch((err) => console.error(`[runtime] executeRun failed run=${runId}`, err))
+      .finally(() => {
+        inFlightRunPromises.delete(runId);
+      });
+    inFlightRunPromises.set(runId, runPromise);
+  });
+}
+
+function scheduleRunExecution(runId: string): void {
+  setImmediate(() => {
+    trackRunExecution(runId, () => executeRun(runId));
+  });
 }
 
 async function enqueueRun(
@@ -1913,16 +1269,7 @@ async function enqueueRun(
     status: "queued",
     ...values,
   });
-  setImmediate(() => {
-    runWithDetachedOtelContext(() => {
-      const runPromise = executeRun(runId)
-        .catch((err) => console.error(`[runtime] executeRun failed run=${runId}`, err))
-        .finally(() => {
-          inFlightRunPromises.delete(runId);
-        });
-      inFlightRunPromises.set(runId, runPromise);
-    });
-  });
+  scheduleRunExecution(runId);
   return runId;
 }
 
@@ -1947,255 +1294,144 @@ export function initProgressWakeupCluster(): void {
   );
 }
 
-export async function triggerBackgroundProgressWakeup(
-  conversationId: string,
-  notice: BackgroundTaskNotice,
-): Promise<void> {
+export function triggerBackgroundProgressWakeup(conversationId: string, notice: BackgroundTaskNotice) {
+  return withConversationDispatch(conversationId, () => dispatchWakeupLocked(conversationId, notice));
+}
+
+export function triggerBackgroundWakeupRun(conversationId: string) {
+  return withConversationDispatch(conversationId, () => dispatchWakeupLocked(conversationId));
+}
+
+async function dispatchWakeupLocked(conversationId: string, notice?: BackgroundTaskNotice): Promise<void> {
   const active = await findActiveRun(conversationId);
   if (active) {
-    if (hasActiveRunHandle(active.id)) {
-      enqueueRunWakeup(active.id, notice);
-    } else {
-      await publishJson(REDIS_CHANNELS.CTRL_WAKE_PROGRESS, {
-        runId: active.id,
-        notice,
-      });
-    }
+    if (!notice) return; // The active run claims completions at its next step or on exit.
+    if (notice.invokerUserId && notice.invokerUserId !== active.userId) return;
+    if (hasActiveRunHandle(active.id)) enqueueRunWakeup(active.id, notice);
+    else await publishJson(REDIS_CHANNELS.CTRL_WAKE_PROGRESS, { runId: active.id, notice });
     return;
   }
   if (await hasActiveVoiceCallAsync(conversationId)) return;
   const conversation = await findConversationById(conversationId);
   if (!conversation) return;
-  const recentMessages = await listMessages(conversationId, {
-    minSeq: conversation.topicStartSeq,
-  });
-  if (countWakeupDepth(recentMessages) >= MAX_BACKGROUND_WAKEUP_DEPTH) {
-    console.warn(
-      `[tasks] wakeup chain depth limit (${MAX_BACKGROUND_WAKEUP_DEPTH}) reached for conversation ${conversationId}; skipping progress wakeup run`,
-    );
+  const group = isGroupChannelConversation(conversation);
+  const [pending] = group && !notice ? await db.select({ userId: backgroundTasks.userId }).from(backgroundTasks)
+    .where(and(eq(backgroundTasks.conversationId, conversationId), eq(backgroundTasks.wakePending, true)))
+    .orderBy(backgroundTasks.finishedAt, backgroundTasks.id).limit(1) : [];
+  const userId = group ? notice?.invokerUserId ?? pending?.userId : conversation.ownerUserId;
+  if (!userId || (notice?.invokerUserId && notice.invokerUserId !== userId)) return;
+  if (conversation.kind === "channel_mirror" &&
+      !await import("../channels/inbox.js").then(m => m.isChannelMemberAuthorized(conversationId, userId))) {
+    // Discard the obsolete wakeup while preserving the user's private task record.
+    if (!notice) await claimTaskCompletions(conversationId, userId);
     return;
   }
+  const claimed = notice ? [] : await claimTaskCompletions(conversationId, userId);
+  if (!notice && claimed.length === 0) return;
+  const recentMessages = await listMessages(conversationId, { minSeq: conversation.topicStartSeq });
   await appendMessage({
     conversationId,
     role: "system_divider",
-    partsJson: buildBackgroundTaskNoticeParts([notice]),
-    userId: conversation.ownerUserId,
+    partsJson: buildBackgroundTaskNoticeParts(notice ? [notice] : claimed.map(taskCompletionNotice)),
+    userId,
   });
+  if (countWakeupDepth(recentMessages) >= MAX_BACKGROUND_WAKEUP_DEPTH) {
+    console.warn(`[tasks] wakeup chain depth limit (${MAX_BACKGROUND_WAKEUP_DEPTH}) reached for conversation ${conversationId}; skipping wakeup run`);
+    return;
+  }
   await enqueueRun({
     conversationId,
-    userId: conversation.ownerUserId,
+    userId,
     triggerSource: "heartbeat",
-    modelJson: conversation.lastUsedModelJson,
+    modelJson: group ? null : conversation.lastUsedModelJson,
     permissionMode: conversation.permissionMode,
   });
 }
 
-export async function triggerBackgroundWakeupRun(conversationId: string): Promise<void> {
-  const active = await findActiveRun(conversationId);
-  if (active) return;
-  if (await hasActiveVoiceCallAsync(conversationId)) return;
-  const settled = await db
-    .select()
-    .from(backgroundTasks)
+export const QUEUED_RECOVERY_GRACE_MS = 15_000;
+
+export async function flushSteeredMessages(conversationId: string, runId: string): Promise<MessageRow[]> {
+  return (await handoffPending(conversationId, runId))?.messages ?? [];
+}
+
+export async function drainPendingAndContinue(conversationId: string): Promise<string | null> {
+  const batch = await handoffPending(conversationId);
+  if (!batch) return null;
+  scheduleRunExecution(batch.runId);
+  return batch.runId;
+}
+
+/**
+ * Recover committed queued runs whose post-commit in-process dispatch never
+ * started (e.g. crash right after commit or transient claim error).
+ * Channel inbox runs are excluded because the durable inbox owns their retries.
+ */
+export async function recoverQueuedRuns(): Promise<number> {
+  const cutoff = new Date(Date.now() - QUEUED_RECOVERY_GRACE_MS);
+  const candidates = await db
+    .select({ id: agentRuns.id })
+    .from(agentRuns)
     .where(
       and(
-        eq(backgroundTasks.conversationId, conversationId),
-        eq(backgroundTasks.wakePending, true),
-        inArray(backgroundTasks.status, [
-          "completed",
-          "failed",
-          "cancelled",
-          "interrupted",
-        ]),
-      ),
-    );
-  if (settled.length === 0) return;
-  const claimed = await db
-    .update(backgroundTasks)
-    .set({ wakePending: false, updatedAt: new Date() })
-    .where(
-      and(
-        inArray(
-          backgroundTasks.id,
-          settled.map((row) => row.id),
-        ),
-        eq(backgroundTasks.wakePending, true),
+        eq(agentRuns.status, "queued"),
+        isNull(agentRuns.leaseOwner),
+        isNull(agentRuns.leaseExpiresAt),
+        isNull(agentRuns.startedAt),
+        eq(agentRuns.cancelRequested, false),
+        or(isNull(agentRuns.sourceRef), notLike(agentRuns.sourceRef, "channel:%")),
+        lt(agentRuns.createdAt, cutoff),
       ),
     )
-    .returning();
-  if (claimed.length === 0) return;
-  const conversation = await findConversationById(conversationId);
-  if (!conversation) return;
-  const recentMessages = await listMessages(conversationId, {
-    minSeq: conversation.topicStartSeq,
-  });
-  if (countWakeupDepth(recentMessages) >= MAX_BACKGROUND_WAKEUP_DEPTH) {
-    console.warn(
-      `[tasks] wakeup chain depth limit (${MAX_BACKGROUND_WAKEUP_DEPTH}) reached for conversation ${conversationId}; skipping automatic wakeup run`,
+    .orderBy(asc(agentRuns.createdAt), asc(agentRuns.id))
+    .limit(50);
+  let recovered = 0;
+  for (const candidate of candidates) {
+    const claimed = await claimQueuedRun(candidate.id);
+    if (!claimed) continue;
+    recovered += 1;
+    trackRunExecution(claimed.id, () => executeClaimedRun(claimed));
+  }
+  return recovered;
+}
+
+/**
+ * Recover pending messages left behind on idle conversations after a crash or
+ * transient handoff error between a run finishing and follow-up creation.
+ */
+export async function recoverOrphanedPendingMessages(): Promise<number> {
+  const activeRunExists = db
+    .select({ id: agentRuns.id })
+    .from(agentRuns)
+    .where(
+      and(
+        eq(agentRuns.conversationId, pendingMessages.conversationId),
+        inArray(agentRuns.status, ["queued", "running", "waiting_approval"]),
+      ),
     );
-    return;
-  }
-  await appendMessage({
-    conversationId,
-    role: "system_divider",
-    partsJson: buildBackgroundTaskNoticeParts(
-      claimed.map((row) => ({
-        taskId: row.id,
-        kind: row.kind,
-        role: row.role ?? "Subagent",
-        modelId: row.modelId,
-        status: row.status as BackgroundTaskStatus,
-        logPath: row.logPath ?? null,
-        logTail: row.resultSummary
-          ? extractUtf8Tail(row.resultSummary, BG_EXEC_LOG_TAIL_BYTES)
-          : null,
-        steps: row.steps,
-        toolCallCount: row.toolCallCount,
-        summary: row.resultSummary ?? "",
-        errorCode: row.errorCode,
-        errorMessage: row.errorMessage,
-      })),
-    ),
-    userId: claimed[0]!.userId,
-  });
-  const latest = claimed[claimed.length - 1]!;
-  // Automatic wakeups run unattended (cannot execute interactive HITL or
-  // unapproved destructive actions on paired devices).
-  await enqueueRun({
-    conversationId,
-    userId: latest.userId,
-    triggerSource: "heartbeat",
-    modelJson: conversation.lastUsedModelJson,
-    permissionMode: conversation.permissionMode,
-  });
-}
-
-export interface PendingMessageItem {
-  id: string;
-  content: string;
-  attachments: SendMessageInput["attachments"];
-  steer: boolean;
-  createdAt: string;
-}
-
-export function sortPendingMessageRows<T extends { createdAt: Date; id: string }>(
-  rows: T[],
-): T[] {
-  return [...rows].sort(
-    (a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id),
-  );
-}
-
-export function toPendingMessageItem(
-  row: typeof pendingMessages.$inferSelect,
-): PendingMessageItem {
-  return {
-    id: row.id,
-    content: row.content,
-    attachments: Array.isArray(row.attachmentsJson) ? row.attachmentsJson : [],
-    steer: row.steer,
-    createdAt: row.createdAt.toISOString(),
-  };
-}
-
-export async function claimPendingMessages(
-  conversationId: string,
-  opts: { steerOnly?: boolean } = {},
-): Promise<Array<typeof pendingMessages.$inferSelect>> {
-  const conds = [
-    eq(pendingMessages.conversationId, conversationId),
-    eq(pendingMessages.status, "pending"),
-  ];
-  if (opts.steerOnly) {
-    conds.push(eq(pendingMessages.steer, true));
-  }
-  const claimed = await db
-    .update(pendingMessages)
-    .set({ status: "delivered", updatedAt: new Date() })
-    .where(and(...conds))
-    .returning();
-  return sortPendingMessageRows(claimed);
-}
-
-export async function buildUserMessageParts(
-  userId: string,
-  content: string,
-  attachments: SendMessageInput["attachments"] = [],
-): Promise<unknown[]> {
-  const userParts: unknown[] = [];
-  if (content.trim()) userParts.push({ type: "text", text: content });
-  const allowedPrefixes =
-    attachments.length > 0
-      ? (await listAccessibleWorkspacesForUser(userId)).map((ws) => ws.storagePrefix)
-      : [];
-  for (const attachment of attachments) {
-    const wsPath = attachmentWorkspacePath(attachment.storageKey, attachment.filename);
-    if (attachment.mimeType.startsWith("image/")) {
-      userParts.push({
-        type: "text",
-        text: `[Image attachment: ${wsPath} (${attachment.mimeType}, ${attachment.sizeBytes} bytes) — attached inline when vision is enabled; do not call read_file on it unless you need the file on disk.]`,
-      });
-      const keyAllowed = allowedPrefixes.some((prefix) =>
-        attachment.storageKey.startsWith(`${prefix}/`),
-      );
-      if (keyAllowed) {
-        userParts.push({
-          type: "image-ref",
-          storageKey: attachment.storageKey,
-          filename: attachment.filename,
-          mimeType: attachment.mimeType,
-          sizeBytes: attachment.sizeBytes,
-        });
-      }
-    } else {
-      userParts.push({
-        type: "text",
-        text: `[File attachment: ${wsPath} (${attachment.mimeType}, ${attachment.sizeBytes} bytes)]`,
-      });
-      const keyAllowed = allowedPrefixes.some((prefix) =>
-        attachment.storageKey.startsWith(`${prefix}/`),
-      );
-      if (keyAllowed) {
-        userParts.push({
-          type: "file-ref",
-          storageKey: attachment.storageKey,
-          filename: attachment.filename,
-          mimeType: attachment.mimeType,
-          sizeBytes: attachment.sizeBytes,
-        });
-      }
-    }
-  }
-  return userParts;
-}
-
-async function drainPendingAndContinue(conversationId: string): Promise<void> {
-  const claimed = await claimPendingMessages(conversationId);
-  if (claimed.length === 0) return;
-  const conversation = await findConversationById(conversationId);
-  if (!conversation) return;
-  for (const row of claimed) {
-    const parts = await buildUserMessageParts(
-      row.userId,
-      row.content,
-      Array.isArray(row.attachmentsJson) ? row.attachmentsJson : [],
-    );
-    await appendMessage({
-      conversationId,
-      role: "user",
-      partsJson: parts,
-      userId: row.userId,
+  const rows = await db
+    .selectDistinct({ conversationId: pendingMessages.conversationId })
+    .from(pendingMessages)
+    .innerJoin(conversations, eq(conversations.id, pendingMessages.conversationId))
+    .where(
+      and(
+        eq(pendingMessages.status, "pending"),
+        ne(conversations.kind, "channel_mirror"),
+        notExists(activeRunExists),
+      ),
+    )
+    .orderBy(asc(pendingMessages.conversationId))
+    .limit(50);
+  let recovered = 0;
+  for (const { conversationId } of rows) {
+    const runId = await withConversationDispatch(conversationId, () =>
+      drainPendingAndContinue(conversationId),
+    ).catch((err) => {
+      console.warn(`[runtime] orphaned pending recovery failed conv=${conversationId}`, err);
+      return null;
     });
+    if (runId) recovered += 1;
   }
-  const firstPending = claimed[0]!;
-  const lastPending = claimed[claimed.length - 1]!;
-  await enqueueRun({
-    conversationId,
-    userId: firstPending.userId,
-    triggerSource: conversation.kind === "automation" ? "heartbeat" : "web",
-    modelJson: lastPending.modelJson ?? firstPending.modelJson ?? conversation.lastUsedModelJson,
-    permissionMode: conversation.permissionMode,
-  });
+  return recovered;
 }
 
 export { resolveVisionSupport, resolvePdfSupport, unwrapMcpPayload };
@@ -2206,7 +1442,7 @@ export interface DispatchMessageResult {
   queued: boolean;
 }
 
-export async function dispatchUserMessage(input: {
+type DispatchMessageInput = {
   conversationId: string;
   userId: string;
   content: string;
@@ -2215,8 +1451,13 @@ export async function dispatchUserMessage(input: {
   permissionMode?: PermissionMode;
   triggerSource?: TriggerSource;
   steer?: boolean;
-  interrupt?: boolean;
-}): Promise<DispatchMessageResult> {
+};
+
+export function dispatchUserMessage(input: DispatchMessageInput): Promise<DispatchMessageResult> {
+  return withConversationDispatch(input.conversationId, () => dispatchMessageLocked(input));
+}
+
+async function dispatchMessageLocked(input: DispatchMessageInput): Promise<DispatchMessageResult> {
   const conversation = await findConversationById(input.conversationId);
   if (!conversation) {
     throw Object.assign(new Error("Conversation not found"), { code: "not_found" });
@@ -2246,20 +1487,24 @@ export async function dispatchUserMessage(input: {
 
   let active = await findActiveRun(input.conversationId);
   if (active?.status === "waiting_approval") {
-    await cancelPendingApprovalsForConversation(
-      input.conversationId,
-      "superseded_by_new_message",
-    );
-    await db
-      .update(agentRuns)
-      .set({
-        status: "cancelled",
-        finishedAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(eq(agentRuns.id, active.id));
-    getActiveRunHandle(active.id)?.abort.abort(new Error("superseded"));
-    active = null;
+    // If the approval already dispatched, queue behind that run instead of cancelling a stale snapshot.
+    const [superseded] = await db.update(agentRuns)
+      .set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(), leaseOwner: null, leaseExpiresAt: null })
+      .where(and(eq(agentRuns.id, active.id), eq(agentRuns.status, "waiting_approval")))
+      .returning({ id: agentRuns.id });
+    if (superseded) {
+      await cancelPendingApprovalsForConversation(input.conversationId, "superseded_by_new_message", db, active.id);
+      const handle = getActiveRunHandle(active.id);
+      handle?.abort.abort(new Error("superseded"));
+      if (!handle && active.leaseOwner && active.leaseOwner !== REPLICA_ID) {
+        await publishJson(REDIS_CHANNELS.CTRL_CANCEL_RUN, { runId: active.id });
+      }
+      await eventBus.restoreRun(active.id);
+      eventBus.appendDone(active.id, "cancelled");
+      active = null;
+    } else {
+      active = await findActiveRun(input.conversationId);
+    }
   }
 
   if (active) {
@@ -2277,7 +1522,6 @@ export async function dispatchUserMessage(input: {
         attachmentsJson: input.attachments ?? [],
         modelJson: input.model ?? null,
         steer: input.steer ?? false,
-        interrupt: input.interrupt ?? false,
       })
       .returning({ id: pendingMessages.id });
     return { runId: active.id, messageId: pendingRow!.id, queued: true };
@@ -2288,21 +1532,28 @@ export async function dispatchUserMessage(input: {
     input.content,
     input.attachments ?? [],
   );
-  const userMessage = await appendMessage({
-    conversationId: input.conversationId,
-    role: "user",
-    partsJson: userParts,
-    userId: input.userId,
-  });
-
-  const runId = await enqueueRun({
+  const { message, runId } = await enqueueWithMessage({
     conversationId: input.conversationId,
     userId: input.userId,
     triggerSource: input.triggerSource ?? "web",
     modelJson: input.model ?? conversation.lastUsedModelJson,
     permissionMode: input.permissionMode ?? conversation.permissionMode,
+  }, userParts);
+  return { runId, messageId: message.id, queued: false };
+}
+
+async function enqueueWithMessage(
+  run: Omit<typeof agentRuns.$inferInsert, "id" | "status">, partsJson: unknown[],
+) {
+  const runId = crypto.randomUUID();
+  const message = await db.transaction(async tx => {
+    const [row] = await appendMessagesInTx(tx, run.conversationId, [{ role: "user", userId: run.userId, partsJson }]);
+    if (!row) throw new Error("Cannot queue a run without its message");
+    await tx.insert(agentRuns).values({ id: runId, status: "queued", ...run });
+    return row;
   });
-  return { runId, messageId: userMessage.id, queued: false };
+  scheduleRunExecution(runId);
+  return { runId, message };
 }
 
 export async function startAutomationRun(input: {
@@ -2314,27 +1565,18 @@ export async function startAutomationRun(input: {
   model?: ModelRef | null;
   permissionMode?: PermissionMode;
 }): Promise<string> {
-  if (input.prompt) {
-    await appendMessage({
-      conversationId: input.conversationId,
-      role: "user",
-      partsJson: [{ type: "text", text: input.prompt }],
-      userId: input.userId,
-    });
-  }
-  return enqueueRun({
-    conversationId: input.conversationId,
-    userId: input.userId,
-    triggerSource: input.triggerSource,
-    sourceRef: input.sourceRef ?? null,
-    modelJson: input.model ?? null,
-    permissionMode: input.permissionMode ?? "plan",
-  });
+  const run = {
+    conversationId: input.conversationId, userId: input.userId, triggerSource: input.triggerSource,
+    sourceRef: input.sourceRef ?? null, modelJson: input.model ?? null, permissionMode: input.permissionMode ?? "plan",
+  };
+  if (!input.prompt) return enqueueRun(run);
+  return (await enqueueWithMessage(run, [{ type: "text", text: input.prompt }])).runId;
 }
 
 export async function startChannelRun(input: {
   conversationId: string;
   userId: string;
+  inboxId?: string;
   messageId?: string;
   model?: ModelRef | null;
   permissionMode?: PermissionMode;
@@ -2353,6 +1595,7 @@ export async function startChannelRun(input: {
     conversationId: input.conversationId,
     userId: input.userId,
     triggerSource: input.triggerSource ?? "im",
+    sourceRef: input.inboxId ? `channel:${input.inboxId}` : null,
     modelJson,
     permissionMode: input.permissionMode ?? conversation.permissionMode,
   });
@@ -2400,55 +1643,59 @@ export async function releaseOwnedRunLeases(): Promise<number> {
   return updated.length;
 }
 
-export async function startRestartResumeRun(input: {
+type ResumeRunInput = {
   conversationId: string;
   userId: string;
-  triggerSource: TriggerSource;
   model?: ModelRef | null;
   permissionMode?: PermissionMode;
-}): Promise<string> {
-  const conversation = await findConversationById(input.conversationId);
-  return enqueueRun({
-    conversationId: input.conversationId,
-    userId: input.userId,
-    triggerSource: input.triggerSource,
-    sourceRef: "restart_resume",
-    modelJson: input.model ?? conversation?.lastUsedModelJson ?? null,
-    permissionMode:
-      input.permissionMode ?? conversation?.permissionMode ?? "build",
-  });
+};
+
+export function startRestartResumeRun(input: ResumeRunInput & { triggerSource: TriggerSource }) {
+  return resumeIfIdle(input, input.triggerSource, "restart_resume");
 }
 
-export async function startApprovalResumeRun(input: {
-  conversationId: string;
-  userId: string;
-  model?: ModelRef | null;
-  permissionMode?: PermissionMode;
-}): Promise<string> {
-  const conversation = await findConversationById(input.conversationId);
-  return enqueueRun({
-    conversationId: input.conversationId,
-    userId: input.userId,
-    triggerSource: "approval_resume",
-    modelJson: input.model ?? conversation?.lastUsedModelJson ?? null,
-    permissionMode:
-      input.permissionMode ?? conversation?.permissionMode ?? "build",
+export function startApprovalResumeRun(input: ResumeRunInput & { sourceRef?: string }) {
+  return resumeIfIdle(input, "approval_resume", input.sourceRef);
+}
+
+function resumeIfIdle(input: ResumeRunInput, triggerSource: TriggerSource, sourceRef?: string) {
+  return withConversationDispatch(input.conversationId, async () => {
+    const active = await findActiveRun(input.conversationId);
+    if (active) {
+      if (sourceRef?.startsWith("channel:") && (active.sourceRef !== sourceRef || active.userId !== input.userId)) {
+        return null;
+      }
+      return active.id;
+    }
+    const conversation = await findConversationById(input.conversationId);
+    if (!conversation) return null;
+    if (conversation.kind === "channel_mirror" && (triggerSource !== "approval_resume" ||
+        !sourceRef?.startsWith("channel:") || !await import("../channels/inbox.js").then(m =>
+          m.isChannelRunAuthorized({ conversationId: input.conversationId, userId: input.userId, sourceRef })))) return null;
+    return enqueueRun({
+      conversationId: input.conversationId,
+      userId: input.userId,
+      triggerSource,
+      sourceRef,
+      modelJson: input.model ?? conversation?.lastUsedModelJson ?? null,
+      permissionMode: input.permissionMode ?? conversation?.permissionMode ?? "build",
+    });
   });
 }
 
 export async function cancelRun(runId: string): Promise<boolean> {
-  const [run] = await db
-    .select()
-    .from(agentRuns)
-    .where(eq(agentRuns.id, runId))
-    .limit(1);
-  if (!run) return false;
-  await db
-    .update(agentRuns)
+  const liveRun = and(eq(agentRuns.id, runId), inArray(agentRuns.status, ["queued", "running", "waiting_approval"]));
+  const [run] = await db.update(agentRuns)
     .set({ cancelRequested: true, updatedAt: new Date() })
-    .where(eq(agentRuns.id, runId));
+    .where(liveRun).returning();
+  if (!run) {
+    const [existing] = await db.select({ id: agentRuns.id }).from(agentRuns).where(eq(agentRuns.id, runId)).limit(1);
+    // A completed parent can still have live children.
+    if (existing) await cancelBackgroundTasksForParentRun(runId, "parent_run_cancelled");
+    return Boolean(existing);
+  }
   if (run.status === "waiting_approval") {
-    await cancelPendingApprovalsForConversation(run.conversationId, "run_cancelled");
+    await cancelPendingApprovalsForConversation(run.conversationId, "run_cancelled", db, runId);
   }
   await cancelPendingQuestionsForConversation(run.conversationId, "run_cancelled");
   const localHandle = getActiveRunHandle(runId);
@@ -2459,16 +1706,16 @@ export async function cancelRun(runId: string): Promise<boolean> {
     remoteOwnerAlive = await isReplicaAlive(run.leaseOwner);
   }
   await cancelBackgroundTasksForParentRun(runId, "parent_run_cancelled");
-  if (
-    !hasActiveRunHandle(runId) &&
-    !remoteOwnerAlive &&
-    ["queued", "running", "waiting_approval"].includes(run.status)
-  ) {
-    await db
-      .update(agentRuns)
-      .set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date() })
-      .where(eq(agentRuns.id, runId));
-    eventBus.appendDone(runId, "cancelled");
+  if (!hasActiveRunHandle(runId) && !remoteOwnerAlive) {
+    const [closed] = await db.update(agentRuns)
+      .set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(), leaseOwner: null, leaseExpiresAt: null })
+      .where(and(liveRun, eq(agentRuns.cancelRequested, true),
+        run.leaseOwner ? eq(agentRuns.leaseOwner, run.leaseOwner) : isNull(agentRuns.leaseOwner)))
+      .returning({ id: agentRuns.id });
+    if (closed) {
+      await eventBus.restoreRun(runId);
+      eventBus.appendDone(runId, "cancelled");
+    }
   }
   return true;
 }

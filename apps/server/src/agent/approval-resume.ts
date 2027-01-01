@@ -1,36 +1,32 @@
-import { and, eq, isNull, lt, or } from "drizzle-orm";
+import { and, eq, exists, gt, inArray, isNull, lt, ne, notExists, or } from "drizzle-orm";
 import {
   OVO_TARGET_DEVICE_PARAM,
   type ModelRef,
-  type PermissionMode,
-  type TriggerSource,
 } from "@helloovo/shared";
 import { db } from "../db/index.js";
 import {
   agentRuns,
+  messages as history,
+  type AgentRun,
   pendingApprovals,
   savedApprovals,
   type PendingApproval,
 } from "../db/schema.js";
 import {
-  appendMessage,
-  findActiveRun,
+  appendMessagesAtomic,
+  type AppendMessageInput,
   findConversationById,
   listMessages,
 } from "../db/conversation-repo.js";
-import { decryptAtRest, verifyApprovalSignature } from "../lib/crypto.js";
-import { listDeviceTools } from "../mcp/device-gateway.js";
-import {
-  listAccessibleDeviceIds,
-  listAccessibleWorkspacesForUser,
-} from "../security/access.js";
-import { resolveSandboxMountPlans } from "./sandbox-sync.js";
+import { verifyApprovalSignature } from "../lib/crypto.js";
+import { visibleToolInput } from "../settings/virtual-file.js";
+import { loadComputerScope } from "./computer-scope.js";
 import { workspaceStorage } from "../storage/index.js";
-import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
-import { approvalSignaturePayload } from "./approvals.js";
+import { approvalSignaturePayload, verifiedApprovalDecision } from "./approvals.js";
 import { isGroupChannelConversation } from "../channels/formatting.js";
 import { eventBus } from "./event-bus.js";
 import { createManagedSandbox } from "./execution-helpers.js";
+import { serializeToolOutputForPersistence } from "./tool-output-persistence.js";
 import { createSandboxProvider } from "./sandbox.js";
 import {
   FROZEN_TOOL_NAMES,
@@ -42,7 +38,8 @@ import {
   isUnattendedTrigger,
   mapSavedApprovalRows,
 } from "./tool-context.js";
-import { startApprovalResumeRun } from "./runtime.js";
+import { createBackgroundExec } from "./background-exec.js";
+import { startApprovalResumeRun, triggerBackgroundWakeupRun } from "./runtime.js";
 
 function isFrozenToolName(name: string): boolean {
   return (FROZEN_TOOL_NAMES as readonly string[]).includes(name);
@@ -53,24 +50,6 @@ export type ApprovalResumeOutcome =
   | "rejected"
   | "skipped"
   | "cancelled";
-
-function toolResultOutput(result: unknown): Record<string, unknown> {
-  if (typeof result === "string") {
-    return { type: "text", value: result };
-  }
-  if (
-    result &&
-    typeof result === "object" &&
-    "type" in result &&
-    typeof (result as { type?: unknown }).type === "string" &&
-    ["text", "json", "error-text", "error-json", "content", "execution-denied"].includes(
-      (result as { type: string }).type,
-    )
-  ) {
-    return result as Record<string, unknown>;
-  }
-  return { type: "json", value: result ?? null };
-}
 
 export function buildSyntheticApprovalToolResult(
   approval: Pick<PendingApproval, "toolCallId" | "toolName">,
@@ -95,78 +74,30 @@ export function isApprovalSupersededByNewerMessage(
   );
 }
 
-function hasAssistantToolCall(
+function hasToolPart(
   rows: Array<{ role: string; partsJson: unknown[] }>,
   toolCallId: string,
+  role: "assistant" | "tool",
 ): boolean {
+  const type = role === "assistant" ? "tool-call" : "tool-result";
   return rows.some((row) => {
-    if (row.role !== "assistant") return false;
-    const parts = Array.isArray(row.partsJson) ? row.partsJson : [];
-    return parts.some(
-      (part) =>
-        part &&
-        typeof part === "object" &&
-        (part as { type?: unknown }).type === "tool-call" &&
-        (part as { toolCallId?: unknown }).toolCallId === toolCallId,
+    if (row.role !== role || !Array.isArray(row.partsJson)) return false;
+    return row.partsJson.some((part) =>
+      part && typeof part === "object" &&
+      "type" in part && part.type === type &&
+      "toolCallId" in part && part.toolCallId === toolCallId,
     );
   });
 }
 
-async function ensureAssistantToolCallMessage(
-  approval: PendingApproval,
-  userId: string,
-  messages: Array<{ role: string; partsJson: unknown[] }>,
-): Promise<void> {
-  if (hasAssistantToolCall(messages, approval.toolCallId)) return;
-  await appendMessage({
-    conversationId: approval.conversationId,
-    role: "assistant",
-    partsJson: [
-      {
-        type: "tool-call",
-        toolCallId: approval.toolCallId,
-        toolName: approval.toolName,
-        input: approval.argumentsJson ?? {},
-      },
-    ],
-    userId,
-  });
-}
-
-async function hasToolResultForCall(
-  conversationId: string,
-  toolCallId: string,
-): Promise<boolean> {
-  const rows = await listMessages(conversationId);
-  for (const row of rows) {
-    if (row.role !== "tool") continue;
-    const parts = Array.isArray(row.partsJson) ? row.partsJson : [];
-    for (const part of parts) {
-      if (
-        part &&
-        typeof part === "object" &&
-        (part as { type?: unknown }).type === "tool-result" &&
-        (part as { toolCallId?: unknown }).toolCallId === toolCallId
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
 async function executeApprovedTool(
   approval: PendingApproval,
-  run: {
-    id: string;
-    conversationId: string;
-    userId: string;
-    permissionMode: PermissionMode;
-    triggerSource: TriggerSource;
-  },
+  run: AgentRun,
+  isGroupChannel: boolean,
+  requestApproval: ToolContext["requestApproval"],
 ): Promise<unknown> {
-  const defaultWs = await getOrCreateDefaultWorkspace(run.userId);
-  const workspacePrefix = defaultWs.storagePrefix;
+  const computer = await loadComputerScope(run, isGroupChannel);
+  const { workspaceId, workspacePrefix, plans: sandboxPlans } = computer;
   const savedApprovalRows = await db
     .select({
       toolPattern: savedApprovals.toolPattern,
@@ -184,44 +115,18 @@ async function executeApprovedTool(
       run.triggerSource === "web" ||
       run.triggerSource === "im" ||
       run.triggerSource === "approval_resume",
-    workspaceId: defaultWs.id,
+    computer,
+    workspaceId,
     workspacePrefix,
     storage: workspaceStorage,
     sandboxProvider,
     logPrefix: "[approval-resume-sandbox]",
   });
 
-  const conversation = await findConversationById(approval.conversationId);
-  const isGroupChannel = conversation
-    ? isGroupChannelConversation(conversation)
-    : true;
   const sharedCallbacks = createSharedToolCallbacks({
-    userId: run.userId,
-    conversationId: approval.conversationId,
-    isGroupChannel,
-    resolveSelfConfigSecrets: async (secretValues) => {
-      let resolvedSecrets = secretValues;
-      if (!resolvedSecrets && approval.secretValuesEncrypted) {
-        try {
-          resolvedSecrets = JSON.parse(
-            decryptAtRest(approval.secretValuesEncrypted),
-          ) as Record<string, string>;
-        } catch (err) {
-          console.warn(`[approvals] failed to decrypt/parse secrets id=${approval.id} errType=${err instanceof Error ? err.name : typeof err}`);
-          resolvedSecrets = undefined;
-        }
-        await db
-          .update(pendingApprovals)
-          .set({ secretValuesEncrypted: null })
-          .where(eq(pendingApprovals.id, approval.id))
-          .catch((err) => console.warn(`[approvals] failed to clear secrets id=${approval.id}`, err));
-      }
-      return resolvedSecrets;
-    },
+    userId: run.userId, conversationId: approval.conversationId, isGroupChannel,
+    boundOnly: true,
   });
-
-  const accessibleWorkspaces = await listAccessibleWorkspacesForUser(run.userId);
-  const sandboxPlans = resolveSandboxMountPlans(accessibleWorkspaces);
   const ctx: ToolContext = {
     runId: run.id,
     conversationId: approval.conversationId,
@@ -229,7 +134,8 @@ async function executeApprovedTool(
     permissionMode: run.permissionMode,
     unattended: isUnattendedTrigger(run.triggerSource),
     triggerSource: run.triggerSource,
-    workspaceId: defaultWs.id,
+    computer,
+    workspaceId,
     workspacePrefix,
     mountedWorkspaces: sandboxPlans,
     storage: workspaceStorage,
@@ -239,40 +145,20 @@ async function executeApprovedTool(
     onCloudFileWrite: managedSandbox.onCloudFileWrite,
     afterSandboxExec: managedSandbox.afterSandboxExec,
     emit: (payload) => eventBus.append(run.id, payload),
-    requestApproval: async () => ({
-      approved: false,
-      reason: "approval_resume_requires_new_approval",
-    }),
-    preApprovedToolCallIds: new Set([approval.toolCallId]),
-    savedApprovals: mapSavedApprovalRows(savedApprovalRows),
-    callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
-    mcpSearchTools: async (query, targetDevice) => {
-      const allowedDeviceIds = await listAccessibleDeviceIds(run.userId);
-      const deviceTools = await listDeviceTools(
-        query,
-        targetDevice,
-        allowedDeviceIds,
-        run.userId,
-      );
-      return deviceTools.map((tool) => ({
-        name: tool.qualifiedName,
-        description: tool.description,
-        inputSchema: tool.inputSchema,
-        deviceId: tool.deviceId,
-        deviceName: tool.deviceName,
-        ownerName: tool.ownerName,
-      }));
-    },
-    resolveMcpTool: sharedCallbacks.resolveMcpTool,
-    mcpCallTool: sharedCallbacks.mcpCallTool,
-    sendExternalMessage: sharedCallbacks.sendExternalMessage,
+    requestApproval,
+    resumingApproval: true,
+    isGroupChannel,
+    savedApprovals: isGroupChannel ? [] : mapSavedApprovalRows(savedApprovalRows),
+    ...sharedCallbacks,
   };
 
+  ctx.runBackgroundExec = createBackgroundExec(ctx, managedSandbox, triggerBackgroundWakeupRun);
   const targetDevice = approval.targetDevice ?? null;
-  const storedArgs =
-    approval.argumentsJson && typeof approval.argumentsJson === "object"
-      ? approval.argumentsJson
-      : {};
+  const storedArgs = { ...approval.argumentsJson };
+  if (approval.secretValuesEncrypted) {
+    delete storedArgs.requiresSecret;
+    delete storedArgs.secretFields;
+  }
   const isFrozenBuiltin = isFrozenToolName(approval.toolName);
   const toolName = isFrozenBuiltin ? approval.toolName : "call_tool";
   const input = isFrozenBuiltin
@@ -304,6 +190,21 @@ async function executeApprovedTool(
   }
 }
 
+// A decision can arrive after the worker dies but before its lease expires.
+// The minute sweep retries only abandoned waits, never running or finished tools.
+export async function recoverWaitingApprovals(enqueue: (approvalId: string) => Promise<unknown>) {
+  const now = new Date();
+  const waiting = await db.select({ id: pendingApprovals.id }).from(pendingApprovals)
+    .innerJoin(agentRuns, eq(agentRuns.id, pendingApprovals.runId))
+    .where(and(
+      eq(agentRuns.status, "waiting_approval"),
+      or(isNull(agentRuns.leaseOwner), lt(agentRuns.leaseExpiresAt, now)),
+      or(inArray(pendingApprovals.status, ["approved", "rejected", "expired"]),
+        and(eq(pendingApprovals.status, "pending"), lt(pendingApprovals.expiresAt, now))),
+    ));
+  for (const { id } of waiting) await enqueue(id);
+}
+
 /**
  * Durable cross-restart approval resume. Idempotent: if a tool-result for the
  * approval's toolCallId already exists, or the approval was superseded by a
@@ -327,11 +228,13 @@ export async function processApprovalResume(
     return "skipped";
   }
 
+  // The canceller owns the synthetic result, even if it has not been appended yet.
+  if (approval.status === "cancelled") return "cancelled";
   let status = approval.status;
   if (status === "pending") {
     if (approval.expiresAt.getTime() > Date.now()) return "skipped";
     status = "expired";
-    await db
+    const [expired] = await db
       .update(pendingApprovals)
       .set({
         status,
@@ -344,7 +247,9 @@ export async function processApprovalResume(
           eq(pendingApprovals.id, approval.id),
           eq(pendingApprovals.status, "pending"),
         ),
-      );
+      )
+      .returning({ id: pendingApprovals.id });
+    if (!expired) return "skipped";
   }
 
   if (
@@ -354,88 +259,87 @@ export async function processApprovalResume(
     return "skipped";
   }
 
-  const [run] = await db
-    .select()
-    .from(agentRuns)
-    .where(eq(agentRuns.id, approval.runId))
-    .limit(1);
-  if (!run) return "skipped";
   const conversation = await findConversationById(approval.conversationId);
   if (!conversation) return "skipped";
-  if (await hasToolResultForCall(approval.conversationId, approval.toolCallId)) {
-    return "skipped";
-  }
 
-  // Atomically claim the run lease before executing side-effectful tools so
-  // concurrent workers or pg-boss retries cannot execute the same approval twice.
+  // Read cancellation state from the lease claim itself, never an earlier snapshot.
   const now = new Date();
   const resumeLeaseOwner = `approval_resume:${approval.id}:${crypto.randomUUID()}`;
-  const resumeLeaseUntil = new Date(now.getTime() + 5 * 60_000);
-  const [claimedRun] = await db
+  const leaseMs = 5 * 60_000;
+  const [run] = await db
     .update(agentRuns)
     .set({
       leaseOwner: resumeLeaseOwner,
-      leaseExpiresAt: resumeLeaseUntil,
+      leaseExpiresAt: new Date(now.getTime() + leaseMs),
       updatedAt: now,
     })
     .where(
       and(
-        eq(agentRuns.id, run.id),
-        or(
-          isNull(agentRuns.leaseOwner),
-          lt(agentRuns.leaseExpiresAt, now),
-        ),
+        eq(agentRuns.id, approval.runId),
+        eq(agentRuns.conversationId, approval.conversationId),
+        eq(agentRuns.status, "waiting_approval"),
+        eq(agentRuns.userId, approval.requiredApproverUserId),
+        or(isNull(agentRuns.leaseOwner), lt(agentRuns.leaseExpiresAt, now)),
       ),
     )
-    .returning({ id: agentRuns.id });
-  if (!claimedRun) return "skipped";
+    .returning();
+  if (!run) return "skipped";
+
+  const owned = and(eq(agentRuns.id, run.id), eq(agentRuns.leaseOwner, resumeLeaseOwner));
+  const renew = setInterval(() => {
+    void db.update(agentRuns)
+      .set({ leaseExpiresAt: new Date(Date.now() + leaseMs) })
+      .where(owned)
+      .catch((err) => console.warn(`[approvals] failed to renew resume lease run=${run.id}`, err));
+  }, leaseMs / 3);
+  renew.unref();
 
   try {
-    if (await hasToolResultForCall(approval.conversationId, approval.toolCallId)) {
-      return "skipped";
-    }
-
     const messages = await listMessages(approval.conversationId);
-    const superseded =
-      isApprovalSupersededByNewerMessage(approval.createdAt, messages) ||
-      run.status === "cancelled" ||
-      run.status === "interrupted";
-    if (superseded) {
-      if (run.status === "waiting_approval" || run.status === "running" || run.status === "queued") {
-        await db
-          .update(agentRuns)
-          .set({
-            status: "cancelled",
-            finishedAt: new Date(),
-            leaseOwner: null,
-            leaseExpiresAt: null,
-            updatedAt: new Date(),
-          })
-          .where(eq(agentRuns.id, run.id));
-      }
-      await ensureAssistantToolCallMessage(approval, run.userId, messages);
-      await appendMessage({
-        conversationId: approval.conversationId,
-        role: "tool",
-        partsJson: [
-          buildSyntheticApprovalToolResult(
-            approval,
-            "Approval resume cancelled because a newer message arrived; no action was taken.",
-          ),
-        ],
-        userId: run.userId,
-      });
-      return "cancelled";
-    }
+    if (hasToolPart(messages, approval.toolCallId, "tool")) return "skipped";
+    await eventBus.restoreRun(run.id);
 
+    const newerMessage = isApprovalSupersededByNewerMessage(approval.createdAt, messages);
+    const channel = run.sourceRef?.startsWith("channel:") ? run.sourceRef : null;
+    const superseded = newerMessage || run.cancelRequested || (channel &&
+      !await import("../channels/inbox.js").then(m => m.isChannelRunAuthorized(run)));
+    let dispatched = false;
     let resultPart: Record<string, unknown>;
-    if (status === "approved") {
-      const result = await executeApprovedTool(approval, run);
+    if (superseded) {
+      resultPart = buildSyntheticApprovalToolResult(
+        approval,
+        newerMessage
+          ? "Approval resume cancelled because a newer message arrived; no action was taken."
+          : "Approval resume cancelled. No action was taken.",
+      );
+    } else if (status === "approved") {
+      let lostClaim = false;
+      const result = await executeApprovedTool(approval, run, isGroupChannelConversation(conversation), async input => {
+        const decision = verifiedApprovalDecision(approval, input);
+        if (!decision.approved) return decision;
+        // This is the dispatch boundary. Once running, even a crash before
+        // result persistence must go through interruption recovery, never replay.
+        const [started] = await db.update(agentRuns).set({ status: "running", updatedAt: new Date() })
+          .where(and(owned, eq(agentRuns.status, "waiting_approval"), eq(agentRuns.cancelRequested, false),
+            gt(agentRuns.leaseExpiresAt, new Date()),
+            notExists(db.select({ id: history.id }).from(history).where(and(
+              eq(history.conversationId, run.conversationId), eq(history.role, "user"),
+              gt(history.createdAt, approval.createdAt),
+            ))),
+          )).returning({ id: agentRuns.id });
+        if (!started) {
+          lostClaim = true;
+          return { approved: false, reason: "run_cancelled" };
+        }
+        dispatched = true;
+        return decision;
+      });
+      if (lostClaim) return "cancelled";
       resultPart = {
         type: "tool-result",
         toolCallId: approval.toolCallId,
         toolName: approval.toolName,
-        output: toolResultOutput(result),
+        output: typeof result === "string" ? { type: "text", value: result } : serializeToolOutputForPersistence(result),
       };
     } else {
       const reason = approval.decisionReason ? ` (${approval.decisionReason})` : "";
@@ -445,39 +349,76 @@ export async function processApprovalResume(
       );
     }
 
-    await ensureAssistantToolCallMessage(approval, run.userId, messages);
-    await appendMessage({
-      conversationId: approval.conversationId,
-      role: "tool",
-      partsJson: [resultPart],
-      userId: run.userId,
-    });
-
-    if (["waiting_approval", "running", "queued"].includes(run.status)) {
-      await db
-        .update(agentRuns)
-        .set({
-          status: "completed",
-          finishedAt: new Date(),
-          leaseOwner: null,
-          leaseExpiresAt: null,
-          updatedAt: new Date(),
-        })
-        .where(eq(agentRuns.id, run.id));
+    const batch: AppendMessageInput[] = [];
+    if (!hasToolPart(messages, approval.toolCallId, "assistant")) {
+      batch.push({
+        role: "assistant",
+        userId: run.userId,
+        partsJson: [{
+          type: "tool-call",
+          toolCallId: approval.toolCallId,
+          toolName: approval.toolName,
+          input: visibleToolInput(approval.toolName, {
+            ...approval.argumentsJson,
+            ...(approval.targetDevice ? { [OVO_TARGET_DEVICE_PARAM]: approval.targetDevice } : {}),
+          }),
+        }],
+      });
     }
-    eventBus.appendDone(run.id, "completed");
+    batch.push({ role: "tool", partsJson: [resultPart], userId: run.userId });
 
-    const active = await findActiveRun(approval.conversationId);
-    if (!active) {
-      await startApprovalResumeRun({
+    const siblings = await db.select({ toolCallId: pendingApprovals.toolCallId }).from(pendingApprovals)
+      .where(and(eq(pendingApprovals.runId, run.id), ne(pendingApprovals.id, approval.id),
+        ne(pendingApprovals.status, "cancelled")));
+    const waiting = siblings.some(other => !hasToolPart(messages, other.toolCallId, "tool"));
+    // Never leave a rejection recorded against a still-waiting run after a crash.
+    // A stale worker must also lose the right to append its tool result.
+    const closed = await db.transaction(async (tx) => {
+      const [claimed] = await tx.update(agentRuns).set({
+        status: superseded ? "cancelled" : waiting ? "waiting_approval" : "completed",
+        finishedAt: waiting && !superseded ? null : new Date(),
+        updatedAt: new Date(),
+      }).where(and(owned, eq(agentRuns.status, dispatched ? "running" : "waiting_approval"),
+        eq(agentRuns.cancelRequested, run.cancelRequested))).returning({ id: agentRuns.id });
+      if (claimed) await appendMessagesAtomic(approval.conversationId, batch, tx);
+      return claimed;
+    });
+    if (!closed) return "cancelled";
+    if (superseded) {
+      if (channel) await import("../channels/inbox.js").then(m => m.recordChannelResult(run, "cancelled", ""));
+      return "cancelled";
+    }
+    eventBus.append(run.id, {
+      type: "approval_resolved", approvalId, status, decidedByUserId: approval.decidedByUserId,
+    });
+    const outcome = dispatched ? "executed" : "rejected";
+    if (waiting) return outcome;
+    // The resume path checks for a newer run under the conversation lock.
+    // Make the successor visible to clients refreshing on the terminal event.
+    try {
+      const resumed = await startApprovalResumeRun({
         conversationId: approval.conversationId,
+        ...(channel && { sourceRef: channel }),
         userId: run.userId,
         model: (run.modelJson as ModelRef | null) ?? conversation.lastUsedModelJson,
         permissionMode: run.permissionMode ?? conversation.permissionMode,
       });
+      if (channel && resumed === null) {
+        const { recordChannelResult } = await import("../channels/inbox.js");
+        await recordChannelResult(run, "cancelled", "");
+      }
+    } finally {
+      eventBus.appendDone(run.id, "completed");
     }
-    return status === "approved" ? "executed" : "rejected";
+    return outcome;
   } finally {
+    clearInterval(renew);
+    if (approval.secretValuesEncrypted) {
+      await db.update(pendingApprovals).set({ secretValuesEncrypted: null })
+        .where(and(eq(pendingApprovals.id, approval.id),
+          exists(db.select({ id: agentRuns.id }).from(agentRuns).where(owned))))
+        .catch(err => console.warn(`[approvals] failed to clear secrets id=${approval.id}`, err));
+    }
     await db
       .update(agentRuns)
       .set({
@@ -485,12 +426,7 @@ export async function processApprovalResume(
         leaseExpiresAt: null,
         updatedAt: new Date(),
       })
-      .where(
-        and(
-          eq(agentRuns.id, run.id),
-          eq(agentRuns.leaseOwner, resumeLeaseOwner),
-        ),
-      )
+      .where(owned)
       .catch((err) => console.warn(`[approvals] failed to release resume lease run=${run.id}`, err));
   }
 }

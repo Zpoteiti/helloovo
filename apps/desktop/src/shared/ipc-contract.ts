@@ -42,6 +42,7 @@ export const IPC_CHANNELS = {
   cobrowserInspectStart: "ovo:cobrowser:inspect-start",
   cobrowserInspectCancel: "ovo:cobrowser:inspect-cancel",
   cobrowserInspectClear: "ovo:cobrowser:inspect-clear",
+  cobrowserLayout: "ovo:cobrowser:layout",
   cobrowserStatusChanged: "ovo:cobrowser:status-changed",
   cobrowserContextToChat: "ovo:cobrowser:context-to-chat",
   cobrowserElementPicked: "ovo:cobrowser:element-picked",
@@ -89,6 +90,7 @@ export const CoBrowserSetWidthPayloadSchema = z.object({
 export type CoBrowserSetWidthPayload = z.infer<typeof CoBrowserSetWidthPayloadSchema>;
 
 export const CoBrowserBoundsSchema = z.object({
+  hostManaged: z.boolean().optional(),
   x: z.number().finite(),
   y: z.number().finite(),
   width: z.number().finite().nonnegative(),
@@ -195,6 +197,7 @@ export interface DeviceProbeServerResult {
 export type CoBrowserTakeoverState = "cooperative" | "human_takeover";
 
 export interface CoBrowserTabInfo {
+  signInSite?: string;
   id: string;
   url: string;
   title: string;

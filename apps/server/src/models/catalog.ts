@@ -656,8 +656,10 @@ export function computeUsageCost(input: {
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   override?: UsageCostOverride | null;
+  pricing?: CatalogEntry | null;
 }): number {
-  const pricing = findCatalogEntry(input.modelId);
+  const pricing =
+    input.pricing === undefined ? findCatalogEntry(input.modelId) : input.pricing;
   const rates = resolveUsageRates({
     pricing,
     override: input.override,

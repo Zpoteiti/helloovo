@@ -310,7 +310,7 @@ export function WorkSegmentGroup({
 
   const errorCount = allCalls.filter((item) => traceStatus(item) === "error").length;
   const hasWaiting = allCalls.some((item) => traceStatus(item) === "waiting");
-  const activeTool = [...allCalls].reverse().find((item) => traceStatus(item) === "running");
+  const activeTool = allCalls.findLast((item) => traceStatus(item) === "running");
   const hasRunning = running || Boolean(activeTool);
   const durMs = workDurationMs(steps);
   const durLabel = durMs != null ? formatCompactMs(durMs) : "";

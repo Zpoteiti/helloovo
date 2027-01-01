@@ -9,7 +9,7 @@ import { JobManager, runCommand } from "./exec.js";
 import * as fsTools from "./fs-tools.js";
 import { LocalMcpManager } from "./local-mcp.js";
 import { fileManifest, filePullBatch, filePushBatch } from "./transfer.js";
-import { resolveSafePath, validateDeviceName, verifyServerHandshake } from "./security.js";
+import { isSecurityError, resolveSafePath, validateDeviceName, verifyServerHandshake } from "./security.js";
 
 export const HANDSHAKE_TIMEOUT_MS = 5_000;
 
@@ -84,23 +84,13 @@ export async function openAndHandshake(
         return;
       }
       if (!frame || typeof frame !== "object" || (frame as { type?: unknown }).type !== "welcome") return;
-      let parsedAck: ServerHandshakeAck | null = null;
       try {
-        parsedAck = ServerHandshakeAckSchema.parse(frame);
+        const parsedAck = ServerHandshakeAckSchema.parse(frame);
         const { fingerprint } = verifyServerHandshake(parsedAck, pinnedFingerprint, handshake.nonce);
         settled = true;
         cleanup();
         resolve({ socket, ack: parsedAck, fingerprint });
       } catch (err) {
-        if (err && typeof err === "object" && parsedAck) {
-          const record = err as { presentedFingerprint?: unknown; code?: unknown };
-          if (record.presentedFingerprint === undefined) {
-            record.presentedFingerprint = parsedAck.serverFingerprint;
-          }
-          if (record.code === "server_fingerprint_mismatch" && record.presentedFingerprint === undefined) {
-            record.presentedFingerprint = parsedAck.serverFingerprint;
-          }
-        }
         fail(err);
       }
     };
@@ -519,13 +509,6 @@ export interface DaemonClientOptions {
   onSecurityError?: (info: DaemonSecurityErrorInfo) => void;
 }
 
-const SECURITY_ERROR_CODES = new Set([
-  "server_fingerprint_mismatch",
-  "invalid_server_signature",
-  "invalid_server_nonce",
-  "invalid_server_fingerprint",
-]);
-
 function errorCode(err: unknown): string | null {
   if (err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string") {
     return (err as { code: string }).code;
@@ -598,12 +581,9 @@ export class DaemonClient {
           this.log(`device revoked by server: ${message}`);
           break;
         }
-        if (code && SECURITY_ERROR_CODES.has(code)) {
+        if (isSecurityError(err)) {
           this.stopped = true;
-          const presentedFingerprint =
-            err && typeof err === "object" && "presentedFingerprint" in err
-              ? (err as { presentedFingerprint?: unknown }).presentedFingerprint
-              : undefined;
+          const { code, presentedFingerprint } = err;
           this.onSecurityError?.({
             code,
             message,

@@ -166,6 +166,7 @@ type DeviceRpcCommand =
   | {
       action: "callDeviceTool";
       deviceId: string;
+      expectedOwnerId?: string;
       toolName: string;
       args: Record<string, unknown>;
     }
@@ -805,9 +806,10 @@ async function callLocalDeviceTool(
   deviceId: string,
   toolName: string,
   args: Record<string, unknown>,
+  expectedOwnerId?: string,
 ): Promise<unknown> {
   const conn = connections.get(deviceId);
-  if (!conn) {
+  if (!conn || (expectedOwnerId !== undefined && expectedOwnerId !== conn.userId)) {
     throw Object.assign(new Error("Device offline"), { code: "device_offline" });
   }
   try {
@@ -828,11 +830,12 @@ export async function callDeviceTool(
   deviceId: string,
   toolName: string,
   args: Record<string, unknown>,
+  expectedOwnerId?: string,
 ): Promise<unknown> {
   if (connections.has(deviceId)) {
-    return callLocalDeviceTool(deviceId, toolName, args);
+    return callLocalDeviceTool(deviceId, toolName, args, expectedOwnerId);
   }
-  const rpc = rpcIfRemote(deviceId, { action: "callDeviceTool", deviceId, toolName, args });
+  const rpc = rpcIfRemote(deviceId, { action: "callDeviceTool", deviceId, toolName, args, expectedOwnerId });
   if (rpc) return rpc;
   throw Object.assign(new Error("Device offline"), { code: "device_offline" });
 }
@@ -845,7 +848,7 @@ export function initDeviceGatewayCluster(): void {
     async (cmd) => {
       switch (cmd.action) {
         case "callDeviceTool":
-          return callLocalDeviceTool(cmd.deviceId, cmd.toolName, cmd.args);
+          return callLocalDeviceTool(cmd.deviceId, cmd.toolName, cmd.args, cmd.expectedOwnerId);
         case "refreshDeviceLocalMcpTools":
           await refreshLocalDeviceLocalMcpTools(cmd.deviceId);
           return { ok: true };

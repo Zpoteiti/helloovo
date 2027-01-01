@@ -1,4 +1,4 @@
-# Generic hardened OpenSandbox deployment bundle (home PC or dedicated VPS).
+# OpenSandbox deployment for Linux hosts.
 #
 # Usage:
 #   1. cp .env.example .env && cp config.toml.example config.toml
@@ -14,14 +14,14 @@
 #   enforce no_new_privileges, pids_limit=256, disable arbitrary host mounts, and
 #   attach OpenSandbox's dns+nft egress sidecar blocking RFC1918/LAN/router/CGNAT/
 #   Tailscale/cloud metadata/SMTP ports.
-# - Point any helloovo server at it via OVO_OPENSANDBOX_DOMAIN + OVO_OPENSANDBOX_API_KEY
+# - Point any helloovo server at it via OVO_OPENSANDBOX_NODES + OVO_OPENSANDBOX_API_KEY
 #   (+ optional OVO_OPENSANDBOX_CF_ACCESS_CLIENT_ID / _SECRET). Zero host-specific code.
 
 name: helloovo-sandbox
 
 services:
   opensandbox-server:
-    image: opensandbox/server:release-1.3.1
+    image: opensandbox/server:release-1.3.2
     restart: unless-stopped
     network_mode: host
     security_opt:

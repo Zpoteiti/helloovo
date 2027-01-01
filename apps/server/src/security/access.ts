@@ -1,8 +1,9 @@
 import { and, desc, eq, inArray, isNull, or } from "drizzle-orm";
-import type { ModelCapability, ResourceRole, ResourceType } from "@helloovo/shared";
-import { db, type Database } from "../db/index.js";
+import type { FolderMount, ModelCapability, ResourceRole, ResourceType } from "@helloovo/shared";
+import { db, type DbSession as Database } from "../db/index.js";
 import {
   devices,
+  folderEntries,
   mcpServers,
   members,
   orgGroupMembers,
@@ -10,6 +11,7 @@ import {
   organizations,
   providerCredentials,
   resourceShares,
+  sharedFolders,
   users,
   workspaces,
 } from "../db/schema.js";
@@ -64,23 +66,25 @@ export interface ResourceAccessContext {
   groupIds: string[];
 }
 
+async function listGroupIds(userId: string, database: Database) {
+  const groups = await database
+    .select({ id: orgGroupMembers.groupId })
+    .from(orgGroupMembers)
+    .where(eq(orgGroupMembers.userId, userId));
+  return groups.map((row) => row.id);
+}
+
 export async function loadAccessContext(
   userId: string,
   database: Database = db,
 ): Promise<ResourceAccessContext> {
-  const memberRows = await database
-    .select({ orgId: members.organizationId })
-    .from(members)
-    .where(eq(members.userId, userId));
-  const orgIds = memberRows.map((row) => row.orgId);
-  const groupRows = await database
-    .select({ groupId: orgGroupMembers.groupId })
-    .from(orgGroupMembers)
-    .where(eq(orgGroupMembers.userId, userId));
+  const memberRows = await database.select({ orgId: members.organizationId })
+    .from(members).where(eq(members.userId, userId));
+  const groupIds = await listGroupIds(userId, database);
   return {
     userId,
-    orgIds,
-    groupIds: groupRows.map((row) => row.groupId),
+    orgIds: memberRows.map((row) => row.orgId),
+    groupIds,
   };
 }
 
@@ -124,6 +128,12 @@ async function findResourceOwnership(
         .limit(1);
       return row ? { ownerUserId: row.ownerUserId, orgId: null } : null;
     }
+    case "folder": {
+      const [row] = await database.select({ ownerUserId: workspaces.ownerUserId })
+        .from(sharedFolders).innerJoin(workspaces, eq(sharedFolders.workspaceId, workspaces.id))
+        .where(eq(sharedFolders.id, resourceId)).limit(1);
+      return row ? { ownerUserId: row.ownerUserId, orgId: null } : null;
+    }
     case "mcp_server": {
       const [row] = await database
         .select({
@@ -138,6 +148,14 @@ async function findResourceOwnership(
   }
 }
 
+function shareTargetFilter(userId: string, { orgIds, groupIds }: ResourceAccessContext) {
+  return or(
+    and(eq(resourceShares.targetType, "user"), eq(resourceShares.targetId, userId)),
+    orgIds.length ? and(eq(resourceShares.targetType, "org"), inArray(resourceShares.targetId, orgIds)) : undefined,
+    groupIds.length ? and(eq(resourceShares.targetType, "org_group"), inArray(resourceShares.targetId, groupIds)) : undefined,
+  );
+}
+
 /**
  * Resolve the caller's effective role for a resource across Me + ALL joined
  * organizations (there is no org switcher). Org membership grants access to
@@ -150,7 +168,6 @@ export async function resolveResourceRole(
   database: Database = db,
   ctx?: ResourceAccessContext,
 ): Promise<ResourceRole | null> {
-  const accessCtx = ctx ?? (await loadAccessContext(userId, database));
   const ownership = await findResourceOwnership(
     database,
     resourceType,
@@ -158,33 +175,12 @@ export async function resolveResourceRole(
   );
   if (!ownership) return null;
 
+  if (ownership.ownerUserId === userId) return "admin";
+
+  const accessCtx = ctx ?? (await loadAccessContext(userId, database));
   const roles: Array<ResourceRole | null> = [];
-  if (ownership.ownerUserId === userId) roles.push("admin");
   if (ownership.orgId && accessCtx.orgIds.includes(ownership.orgId)) {
     roles.push("editor");
-  }
-
-  const targetConditions = [
-    and(
-      eq(resourceShares.targetType, "user"),
-      eq(resourceShares.targetId, userId),
-    ),
-  ];
-  if (accessCtx.orgIds.length > 0) {
-    targetConditions.push(
-      and(
-        eq(resourceShares.targetType, "org"),
-        inArray(resourceShares.targetId, accessCtx.orgIds),
-      ),
-    );
-  }
-  if (accessCtx.groupIds.length > 0) {
-    targetConditions.push(
-      and(
-        eq(resourceShares.targetType, "org_group"),
-        inArray(resourceShares.targetId, accessCtx.groupIds),
-      ),
-    );
   }
 
   const shareRows = await database
@@ -194,7 +190,7 @@ export async function resolveResourceRole(
       and(
         eq(resourceShares.resourceType, resourceType),
         eq(resourceShares.resourceId, resourceId),
-        or(...targetConditions),
+        shareTargetFilter(userId, accessCtx),
       ),
     );
   for (const row of shareRows) roles.push(row.role);
@@ -209,20 +205,7 @@ export async function assertResourceAccess(
   requiredRole: ResourceRole = "viewer",
   database: Database = db,
 ): Promise<ResourceRole> {
-  const accessCtx = await loadAccessContext(userId, database);
-  const ownership = await findResourceOwnership(
-    database,
-    resourceType,
-    resourceId,
-  );
-  if (!ownership) throw new ResourceNotFoundError();
-  const role = await resolveResourceRole(
-    userId,
-    resourceType,
-    resourceId,
-    database,
-    accessCtx,
-  );
+  const role = await resolveResourceRole(userId, resourceType, resourceId, database);
   if (!role) throw new ResourceNotFoundError();
   if (!roleAtLeast(role, requiredRole)) {
     throw new AccessDeniedError(
@@ -236,47 +219,11 @@ export async function listAccessibleDeviceIds(
   userId: string,
   database: Database = db,
 ): Promise<Set<string>> {
-  const accessCtx = await loadAccessContext(userId, database);
-  const owned = await database
-    .select({ id: devices.id })
-    .from(devices)
-    .where(eq(devices.ownerUserId, userId));
-  const ids = new Set(owned.map((row) => row.id));
-
-  const targetConditions = [
-    and(
-      eq(resourceShares.targetType, "user"),
-      eq(resourceShares.targetId, userId),
-    ),
-  ];
-  if (accessCtx.orgIds.length > 0) {
-    targetConditions.push(
-      and(
-        eq(resourceShares.targetType, "org"),
-        inArray(resourceShares.targetId, accessCtx.orgIds),
-      ),
-    );
-  }
-  if (accessCtx.groupIds.length > 0) {
-    targetConditions.push(
-      and(
-        eq(resourceShares.targetType, "org_group"),
-        inArray(resourceShares.targetId, accessCtx.groupIds),
-      ),
-    );
-  }
-
-  const shared = await database
-    .select({ resourceId: resourceShares.resourceId })
-    .from(resourceShares)
-    .where(
-      and(
-        eq(resourceShares.resourceType, "device"),
-        or(...targetConditions),
-      ),
-    );
-  for (const row of shared) ids.add(row.resourceId);
-  return ids;
+  const [owned, shared] = await Promise.all([
+    database.select({ id: devices.id }).from(devices).where(eq(devices.ownerUserId, userId)),
+    listSharedResourceIds(userId, "device", database),
+  ]);
+  return new Set([...owned.map((row) => row.id), ...shared.keys()]);
 }
 
 export interface AccessibleWorkspaceInfo {
@@ -288,6 +235,44 @@ export interface AccessibleWorkspaceInfo {
   role: ResourceRole;
   writable: boolean;
   isDefault: boolean;
+  folder?: FolderMount;
+}
+
+/** Resolve grants, current membership, source identity and epoch in one database snapshot. */
+export async function listAccessibleFoldersForUser(
+  userId: string, database: Database = db, folderId?: string,
+): Promise<AccessibleWorkspaceInfo[]> {
+  const orgs = database.select({ id: members.organizationId }).from(members).where(eq(members.userId, userId));
+  const groups = database.select({ id: orgGroupMembers.groupId }).from(orgGroupMembers)
+    .innerJoin(orgGroups, eq(orgGroups.id, orgGroupMembers.groupId))
+    .where(and(eq(orgGroupMembers.userId, userId), inArray(orgGroups.orgId, orgs)));
+  const rows = await database.select({
+    id: sharedFolders.id, path: sharedFolders.path, version: sharedFolders.version,
+    ownerUserId: workspaces.ownerUserId, ownerName: users.name, storagePrefix: workspaces.storagePrefix,
+    role: resourceShares.role, entry: folderEntries.path, epoch: folderEntries.version,
+  }).from(sharedFolders)
+    .innerJoin(workspaces, eq(workspaces.id, sharedFolders.workspaceId))
+    .innerJoin(users, eq(users.id, workspaces.ownerUserId))
+    .innerJoin(resourceShares, and(eq(resourceShares.resourceType, "folder"),
+      eq(resourceShares.resourceId, sharedFolders.id), eq(resourceShares.ownerUserId, workspaces.ownerUserId)))
+    .leftJoin(folderEntries, and(eq(folderEntries.folderId, sharedFolders.id), eq(folderEntries.userId, userId)))
+    .where(and(folderId ? eq(sharedFolders.id, folderId) : undefined, or(
+      and(eq(resourceShares.targetType, "user"), eq(resourceShares.targetId, userId)),
+      and(eq(resourceShares.targetType, "org"), inArray(resourceShares.targetId, orgs)),
+      and(eq(resourceShares.targetType, "org_group"), inArray(resourceShares.targetId, groups)),
+    )));
+  const result = new Map<string, AccessibleWorkspaceInfo>();
+  for (const row of rows) {
+    // The owner uses the original path, even when a recipient organization includes them.
+    if (row.ownerUserId === userId || result.get(row.id)?.writable) continue;
+    const writable = row.role === "editor";
+    result.set(row.id, {
+      id: row.id, name: row.path.split("/").at(-1)!, ownerUserId: row.ownerUserId, ownerName: row.ownerName,
+      storagePrefix: row.storagePrefix + "/" + row.path, role: writable ? "editor" : "viewer", writable, isDefault: false,
+      folder: { entryPath: row.entry, version: row.version + "." + (row.epoch ?? "initial") },
+    });
+  }
+  return [...result.values()];
 }
 
 /**
@@ -298,47 +283,9 @@ export async function listAccessibleWorkspacesForUser(
   userId: string,
   database: Database = db,
 ): Promise<AccessibleWorkspaceInfo[]> {
-  const accessCtx = await loadAccessContext(userId, database);
-  const targetConditions = [
-    and(
-      eq(resourceShares.targetType, "user"),
-      eq(resourceShares.targetId, userId),
-    ),
-  ];
-  if (accessCtx.orgIds.length > 0) {
-    targetConditions.push(
-      and(
-        eq(resourceShares.targetType, "org"),
-        inArray(resourceShares.targetId, accessCtx.orgIds),
-      ),
-    );
-  }
-  if (accessCtx.groupIds.length > 0) {
-    targetConditions.push(
-      and(
-        eq(resourceShares.targetType, "org_group"),
-        inArray(resourceShares.targetId, accessCtx.groupIds),
-      ),
-    );
-  }
-  const shareRows = await database
-    .select({
-      resourceId: resourceShares.resourceId,
-      role: resourceShares.role,
-    })
-    .from(resourceShares)
-    .where(
-      and(
-        eq(resourceShares.resourceType, "workspace"),
-        or(...targetConditions),
-      ),
-    );
-  const sharedRoleMap = new Map<string, ResourceRole[]>();
-  for (const row of shareRows) {
-    const list = sharedRoleMap.get(row.resourceId) ?? [];
-    list.push(row.role);
-    sharedRoleMap.set(row.resourceId, list);
-  }
+  const [sharedRoleMap, folders] = await Promise.all([
+    listSharedResourceIds(userId, "workspace", database), listAccessibleFoldersForUser(userId, database),
+  ]);
   const sharedIds = [...sharedRoleMap.keys()];
   const wsConds = [eq(workspaces.ownerUserId, userId)];
   if (sharedIds.length > 0) wsConds.push(inArray(workspaces.id, sharedIds));
@@ -364,11 +311,9 @@ export async function listAccessibleWorkspacesForUser(
   const ownerNames = new Map(ownerRows.map((u) => [u.id, u.name]));
 
   const defaultPrefix = `users/${userId}/workspace`;
-  const result: AccessibleWorkspaceInfo[] = [];
+  const result: AccessibleWorkspaceInfo[] = folders;
   for (const row of rows) {
-    const roles: Array<ResourceRole | null> = [...(sharedRoleMap.get(row.id) ?? [])];
-    if (row.ownerUserId === userId) roles.push("admin");
-    const role = pickHighestRole(roles);
+    const role = row.ownerUserId === userId ? "admin" : sharedRoleMap.get(row.id);
     if (!role) continue;
     const isDefault =
       row.ownerUserId === userId && row.storagePrefix === defaultPrefix;
@@ -415,14 +360,17 @@ export async function requireOrgAdminRole(
   orgId: string,
   database: Database = db,
 ): Promise<boolean> {
-  const role = await getOrgRole(userId, orgId, database);
+  return isOrgAdminRole(await getOrgRole(userId, orgId, database));
+}
+
+export function isOrgAdminRole(role: string | null): boolean {
   return role === "owner" || role === "admin";
 }
 
 export type ServiceFailure = {
   ok: false;
-  status: 400 | 403 | 404;
-  code: "validation_error" | "forbidden" | "not_found";
+  status: 400 | 403 | 404 | 412;
+  code: "validation_error" | "forbidden" | "not_found" | "conflict";
   message: string;
 };
 
@@ -430,7 +378,7 @@ export function serviceFail(
   status: ServiceFailure["status"],
   message: string,
 ): ServiceFailure {
-  const code = status === 404 ? "not_found" : status === 403 ? "forbidden" : "validation_error";
+  const code = status === 412 ? "conflict" : status === 404 ? "not_found" : status === 403 ? "forbidden" : "validation_error";
   return { ok: false, status, code, message };
 }
 
@@ -453,7 +401,7 @@ export async function checkOwnerOrOrgAdmin(
  * Org-scoped credentials (`orgId != null`) always require active membership;
  * personal credentials also accept explicit `resource_shares` grants.
  * Global credentials (`userId == null && orgId == null`) are readable by all
- * authenticated users (with `system:ovo-free` gated by `isSystemFreeModelEnabled()`).
+ * authenticated users (with `system:ovo-free:*` gated by `isSystemFreeModelEnabled(id)`).
  */
 export interface AccessibleProviderCredentials {
   personal: Array<typeof providerCredentials.$inferSelect>;
@@ -462,7 +410,7 @@ export interface AccessibleProviderCredentials {
   global: Array<typeof providerCredentials.$inferSelect>;
   sharedRoleMap: Map<string, ResourceRole>;
   all: Array<typeof providerCredentials.$inferSelect>;
-  orgMemberships: Array<{ orgId: string; orgName: string }>;
+  orgMemberships: Array<{ orgId: string; orgName: string; role: string }>;
   orgNameById: Map<string, string>;
   seenIds: Set<string>;
 }
@@ -483,93 +431,53 @@ export async function listAccessibleProviderCredentials(
   const database = options.database ?? db;
   const includeShared = options.includeShared !== false;
   const includeGlobal = options.includeGlobal !== false;
-  const capCond = options.capability
-    ? [eq(providerCredentials.capability, options.capability)]
-    : [];
-
-  const personal = await database
-    .select()
-    .from(providerCredentials)
-    .where(and(eq(providerCredentials.userId, userId), ...capCond))
-    .orderBy(desc(providerCredentials.createdAt));
-
   const orgMemberships = await database
-    .select({
-      orgId: organizations.id,
-      orgName: organizations.name,
-    })
+    .select({ orgId: organizations.id, orgName: organizations.name, role: members.role })
     .from(members)
     .innerJoin(organizations, eq(organizations.id, members.organizationId))
     .where(eq(members.userId, userId));
+  const groupIds = includeShared ? await listGroupIds(userId, database) : [];
   const orgNameById = new Map(orgMemberships.map((m) => [m.orgId, m.orgName]));
-  const orgIds = orgMemberships.map((m) => m.orgId);
+  const orgIds = [...orgNameById.keys()];
+  const sharedRoleMap = includeShared
+    ? await listSharedResourceIds({ userId, orgIds, groupIds }, "provider_credential", database)
+    : new Map<string, ResourceRole>();
+  const visible = await database
+    .select()
+    .from(providerCredentials)
+    .where(and(
+      options.capability ? eq(providerCredentials.capability, options.capability) : undefined,
+      or(
+        eq(providerCredentials.userId, userId),
+        orgIds.length ? inArray(providerCredentials.orgId, orgIds) : undefined,
+        sharedRoleMap.size ? inArray(providerCredentials.id, [...sharedRoleMap.keys()]) : undefined,
+        includeGlobal ? and(isNull(providerCredentials.userId), isNull(providerCredentials.orgId)) : undefined,
+      ),
+    ))
+    .orderBy(desc(providerCredentials.createdAt), providerCredentials.id);
 
-  const orgs =
-    orgIds.length > 0
-      ? await database
-          .select()
-          .from(providerCredentials)
-          .where(and(inArray(providerCredentials.orgId, orgIds), ...capCond))
-          .orderBy(desc(providerCredentials.createdAt))
-      : [];
-
-  const seenIds = new Set<string>([
-    ...personal.map((r) => r.id),
-    ...orgs.map((r) => r.id),
-  ]);
-
-  let shared: Array<typeof providerCredentials.$inferSelect> = [];
-  let sharedRoleMap = new Map<string, ResourceRole>();
-  if (includeShared) {
-    sharedRoleMap = await listSharedResourceIds(
-      userId,
-      "provider_credential",
-      database,
-    );
-    const sharedIds = [...sharedRoleMap.keys()].filter((id) => !seenIds.has(id));
-    if (sharedIds.length > 0) {
-      shared = await database
-        .select()
-        .from(providerCredentials)
-        .where(and(inArray(providerCredentials.id, sharedIds), ...capCond))
-        .orderBy(desc(providerCredentials.createdAt));
-      for (const row of shared) seenIds.add(row.id);
-    }
+  const personal: typeof visible = [];
+  const orgs: typeof visible = [];
+  const shared: typeof visible = [];
+  const global: typeof visible = [];
+  for (const row of visible) {
+    if (row.userId === userId) personal.push(row);
+    else if (row.orgId && orgNameById.has(row.orgId)) orgs.push(row);
+    else if (row.userId && !row.orgId && sharedRoleMap.has(row.id)) shared.push(row);
+    else if (includeGlobal && isGlobalProviderCredential(row) &&
+        (!isSystemFreeCredentialId(row.id) || isSystemFreeModelEnabled(row.id))) global.push(row);
   }
-
-  let global: Array<typeof providerCredentials.$inferSelect> = [];
-  if (includeGlobal) {
-    const rawGlobal = await database
-      .select()
-      .from(providerCredentials)
-      .where(
-        and(
-          isNull(providerCredentials.userId),
-          isNull(providerCredentials.orgId),
-          ...capCond,
-        ),
-      )
-      .orderBy(desc(providerCredentials.createdAt));
-    global = rawGlobal.filter((row) => {
-      if (seenIds.has(row.id)) return false;
-      if (isSystemFreeCredentialId(row.id) && !isSystemFreeModelEnabled()) {
-        return false;
-      }
-      return true;
-    });
-    for (const row of global) seenIds.add(row.id);
-  }
-
+  const all = [...personal, ...orgs, ...shared, ...global];
   return {
     personal,
     orgs,
     shared,
     global,
     sharedRoleMap,
-    all: [...personal, ...orgs, ...shared, ...global],
+    all,
     orgMemberships,
     orgNameById,
-    seenIds,
+    seenIds: new Set(all.map((row) => row.id)),
   };
 }
 
@@ -580,7 +488,7 @@ export async function canAccessModelCredential(
 ): Promise<boolean> {
   if (isGlobalProviderCredential(credential)) {
     if (isSystemFreeCredentialId(credential.id)) {
-      return isSystemFreeModelEnabled();
+      return isSystemFreeModelEnabled(credential.id);
     }
     return true;
   }
@@ -601,28 +509,15 @@ export async function canAccessModelCredential(
 }
 
 export async function listSharedResourceIds(
-  userId: string,
+  user: string | ResourceAccessContext,
   resourceType: ResourceType,
   database: Database = db,
 ): Promise<Map<string, ResourceRole>> {
-  const accessCtx = await loadAccessContext(userId, database);
-  const targetConditions = [
-    and(eq(resourceShares.targetType, "user"), eq(resourceShares.targetId, userId)),
-  ];
-  if (accessCtx.orgIds.length > 0) {
-    targetConditions.push(
-      and(eq(resourceShares.targetType, "org"), inArray(resourceShares.targetId, accessCtx.orgIds)),
-    );
-  }
-  if (accessCtx.groupIds.length > 0) {
-    targetConditions.push(
-      and(eq(resourceShares.targetType, "org_group"), inArray(resourceShares.targetId, accessCtx.groupIds)),
-    );
-  }
+  const accessCtx = typeof user === "string" ? await loadAccessContext(user, database) : user;
   const rows = await database
     .select({ resourceId: resourceShares.resourceId, role: resourceShares.role })
     .from(resourceShares)
-    .where(and(eq(resourceShares.resourceType, resourceType), or(...targetConditions)));
+    .where(and(eq(resourceShares.resourceType, resourceType), shareTargetFilter(accessCtx.userId, accessCtx)));
   const roles = new Map<string, ResourceRole>();
   for (const row of rows) {
     const picked = pickHighestRole([roles.get(row.resourceId), row.role]);
@@ -720,6 +615,8 @@ export async function replaceResourceSharesInTx(
     resourceId: string;
     shares: ShareEntryInput[];
     defaultRole?: ResourceRole;
+    /** A point edit never replaces the grants of other recipients. */
+    onlyTarget?: Pick<ShareEntryInput, "targetType" | "targetId">;
   },
 ): Promise<void> {
   await tx
@@ -728,10 +625,12 @@ export async function replaceResourceSharesInTx(
       and(
         eq(resourceShares.resourceType, input.resourceType),
         eq(resourceShares.resourceId, input.resourceId),
+        input.onlyTarget && eq(resourceShares.targetType, input.onlyTarget.targetType),
+        input.onlyTarget && eq(resourceShares.targetId, input.onlyTarget.targetId),
       ),
     );
-  for (const share of input.shares) {
-    await tx.insert(resourceShares).values({
+  if (input.shares.length) {
+    await tx.insert(resourceShares).values(input.shares.map((share) => ({
       resourceType: input.resourceType,
       resourceId: input.resourceId,
       ownerUserId: input.ownerUserId,
@@ -739,7 +638,7 @@ export async function replaceResourceSharesInTx(
       targetId: share.targetId,
       role: share.role ?? input.defaultRole ?? "viewer",
       createdByUserId: input.actorUserId,
-    });
+    })));
   }
 }
 

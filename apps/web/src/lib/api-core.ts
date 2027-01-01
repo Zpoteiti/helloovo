@@ -176,8 +176,8 @@ export function asArray<T>(value: unknown): T[] {
   return Array.isArray(value) ? (value as T[]) : [];
 }
 
-export async function getList<T>(path: string, keys: readonly string[]): Promise<T[]> {
-  const raw = await request<unknown>(path);
+export async function getList<T>(path: string, keys: readonly string[], signal?: AbortSignal): Promise<T[]> {
+  const raw = await request<unknown>(path, { signal });
   if (Array.isArray(raw)) return raw as T[];
   const obj = (raw ?? {}) as Record<string, unknown>;
   for (const key of keys) {

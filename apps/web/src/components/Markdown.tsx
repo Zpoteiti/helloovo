@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Streamdown } from "streamdown";
 import { createCodePlugin } from "@streamdown/code";
 
@@ -7,7 +8,7 @@ const codePlugin = createCodePlugin({
   themes: ["github-light", "github-dark"],
 });
 
-export function Markdown({
+export const Markdown = memo(function Markdown({
   content,
   streaming = false,
 }: {
@@ -44,4 +45,4 @@ export function Markdown({
       </Streamdown>
     </div>
   );
-}
+});

@@ -113,6 +113,10 @@ describe("workspace base tarball + ETag delta patch", () => {
     vi.restoreAllMocks();
     const client = getRedisClient();
     const prefixes = [
+      "users/u-many-small/workspace",
+      "users/u-follower/workspace",
+      "users/u-timeout/workspace",
+      "users/u-version/workspace",
       "users/u-inv/workspace",
       "users/u-clean/workspace",
       "users/u-dirty/workspace",
@@ -145,6 +149,73 @@ describe("workspace base tarball + ETag delta patch", () => {
     expect(await getWorkspaceArchivePointer(prefix)).toEqual(pointer);
   });
 
+  it("never treats a failed generation lookup as a clean generation-zero cache hit", async () => {
+    const prefix = "users/u-version/workspace";
+    const env = makeDeltaEnv(prefix, {});
+    await seedBaselineArchive(prefix, env, 0, { "a.txt": { content: "stale", etag: "old" } });
+    const client = getRedisClient();
+    const get = client.get.bind(client);
+    vi.spyOn(client, "get").mockImplementation(async (key) => {
+      if (key.startsWith("ovo:ws:gen:")) throw new Error("generation unavailable");
+      return get(key);
+    });
+    const session = new SandboxSyncSession(env.sandbox, env.storage, [makePlan(prefix)]);
+    await expect(session.pullAll()).rejects.toThrow("generation unavailable");
+    expect(env.presignGet).not.toHaveBeenCalled();
+    expect(session.hasPulled).toBe(false);
+  });
+
+  it("checks for changes made while another sandbox builds the first archive", async () => {
+    const prefix = "users/u-follower/workspace";
+    const key = `ovo:ws:cold:${sha(prefix).slice(0, 24)}`;
+    const env = makeDeltaEnv(prefix, {
+      [`${prefix}/a.txt`]: { body: Buffer.from("new"), etag: "new" },
+    });
+    const client = getRedisClient();
+    await client.set(key, "peer");
+    vi.useFakeTimers();
+    try {
+      const pull = new SandboxSyncSession(env.sandbox, env.storage, [makePlan(prefix)]).pullAll();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(env.listCalls).toEqual([]);
+      const { archKey } = await seedBaselineArchive(prefix, env, 0, {
+        "a.txt": { content: "old", etag: "old" },
+      });
+      await invalidateWorkspaceArchive(prefix);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await pull).toMatchObject({ pulledFiles: 1 });
+      expect(env.listCalls).toEqual([prefix]);
+      expect(env.presignGet.mock.calls.map(([name]) => name)).toEqual([archKey, `${prefix}/a.txt`]);
+      expect(await client.get(key)).toBe("peer");
+    } finally {
+      vi.useRealTimers();
+      await client.del(key);
+    }
+  });
+
+  it("falls back to individual reads after a bounded wait for a stalled cold pull", async () => {
+    const prefix = "users/u-timeout/workspace";
+    const key = `ovo:ws:cold:${sha(prefix).slice(0, 24)}`;
+    const env = makeDeltaEnv(prefix, {
+      [`${prefix}/a.txt`]: { body: Buffer.from("current"), etag: "v1" },
+    });
+    const client = getRedisClient();
+    await client.set(key, "stalled");
+    vi.useFakeTimers();
+    try {
+      const pull = new SandboxSyncSession(env.sandbox, env.storage, [makePlan(prefix)]).pullAll();
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(env.listCalls).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await pull).toMatchObject({ pulledFiles: 1 });
+      expect(env.listCalls).toEqual([prefix]);
+      expect(await client.get(key)).toBe("stalled");
+    } finally {
+      vi.useRealTimers();
+      await client.del(key);
+    }
+  });
+
   it("uses clean fast path when pointer.gen === currentGen without listing or repacking", async () => {
     const prefix = "users/u-clean/workspace";
     const env = makeDeltaEnv(prefix, {
@@ -163,6 +234,80 @@ describe("workspace base tarball + ETag delta patch", () => {
     expect(env.presignGet).toHaveBeenCalledWith(archKey, expect.any(Number));
     expect(env.presignPut).not.toHaveBeenCalled();
     expect(env.execCalls.some((c) => c.startsWith("rm -f "))).toBe(false);
+  });
+
+  it("patches a 5,000-file archive with one additional GET after one change and one deletion", async () => {
+    const prefix = "users/u-many-small/workspace";
+    const fileSize = 10 * 1024;
+    const unchangedCount = 4_998;
+    const modifiedRel = "files/modified.bin";
+    const deletedRel = "files/deleted.bin";
+    const modifiedHash = sha("modified-v2");
+    const gen = 0;
+    const archKey = archiveKeyForGen(prefix, gen);
+    const manKey = manifestKeyForGen(prefix, gen);
+    const manifestFiles: Record<string, { hash: string; size: number; etag: string }> = {};
+    const liveObjects: Array<{ key: string; size: number; etag: string }> = [];
+
+    for (let i = 0; i < unchangedCount; i += 1) {
+      const rel = `files/unchanged-${String(i).padStart(4, "0")}.bin`;
+      const etag = `etag-u-${i}`;
+      manifestFiles[rel] = { hash: sha(rel), size: fileSize, etag };
+      liveObjects.push({ key: `${prefix}/${rel}`, size: fileSize, etag: `"${etag}"` });
+    }
+    manifestFiles[modifiedRel] = { hash: sha("modified-v1"), size: fileSize, etag: "etag-mod-v1" };
+    liveObjects.push({ key: `${prefix}/${modifiedRel}`, size: fileSize, etag: '"etag-mod-v2"' });
+    manifestFiles[deletedRel] = { hash: sha("deleted-v1"), size: fileSize, etag: "etag-del-v1" };
+
+    const fake = createFakeStorage({ presign: true });
+    fake.store.set(archKey, Buffer.from("fake-tarball"));
+    fake.store.set(manKey, Buffer.from(JSON.stringify({ gen, files: manifestFiles }), "utf8"));
+    const list = vi.fn(
+      async (_prefix: string, _opts?: { query?: string; limit?: number }) => liveObjects,
+    );
+    const storage: SyncStorage = { ...fake.storage, list };
+
+    const { commands: execCalls, sandbox } = createFakeSandbox({
+      id: "sbx-delta-many",
+      provider: "opensandbox",
+      scanMode: "none",
+      extraExec(cmd) {
+        if (cmd.includes("sha256sum -z -- ")) {
+          return cmd.endsWith(`'${modifiedRel}'`)
+            ? { exitCode: 0, stdout: `${modifiedHash}  ${modifiedRel}\0`, stderr: "" }
+            : { exitCode: 1, stdout: "", stderr: `unexpected sha256sum command: ${cmd}` };
+        }
+        return undefined;
+      },
+    });
+
+    expect(await setWorkspaceArchivePointer(prefix, { gen, archiveKey: archKey, manifestKey: manKey }, gen)).toBe(true);
+    await invalidateWorkspaceArchive(prefix);
+
+    const session = new SandboxSyncSession(sandbox, storage, [makePlan(prefix)]);
+    const summary = await session.pullAll();
+    expect(summary.pulledFiles).toBe(unchangedCount + 1);
+    expect(summary.pulledBytes).toBe((unchangedCount + 1) * fileSize);
+    expect(summary.warnings).toEqual([]);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(list).toHaveBeenCalledWith(prefix, { limit: expect.any(Number) });
+    expect(fake.read).toHaveBeenCalledTimes(1);
+    expect(fake.read).toHaveBeenCalledWith(manKey);
+    expect(fake.head).not.toHaveBeenCalled();
+    expect(fake.presignGet.mock.calls.map(([key]) => key)).toEqual([
+      archKey,
+      `${prefix}/${modifiedRel}`,
+    ]);
+    expect(fake.presignPut).not.toHaveBeenCalled();
+    expect(fake.write).not.toHaveBeenCalled();
+    expect(fake.del).not.toHaveBeenCalled();
+    expect(execCalls.filter((c) => c.startsWith("rm -f -- "))).toEqual([
+      `rm -f -- '/home/ovo/${deletedRel}'`,
+    ]);
+    expect(execCalls.filter((c) => c.includes("sha256sum -z -- "))).toEqual([
+      `cd '/home/ovo' && sha256sum -z -- '${modifiedRel}'`,
+    ]);
+    expect(execCalls.some((c) => c.includes("__OVO_SIZES__") || c.includes("tar -czf"))).toBe(false);
   });
 
   it("patches only modified same-size files, strips quoted ETags, deletes safely, skips unsafe paths, and avoids unnecessary repack", async () => {
@@ -212,15 +357,15 @@ describe("workspace base tarball + ETag delta patch", () => {
     const rmCalls = env.execCalls.filter((c) => c.startsWith("rm -f -- "));
     expect(rmCalls).toHaveLength(1);
     const rmCmd = rmCalls[0]!;
-    expect(spawnSync("sh", ["-n"], { input: rmCmd, encoding: "utf8" }).status).toBe(0);
-    expect(rmCmd).toContain("'/workspaces/default/dir/old '\\''quoted'\\'' file.md'");
+    expect(spawnSync("sh", ["-n", "-c", rmCmd], { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" }).status).toBe(0);
+    expect(rmCmd).toContain("'/home/ovo/dir/old '\\''quoted'\\'' file.md'");
     expect(rmCmd).not.toContain("/etc/passwd");
     expect(rmCmd).not.toContain("/etc/shadow");
     expect(rmCmd).not.toContain("win");
 
     const deltaLog = infoSpy.mock.calls
       .map((args) => args.join(" "))
-      .find((line) => line.includes("[sandbox-sync] delta pull /workspaces/default:"));
+      .find((line) => line.includes("[sandbox-sync] delta pull /home/ovo:"));
     expect(deltaLog).toBeDefined();
     expect(deltaLog).toContain("baseGen=0");
     expect(deltaLog).toContain("currentGen=1");

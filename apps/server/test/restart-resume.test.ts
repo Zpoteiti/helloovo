@@ -11,6 +11,8 @@ describe("restart auto-resume guardrails", () => {
   it("only auto-resumes interactive runs that were not cancelled", () => {
     expect(isRestartResumeEligible({ triggerSource: "web", cancelRequested: false })).toBe(true);
     expect(isRestartResumeEligible({ triggerSource: "im", cancelRequested: false })).toBe(true);
+    expect(isRestartResumeEligible({ triggerSource: "im", sourceRef: "channel:abc" })).toBe(false);
+    expect(isRestartResumeEligible({ triggerSource: "approval_resume", sourceRef: "channel:abc" })).toBe(false);
     expect(isRestartResumeEligible({ triggerSource: "approval_resume", cancelRequested: false })).toBe(true);
     expect(isRestartResumeEligible({ triggerSource: "web", cancelRequested: true })).toBe(false);
     expect(isRestartResumeEligible({ triggerSource: "cron", cancelRequested: false })).toBe(false);

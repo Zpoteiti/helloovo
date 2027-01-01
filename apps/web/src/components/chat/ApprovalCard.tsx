@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { INTERACTIVE_CHANGES, SETTINGS_FILE } from "@helloovo/shared";
 import { Check, ExternalLink, Eye, EyeOff, KeyRound, Lock, ShieldAlert, X } from "lucide-react";
 import { useI18n } from "../../lib/i18n";
 import { relativeTime } from "../../lib/format";
@@ -63,8 +64,12 @@ function safeAuthUrl(args: Record<string, unknown> | undefined): string | null {
   }
 }
 
-function summarizeArgs(args: Record<string, unknown> | undefined): string {
+function summarizeArgs(args: Record<string, unknown> | undefined, toolName?: string): string {
   if (!args || Object.keys(args).length === 0) return "";
+  if (args.settingsRevision && args.path === SETTINGS_FILE && (toolName === "write_file" || toolName === "edit_file")) {
+    const { path, providerChanges, changedSettings } = args;
+    return JSON.stringify({ path, providerChanges, changedSettings }, null, 2);
+  }
   const cleaned: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(args)) {
     if (INTERNAL_APPROVAL_META_KEYS.has(key)) continue;
@@ -73,7 +78,7 @@ function summarizeArgs(args: Record<string, unknown> | undefined): string {
   if (Object.keys(cleaned).length === 0) return "";
   try {
     const text = JSON.stringify(cleaned, null, 2);
-    return text.length > 1200 ? `${text.slice(0, 1200)}\n…` : text;
+    return text.length > 1200 && !INTERACTIVE_CHANGES.has(toolName ?? "") ? `${text.slice(0, 1200)}\n…` : text;
   } catch {
     return "";
   }
@@ -103,7 +108,7 @@ export function ApprovalCard({
   const [reason, setReason] = useState("");
   const secretFields = resolveSecretFields(approval);
   const approvalArgs = approvalArgsOf(approval);
-  const argsText = summarizeArgs(approvalArgs);
+  const argsText = summarizeArgs(approvalArgs, approval.toolName);
   const authUrl = safeAuthUrl(approvalArgs);
 
   const decide = async (
@@ -174,7 +179,7 @@ export function ApprovalCard({
             ) : null}
           </div>
           {argsText ? (
-            <pre className="mt-2 max-h-40 overflow-auto rounded-lg border border-border/70 bg-bg/50 p-2.5 font-mono text-[11px] leading-relaxed text-muted">
+            <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-border/70 bg-bg/50 p-2.5 font-mono text-[11px] leading-relaxed text-muted">
               {argsText}
             </pre>
           ) : null}
@@ -214,7 +219,7 @@ export function ApprovalCard({
               )}
               {submitting === "approved" ? t("chat.approving") : t("chat.approve")}
             </Button>
-            {secretFields.length === 0 ? (
+            {secretFields.length === 0 && !approvalArgs.settingsRevision && !INTERACTIVE_CHANGES.has(approval.toolName ?? "") ? (
               <Button
                 variant="secondary"
                 size="sm"
@@ -278,8 +283,12 @@ export function ApprovalCard({
         >
           {secretFields.map((field) => {
             const isShown = revealed[field] === true;
+            const destinations = approvalArgs.settingsRevision && approvalArgs.providerChanges;
+            const dest = Array.isArray(destinations) && destinations.find((d) => d?.keyInput === field);
+            const label = dest ? ["API Key", dest.label, dest.orgName ?? t("workspace.personal"), dest.orgId,
+              dest.endpoint ?? dest.provider].filter(Boolean).join(" · ") : secretFieldLabel(field, lang);
             return (
-              <Field key={field} label={secretFieldLabel(field, lang)}>
+              <Field key={field} label={label}>
                 <div className="relative">
                   <Input
                     type={isShown ? "text" : "password"}

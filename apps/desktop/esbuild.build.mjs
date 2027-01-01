@@ -34,7 +34,7 @@ const workspaceSources = {
 const shared = {
   bundle: true,
   platform: "node",
-  target: "node22",
+  target: "node24",
   format: "cjs",
   sourcemap: false,
   logLevel: "info",

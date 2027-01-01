@@ -1,0 +1,1 @@
+ALTER TABLE "model_endpoints" ADD COLUMN "custom_pricing_updated_at" timestamp with time zone;

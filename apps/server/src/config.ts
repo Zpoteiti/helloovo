@@ -64,72 +64,176 @@ const envSchema = z.object({
   LANGFUSE_BASE_URL: optionalString,
   OVO_LANGFUSE_ENVIRONMENT: optionalString,
 
-  OVO_SEARXNG_ENABLED: booleanFromEnv.default(false),
-  OVO_SEARXNG_URL: optionalString,
-
-  OVO_OPENSANDBOX_DOMAIN: optionalString,
   OVO_OPENSANDBOX_NODES: optionalString,
   OVO_OPENSANDBOX_API_KEY: optionalString,
   OVO_OPENSANDBOX_IMAGE: optionalString,
-  OVO_OPENSANDBOX_MAX_ACTIVE: numberFromEnv(1).pipe(z.number().int().min(0)),
-  OVO_OPENSANDBOX_TIMEOUT_SECONDS: numberFromEnv(600).pipe(z.number().int().min(30)),
-  OVO_OPENSANDBOX_WARM_TTL_SECONDS: numberFromEnv(900).pipe(z.number().int().min(0)),
-  OVO_OPENSANDBOX_USE_SERVER_PROXY: optionalString,
-  OVO_OPENSANDBOX_CPU: optionalString,
-  OVO_OPENSANDBOX_MEMORY: optionalString,
+  OVO_OPENSANDBOX_TIMEOUT_SECONDS: numberFromEnv(600).pipe(z.number().int().min(60)),
+  OVO_OPENSANDBOX_WARM_TTL_SECONDS: numberFromEnv(300).pipe(z.number().int().min(0)),
+  OVO_OPENSANDBOX_DAILY_SECONDS: numberFromEnv(0).pipe(z.number().int().min(0).max(8640000)),
+  OVO_OPENSANDBOX_SLEEP_TTL_SECONDS: numberFromEnv(259200).pipe(z.number().int().min(0).max(2592000)),
+  OVO_COMPUTER_DISK_MB: emptyToUndefined(z.coerce.number().int().min(1).max(32768).optional()),
+  OVO_PERSIST_COMPUTER_HOME: booleanFromEnv.optional(),
+  OVO_COMPUTER_HOME_MB: emptyToUndefined(z.coerce.number().int().min(0).max(32768).optional()),
   OVO_OPENSANDBOX_CF_ACCESS_CLIENT_ID: optionalString,
   OVO_OPENSANDBOX_CF_ACCESS_CLIENT_SECRET: optionalString,
 
-  OVO_WORKSPACE_QUOTA_MB: numberFromEnv(500).pipe(z.number().int().min(1)),
-  REDIS_URL: optionalString,
-  OVO_DESKTOP_SERVER_URL: optionalString,
+  OVO_SEARXNG_URL: optionalString,
 
-  OVO_FREE_MODEL_ENABLED: booleanFromEnv.default(false),
-  OVO_FREE_MODEL_LABEL: optionalString,
-  OVO_FREE_MODEL_PROVIDER: z
-    .enum(["openai", "anthropic", "google", "openai_compatible"])
-    .default("openai_compatible"),
-  OVO_FREE_MODEL_BASE_URL: optionalString,
-  OVO_FREE_MODEL_API_KEY: optionalString,
-  OVO_FREE_MODEL_ID: optionalString,
-  OVO_FREE_MODEL_SUPPORTS_VISION: booleanFromEnv.default(false),
-  OVO_FREE_MODEL_CONTEXT_WINDOW: optionalString,
-  OVO_FREE_MODEL_REASONING_LEVELS: optionalString,
-  OVO_FREE_MODEL_DAILY_TOKENS: numberFromEnv(10_000_000).pipe(z.number().int().min(0)),
-  OVO_FREE_MODEL_MAX_CONCURRENCY: numberFromEnv(1).pipe(z.number().int().min(1)),
+  OVO_WORKSPACE_QUOTA_MB: emptyToUndefined(z.coerce.number().int().min(1).optional()),
+  REDIS_URL: optionalString,
+  OVO_REPLICA_ID: optionalString,
+  VAPID_PUBLIC_KEY: optionalString,
+  VAPID_PRIVATE_KEY: optionalString,
+  VAPID_SUBJECT: optionalString,
+
+  OVO_FREE_MODELS: optionalString,
 });
 
 export type RawEnv = z.infer<typeof envSchema>;
+
+export const DEFAULT_OPENSANDBOX_IMAGE = "ghcr.io/zpoteiti/helloovo-sandbox:latest";
+export const DEFAULT_FREE_MODEL_DAILY_TOKENS = 1_000_000;
+export const DEFAULT_FREE_MODEL_MAX_CONCURRENCY = 1;
+
+export type ReasoningTierName =
+  | "none"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
 
 export interface OpenSandboxNodeConfig {
   id: string;
   domain: string;
   apiKey?: string;
   image: string;
+  templateId?: string;
   maxActive: number;
-  timeoutSeconds: number;
-  warmTtlSeconds: number;
-  useServerProxy?: boolean;
+  priority: number;
+  useServerProxy: boolean;
   cpu: string;
   memory: string;
+  disk?: string;
   cfAccessClientId?: string;
   cfAccessClientSecret?: string;
 }
 
+export interface OpenSandboxConfig {
+  dailySeconds: number;
+  sleepTtlSeconds: number;
+  timeoutSeconds: number;
+  warmTtlSeconds: number;
+  maxActive: number;
+  nodes: OpenSandboxNodeConfig[];
+}
+
+export interface FreeModelConfig {
+  id: string;
+  supportsVision: boolean;
+  contextWindow: number | null;
+  reasoningLevels: ReasoningTierName[] | null;
+  dailyTokens: number;
+  maxConcurrency: number;
+}
+
+export interface FreeProviderConfig {
+  id: string;
+  label: string;
+  provider: "openai" | "anthropic" | "google" | "openai_compatible";
+  baseUrl: string | null;
+  apiKey: string;
+  models: FreeModelConfig[];
+}
+
+const NODE_ID_RE = /^[a-zA-Z0-9._-]+$/;
+
 const openSandboxNodeEnvSchema = z.object({
-  id: z.string().min(1).max(64),
-  domain: z.string().min(1),
+  id: z.string().trim().min(1).max(64).regex(NODE_ID_RE, "must match [a-zA-Z0-9._-]+"),
+  domain: z
+    .string()
+    .trim()
+    .min(1)
+    .refine((value) => {
+      try {
+        const u = new URL(value);
+        return u.protocol === "http:" || u.protocol === "https:";
+      } catch {
+        return false;
+      }
+    }, "must be a valid http:// or https:// URL"),
   apiKey: z.string().min(1).optional(),
   image: z.string().min(1).optional(),
-  maxActive: z.number().int().min(0).optional(),
-  timeoutSeconds: z.number().int().min(30).optional(),
-  warmTtlSeconds: z.number().int().min(0).optional(),
+  templateId: z.string().trim().min(1).max(128).regex(NODE_ID_RE).optional(),
+  maxActive: z.number().int().min(1).default(1),
+  priority: z.number().int().min(0).default(0),
   useServerProxy: z.boolean().optional(),
   cpu: z.string().min(1).optional(),
   memory: z.string().min(1).optional(),
+  disk: z.string().regex(/^[1-9][0-9]{0,5}(Mi|Gi)$/, "use a positive writable layer size such as 6Gi").optional(),
   cfAccessClientId: z.string().min(1).optional(),
   cfAccessClientSecret: z.string().min(1).optional(),
+}).refine(node => !node.templateId || !(node.image || node.cpu || node.memory || node.disk), {
+  message: "A Fast Sandbox template defines its image, cpu, memory and disk. Omit these node overrides.",
+}).refine(node => !node.templateId || !node.useServerProxy, {
+  message: "A Fast Sandbox template requires direct connectivity to the signed ingress endpoint.",
 });
+
+const reasoningTierSchema = z.enum([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+const freeModelItemSchema = z.object({
+  id: z.string().trim().min(1).max(200),
+  supportsVision: z.boolean().default(false),
+  contextWindow: z.number().int().positive().max(10_000_000).nullable().default(null),
+  reasoningLevels: z
+    .array(reasoningTierSchema)
+    .transform((items) => (items.length > 0 ? Array.from(new Set(items)) : null))
+    .nullable()
+    .default(null),
+  dailyTokens: z.number().int().min(0).default(DEFAULT_FREE_MODEL_DAILY_TOKENS),
+  maxConcurrency: z.number().int().min(0).default(DEFAULT_FREE_MODEL_MAX_CONCURRENCY),
+});
+
+const freeProviderEnvSchema = z
+  .object({
+    id: z.string().trim().min(1).max(64).regex(NODE_ID_RE, "must match [a-zA-Z0-9._-]+"),
+    label: z.string().trim().min(1).max(80).default("OvO Free"),
+    provider: z
+      .enum(["openai", "anthropic", "google", "openai_compatible"])
+      .default("openai_compatible"),
+    baseUrl: z.string().trim().url().nullable().default(null),
+    apiKey: z.string().trim().min(1),
+    models: z.array(freeModelItemSchema).min(1),
+  })
+  .superRefine((val, ctx) => {
+    if (val.provider === "openai_compatible" && !val.baseUrl) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["baseUrl"],
+        message: "baseUrl is required when provider is openai_compatible",
+      });
+    }
+    const seenModels = new Set<string>();
+    for (const [idx, model] of val.models.entries()) {
+      if (seenModels.has(model.id)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["models", idx, "id"],
+          message: `duplicate model id "${model.id}"`,
+        });
+      }
+      seenModels.add(model.id);
+    }
+  });
 
 export interface AppConfig {
   nodeEnv: "development" | "test" | "production";
@@ -166,29 +270,21 @@ export interface AppConfig {
     environment: string;
   };
   searxng: {
-    enabled: boolean;
     url?: string;
   };
-  openSandbox?: OpenSandboxNodeConfig & {
-    nodes?: OpenSandboxNodeConfig[];
-  };
+  openSandbox?: OpenSandboxConfig;
+  /** One owner budget for files and the current published personal environment. */
   workspaceQuotaBytes: number;
+  persistComputerHome: boolean;
   redisUrl?: string;
-  desktopServerUrl: string;
-  freeModel?: {
-    label: string;
-    provider: "openai" | "anthropic" | "google" | "openai_compatible";
-    baseUrl: string | null;
-    apiKey: string;
-    modelId: string;
-    supportsVision: boolean;
-    contextWindow: number | null;
-    reasoningLevels: Array<
-      "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-    > | null;
-    dailyTokens: number;
-    maxConcurrency: number;
+  replicaId?: string;
+  vapid: {
+    publicKey?: string;
+    privateKey?: string;
+    subject?: string;
   };
+  desktopServerUrl: string;
+  freeModels: FreeProviderConfig[];
 }
 
 function parseBaseUrl(value: string | undefined, port: number): string {
@@ -207,6 +303,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     throw new Error(`Invalid server configuration: ${details}`);
   }
   const raw = parsed.data;
+  // Older deployments may have configured one or both limits. Keep the
+  // larger explicit allocation as a single pool until the new setting is set.
+  const diskMiB = raw.OVO_COMPUTER_DISK_MB ??
+    (Math.max(raw.OVO_WORKSPACE_QUOTA_MB ?? 0, raw.OVO_COMPUTER_HOME_MB ?? 0) || 2048);
   const publicBaseUrl = parseBaseUrl(raw.OVO_PUBLIC_BASE_URL, raw.PORT);
   const isProduction = raw.NODE_ENV === "production";
 
@@ -226,85 +326,57 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         }
       : undefined;
 
-  const defaultUseServerProxy =
-    raw.OVO_OPENSANDBOX_USE_SERVER_PROXY !== undefined
-      ? ["1", "true", "yes", "on"].includes(
-          raw.OVO_OPENSANDBOX_USE_SERVER_PROXY.trim().toLowerCase(),
-        )
-      : undefined;
-
   const parseSandboxNodes = (): OpenSandboxNodeConfig[] => {
-    if (raw.OVO_OPENSANDBOX_NODES) {
-      let decoded: unknown;
-      try {
-        decoded = JSON.parse(raw.OVO_OPENSANDBOX_NODES);
-      } catch {
-        throw new Error("Invalid OVO_OPENSANDBOX_NODES: must be valid JSON array");
-      }
-      const checked = z.array(openSandboxNodeEnvSchema).min(1).safeParse(decoded);
-      if (!checked.success) {
-        const msg = checked.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ");
-        throw new Error(`Invalid OVO_OPENSANDBOX_NODES: ${msg}`);
-      }
-      const seenIds = new Set<string>();
-      return checked.data.map((item) => {
-        if (seenIds.has(item.id)) {
-          throw new Error(`Invalid OVO_OPENSANDBOX_NODES: duplicate node id "${item.id}"`);
-        }
-        seenIds.add(item.id);
-        return {
-          id: item.id,
-          domain: item.domain,
-          apiKey: item.apiKey ?? raw.OVO_OPENSANDBOX_API_KEY,
-          image: item.image ?? raw.OVO_OPENSANDBOX_IMAGE ?? "ubuntu:24.04",
-          maxActive: item.maxActive ?? raw.OVO_OPENSANDBOX_MAX_ACTIVE,
-          timeoutSeconds: item.timeoutSeconds ?? raw.OVO_OPENSANDBOX_TIMEOUT_SECONDS,
-          warmTtlSeconds: item.warmTtlSeconds ?? raw.OVO_OPENSANDBOX_WARM_TTL_SECONDS,
-          useServerProxy:
-            item.useServerProxy ??
-            defaultUseServerProxy ??
-            item.domain.trim().toLowerCase().startsWith("https://"),
-          cpu: item.cpu ?? raw.OVO_OPENSANDBOX_CPU ?? "1",
-          memory: item.memory ?? raw.OVO_OPENSANDBOX_MEMORY ?? "1Gi",
-          cfAccessClientId: item.cfAccessClientId ?? raw.OVO_OPENSANDBOX_CF_ACCESS_CLIENT_ID,
-          cfAccessClientSecret:
-            item.cfAccessClientSecret ?? raw.OVO_OPENSANDBOX_CF_ACCESS_CLIENT_SECRET,
-        };
-      });
+    if (!raw.OVO_OPENSANDBOX_NODES) return [];
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(raw.OVO_OPENSANDBOX_NODES);
+    } catch {
+      throw new Error("Invalid OVO_OPENSANDBOX_NODES: must be valid JSON array");
     }
-    if (!raw.OVO_OPENSANDBOX_DOMAIN) return [];
-    return [
-      {
-        id: "default",
-        domain: raw.OVO_OPENSANDBOX_DOMAIN,
-        apiKey: raw.OVO_OPENSANDBOX_API_KEY,
-        image: raw.OVO_OPENSANDBOX_IMAGE ?? "ubuntu:24.04",
-        maxActive: raw.OVO_OPENSANDBOX_MAX_ACTIVE,
-        timeoutSeconds: raw.OVO_OPENSANDBOX_TIMEOUT_SECONDS,
-        warmTtlSeconds: raw.OVO_OPENSANDBOX_WARM_TTL_SECONDS,
+    const checked = z.array(openSandboxNodeEnvSchema).min(1).safeParse(decoded);
+    if (!checked.success) {
+      const msg = checked.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ");
+      throw new Error(`Invalid OVO_OPENSANDBOX_NODES: ${msg}`);
+    }
+    const seenIds = new Set<string>();
+    return checked.data.map((item) => {
+      if (seenIds.has(item.id)) {
+        throw new Error(`Invalid OVO_OPENSANDBOX_NODES: duplicate node id "${item.id}"`);
+      }
+      seenIds.add(item.id);
+      return {
+        id: item.id,
+        domain: item.domain,
+        apiKey: item.apiKey ?? raw.OVO_OPENSANDBOX_API_KEY,
+        image: item.image ?? raw.OVO_OPENSANDBOX_IMAGE ?? DEFAULT_OPENSANDBOX_IMAGE,
+        ...(item.templateId && { templateId: item.templateId }),
+        maxActive: item.maxActive,
+        priority: item.priority,
         useServerProxy:
-          defaultUseServerProxy ??
-          raw.OVO_OPENSANDBOX_DOMAIN.trim().toLowerCase().startsWith("https://"),
-        cpu: raw.OVO_OPENSANDBOX_CPU ?? "1",
-        memory: raw.OVO_OPENSANDBOX_MEMORY ?? "1Gi",
-        cfAccessClientId: raw.OVO_OPENSANDBOX_CF_ACCESS_CLIENT_ID,
-        cfAccessClientSecret: raw.OVO_OPENSANDBOX_CF_ACCESS_CLIENT_SECRET,
-      },
-    ];
+          item.useServerProxy ?? (!item.templateId && item.domain.toLowerCase().startsWith("https://")),
+        cpu: item.cpu ?? "1",
+        memory: item.memory ?? "1Gi",
+        ...(item.disk && { disk: item.disk }),
+        cfAccessClientId: item.cfAccessClientId ?? raw.OVO_OPENSANDBOX_CF_ACCESS_CLIENT_ID,
+        cfAccessClientSecret:
+          item.cfAccessClientSecret ?? raw.OVO_OPENSANDBOX_CF_ACCESS_CLIENT_SECRET,
+      };
+    });
   };
 
   const sandboxNodes = parseSandboxNodes();
-  const primarySandbox = sandboxNodes[0];
-  const totalMaxActive = sandboxNodes.some((n) => n.maxActive <= 0)
-    ? 0
-    : sandboxNodes.reduce((sum, n) => sum + n.maxActive, 0);
-  const openSandbox = primarySandbox
-    ? {
-        ...primarySandbox,
-        maxActive: totalMaxActive,
-        nodes: sandboxNodes,
-      }
-    : undefined;
+  const openSandbox: OpenSandboxConfig | undefined =
+    sandboxNodes.length > 0
+      ? {
+          timeoutSeconds: raw.OVO_OPENSANDBOX_TIMEOUT_SECONDS,
+          warmTtlSeconds: raw.OVO_OPENSANDBOX_WARM_TTL_SECONDS,
+          dailySeconds: raw.OVO_OPENSANDBOX_DAILY_SECONDS,
+          sleepTtlSeconds: raw.OVO_OPENSANDBOX_SLEEP_TTL_SECONDS,
+          maxActive: sandboxNodes.reduce((sum, n) => sum + n.maxActive, 0),
+          nodes: sandboxNodes,
+        }
+      : undefined;
 
   const google =
     raw.GOOGLE_CLIENT_ID && raw.GOOGLE_CLIENT_SECRET
@@ -327,47 +399,29 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     );
   }
 
-  const VALID_REASONING_TIERS = new Set([
-    "none",
-    "minimal",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-  ]);
-  const freeModel = (() => {
-    if (!raw.OVO_FREE_MODEL_ENABLED) return undefined;
-    if (!raw.OVO_FREE_MODEL_API_KEY || !raw.OVO_FREE_MODEL_ID) return undefined;
-    if (
-      raw.OVO_FREE_MODEL_PROVIDER === "openai_compatible" &&
-      !raw.OVO_FREE_MODEL_BASE_URL
-    ) {
-      return undefined;
+  const parseFreeModels = (): FreeProviderConfig[] => {
+    if (!raw.OVO_FREE_MODELS) return [];
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(raw.OVO_FREE_MODELS);
+    } catch {
+      throw new Error("Invalid OVO_FREE_MODELS: must be valid JSON array");
     }
-    const parsedCtx = raw.OVO_FREE_MODEL_CONTEXT_WINDOW
-      ? Number.parseInt(raw.OVO_FREE_MODEL_CONTEXT_WINDOW, 10)
-      : NaN;
-    const levels = raw.OVO_FREE_MODEL_REASONING_LEVELS
-      ? raw.OVO_FREE_MODEL_REASONING_LEVELS.split(",")
-          .map((item) => item.trim().toLowerCase())
-          .filter((item): item is "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" =>
-            VALID_REASONING_TIERS.has(item),
-          )
-      : [];
-    return {
-      label: raw.OVO_FREE_MODEL_LABEL ?? "OvO Free",
-      provider: raw.OVO_FREE_MODEL_PROVIDER,
-      baseUrl: raw.OVO_FREE_MODEL_BASE_URL ?? null,
-      apiKey: raw.OVO_FREE_MODEL_API_KEY,
-      modelId: raw.OVO_FREE_MODEL_ID,
-      supportsVision: raw.OVO_FREE_MODEL_SUPPORTS_VISION,
-      contextWindow: Number.isFinite(parsedCtx) && parsedCtx > 0 ? parsedCtx : null,
-      reasoningLevels: levels.length > 0 ? Array.from(new Set(levels)) : null,
-      dailyTokens: raw.OVO_FREE_MODEL_DAILY_TOKENS,
-      maxConcurrency: raw.OVO_FREE_MODEL_MAX_CONCURRENCY,
-    };
-  })();
+    const checked = z.array(freeProviderEnvSchema).safeParse(decoded);
+    if (!checked.success) {
+      const msg = checked.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ");
+      throw new Error(`Invalid OVO_FREE_MODELS: ${msg}`);
+    }
+    const seenIds = new Set<string>();
+    return checked.data.map((item) => {
+      if (seenIds.has(item.id)) {
+        throw new Error(`Invalid OVO_FREE_MODELS: duplicate provider id "${item.id}"`);
+      }
+      seenIds.add(item.id);
+      return item;
+    });
+  };
+  const freeModels = parseFreeModels();
 
   return {
     nodeEnv: raw.NODE_ENV,
@@ -397,17 +451,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     },
     langfuse,
     searxng: {
-      enabled: raw.OVO_SEARXNG_ENABLED,
       url: raw.OVO_SEARXNG_URL,
     },
     openSandbox,
-    workspaceQuotaBytes: raw.OVO_WORKSPACE_QUOTA_MB * 1024 * 1024,
+    workspaceQuotaBytes: diskMiB * 1024 * 1024,
+    persistComputerHome: raw.OVO_PERSIST_COMPUTER_HOME ?? (raw.OVO_COMPUTER_HOME_MB !== 0),
     redisUrl: raw.REDIS_URL,
-    desktopServerUrl: parseBaseUrl(
-      raw.OVO_DESKTOP_SERVER_URL ?? raw.OVO_PUBLIC_BASE_URL,
-      raw.PORT,
-    ),
-    freeModel,
+    replicaId: raw.OVO_REPLICA_ID,
+    vapid: {
+      publicKey: raw.VAPID_PUBLIC_KEY,
+      privateKey: raw.VAPID_PRIVATE_KEY,
+      subject: raw.VAPID_SUBJECT,
+    },
+    desktopServerUrl: publicBaseUrl,
+    freeModels,
   };
 }
 

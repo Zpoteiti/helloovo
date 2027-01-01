@@ -26,6 +26,10 @@ export function buildCobrowserToolbarHtml(): string {
   button:disabled { opacity: 0.45; cursor: default; }
   #pause { border-color: #b45309; color: #fde68a; background: #3b2408; }
   #resume { border-color: #0f766e; color: #99f6e4; background: #0b2b29; }
+  #external { max-width: 50%; text-overflow: ellipsis; overflow: hidden; }
+  #bar:has(.sign-in) .brand { display: none; }
+  #bar:has(.sign-in) #status { white-space: normal; line-height: 12px; max-height: 24px; }
+  #external.sign-in { color: #99f6e4; background: #0b2b29; border-color: #0f766e; }
   #collapse { border-color: #475569; }
   #tabs { flex: 1 1 auto; display: flex; align-items: center; gap: 4px; overflow-x: auto; overflow-y: hidden; min-width: 0; }
   .tab { display: inline-flex; align-items: center; gap: 4px; max-width: 170px; min-width: 60px; height: 24px; padding: 0 5px 0 8px; border: 1px solid #334155; border-radius: 7px; background: #141c21; color: #94a3b8; font-size: 11px; cursor: pointer; flex: 0 0 auto; }
@@ -37,13 +41,24 @@ export function buildCobrowserToolbarHtml(): string {
   #status { flex: 1 1 auto; min-width: 0; font-size: 10px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #status.alert { color: #fca5a5; font-weight: 700; }
   #status.human { color: #fde68a; font-weight: 700; }
+  /* Keep both controls reachable at the minimum 15% panel width. */
+  @media (max-width: 320px) { .brand { display: none; } }
+  @media (max-width: 350px) {
+    #bar:has(.sign-in) #back, #bar:has(.sign-in) #forward, #bar:has(.sign-in) #reload { display: none; }
+    #bar:has(.sign-in) button { padding-inline: 4px; }
+  }
+  @media (max-width: 180px) {
+    #bar { padding-inline: 3px; }
+    .row { gap: 2px; }
+    button { font-size: 10px; padding-inline: 3px; }
+  }
 </style>
 </head>
 <body>
   <div id="bar">
     <div class="row">
       <span class="brand">helloovo · Co-Browser</span>
-      <span id="status">Ready</span>
+      <span id="status" role="status">Ready</span>
       <button id="pause" type="button" title="Pause agent control and take over">Pause</button>
       <button id="resume" type="button" title="Hand control back to the agent" hidden>Resume</button>
       <button id="collapse" type="button" title="Collapse Co-Browser">Collapse</button>
@@ -54,6 +69,7 @@ export function buildCobrowserToolbarHtml(): string {
       <button id="reload" type="button" title="Reload">⟳</button>
       <input id="url" type="text" spellcheck="false" autocomplete="off" placeholder="https://…" />
       <button id="go" type="button">Go</button>
+      <button id="external" type="button" title="Open in system browser" disabled>↗</button>
     </div>
     <div class="row">
       <div id="tabs"></div>
@@ -72,16 +88,24 @@ export function buildCobrowserToolbarHtml(): string {
     var pauseBtn = document.getElementById("pause");
     var collapseBtn = document.getElementById("collapse");
     var reloadBtn = document.getElementById("reload");
+    var external = document.getElementById("external");
+    var zh = /^zh/i.test(window.navigator && window.navigator.language);
     var goBtn = document.getElementById("go");
     var newTabBtn = document.getElementById("new-tab");
     var state = { tabs: [], activeTabId: null, visible: true, takeover: "cooperative", agentLabel: null, takeoverDetail: null };
 
+    function showError(method, err) {
+      console.warn("Co-Browser toolbar action failed", method, err);
+      statusEl.className = "alert";
+      statusEl.textContent = method === "cobrowserSetVisible" ? "Unable to collapse. Try again." : "Browser action failed.";
+    }
+
     function call(method) {
-      if (!api || typeof api[method] !== "function") return;
       try {
+        if (!api || typeof api[method] !== "function") throw new Error("Desktop bridge unavailable");
         var result = api[method].apply(api, Array.prototype.slice.call(arguments, 1));
-        if (result && typeof result.then === "function") result.then(render).catch(function () {});
-      } catch (err) {}
+        if (result && typeof result.then === "function") result.then(render).catch(function (err) { showError(method, err); });
+      } catch (err) { showError(method, err); }
     }
 
     function render(next) {
@@ -95,11 +119,19 @@ export function buildCobrowserToolbarHtml(): string {
       }
       backBtn.disabled = !(active && active.canGoBack);
       forwardBtn.disabled = !(active && active.canGoForward);
+      var signIn = active && active.signInSite;
+      external.disabled = !signIn && !(active && /^https?:/i.test(active.url));
+      external.textContent = signIn ? (zh ? "系统浏览器登录 ↗" : "Sign in externally ↗") : "↗";
+      external.className = signIn ? "sign-in" : "";
+      external.title = (zh ? "在系统浏览器打开" : "Open in system browser") + (signIn ? " · " + signIn : "");
       var human = state.takeover === "human_takeover";
       resumeBtn.hidden = !human;
       pauseBtn.hidden = human;
       statusEl.className = human ? "human" : "";
-      if (state.agentLabel) {
+      if (signIn) {
+        statusEl.textContent = zh ? "Google 登录状态只保留在系统浏览器" : "Google sign-in stays in your system browser";
+        if (document.activeElement !== urlEl) urlEl.value = signIn;
+      } else if (state.agentLabel) {
         statusEl.textContent = "Agent: " + state.agentLabel;
       } else if (human) {
         statusEl.textContent = "Paused — " + (state.takeoverDetail || state.takeoverReason || "human control");
@@ -110,15 +142,17 @@ export function buildCobrowserToolbarHtml(): string {
       } else {
         statusEl.textContent = "No active tab";
       }
+      statusEl.title = signIn ? statusEl.textContent : "";
       tabsEl.textContent = "";
       for (var j = 0; j < state.tabs.length; j += 1) {
         var tab = state.tabs[j];
         var tabEl = document.createElement("div");
         tabEl.className = "tab" + (tab.active ? " active" : "");
-        tabEl.title = (tab.title || tab.url || tab.id);
+        var tabLabel = tab.signInSite || tab.title || (tab.url !== "about:blank" && tab.url) || (zh ? "新标签页" : "New tab");
+        tabEl.title = tabLabel;
         var titleEl = document.createElement("span");
         titleEl.className = "tab-title";
-        titleEl.textContent = (tab.title || tab.url || "New tab").slice(0, 80);
+        titleEl.textContent = tabLabel.slice(0, 80);
         var closeEl = document.createElement("button");
         closeEl.type = "button";
         closeEl.className = "tab-close";
@@ -146,6 +180,8 @@ export function buildCobrowserToolbarHtml(): string {
     backBtn.addEventListener("click", function () { call("cobrowserGoBack"); });
     forwardBtn.addEventListener("click", function () { call("cobrowserGoForward"); });
     reloadBtn.addEventListener("click", function () { call("cobrowserReload"); });
+    urlEl.addEventListener("focus", function () { urlEl.select(); });
+    external.addEventListener("click", function () { call("cobrowserOpenExternal"); });
     goBtn.addEventListener("click", navigateFromInput);
     urlEl.addEventListener("keydown", function (ev) {
       if (ev.key === "Enter") { ev.preventDefault(); navigateFromInput(); }
@@ -153,7 +189,7 @@ export function buildCobrowserToolbarHtml(): string {
     newTabBtn.addEventListener("click", function () { call("cobrowserTabOpen", ""); });
 
     if (api) {
-      if (typeof api.cobrowserState === "function") api.cobrowserState().then(render).catch(function () {});
+      if (typeof api.cobrowserState === "function") call("cobrowserState");
       if (typeof api.onCoBrowserStatus === "function") {
         api.onCoBrowserStatus(function (next) { render(next); });
       }

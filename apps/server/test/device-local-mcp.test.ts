@@ -59,7 +59,7 @@ describe("device local MCP gateway integration", () => {
       deviceId: "dev-1",
       userId: "user-1",
       ownerName: "alice",
-      name: "xiaoshu",
+      name: "lab-pc",
       client: { callTool } as never,
       transport: {} as never,
       tools: [
@@ -116,7 +116,7 @@ describe("device local MCP gateway integration", () => {
   it("extracts HITL secretKeys for device-local ovo_mcp_add/update", () => {
     expect(
       getSelfConfigSecretFields("ovo_mcp_add", {
-        targetDevice: "xiaoshu",
+        targetDevice: "lab-pc",
         name: "github",
         transport: "stdio",
         secretKeys: ["GITHUB_TOKEN", "bad key!", "API_KEY"],

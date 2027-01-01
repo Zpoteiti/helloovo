@@ -1,44 +1,29 @@
 import { useMemo } from "react";
 import { formatCompactNumber, formatCost, formatDate } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
-import type { HeatmapDay } from "../../lib/types";
+import type { UsageDay } from "@helloovo/shared";
 import { cn } from "../ui";
-
-function toDateKey(date: Date): string {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-}
 
 export function UsageHeatmap({
   data,
   days,
 }: {
-  data: HeatmapDay[];
+  data: UsageDay[];
   days: number;
 }) {
   const { t, lang } = useI18n();
 
   const { cells, maxTokens } = useMemo(() => {
-    const byDate = new Map<string, HeatmapDay>();
-    for (const day of data) {
-      const key = (day.date || "").slice(0, 10);
-      if (key) byDate.set(key, day);
-    }
+    const byDate = new Map(data.map((day) => [day.date, day]));
     const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const list: Array<{ key: string; day: HeatmapDay | undefined; tokens: number }> = [];
+    const list: Array<{ key: string; day: UsageDay | undefined; tokens: number }> = [];
     let max = 0;
     for (let i = days - 1; i >= 0; i -= 1) {
       const date = new Date(today);
-      date.setDate(today.getDate() - i);
-      const key = toDateKey(date);
+      date.setUTCDate(today.getUTCDate() - i);
+      const key = date.toISOString().slice(0, 10);
       const day = byDate.get(key);
-      const tokens =
-        day?.tokens ??
-        day?.value ??
-        (day?.inputTokens ?? 0) + (day?.outputTokens ?? 0);
+      const tokens = day ? day.inputTokens + day.outputTokens : 0;
       if (tokens > max) max = tokens;
       list.push({ key, day, tokens });
     }
@@ -77,7 +62,7 @@ export function UsageHeatmap({
             const level = levelOf(cell.tokens);
             const cost = cell.day?.costUsd ?? 0;
             const title = t("usage.heatmapTooltip", {
-              date: formatDate(`${cell.key}T00:00:00`, null, lang),
+              date: formatDate(cell.key, "UTC", lang),
               tokens: formatCompactNumber(cell.tokens),
               cost: formatCost(cost),
             });

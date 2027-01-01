@@ -300,11 +300,44 @@ export interface ServerHandshakeLike {
   nonce: string;
 }
 
+const verificationCodes = new Set([
+  "server_fingerprint_mismatch", "invalid_server_signature", "invalid_server_nonce", "invalid_server_fingerprint",
+]);
+
+export function isSecurityError(err: unknown): err is { code: string; presentedFingerprint?: unknown } {
+  return !!err && typeof err === "object" && "code" in err && typeof err.code === "string" && verificationCodes.has(err.code);
+}
+
+export class HandshakeVerificationError extends Error {
+  constructor(
+    cause: unknown,
+    readonly presentedFingerprint: string | null,
+    readonly pinnedFingerprint: string | null,
+  ) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = "HandshakeVerificationError";
+    this.code = isSecurityError(cause) ? cause.code : "invalid_server_signature";
+  }
+  readonly code: string;
+}
+
 /**
  * Verify the server's Ed25519 handshake signature over the anti-replay challenge
  * payload and enforce TOFU pinning. Returns the canonical fingerprint to persist on first contact.
  */
 export function verifyServerHandshake(
+  ack: ServerHandshakeLike,
+  pinnedFingerprint?: string | null,
+  expectedNonce?: string,
+): { fingerprint: string } {
+  try {
+    return checkServerHandshake(ack, pinnedFingerprint, expectedNonce);
+  } catch (err) {
+    throw new HandshakeVerificationError(err, ack.serverFingerprint ?? null, pinnedFingerprint ?? null);
+  }
+}
+
+function checkServerHandshake(
   ack: ServerHandshakeLike,
   pinnedFingerprint?: string | null,
   expectedNonce?: string,

@@ -1,9 +1,5 @@
-import { and, eq } from "drizzle-orm";
 import type { TriggerSource } from "@helloovo/shared";
-import { db } from "../db/index.js";
-import { mcpServers, members } from "../db/schema.js";
 import { appendMessage, findConversationById } from "../db/conversation-repo.js";
-import { decryptAtRest } from "../lib/crypto.js";
 import { cloudMcpHub } from "../mcp/cloud-hub.js";
 import {
   listAccessibleMcpServers,
@@ -15,15 +11,18 @@ import {
   getDeviceLocalMcpRoute,
   getOnlineDeviceSnapshot,
   listDeviceTools,
-  resolveConnectedDevice,
+  INTERNAL_DEVICE_RPC_TOOLS,
 } from "../mcp/device-gateway.js";
-import { listAccessibleDeviceIds } from "../security/access.js";
+import { AccessDeniedError } from "../security/access.js";
+import { checkDevice, deviceGrants, selectDevice } from "./device-target.js";
+import { searchCloudToolsForUser } from "./run-resources.js";
+import { scoreToolSearchMatch } from "./tool-search.js";
 import { workspaceStorage } from "../storage/index.js";
 import {
   READ_CHANNEL_ATTACHMENT_TOOL,
   readChannelAttachment,
 } from "../channels/attachments.js";
-import { callSelfConfigTool, isSelfConfigTool } from "./self-tools.js";
+import { callSelfConfigTool, isSelfConfigTool, searchSelfConfigTools } from "./self-tools.js";
 import type { ToolContext } from "./tools.js";
 
 /** Whether a run trigger executes without a human interactively watching the session. */
@@ -93,10 +92,8 @@ interface SharedToolCallbacksOptions {
   userId: string;
   conversationId: string;
   isGroupChannel?: boolean;
-  /** Optional override for durable approval resume secret decryption. */
-  resolveSelfConfigSecrets?: (
-    secretValues?: Record<string, string>,
-  ) => Promise<Record<string, string> | undefined>;
+  isChannel?: boolean;
+  boundOnly?: boolean;
   /** Optional hook invoked after workspace create/share/delete mutates accessible mounts. */
   onWorkspacesChanged?: () => Promise<void>;
 }
@@ -110,51 +107,69 @@ export function createSharedToolCallbacks(
   opts: SharedToolCallbacksOptions,
 ): Pick<
   ToolContext,
-  "callDeviceBuiltin" | "resolveMcpTool" | "mcpCallTool" | "sendExternalMessage"
+  "bindDevice" | "callDeviceBuiltin" | "mcpSearchTools" | "resolveMcpTool" | "mcpCallTool" | "sendExternalMessage"
 > {
   const { userId, conversationId, isGroupChannel = false } = opts;
 
+  const privateOnly = () => {
+    if (isGroupChannel) throw new AccessDeniedError("Private devices and connections are unavailable in group chats.");
+  };
   return {
-    callDeviceBuiltin: async (targetDevice, toolName, args) => {
-      const allowedDeviceIds = await listAccessibleDeviceIds(userId);
-      const resolved = resolveConnectedDevice(targetDevice, allowedDeviceIds, userId);
-      if (resolved.status === "ambiguous") {
-        throw createAmbiguousDeviceError(targetDevice, resolved.candidates);
-      }
-      if (resolved.status !== "ok") {
-        throw Object.assign(
-          new Error(`Device "${targetDevice}" is offline or not accessible`),
-          { code: "device_offline" },
-        );
-      }
-      return callDeviceTool(resolved.device.deviceId, toolName, args);
+    bindDevice: async (selector, operation) => {
+      privateOnly();
+      return selectDevice(await deviceGrants(userId), userId, selector, operation, opts.boundOnly).binding;
     },
-
+    callDeviceBuiltin: async (target, toolName, args) => {
+      privateOnly();
+      const device = await checkDevice(userId, target, toolName);
+      return callDeviceTool(device.id, toolName, args, device.ownerUserId);
+    },
+    mcpSearchTools: async (query, target) => {
+      const attachment = READ_CHANNEL_ATTACHMENT_TOOL;
+      const channel = opts.isChannel && scoreToolSearchMatch(attachment.name + " " + attachment.description, query) > 0
+        ? [attachment] : [];
+      if (isGroupChannel) return channel;
+      const grants = await deviceGrants(userId);
+      const id = target ? selectDevice(grants, userId, target, "mcp").id : undefined;
+      const allowed = new Set(grants.filter((g) => g.role === "admin" || g.role === "operator").map((g) => g.id));
+      const local = (await listDeviceTools(query, id, allowed, userId)).map((tool) => ({
+        name: tool.qualifiedName, description: tool.description, inputSchema: tool.inputSchema,
+        deviceId: tool.deviceId, deviceName: tool.deviceName, ownerName: tool.ownerName,
+      }));
+      return target ? local : [
+        ...searchSelfConfigTools(query), ...channel, ...local, ...await searchCloudToolsForUser(userId, query),
+      ];
+    },
     resolveMcpTool: async (toolName, targetDevice) => {
-      const allowedDeviceIds = await listAccessibleDeviceIds(userId);
-      if (targetDevice) {
-        const resolved = resolveConnectedDevice(targetDevice, allowedDeviceIds, userId);
-        if (resolved.status === "ambiguous") {
-          throw createAmbiguousDeviceError(targetDevice, resolved.candidates);
-        }
-        if (resolved.status === "ok") {
-          const deviceTools = await listDeviceTools(
-            undefined,
-            resolved.device.deviceId,
-            allowedDeviceIds,
-            userId,
-          );
-          const match = deviceTools.find(
-            (tool) => tool.qualifiedName === toolName || tool.name === toolName,
-          );
-          if (match) {
-            return { toolName: match.name, targetDevice: resolved.device.deviceId };
-          }
-        }
-        return { toolName, targetDevice };
+      if (isSelfConfigTool(toolName) || toolName === READ_CHANNEL_ATTACHMENT_TOOL.name) {
+        if (targetDevice) throw new AccessDeniedError("This tool has no device target.");
+        return null;
       }
-      const matched = await matchDeviceTool(userId, toolName, allowedDeviceIds);
-      return matched ? { toolName: matched.name, targetDevice: matched.deviceId } : null;
+      privateOnly();
+      // Never turn an approved remote MCP call into a local one when a
+      // matching device has connected during the wait.
+      if (opts.boundOnly && !targetDevice) return null;
+      const grants = await deviceGrants(userId);
+      const allowed = new Set(grants.map((g) => g.id));
+      // Handle qualified exec before scanning. Never forward hidden agent RPCs.
+      if (toolName.endsWith("__exec") && !opts.boundOnly) {
+        const device = selectDevice(grants, userId, toolName.slice(0, -6), "exec");
+        if (targetDevice && selectDevice(grants, userId, targetDevice, "exec").id !== device.id) {
+          throw new AccessDeniedError("Device target differs from the qualified tool.");
+        }
+        return { toolName: "exec", targetDevice: device.binding };
+      }
+      if (targetDevice) {
+        const device = selectDevice(grants, userId, targetDevice, "mcp", opts.boundOnly);
+        const catalog = await listDeviceTools(undefined, device.id, allowed, userId);
+        const match = catalog.find((t) => t.name === toolName || t.qualifiedName === toolName ||
+          t.ownerName + "/" + t.deviceName + "__" + t.name === toolName);
+        if (!match && toolName !== "exec") throw new AccessDeniedError("Tool unavailable on selected device.");
+        return { toolName: match?.name ?? "exec", targetDevice: device.binding };
+      }
+      const matched = await matchDeviceTool(userId, toolName, allowed);
+      if (!matched) return null;
+      return { toolName: matched.name, targetDevice: selectDevice(grants, userId, matched.deviceId, "mcp").binding };
     },
 
     mcpCallTool: async (toolName, args, targetDevice, secretValues) => {
@@ -168,15 +183,12 @@ export function createSharedToolCallbacks(
             },
           };
         }
-        const resolvedSecrets = opts.resolveSelfConfigSecrets
-          ? await opts.resolveSelfConfigSecrets(secretValues)
-          : secretValues;
-        const result = await callSelfConfigTool(userId, toolName, args, resolvedSecrets, {
+        const result = await callSelfConfigTool(userId, toolName, args, secretValues, {
           isGroupChannel,
         });
         if (
           opts.onWorkspacesChanged &&
-          (toolName === "ovo_workspace_create" ||
+          (toolName === "ovo_folder" || toolName === "ovo_workspace_create" ||
             toolName === "ovo_workspace_share" ||
             toolName === "ovo_workspace_delete") &&
           result &&
@@ -193,6 +205,7 @@ export function createSharedToolCallbacks(
             ? args.conversation_id
             : conversationId;
         if (requestedConversationId !== conversationId) {
+          if (isGroupChannel) throw new AccessDeniedError("Only attachments from this chat are available.");
           const targetConv = await findConversationById(requestedConversationId);
           if (!targetConv || targetConv.ownerUserId !== userId) {
             return {
@@ -221,47 +234,22 @@ export function createSharedToolCallbacks(
           userId,
         });
       }
-      const allowedDeviceIds = await listAccessibleDeviceIds(userId);
+      privateOnly();
       if (targetDevice) {
-        const resolved = resolveConnectedDevice(targetDevice, allowedDeviceIds, userId);
-        if (resolved.status === "ambiguous") {
-          throw createAmbiguousDeviceError(targetDevice, resolved.candidates);
+        const device = await checkDevice(userId, targetDevice, "mcp");
+        if (INTERNAL_DEVICE_RPC_TOOLS.has(toolName) && toolName !== "exec") {
+          throw new AccessDeniedError("Use a public tool.");
         }
-        if (resolved.status !== "ok") {
-          throw Object.assign(
-            new Error(`Device "${targetDevice}" is offline or not accessible`),
-            { code: "device_offline" },
-          );
+        const route = getDeviceLocalMcpRoute(device.id, toolName);
+        if (route?.oauth && device.ownerUserId !== userId) {
+          throw new AccessDeniedError("This OAuth connection is restricted to the device owner.");
         }
-        const localRoute = getDeviceLocalMcpRoute(resolved.device.deviceId, toolName, userId);
-        if (localRoute) {
-          return callDeviceTool(resolved.device.deviceId, "local_mcp_call", {
-            server: localRoute.serverName,
-            tool: localRoute.toolName,
-            arguments: args,
-          });
-        }
-        const rawRoute = getDeviceLocalMcpRoute(resolved.device.deviceId, toolName);
-        if (rawRoute?.oauth && getOnlineDeviceSnapshot(resolved.device.deviceId)?.userId !== userId) {
-          throw Object.assign(
-            new Error("This OAuth-authenticated local MCP server is restricted to the device owner."),
-            { code: "forbidden" },
-          );
-        }
-        return callDeviceTool(resolved.device.deviceId, toolName, args);
+        return route
+          ? callDeviceTool(device.id, "local_mcp_call", { server: route.serverName, tool: route.toolName, arguments: args }, device.ownerUserId)
+          : callDeviceTool(device.id, toolName, args, device.ownerUserId);
       }
-      const matched = await matchDeviceTool(userId, toolName, allowedDeviceIds);
-      if (matched) {
-        const localRoute = getDeviceLocalMcpRoute(matched.deviceId, matched.name, userId);
-        if (localRoute) {
-          return callDeviceTool(matched.deviceId, "local_mcp_call", {
-            server: localRoute.serverName,
-            tool: localRoute.toolName,
-            arguments: args,
-          });
-        }
-        return callDeviceTool(matched.deviceId, matched.name, args);
-      }
+      // An unbound call was admitted as remote MCP. Do not resolve it against
+      // a different device catalog after an approval wait.
       const servers = await listAccessibleMcpServers(userId);
       for (const server of servers) {
         const prefix = `${server.name}__`;
@@ -292,28 +280,16 @@ export function createSharedToolCallbacks(
 
     sendExternalMessage: async (message) => {
       const targetConversationId = message.conversationId ?? conversationId;
+      if (isGroupChannel && targetConversationId !== conversationId) {
+        return { ok: false, message: "A group task cannot message a different audience." };
+      }
       const target = await findConversationById(targetConversationId);
       if (!target) {
         return { ok: false, message: "Target conversation not found or forbidden" };
       }
-      let allowedTarget = target.ownerUserId === userId;
-      if (!allowedTarget && target.kind === "channel_mirror") {
-        if (target.id === conversationId) {
-          allowedTarget = true;
-        } else if (target.orgId) {
-          const [member] = await db
-            .select({ id: members.id })
-            .from(members)
-            .where(
-              and(
-                eq(members.userId, userId),
-                eq(members.organizationId, target.orgId),
-              ),
-            )
-            .limit(1);
-          allowedTarget = Boolean(member);
-        }
-      }
+      const allowedTarget = target.kind === "channel_mirror"
+        ? await import("../channels/inbox.js").then(m => m.isChannelMemberAuthorized(target.id, userId))
+        : target.ownerUserId === userId;
       if (!allowedTarget) {
         return { ok: false, message: "Target conversation not found or forbidden" };
       }
@@ -334,8 +310,8 @@ export function createSharedToolCallbacks(
               partsJson: input.partsJson,
               userId: input.userId,
             }),
-          sendToConversation: async (convId, text, channel) => {
-            const sent = await channelManager.sendToConversation(convId, text, channel);
+          sendToConversation: async (convId, text) => {
+            const sent = await channelManager.sendToConversation(convId, text, userId);
             return { ok: sent.ok, error: sent.error };
           },
         });

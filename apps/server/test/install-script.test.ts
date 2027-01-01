@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import http from "node:http";
@@ -50,7 +51,7 @@ function runCmd(
   env: NodeJS.ProcessEnv,
 ): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { env });
+    const child = spawn(cmd, args, { env, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk: Buffer) => {
@@ -99,8 +100,8 @@ describe("headless daemon installer endpoints", () => {
     expect(script).toContain("Default directory: ${HOME} (file tools follow user OS permissions)");
     expect(script).toContain("Restricted roots: ${FINAL_ROOTS_DISPLAY}");
 
-    const syntax = spawnSync("bash", ["-n"], {
-      input: script,
+    const syntax = spawnSync("bash", ["-n", "-c", script], {
+      stdio: ["ignore", "pipe", "pipe"],
       encoding: "utf8",
     });
     expect(syntax.status, syntax.stderr).toBe(0);
@@ -114,14 +115,14 @@ describe("headless daemon installer endpoints", () => {
     );
 
     const script = renderInstallScript(nastyUrl);
-    const syntax = spawnSync("bash", ["-n"], {
-      input: script,
+    const syntax = spawnSync("bash", ["-n", "-c", script], {
+      stdio: ["ignore", "pipe", "pipe"],
       encoding: "utf8",
     });
     expect(syntax.status, syntax.stderr).toBe(0);
 
-    const help = spawnSync("bash", ["-s", "--", "--help"], {
-      input: script,
+    const help = spawnSync("bash", ["-c", script, "bash", "--help"], {
+      stdio: ["ignore", "pipe", "pipe"],
       encoding: "utf8",
     });
     expect(help.status, help.stderr).toBe(0);
@@ -135,8 +136,8 @@ describe("headless daemon installer endpoints", () => {
   it("exits non-zero cleanly in non-interactive mode without --code or --skip-pair", async () => {
     const fakeHome = await makeTempDir();
     const script = renderInstallScript("https://helloovo.example.com");
-    const result = spawnSync("bash", ["-s", "--", "--yes"], {
-      input: script,
+    const result = spawnSync("bash", ["-c", script, "bash", "--yes"], {
+      stdio: ["ignore", "pipe", "pipe"],
       encoding: "utf8",
       env: { ...process.env, HOME: fakeHome },
     });
@@ -170,7 +171,7 @@ describe("headless daemon installer endpoints", () => {
       res.writeHead(404);
       res.end("not found");
     });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    await once(server.listen(0, "127.0.0.1"), "listening");
     const addr = server.address();
     if (!addr || typeof addr === "string") throw new Error("Failed to bind mock server");
     const baseUrl = `http://127.0.0.1:${addr.port}`;

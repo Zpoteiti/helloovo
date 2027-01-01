@@ -1,4 +1,6 @@
 import type {
+  AutomationRunSummary,
+  SubagentThread,
   AskQuestionAnswers,
   AskQuestionOption,
   AskQuestionPrompt,
@@ -18,10 +20,14 @@ import type {
   RunStreamEvent,
   SendMessageInput,
   ShareTargetType,
+  SkillSummary,
   TestConnectionInput,
   TodoItem,
   ToolResultImage,
   UpdateProviderCredentialInput,
+  UsageBucket,
+  UsageDay,
+  UsageSeriesPoint,
   VoiceCallStatus,
   VoiceProtocol,
 } from "@helloovo/shared";
@@ -102,6 +108,8 @@ export interface UpdateAccountPasswordResult {
 
 export interface Conversation {
   id: string;
+  parentConversationId?: string | null;
+  status?: string | null;
   kind?: string;
   title?: string | null;
   preview?: string | null;
@@ -118,6 +126,7 @@ export interface Conversation {
 export interface ConversationsResponse {
   main: Conversation | null;
   sideQuests?: Conversation[];
+  subagents?: SubagentThread[];
   automations?: Conversation[];
   channelMirrors?: Conversation[];
   unreadAutomations?: number;
@@ -163,6 +172,7 @@ export interface AskQuestionSummary {
 
 export interface ToolCallRecord {
   toolCallId: string;
+  approvalId?: string;
   toolName: string;
   targetDevice?: string | null;
   args?: unknown;
@@ -234,7 +244,6 @@ export interface MessagesResponse {
   activeRunId?: string | null;
   lastUsedModel?: ModelRef | null;
   permissionMode?: PermissionMode;
-  allowOthersPersonalResources?: boolean;
   kind?: string;
   conversation?: Conversation;
 }
@@ -254,6 +263,13 @@ export interface ProviderCredentialEndpoint {
   supportsVision: boolean;
   contextWindow: number | null;
   reasoningLevels: ConcreteReasoningTier[] | null;
+  inputCostPerMillion?: number | null;
+  outputCostPerMillion?: number | null;
+  cacheReadCostPerMillion?: number | null;
+  cacheWriteCostPerMillion?: number | null;
+  customPricingUpdatedAt?: string | null;
+  dailyTokenLimit?: number;
+  dailyTokensUsed?: number;
 }
 
 export interface ProviderCredential {
@@ -272,8 +288,6 @@ export interface ProviderCredential {
   shareRole?: string;
   isGlobal?: boolean;
   isSystemFree?: boolean;
-  dailyTokenLimit?: number;
-  dailyTokensUsed?: number;
   createdAt?: string | null;
 }
 
@@ -364,6 +378,8 @@ export interface PairingCodeResponse {
 export interface Workspace {
   id: string;
   name: string;
+  mountPath?: string | null;
+  folder?: import("@helloovo/shared").FolderMount;
   ownerUserId?: string | null;
   ownerName?: string | null;
   role?: string | null;
@@ -375,7 +391,10 @@ export interface Workspace {
 }
 
 export interface FileEntry {
+  systemEntry?: "directory" | "settings";
   name: string;
+  folderId?: string;
+  etag?: string;
   path: string;
   type: "file" | "folder" | string;
   size?: number | null;
@@ -385,6 +404,7 @@ export interface FileEntry {
 
 export interface FileContentResponse {
   content: string;
+  etag?: string;
   mimeType?: string | null;
   binary?: boolean;
   truncated?: boolean;
@@ -427,18 +447,7 @@ export interface WebhookTask {
   updatedAt?: string | null;
 }
 
-export interface AutomationRun {
-  id: string;
-  conversationId?: string | null;
-  kind?: string | null;
-  title?: string | null;
-  status?: string | null;
-  triggerSource?: string | null;
-  createdAt?: string | null;
-  updatedAt?: string | null;
-  unread?: boolean;
-  preview?: string | null;
-}
+export type AutomationRun = AutomationRunSummary;
 
 export interface AutomationsResponse {
   heartbeat?: HeartbeatConfig | null;
@@ -462,7 +471,7 @@ export interface McpServer {
   createdAt?: string | null;
 }
 
-export interface Skill {
+export interface Skill extends Pick<SkillSummary, "etag" | "builtinStatus" | "supportingFiles" | "supportingFileCount"> {
   id?: string;
   name: string;
   description?: string | null;
@@ -471,8 +480,13 @@ export interface Skill {
   source?: "builtin" | "user" | "agent" | string | null;
   content?: string | null;
   enabled?: boolean;
-  builtinStatus?: "official" | "customized" | "customized_outdated" | "deleted";
-  supportingFiles?: string[];
+}
+
+export interface SkillDetailResponse extends Skill {
+  body?: string;
+  path?: string;
+  etag?: string;
+  frontmatterError?: string;
 }
 
 export interface OrgMember {
@@ -621,16 +635,6 @@ export interface UsageTotals {
   runs?: number;
 }
 
-export interface HeatmapDay {
-  date: string;
-  tokens?: number;
-  costUsd?: number;
-  inputTokens?: number;
-  outputTokens?: number;
-  count?: number;
-  value?: number;
-}
-
 export interface UsageByModel {
   model?: string;
   modelId?: string;
@@ -665,18 +669,10 @@ export interface UsageBySource {
   requests?: number;
 }
 
-export interface UsageSeriesPoint {
-  period: string;
-  inputTokens: number;
-  outputTokens: number;
-  costUsd: number;
-  requests: number;
-}
-
 export interface UsageResponse {
-  bucket?: "day" | "week" | "month";
+  bucket?: UsageBucket;
   totals?: UsageTotals;
-  dailyHeatmap?: HeatmapDay[];
+  dailyHeatmap?: UsageDay[];
   series?: UsageSeriesPoint[];
   byModel?: UsageByModel[];
   bySource?: UsageBySource[];
@@ -685,7 +681,7 @@ export interface UsageResponse {
 
 export interface MemoryVersion {
   id?: string;
-  doc?: string;
+  docKey: "MEMORY.md";
   version: number;
   createdAt?: string | null;
   preview?: string | null;

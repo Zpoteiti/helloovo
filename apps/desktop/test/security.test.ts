@@ -1,11 +1,11 @@
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
-  DesktopSecurityError,
-  buildSecurityAlertHtml,
+  HandshakeVerificationError,
   isSecurityError,
-  verifyDesktopHandshake,
-} from "../src/main/security";
+  verifyServerHandshake,
+} from "@helloovo/daemon/security";
+import { buildSecurityAlertHtml } from "../src/main/security";
 import { emptyConfigStore, getProfile, upsertServerProfile } from "../src/main/config-store";
 
 function makeKeys() {
@@ -35,9 +35,9 @@ function makeAck(
 describe("TOFU Ed25519 handshake verification", () => {
   it("pins on first contact and verifies reconnects with fresh nonces", () => {
     const keys = makeKeys();
-    const first = verifyDesktopHandshake(makeAck(keys, "nonce-1"), null, "nonce-1");
+    const first = verifyServerHandshake(makeAck(keys, "nonce-1"), null, "nonce-1");
     expect(first.fingerprint).toBe(keys.fingerprint);
-    const reconnect = verifyDesktopHandshake(makeAck(keys, "nonce-2"), first.fingerprint, "nonce-2");
+    const reconnect = verifyServerHandshake(makeAck(keys, "nonce-2"), first.fingerprint, "nonce-2");
     expect(reconnect.fingerprint).toBe(keys.fingerprint);
   });
 
@@ -56,14 +56,14 @@ describe("TOFU Ed25519 handshake verification", () => {
 
     let caught: unknown;
     try {
-      verifyDesktopHandshake(makeAck(attacker, "nonce-3"), pinned, "nonce-3");
+      verifyServerHandshake(makeAck(attacker, "nonce-3"), pinned, "nonce-3");
     } catch (error) {
       caught = error;
     }
-    expect(caught).toBeInstanceOf(DesktopSecurityError);
-    expect((caught as DesktopSecurityError).code).toBe("server_fingerprint_mismatch");
-    expect((caught as DesktopSecurityError).presentedFingerprint).toBe(attacker.fingerprint);
-    expect((caught as DesktopSecurityError).pinnedFingerprint).toBe(original.fingerprint);
+    expect(caught).toBeInstanceOf(HandshakeVerificationError);
+    expect((caught as HandshakeVerificationError).code).toBe("server_fingerprint_mismatch");
+    expect((caught as HandshakeVerificationError).presentedFingerprint).toBe(attacker.fingerprint);
+    expect((caught as HandshakeVerificationError).pinnedFingerprint).toBe(original.fingerprint);
     expect(isSecurityError(caught)).toBe(true);
 
     // Stored pin stays exactly as it was — auto-trust never happens.
@@ -78,23 +78,23 @@ describe("TOFU Ed25519 handshake verification", () => {
       ...makeAck(keys, "nonce-4"),
       serverSignature: Buffer.alloc(64).toString("base64url"),
     };
-    expect(() => verifyDesktopHandshake(forged, null, "nonce-4")).toThrow(DesktopSecurityError);
+    expect(() => verifyServerHandshake(forged, null, "nonce-4")).toThrow(HandshakeVerificationError);
     try {
-      verifyDesktopHandshake(forged, null, "nonce-4");
+      verifyServerHandshake(forged, null, "nonce-4");
     } catch (error) {
-      expect((error as DesktopSecurityError).code).toBe("invalid_server_signature");
+      expect((error as HandshakeVerificationError).code).toBe("invalid_server_signature");
     }
 
     const signedByWrongKey = makeAck(keys, "nonce-5", "dev-1", other);
-    expect(() => verifyDesktopHandshake(signedByWrongKey, null, "nonce-5")).toThrow(
-      DesktopSecurityError,
+    expect(() => verifyServerHandshake(signedByWrongKey, null, "nonce-5")).toThrow(
+      HandshakeVerificationError,
     );
 
     const ack = makeAck(keys, "nonce-6");
     try {
-      verifyDesktopHandshake(ack, null, "expected-other-nonce");
+      verifyServerHandshake(ack, null, "expected-other-nonce");
     } catch (error) {
-      expect((error as DesktopSecurityError).code).toBe("invalid_server_nonce");
+      expect((error as HandshakeVerificationError).code).toBe("invalid_server_nonce");
     }
   });
 });

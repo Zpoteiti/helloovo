@@ -1,18 +1,13 @@
 import { useState } from "react";
 import { Link } from "react-router";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  ChevronDown,
-  ExternalLink,
-  Laptop,
-  Plug,
-  Settings2,
-} from "lucide-react";
-import { api, errorText } from "../lib/api";
+import { ChevronDown, Laptop, Settings2 } from "lucide-react";
+import { DeviceMcpServers, useDeviceMcpFeedback } from "./devices/DeviceMcpServers";
+import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useI18n } from "../lib/i18n";
 import { DeviceLocalMcpDialog } from "./devices/DeviceLocalMcpDialog";
-import { Badge, Button, InlineAlert, Spinner, cn } from "./ui";
+import { Badge, Button, Spinner, cn } from "./ui";
 
 export function DeviceMcpAccordion() {
   const { lang } = useI18n();
@@ -21,10 +16,7 @@ export function DeviceMcpAccordion() {
   const queryClient = useQueryClient();
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [managing, setManaging] = useState<{ id: string; name: string } | null>(null);
-  const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [authUrlByKey, setAuthUrlByKey] = useState<Record<string, string>>({});
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const { begin, alert } = useDeviceMcpFeedback();
 
   const devicesQuery = useQuery({
     queryKey: ["devices"],
@@ -64,40 +56,9 @@ export function DeviceMcpAccordion() {
     setExpandedIds((prev) => ({ ...prev, [deviceId]: !prev[deviceId] }));
   };
 
-  const handleAuthorize = async (deviceId: string, serverName: string) => {
-    const key = `${deviceId}:${serverName}`;
-    setError(null);
-    setNotice(null);
-    setBusyKey(key);
-    try {
-      const res = await api.startDeviceLocalMcpOAuth(deviceId, serverName);
-      if (res.status === "connected") {
-        setNotice(zh ? `${serverName} 已连接` : `${serverName} connected`);
-        void queryClient.invalidateQueries({ queryKey: ["deviceLocalMcp", deviceId] });
-        return;
-      }
-      if (res.authUrl) {
-        setAuthUrlByKey((prev) => ({ ...prev, [key]: res.authUrl! }));
-        window.open(res.authUrl, "_blank", "noopener,noreferrer");
-        setNotice(
-          zh
-            ? `请在打开的浏览器完成 ${serverName} 授权（10 分钟内有效，通过服务器中继回调）。`
-            : `Finish authorizing ${serverName} in your browser (10 min TTL, relayed over WSS).`,
-        );
-      } else if (res.error) {
-        setError(res.error);
-      }
-    } catch (err) {
-      setError(errorText(err, zh ? "发起授权失败" : "Failed to start OAuth"));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
   return (
     <div className="space-y-3">
-      {error ? <InlineAlert tone="error">{error}</InlineAlert> : null}
-      {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
+      {alert}
 
       {loading ? (
         <div className="flex items-center gap-2 py-3 text-xs text-muted">
@@ -158,78 +119,7 @@ export function DeviceMcpAccordion() {
 
                 {expanded ? (
                   <div className="space-y-2 border-t border-border/70 bg-surface/60 p-3">
-                    {servers.map((srv) => {
-                      const authKey = `${device.id}:${srv.name}`;
-                      const authUrl = authUrlByKey[authKey];
-                      return (
-                        <div
-                          key={srv.name}
-                          className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-border/80 bg-surface2/40 p-3"
-                        >
-                          <div className="min-w-0 space-y-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <Plug className="h-3.5 w-3.5 text-muted" />
-                              <span className="font-mono text-xs font-medium text-text">
-                                {srv.name}
-                              </span>
-                              <Badge tone="default">{srv.transport}</Badge>
-                              {srv.oauth ? <Badge tone="info">OAuth</Badge> : null}
-                              <Badge
-                                tone={
-                                  srv.status === "connected"
-                                    ? "success"
-                                    : srv.status === "error"
-                                      ? "danger"
-                                      : "warning"
-                                }
-                              >
-                                {srv.status}
-                              </Badge>
-                            </div>
-                            {srv.tools.length > 0 ? (
-                              <p className="text-[11px] text-faint">
-                                {srv.tools.length} {zh ? "个工具：" : "tools: "}
-                                {srv.tools
-                                  .slice(0, 6)
-                                  .map((t) => t.name)
-                                  .join(", ")}
-                                {srv.tools.length > 6 ? "…" : ""}
-                              </p>
-                            ) : null}
-                            {srv.error ? (
-                              <p className="text-[11px] text-danger">{srv.error}</p>
-                            ) : null}
-                            {authUrl ? (
-                              <a
-                                href={authUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 text-[11px] font-medium text-accent underline underline-offset-2"
-                              >
-                                <ExternalLink className="h-3 w-3" />
-                                {zh ? "打开授权页面" : "Open authorization page"}
-                              </a>
-                            ) : null}
-                          </div>
-                          {srv.oauth && srv.status !== "connected" ? (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              disabled={busyKey === authKey}
-                              onClick={() => void handleAuthorize(device.id, srv.name)}
-                            >
-                              {busyKey === authKey ? (
-                                <Spinner className="h-3.5 w-3.5" />
-                              ) : zh ? (
-                                "授权"
-                              ) : (
-                                "Authorize"
-                              )}
-                            </Button>
-                          ) : null}
-                        </div>
-                      );
-                    })}
+                    <DeviceMcpServers deviceId={device.id} servers={servers} begin={begin} />
                   </div>
                 ) : null}
               </div>

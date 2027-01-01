@@ -118,7 +118,7 @@ export class WeComAdapter implements ChannelAdapter {
     if (!externalUserId) return null;
     const chatId = asString(body.chatid) || externalUserId;
     const chatType = asString(body.chattype) || asString(body.chat_type);
-    const isGroup = chatType === "group" || chatType === "group_chat";
+    const isGroup = chatType === "group" || chatType === "group_chat" || (!chatType && chatId !== externalUserId);
     const textObj = asRecord(body.text);
     const text = asString(textObj.content) || asString(body.content);
     const attachments = extractWeComAttachments(body);
@@ -131,7 +131,7 @@ export class WeComAdapter implements ChannelAdapter {
       displayName: asString(from.name) || asString(from.alias) || externalUserId,
       text,
       mentionedBot: true,
-      platformMessageId: asString(body.msgid) || asString(body.msg_id),
+      platformMessageId: asString(body.msgid) || asString(body.msg_id) || asString(asRecord(frame.headers).req_id),
       attachments,
       raw: { frame, reqId: asString(asRecord(frame.headers).req_id) },
     };
@@ -214,7 +214,7 @@ export class WeComAdapter implements ChannelAdapter {
         }
         if (cmd === "pong" || cmd === "ping") return;
         const event = this.parseFrame(frame, ctx.credentials);
-        if (event) void Promise.resolve(ctx.onEvent(event)).catch(() => undefined);
+        if (event) return ctx.onEvent(event);
       },
     });
   }

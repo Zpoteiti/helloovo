@@ -1,18 +1,23 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const dbState = vi.hoisted(() => ({
+  homeBytes: 0,
   ownedPrefixes: [] as Array<{ storagePrefix: string }>,
 }));
 
 vi.mock("../src/db/index.js", async () => {
   const { createSimpleSelectDb } = await import("./helpers/mock-db.js");
-  return { db: createSimpleSelectDb(() => dbState.ownedPrefixes) };
+  const { computerHomes } = await import("../src/db/schema.js");
+  return { db: createSimpleSelectDb(table => table === computerHomes
+    ? [{ sizeBytes: dbState.homeBytes, updatedAt: new Date(1000) }] : dbState.ownedPrefixes) };
 });
 
-import { config } from "../src/config.js";
+import { config, loadConfig } from "../src/config.js";
 import {
   WorkspaceQuotaExceededError,
+  withWorkspaceMutation,
   assertWorkspaceQuota,
+  getUserWorkspaceUsage,
 } from "../src/storage/quota.js";
 import {
   SandboxSyncSession,
@@ -32,10 +37,70 @@ function makeFakeSandbox() {
 
 describe("workspace storage quota", () => {
   beforeEach(() => {
+    dbState.homeBytes = 0;
     dbState.ownedPrefixes = [
       { storagePrefix: "users/u1/workspace" },
       { storagePrefix: "workspaces/ws-extra" },
     ];
+  });
+
+  it("uses an owner-wide delta for ordinary writes and recounts after interrupted or untracked mutations", async () => {
+    const prefix = "users/u1/workspace";
+    const { storage, listCalls, head } = makeFakeStorage({
+      [prefix + "/.offload/bg-1.log"]: "large platform output",
+      [prefix + "/.screenshots/s.webp"]: "preview",
+      [prefix + "/notes/.offload/project.txt"]: "mine",
+      "workspaces/ws-extra/old": "other",
+    });
+    const save = (path: string, value: string, crash = false) => withWorkspaceMutation("u1", async usage => {
+      const projected = await assertWorkspaceQuota({
+        ownerUserId: "u1", usage, storage, existingKey: path, newBytes: value.length, quotaBytes: 26,
+      });
+      await storage.write(path, value);
+      if (crash) throw new Error("interrupted");
+      return projected;
+    });
+    expect(await save(prefix + "/one", "123")).toBe(12);
+    dbState.homeBytes = 3;
+    expect(await save("workspaces/ws-extra/old", "shorter")).toBe(17);
+    expect(await save(prefix + "/two", "12")).toBe(19);
+    expect(listCalls).toHaveLength(2);
+    expect(head).toHaveBeenCalledTimes(2);
+    await expect(save(prefix + "/two", "12345", true)).rejects.toThrow("interrupted");
+    expect(await save(prefix + "/one", "0")).toBe(20);
+    expect(listCalls).toHaveLength(4);
+    await withWorkspaceMutation("u1", () => storage.write(prefix + "/three", "12345"));
+    await expect(save(prefix + "/four", "xx")).rejects.toMatchObject({ status: 413, usedBytes: 25 });
+    expect(listCalls).toHaveLength(6);
+  });
+
+  it("sets one 2 GiB disk by default, respects an explicit quota and maps legacy limits", () => {
+    const env = { NODE_ENV: "test" };
+    const unit = 1024 ** 2;
+    expect(loadConfig(env).workspaceQuotaBytes).toBe(2048 * unit);
+    expect(loadConfig({ ...env, OVO_WORKSPACE_QUOTA_MB: "800", OVO_COMPUTER_HOME_MB: "600" }).workspaceQuotaBytes).toBe(800 * unit);
+    const custom = loadConfig({ ...env, OVO_COMPUTER_DISK_MB: "32", OVO_COMPUTER_HOME_MB: "0", OVO_WORKSPACE_QUOTA_MB: "800" });
+    expect(custom.workspaceQuotaBytes).toBe(32 * unit);
+    expect(custom.persistComputerHome).toBe(false);
+    expect(loadConfig({ ...env, OVO_PERSIST_COMPUTER_HOME: "false" }).persistComputerHome).toBe(false);
+  });
+
+  it("charges the latest environment, files and skills together and lets an over-quota user shrink a file", async () => {
+    const target = "users/u1/workspace/report.txt";
+    const { storage } = makeFakeStorage({
+      [target]: "1234", "workspaces/ws-extra/notes": "56", "users/u1/workspace/.ovo/skills/demo/SKILL.md": "7",
+      "users/u1/workspace/.ovo/skills/.index.json": "generated", "users/u2/workspace/foreign": "other",
+      "computers/u1/snapshot": "system", "cache/archives/latest": "compressed",
+    });
+    dbState.homeBytes = 13;
+    const usage = await getUserWorkspaceUsage("u1", storage, target);
+    expect(usage).toEqual({ usedBytes: 20, existingBytes: 4, savedAt: new Date(1000) });
+    const write = { ownerUserId: "u1", storage, existingKey: target, quotaBytes: 20 };
+    await expect(assertWorkspaceQuota({ ...write, newBytes: 4 })).resolves.toBe(20);
+    await expect(assertWorkspaceQuota({ ...write, newBytes: 5 })).rejects.toMatchObject({ status: 413, usedBytes: 20 });
+    await expect(assertWorkspaceQuota({ ...write, newBytes: 2, quotaBytes: 15 })).resolves.toBe(18);
+    dbState.homeBytes = -1;
+    await expect(getUserWorkspaceUsage("u1", storage)).rejects.toThrow("Invalid saved computer size");
   });
 
   it("constructs WorkspaceQuotaExceededError with HTTP 413 and quota_exceeded code", () => {
@@ -110,7 +175,7 @@ describe("workspace storage quota", () => {
     // Put a file in sandbox matching remote bytes without changing baseline via pullAll:
     // add remote file after pullAll so baseline does NOT contain it, then place identical bytes in sandbox.
     store.set("users/u1/workspace/already-synced.txt", Buffer.from("identical bytes", "utf8"));
-    fs.set("/workspaces/default/already-synced.txt", Buffer.from("identical bytes", "utf8"));
+    fs.set("/home/ovo/already-synced.txt", Buffer.from("identical bytes", "utf8"));
 
     const skipPush = await session.pushAll();
     expect(skipPush.pushedFiles).toBe(0);
@@ -126,7 +191,7 @@ describe("workspace storage quota", () => {
       configurable: true,
     });
     try {
-      fs.set("/workspaces/default/too-big.txt", Buffer.from("12345", "utf8")); // 26 + 5 = 31 > 30
+      fs.set("/home/ovo/too-big.txt", Buffer.from("12345", "utf8")); // 26 + 5 = 31 > 30
       const quotaPush = await session.pushAll();
       expect(quotaPush.pushedFiles).toBe(0);
       expect(quotaPush.skippedFiles).toBe(1);
@@ -162,7 +227,7 @@ describe("workspace storage quota", () => {
       await expect(
         executeFileTransfer(
           { userId: "u1", runId: "r1", workspacePrefix: "users/u1/workspace", storage: fullStorage },
-          { src_device: "server", src_path: "source.txt", dst_device: "server", dst_path: "copy.txt", mode: "copy" },
+          { src_device: "cloud", src_path: "source.txt", dst_device: "cloud", dst_path: "copy.txt", mode: "copy" },
         ),
       ).rejects.toThrow(WorkspaceQuotaExceededError);
       expect(store.has("users/u1/workspace/copy.txt")).toBe(false);
@@ -190,7 +255,7 @@ describe("workspace storage quota", () => {
     // Persistent device -> server sets ownerUserId.
     await executeFileTransfer(
       { userId: "u1", runId: "r1", workspacePrefix: "users/u1/workspace", storage: fullStorage },
-      { src_device: "laptop", src_path: "a.bin", dst_device: "server", dst_path: "inbox/a.bin" },
+      { src_device: "laptop", src_path: "a.bin", dst_device: "cloud", dst_path: "inbox/a.bin" },
       { callDevice, resolveDevice, issueTicket },
     );
     expect(issuedTickets[0]?.ownerUserId).toBe("u1");
@@ -212,7 +277,7 @@ describe("workspace storage quota", () => {
         workspacePrefix: "workspaces/shared-ws",
         storage: fullStorage,
       },
-      { src_device: "laptop", src_path: "a.bin", dst_device: "server", dst_path: "inbox/shared.bin" },
+      { src_device: "laptop", src_path: "a.bin", dst_device: "cloud", dst_path: "inbox/shared.bin" },
       { callDevice, resolveDevice, issueTicket },
     );
     expect(issuedTickets.at(-1)?.ownerUserId).toBe("u-owner");

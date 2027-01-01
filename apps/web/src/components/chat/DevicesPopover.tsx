@@ -21,7 +21,7 @@ export function DevicesPopover({
   const hasOnline = online.length > 0;
 
   return (
-    <div ref={ref} className="relative">
+    <div ref={ref}>
       <button
         type="button"
         onClick={() => setOpen((prev) => !prev)}
@@ -31,6 +31,7 @@ export function DevicesPopover({
             ? "border-accent/30 bg-accent/10 text-accent hover:bg-accent/15"
             : "border-border bg-surface2 text-muted hover:text-text",
         )}
+        aria-label={t("nav.devices")}
         aria-expanded={open}
       >
         <Monitor className="h-3.5 w-3.5" />
@@ -47,7 +48,7 @@ export function DevicesPopover({
       </button>
 
       {open ? (
-        <div className="animate-fade-up absolute top-full right-0 z-50 mt-2 w-80 overflow-hidden rounded-xl border border-border bg-surface shadow-2xl shadow-black/40">
+        <div role="dialog" aria-label={t("chat.devicesPopoverTitle")} className="animate-fade-up absolute top-full right-2.5 z-50 mt-1 max-h-[calc(100dvh-5rem)] w-[min(20rem,calc(100%-1.25rem))] overflow-auto rounded-xl border border-border bg-surface shadow-2xl shadow-black/40">
           <div className="flex items-center justify-between border-b border-border px-3.5 py-2.5">
             <span className="text-xs font-semibold text-text">{t("chat.devicesPopoverTitle")}</span>
             {loading ? <Spinner className="h-3.5 w-3.5 text-faint" /> : null}

@@ -1,3 +1,4 @@
+import { isEnter } from "../../lib/keyboard";
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight, LogOut, Plus, Trash2, UserMinus, UserPlus, Users, X } from "lucide-react";
@@ -107,11 +108,11 @@ export function OrgMembersGroups({ org }: { org: Organization }) {
     setError(null);
     try {
       await api.removeOrgMember(org.id, userId);
-      await queryClient.invalidateQueries({ queryKey: ["orgMembers", org.id] });
-      await queryClient.invalidateQueries({ queryKey: ["orgGroups", org.id] });
-      if (expandedGroupId) {
-        await queryClient.invalidateQueries({ queryKey: ["orgGroupMembers", org.id, expandedGroupId] });
-      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["orgMembers", org.id] }),
+        queryClient.invalidateQueries({ queryKey: ["orgGroups", org.id] }),
+        queryClient.invalidateQueries({ queryKey: ["orgGroupMembers", org.id] }),
+      ]);
     } catch (err) {
       setError(errorText(err, t("common.error")));
     } finally {
@@ -124,8 +125,13 @@ export function OrgMembersGroups({ org }: { org: Organization }) {
     setError(null);
     try {
       await api.leaveOrganization(org.id);
-      await queryClient.invalidateQueries({ queryKey: ["organizations"] });
-      await queryClient.invalidateQueries({ queryKey: ["me"] });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["organizations"] }),
+        queryClient.invalidateQueries({ queryKey: ["me"] }),
+        queryClient.invalidateQueries({ queryKey: ["credentials"] }),
+        queryClient.invalidateQueries({ queryKey: ["voice-models"] }),
+        queryClient.invalidateQueries({ queryKey: ["shareTargets"] }),
+      ]);
       setConfirmLeave(false);
     } catch (err) {
       setError(errorText(err, t("common.error")));
@@ -134,6 +140,11 @@ export function OrgMembersGroups({ org }: { org: Organization }) {
     }
   };
 
+  const refreshGroup = (groupId: string) => Promise.all([
+    queryClient.invalidateQueries({ queryKey: ["orgGroupMembers", org.id, groupId] }),
+    queryClient.invalidateQueries({ queryKey: ["orgGroups", org.id] }),
+  ]);
+
   const addMemberToGroup = async (groupId: string) => {
     const uid = addGroupUserId || members.find((m) => m.userId && !groupMembers.some((gm) => gm.userId === m.userId))?.userId;
     if (!uid) return;
@@ -141,8 +152,7 @@ export function OrgMembersGroups({ org }: { org: Organization }) {
     try {
       await api.addOrgGroupMember(org.id, groupId, uid);
       setAddGroupUserId("");
-      await queryClient.invalidateQueries({ queryKey: ["orgGroupMembers", org.id, groupId] });
-      await queryClient.invalidateQueries({ queryKey: ["orgGroups", org.id] });
+      await refreshGroup(groupId);
     } catch (err) {
       setError(errorText(err, t("common.error")));
     }
@@ -152,8 +162,7 @@ export function OrgMembersGroups({ org }: { org: Organization }) {
     setError(null);
     try {
       await api.removeOrgGroupMember(org.id, groupId, userId);
-      await queryClient.invalidateQueries({ queryKey: ["orgGroupMembers", org.id, groupId] });
-      await queryClient.invalidateQueries({ queryKey: ["orgGroups", org.id] });
+      await refreshGroup(groupId);
     } catch (err) {
       setError(errorText(err, t("common.error")));
     }
@@ -372,7 +381,7 @@ export function OrgMembersGroups({ org }: { org: Organization }) {
             placeholder={t("orgs.groupName")}
             className="h-8 text-xs"
             onKeyDown={(event) => {
-              if (event.key === "Enter") void addGroup();
+              if (isEnter(event)) void addGroup();
             }}
           />
           <Button

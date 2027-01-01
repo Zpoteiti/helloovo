@@ -1,37 +1,31 @@
-# helloovo Architecture & Product Specification
+# helloovo Architecture
 
-> Product / Repo: **helloovo** (`https://github.com/Zpoteiti/helloovo`, MIT) — Open-source Managed Agents platform  
-> AI persona: **OvO** · Slogan: *"Merging all input boxes into one…"*  
-> Managed Agents framing: decoupled **Session** (durable Postgres state) + **Harness** (stateless Node 24 loop) + **Sandbox** (optional pluggable OpenSandbox / remote device Hands) + **Events** (SSE cursor stream) + **Credential Vault** (secrets never enter sandboxes).  
-> Naming rule: Zero version branding (`v2`/`v3`) in code, UI, env vars (`OVO_*`), or docs.  
-> Status: Finalized baseline (2026-12-25) — legacy `OpenOctopus` archived, `app.helloovo.com` & `dev.helloovo.com` torn down.
+The [product model](PRODUCT.md) defines the direction for Cloud and self-hosting. **1 Agent + 1 Cloud Computer + N Client Computers** describes one person's assistant, its default managed computer and any authorized machines. Self-hosters can omit cloud compute. The [computer guide](USER_COMPUTER.md) covers device selection, concurrent tasks, folder sharing and recovery.
 
----
+**Accepted design.** One user owns one home directory. The file browser, cloud file tools and new shells start at `/home/ovo`. Projects are ordinary folders. A folder grant follows its source independently of the recipient's path. The [home migration](USER_COMPUTER.md#主目录迁移约定) preserves ownership, files and existing grants. Workspace IDs still identify storage and authorization boundaries.
 
-## 1. Core Principles & Stack (Zero Reinvention)
+The [deployment guide](../README.md#self-hosting) covers a new installation. Read [upgrading](UPGRADING.md) before changing database images. The [repository guidelines](../AGENTS.md) list code boundaries and deliberate product cuts.
 
-- **100% Full-Stack TypeScript (ESM, Node 24 LTS "Krypton")**: single language across server, web, daemon, desktop shell, and shared Zod contracts.
-- **Stateless `app` Control Plane**: all durable state lives in PostgreSQL 17 (`pgvector`) + S3-compatible object storage (Cloudflare R2 in prod/SaaS, optional local RustFS/MinIO profile, or local dir for dev).
-- **Minimal Self-Hosted Compose = 2 Required Containers**: `postgres` + `app`. Heavy runtimes are optional Docker profiles:
-  - `--profile sandbox`: **OpenSandbox** (`@alibaba-group/opensandbox`, v1.3.x) — pluggable via `SandboxProvider`; when `OVO_OPENSANDBOX_DOMAIN` is unset, cloud `execute` is gracefully disabled.
-  - `--profile s3`: local RustFS/MinIO (skip when using Cloudflare R2 / S3).
-  - `--profile redis`: `Redis Pub/Sub` + short-lived Stream ring buffer (only needed for multi-replica SaaS).
-  - `--profile cobrowser`: optional cloud Steel Browser (behind proxy auth).
-  - `--profile untrusted-mcp`: optional container isolation (e.g., ToolHive) for untrusted stdio MCP.
-- **Horizontal Scaling (TS equivalent of Python workers)**: `app` runs as stateless Node 24 async I/O replicas behind a load balancer; background work (cron, heartbeat, dream, webhooks, approval resume, reaper) runs via **`pg-boss` v12** (`SKIP LOCKED`) workers sharing the same Postgres DB (no separate queue container). Large WSS payloads (> 1 MiB) bypass Redis via presigned S3/R2 URLs.
+## 1. Services and dependencies
 
-### Verified Package Baselines (2026-12)
+- A stateless Node.js API runs the agent loop and coordinates background work. Add replicas behind a load balancer with shared PostgreSQL, Redis, object storage and encryption keys. The browser reconnects by event cursor or terminal byte offset.
+- PostgreSQL stores user and organization records, messages, inbox state, jobs, file permissions and environment versions. Redis coordinates short leases, cross-replica events, input ownership and usage counters. S3-compatible storage holds files, archive caches and encrypted user-environment blocks.
+- The default [Compose stack](../deploy/docker-compose.yml) includes RustFS. An external object store works through the same storage interface. The optional [OpenSandbox deployment](../deploy/opensandbox/README.md) is a separate node pool. A self-hosted installation can omit cloud execution and use paired devices.
+
+### Package baselines
+
 | Concern | Choice | Notes |
 | --- | --- | --- |
-| Runtime | Node.js **24 LTS** | Required in Docker, `daemon`, and `install.sh` |
-| HTTP / WS | **Hono** | Lightweight, Web Standard streams |
-| Auth / Org / PAT | **`better-auth` `>= 1.7.32`** (pin stable `1.7.x`, NOT beta) | Includes critical 2026 security fixes (Magic Link/OAuth namespace isolation, Electron 2FA/secret fixes). Email+password, email verification code, forgot/reset password, Magic Link, Google/Discord OAuth, `organization`, `apiKey`. Enterprise SAML/SCIM deferred. |
-| DB / ORM / Queue | PostgreSQL 17 + `pgvector` + **Drizzle ORM** + **`pg-boss` v12.x** | Single transactional DB for everything |
-| Agent Runtime | **Vercel AI SDK 7** (`ToolLoopAgent` / `streamText`) | Explicit provider instantiation (`@ai-sdk/anthropic`, `@ai-sdk/openai`, `@ai-sdk/google`, `@ai-sdk/openai-compatible`); NO hidden gateway |
-| Observability | **`@langfuse/otel`** + **`@langfuse/vercel-ai-sdk`** + **`@langfuse/tracing`** | `LangfuseSpanProcessor` + `LangfuseVercelAiSdkIntegration` + `propagateAttributes` (user/session/environment). Single Langfuse Cloud JP project (`environment=dev\|prod`). Never expose `Open Langfuse` link to end users. |
-| MCP Transport | `@modelcontextprotocol/sdk` + `packages/mcp-ws-transport` (~100 LOC) | Reverse MCP-over-WSS, standard JSON-RPC 2.0 |
-| Doc Parsing | OpenCode-aligned native PDF (≤ 20 MiB) + OpenSandbox Python (`pandas`, `openpyxl`, `pypdf`, `pymupdf`, `python-docx`) | Zero heavy Node parsers; browser-native image/PDF preview |
-| Model Catalog & Pricing | LiteLLM `model_prices_and_context_window.json` (bundled snapshot + 24h refresh) + `model_pricing_overrides` | Drives pricing in `usage_ledger` and context limits; avoids empty cost telemetry |
+| Runtime | Node.js 26 LTS, TypeScript 7 | Source builds also support Node 24.15+ on the 24.x line. The bundled daemon runs on Node 24+. The Docker build installs server runtime dependencies separately |
+| HTTP and sockets | Hono 5, Node server adapter, ws | REST, resumable SSE, device and terminal WebSockets |
+| Authentication | Better Auth 1.7 | Email, optional Google sign-in, organization membership and API authentication |
+| Database and queue | PostgreSQL 19, pgvector, Drizzle ORM, pg-boss 12 | Application replicas serialize incremental migrations |
+| Agent runtime | AI SDK 7 | Explicit Anthropic, OpenAI, Google and OpenAI-compatible providers |
+| Observability | Langfuse 6 and OpenTelemetry | User consent, per-run context and key redaction. Keep peer versions compatible |
+| Execution | OpenSandbox 1.3.2 | CPU, memory, optional writable disk quotas, paused instances and execd PTYs |
+| Desktop | Electron 45 | The daemon is bundled with the shell. The OS keyring uses the asynchronous safeStorage API |
+| Document handling | Native model PDF support or guest Python | The standard guest includes pandas, openpyxl, python-docx and pypdf |
+| Model catalog | LiteLLM catalog and explicit overrides | Custom endpoints require their own pricing |
 
 ### Monorepo Layout
 ```text
@@ -45,13 +39,27 @@ helloovo/
 │   ├── shared/          # Shared Zod schemas, enums, error codes
 │   └── mcp-ws-transport/# Reverse MCP-over-WSS transport (server + daemon)
 └── deploy/
-    └── docker-compose.yml  # 2 required containers (postgres + app) + optional profiles
+    └── docker-compose.yml  # app, postgres, redis, s3 and optional search
 ```
 
 ---
 
-## 2. Domain Model: Single Brain, Multi-Org Union
+## 2. Identity, channels and execution
 
+### Responsibility and ownership
+
+| Concept | Responsibility |
+| --- | --- |
+| Agent | Keeps the user's identity, tasks and preferences independent of machine availability. |
+| Channel | Identifies the caller, audience, conversation and reply destination. A desktop app can separately pair its machine as a device. |
+| Cloud Computer | A built-in execution target with a stable user identity and replaceable runtime. Compatible private tasks can share a running instance. Group and restricted tasks stay isolated. |
+| Client Computer | A machine registered by its owner through the desktop app or daemon. Selection depends on the caller's grants, the requested capability and availability. Never redirect an approved command silently. |
+| Shared folder | The owner grants access to a directory. Recipients choose their own location for it. Source ownership, storage charges and permissions follow the directory independently of local names. |
+
+### Session boundaries
+
+- A user owns a single assistant identity. The main conversation is the default entry point. `/new` moves the topic boundary and guided `/compact` summarizes earlier messages. Channel, approval and task records preserve their individual audiences and permissions.
+- Each file is charged to its owner. Today the default drive is private, and `resource_shares` can grant access to individual folders or additional drives. Grants exclude the owner's personal environment. Compatible private sessions reuse a computer by user, permission mode and authorized mounts.
 - **NO "Switch Organization" dropdown**: a user has **one persistent OvO main brain** (`conversations.kind = 'main'`). Resources (`devices`, `provider_credentials`, `workspaces`, `mcp_servers`) are **automatically unioned** across `Me` + **all joined organizations** via `resource_shares`.
 - Only **IM group chats / org bots** (`channel_conversation_bindings`) bind to a fixed `org_id`.
 - `conversations.kind`:
@@ -65,21 +73,21 @@ helloovo/
 
 ## 3. Agent Runtime, Caching, & AI SDK 7 Gotchas
 
-1. **Server-Owned Decoupled Run**: `POST /api/conversations/:id/messages` persists input and returns `{ run_id }`; background `ToolLoopAgent` writes step snapshots to Postgres and streams deltas over `EventBus` (in-memory RingBuffer on single node / Redis Stream on multi-replica). Clients subscribe via `GET /api/runs/:runId/stream?after_seq=<n>`.
+1. The server persists each input and returns the run ID. The background `ToolLoopAgent` records steps in PostgreSQL. The [event bus](../apps/server/src/agent/event-bus.ts) uses a local buffer plus Redis Streams and Pub/Sub. Clients can resume via `GET /api/runs/:runId/stream?after_seq=<n>`.
 2. **Concurrency & Crash Safety**:
    - 60s heartbeat lease lock per conversation (`agent_runs.lease_expires_at`).
    - `pending_messages`: queues inputs during active Run (merge consecutive inputs from the same user; **never** merge across different users in group chats); supports edit/revoke/Steer/Interrupt.
    - New message while `waiting_approval`: auto-cancel dangling `pending_approvals` and append synthetic `tool_result` to close the `tool_call` cleanly before starting the new Run.
-   - Reaper: **never** blindly retries non-idempotent `exec`/write calls after restart — mark `interrupted`, append synthetic `tool_result` advising state check, and call `sandbox.kill()` (preserving `/workspace`) if a sandbox command was active.
+   - The reaper marks expired runs as interrupted and records uncertain outcomes for verification. Already committed workspace files survive instance loss. Never blindly replay non-idempotent commands or writes.
 3. **Prompt Cache Discipline**:
    - **Top-level `tools` array is 100% frozen** per session. All external/device MCP tools route through `tool_search` + `call_tool` (appending schemas into `messages` tail only).
    - **`call_tool` pre-unwrapping & no forced search**: unwrap real `tool_name`, `ovo_target_device`, and stripped `arguments` **before** `PermissionEngine`, schema validation, HITL cards, and audit logs. If the model already knows an authorized tool name, execute directly without forcing `tool_search`.
-   - Service-scoped deduplication (`github__create_issue`, never per-device explosion); static `ovo_target_device: { type: "string" }` (never dynamic online-device `enum`); reserve `server` / `cloud` / `sandbox` (reject on device pairing/rename).
+   - Service-scoped deduplication (`github__create_issue`) keeps the tool schema static. Computer commands and file tools require `ovo_target_device`. Only `"cloud"` selects cloud execution. Transfers require both `src_device` and `dst_device`. Pairing and renaming still reserve `server`, `cloud` and `sandbox`. MCP discovery and qualified calls may omit a device filter.
    - **Compaction**: **manual `/compact` ONLY** (NO idle warm-cache auto-compaction).
-   - **Output offloading**: threshold **32–64 KiB** (NOT 8 KiB) to `/workspace/.offload/<tool_call_id>.txt`, exempting paginated `read_file`.
+   - Large tool outputs are offloaded under `/home/ovo/.offload/` in object storage. Paginated `read_file` is exempt.
 4. **Cross-Provider `MessageNormalizer` (~60–80 LOC, Phase 1 required!)**:
    - Verified AI SDK 7 gaps: `@ai-sdk/openai-compatible` stringifies multimodal tool results, and replaying foreign/unsigned `reasoning` blocks across providers triggers HTTP 400 errors.
-   - Pure function run in `prepareStep`: (a) strip/convert foreign or unsigned `reasoning` blocks on provider switch; (b) normalize `toolCallId` format; (c) split `tool` image parts into `tool` text placeholder + trailing `user` image block on Chat Completions endpoints; (d) degrade images to `/workspace/attachments/` + text note on non-VLM models; (e) omit `reasoning_effort` when unspecified (e.g., IM channels) and never leak `<think>`/`reasoning_content` to IM.
+   - In `prepareStep`, normalize reasoning blocks and tool call IDs across providers. For Chat Completions, move tool images to a trailing user block. For text-only models, reference `/home/ovo/attachments/`. Omit unspecified `reasoning_effort` and keep reasoning content out of IM replies.
 5. **Observability & Billing**:
    - Record usage **solely in `onStepFinish`** to Postgres `usage_ledger` (never double-count with `onFinish`).
    - Propagate **real tool exit/error status** to Langfuse (never mask errors as `success`).
@@ -87,15 +95,18 @@ helloovo/
 6. **Proactive `message` Tool**:
    - `NO_ACTION` / `no_reply` stops Heartbeat/Cron silently.
    - Sending to external IM returns success/failure tool result **and** appends the outbound message to the target IM conversation history (prevents proactive-message amnesia).
-7. **Native Search**: SearXNG behind an on/off toggle + configurable URL + strict 4s/5s upstream timeouts (disable `yandex`, `brave`, `wikidata`) + 8s client timeout.
-8. **Pluggable OpenSandbox Rules** (when enabled): ephemeral container — **only `/workspace` persists**; explicit `timeoutSeconds: 600` (never `null`); `renew(600)` per tool call; paired `kill() + close()`; single read-write lease per workspace (viewer = read-only, no `syncOut`); immediate `evict_workspace()` on share revoke; egress firewall allowing public internet while blocking RFC1918/loopback/link-local/`100.64.0.0/10`/`169.254.169.254`; SHA256-pinned images, CPU/RAM/PID/disk limits, LRU pool eviction.
+7. **Native Search**: SearXNG enabled by a configured URL + strict 4s/5s upstream timeouts (disable `yandex`, `brave`, `wikidata`) + 8s client timeout.
+8. **Computer lifecycle.** [Managed computers](../apps/server/src/agent/managed-sandbox.ts) share leases across compatible private conversations. Redis coordinates boot, per-node reservations, idle checks and exclusive teardown. [Environment checkpoints](../apps/server/src/agent/computer-home.ts) survive loss of a compute node. A paused Docker instance retains memory and counts against capacity. [Operational details](USER_COMPUTER.md) cover quota, recovery and credential boundaries.
+9. **Tool routing.** Computer tools require an explicit target. Only `cloud` selects the built-in computer. Owner and device IDs are bound before policy checks and checked again during dispatch. Approval continuations and normal turns share the [background executor](../apps/server/src/agent/background-exec.ts).
+10. **Settings.** The virtual file and Web editor share [one settings service](../apps/server/src/settings/service.ts). Version mismatches produce a conflict. Provider keys are separate secure inputs. Approved changes are bound to the validated patch, provider scope and revision.
+
 
 ---
 
 ## 4. Auth, Security & Onboarding
 
-- **Auth flows** (Better Auth `>= 1.7.32`): Email+password + email verification code + forgot/reset password (via Resend `OpenOctopus <hello@mail.helloovo.com>`), Magic Link, Google/Discord OAuth, PAT.
-- **Bot & beta protection**: optional fail-closed **Cloudflare Turnstile** on public `register/send-code`, `register`, `forgot-password`; **`OVO_SIGNUP_INVITE_CODE`** for `dev.helloovo.com`.
+- **Authentication** uses Better Auth with email and password, email verification codes, password resets, magic links and optional Google OAuth. Set `OVO_EMAIL_FROM` to a verified sender address.
+- **Registration controls** include optional Cloudflare Turnstile checks on [selected authentication routes](../apps/server/src/auth/middleware.ts) and `OVO_SIGNUP_INVITE_CODE` for invite-only registration.
 - **Compliance pages**: `/privacy` and `/terms` before public OAuth verification.
 - **Onboarding**:
   - Post-signup 2-step `/setup` wizard: join an org or add a first model.
@@ -114,46 +125,44 @@ helloovo/
 ## 5. Models, IM Channels, Automations & UI/UX
 
 - **Models & Capability Isolation**:
-  - `provider_credentials` decoupled from `model_endpoints` with hard capability tags: `chat`, `fast_decision`, `voice_realtime` (**NO server STT-only Voice Step 1, NO server TTS** — OS dictation like `Win+H` covers voice-to-text).
+  - `provider_credentials` and `model_endpoints` use separate `chat` and `voice_realtime` capabilities.
   - Org admin key isolation: a `voice_realtime` key must never unlock `chat` LLMs.
   - Settings & Org Models show **separate collapsible sections per capability** (all collapsed by default, NO cryptic `Capabilities` pills, NO forced default model dropdown on non-chat sections, pure connectivity-only `Test Connection` that never clears/saves, custom models grouped by provider label).
   - **3-tier `ModelPicker`** (`Personal / Org → Provider → Model`, search + favorites + capability filter), reused across Chat, Automations, and Duplex Voice.
   - Cross-channel `last_used_model` persistence (Web → WeChat → Discord DM → Automation defaults).
-- **MCP Separation**: Personal MCP on MCP page; Org Shared MCP inside Organizations page; device-local `mcp.json` (StreamableHTTP + loopback OAuth 2.1) discovered via the same frozen `tool_search` / `call_tool` pipeline.
+- **MCP Separation**: Personal MCP on MCP page; Org Shared MCP inside Organizations page; device-local `mcp.json` (Streamable HTTP with server-relayed OAuth) discovered via the same frozen `tool_search` / `call_tool` pipeline.
 - **IM Channels (5 platforms: WeChat iLink, WeCom, Slack Socket Mode, Telegram, Discord)**:
   - Unified `/` command parity across Web & IM; `/models` progressive drill-down (auto-skip tier when only 1 source or 1 provider); Telegram/Discord native buttons/dropdowns; per-invoker model scope in group chats.
-  - Group chat security & UX: identical shared context across invokers (except tool access), `GroupPolicy` (`mention_only` default | `smart_auto` using `fast_decision`), `<untrusted_external_speaker>` wrapping, no auto-invite to strangers (static cooldown text on `@`, optional `/bind` one-time link in DM), session-level toggle for allowing others to trigger personal resources, quote-reply, emoji ack reaction, and visible prior images in group history.
-- **Self-Management Tools** (progressive disclosure): configure MCP (device/server/org), configure models (**API key ONLY via HITL popup**, never pasted into chat LLM), join org, share workspace, set user timezone, dynamic deep links.
+  - Group messages share group history. The [channel ingress](../apps/server/src/channels/ingress.ts) checks mentions and linked identities. Unlinked speakers may contribute context without starting a run. Resource permissions depend on the actual invoker. IM approval notices point to the Web UI.
+- **Self-management** uses the virtual settings file for preferences and provider changes. Separate operations handle MCP authorization, organization membership and directory grants. Secrets use private Web inputs. Approval requests identify the affected owner or organization.
 - **Web UI & Layout**:
   - Claude-style serif reading typography (Plan A, no font toggle), dark default + browser language auto-detect (EN default, language/theme in Settings).
-  - Single-column zero-jump sidebar: Octopus logo → main chat; **日常** (`Devices`, `Workspace`, `Automations`; `Memory` inside Settings); **平台与链接** (`MCP & Skills`, `Organizations`, `Usage`); default-collapsed **渠道消息** and **支线问答 (`/btw`)**.
+  - Single-column zero-jump sidebar: Octopus logo → main chat; **日常** (`Devices`, `My computer`, `Automations`; `Memory` inside Settings); **平台与链接** (`MCP & Skills`, `Organizations`, `Usage`); default-collapsed **渠道消息**, **支线问答 (`/btw`)** and **子智能体**.
   - Composer bottom bar: Attach + 3-tier `ModelPicker` + per-message Permission Mode + context usage ring + Send↔Stop toggle; placeholder `Message OvO, / for more commands`; `/` autocomplete dropdown.
   - `WorkTraceCard` rendered **above** error banner on failed turns; intermediate text visible alongside collapsible Thinking (`已思考` / `思考中`), synced to IM.
   - User message timestamps + user/agent-settable timezone.
   - **Automations**: Heartbeat = single big prompt + interval picker (`off / 30m / 1h / 2h / 6h`, no name field); Dream = built-in daily toggle + time picker + model selector (no raw cron / prompt / permission mode).
-  - **Workspace**: Google Drive-style explorer (drag/drop, right-click, preview, right-side Ask OvO Mini Chat).
+  - **My computer** opens at `~`. Its [personal directory view](../apps/web/src/components/workspace/homePaths.ts) presents the managed skills at `~/.ovo/skills` and opens the settings editor from `~/.ovo/settings.json`. The shell uses the same relative paths under `/home/ovo`. The settings editor remains a protected virtual file. **MCP & Skills** opens on the skill catalog. Each installed package links to its own folder.
+  - The file manager provides directory navigation, [folder sharing](FOLDER_SHARING.md), file preview, editing and one disk meter. Files, skills and the latest saved private environment share the same 2 GiB default limit.
+  - **Chat** hosts a resizable [side panel](../apps/web/src/components/computer/ComputerPanel.tsx) for multiple independent terminal sessions, files, skill details, background tasks and the desktop Co-Browser. Overview also shows the current conversation’s working plan.
+  - **Automations** separates heartbeat, schedules and webhook management from links to past run conversations. See `/automations?tab=history`.
   - **Usage**: token/cost heatmap (members can inspect usage).
 
 ---
 
-## 6. Four Clients, Add Device & Phase 3 Duplex Control
+## 6. Device pairing and desktop collaboration
 
 - **Tailscale-style Add Device Page**:
   - **Linux Headless CLI** (`apps/daemon`): one-line `curl ... | bash` (`install.sh`, Node 24+) + 10-min one-time pairing code (refresh button) + copyable Server URL.
   - **Desktop GUI** (`apps/desktop`): OS-auto-detected download linking GitHub Releases (Windows `.exe`, Linux `.AppImage`/`.deb` with safe `executableName`, macOS `.dmg`).
-- **Desktop GUI Role**: Device daemon connector + **Co-Browser** + **Duplex Voice / Skydive UI** (with clear hints/grey-out when no `voice_realtime` or `fast_decision` model is configured). Top-right `Devices` badge opens a popover.
+- The desktop app connects a paired daemon and provides an isolated Co-Browser for collaboration. Device access remains subject to the device owner's grants and approval rules.
 - **Co-Browser (inside `apps/desktop`)**: Electron **`WebContentsView`** with isolated persistent partition **`persist:ovo-cobrowser`** (completely separate from the user's Chrome/YouTube window — zero mouse/focus hijacking). Driven in the main process via **`webContents.debugger` (CDP 1.3)** wrapped by a thin ~250–350 LOC MCP bridge: manual open/close/dock, click-element comment picker, user takeover for CAPTCHA/2FA/visa payment then handback. **Zero** global `--remote-debugging-port` exposure, **zero** `cookie-import.ts`. (Optional external Chrome attach via `chrome-devtools-mcp --autoConnect` can be added later.)
-- **Phase 3 Duplex Voice + Native Desktop Control** (NO Voice Step 1, NO server TTS):
-  - Optional independent Rust native plugin (`allow_screen` / `allow_input` default OFF), modes `Guide` (default) / `Drive` / `Dry-Run` / `Background`, Changed-Frame Only, password-manager blackout + explicit first-frame consent, `GameGuard`, `fast_decision` EN/ZH risky control hard confirmation floor, human-input instant yield, double-`Esc` kill switch, session duration/cost fuse.
-  - Ephemeral Token direct client ↔ OpenAI Realtime / Gemini Live (no server media relay or raw AV storage), slow-brain callback `ask_ovo_brain` to cloud OvO.
+- Duplex voice uses ephemeral tokens for direct client connections to realtime providers. Pairing a device grants no general-purpose native desktop control.
 
 ---
 
-## 7. Delivery Phases & Existing Infra Reuse
+## 7. Operation and verification
 
-- **Reuse as-is**: `helloovo.com` zone (domain kept; old `app.`/`dev.` Workers, VPC services, placeholder AAAA & redirect/ratelimit rulesets removed; `cloudflared` tunnel `openoctopus-aliyun-ph` and Turnstile `openoctopus-prod` kept), Resend `mail.helloovo.com` DNS (5 records intact) + API key on VPS, Langfuse Cloud JP single project (`OpenOctopus-prod`), GitHub Secrets/GHCR/Docker Hub release patterns.
-- **Note**: Cloudflare **R2** is not yet enabled in the Cloudflare Dashboard (returns 403 `[10042]`) — enable it before wiring R2 storage or encrypted `pg_dump` backups.
-- **Ops baseline to add**: daily encrypted `pg_dump` → Cloudflare R2 + restore runbook, SHA256-pinned images, fail-fast migrations, security response headers (HSTS/CSP/X-Content-Type-Options/X-Frame-Options), hide `/docs` in prod, `/privacy` & `/terms`.
-- **Phase 1 (Core Vertical Slice)**: TS Monorepo, 2-container compose (+ optional `sandbox`/`s3`), Drizzle + Better Auth `>= 1.7.32` + `resource_shares`, AI SDK 7 Decoupled Run + `MessageNormalizer` + frozen tools (`tool_search`/`call_tool`) + `PermissionEngine` + `pending_approvals` + `message` tool + Langfuse OTel + `usage_ledger` (LiteLLM pricing) + SearXNG toggle + `apps/daemon` + core Web UI + auth/Turnstile/Resend/invite/onboarding/`/setup`.
-- **Phase 2 (Ecosystem & Team Collaboration)**: 5 IM channels (WeChat iLink, WeCom, Slack, TG, Discord) + group rules + `/models` drill-down + IM approval cards, `pg-boss` Dream/Heartbeat/Cron/Webhooks, Co-Browser (`chrome-devtools-mcp` / chosen UX), `apps/desktop` GUI shell + Release pipeline, SaaS multi-replica Redis profile + R2/S3 `WorkspaceStorage`, progressive-disclosure self-management tools, optional Anthropic/OpenAI `defer_loading` (≤ 128 tools).
-- **Phase 3 (Native Duplex)**: independent Rust Skydive desktop plugin + Ephemeral Token Realtime/Live duplex voice (`ask_ovo_brain`).
+[Channel delivery](CHANNEL_DELIVERY.md) describes inbox retention, reauthorization and leadership. A leader holds a renewable Redis lease. PostgreSQL transactions claim messages independently of the number of replicas. Stalled operations with an uncertain external effect are not automatically replayed.
+
+The [CI workflow](../.github/workflows/ci.yml) runs the service-free gate, guest script checks and `npm run test:integration`. Integration tests for [channel handoff](../e2e/channel-inbox.mjs), [computer leases](../e2e/computer-leases.mjs), [file sharing](../e2e/folder-sharing.mjs) and [agent settings](../e2e/agent-settings.mjs) use private test services. Keep live credentials and deployment inventories outside the repository.

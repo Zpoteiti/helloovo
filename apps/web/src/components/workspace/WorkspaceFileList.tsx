@@ -1,425 +1,163 @@
-import { useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import {
-  ArrowDown,
-  ArrowUp,
-  Download,
-  Eye,
-  FileCode,
-  FileText,
-  Folder,
-  FolderOpen,
-  Image as ImageIcon,
-  MoreVertical,
-  Sparkles,
-  Trash2,
-  X,
+  ArrowDown, ArrowUp, Download, FileJson, Ellipsis, FileCode, FileText, FileSpreadsheet, FileArchive, FileImage, FileType, Folder, FolderOpen, FolderSymlink,
+  FolderUp, Link2Off, Pencil, Share2, Sparkles, Trash2,
 } from "lucide-react";
 import { api } from "../../lib/api";
 import { formatBytes, formatDateTime, isImageName } from "../../lib/format";
-import { useClickOutside } from "../../lib/hooks";
 import { useI18n } from "../../lib/i18n";
-import type { FileEntry } from "../../lib/types";
+import type { FileEntry, Workspace } from "../../lib/types";
 import { cn } from "../ui";
 import type { WorkspaceSortField, WorkspaceSortState } from "./workspaceHelpers";
 
-function isCodeName(name: string): boolean {
-  return /\.(ts|tsx|js|jsx|json|md|css|html|py|go|rs|sh|yml|yaml|toml|sql)$/i.test(name);
+function fileIcon(name: string) {
+  if (isImageName(name)) return [FileImage, "text-violet-400"] as const;
+  if (/\.(xlsx?|ods|csv|tsv)$/i.test(name)) return [FileSpreadsheet, "text-emerald-500"] as const;
+  if (/\.pdf$/i.test(name)) return [FileType, "text-rose-400"] as const;
+  if (/\.(docx?|odt)$/i.test(name)) return [FileText, "text-blue-400"] as const;
+  if (/\.(zip|gz|tar|bz2|xz|7z|zst)$/i.test(name)) return [FileArchive, "text-orange-400"] as const;
+  if (/\.(tsx?|jsx?|json|html|css|sh|rs|go|py|toml|yaml)$/i.test(name)) return [FileCode, "text-sky-400"] as const;
+  return [FileText, "text-muted"] as const;
 }
 
-function EntryActionMenu({
-  entry,
-  workspaceId,
-  readOnly,
-  openUp,
-  onOpen,
-  onAskOvo,
-  onRequestDelete,
-}: {
-  entry: FileEntry;
-  workspaceId: string | null;
-  readOnly: boolean;
-  openUp?: boolean;
-  onOpen: () => void;
-  onAskOvo?: (entry: FileEntry) => void;
-  onRequestDelete?: (entry: FileEntry) => void;
-}) {
-  const { t } = useI18n();
-  const [open, setOpen] = useState(false);
-  const menuRef = useClickOutside<HTMLDivElement>(() => setOpen(false), open);
-  const isFolder = entry.type === "folder";
-  const downloadUrl =
-    !isFolder && workspaceId ? api.getFileRawUrl(workspaceId, entry.path, true) : null;
-
-  return (
-    <div ref={menuRef} className="relative shrink-0 md:hidden">
-      <button
-        type="button"
-        onClick={(event) => {
-          event.stopPropagation();
-          setOpen((prev) => !prev);
-        }}
-        aria-label={t("workspace.moreActions")}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-muted transition-colors hover:bg-surface2 hover:text-text focus-visible:ring-2 focus-visible:ring-accent/40 focus-visible:outline-none"
-      >
-        <MoreVertical className="h-4 w-4" />
-      </button>
-
-      {open ? (
-        <div
-          role="menu"
-          className={cn(
-            "animate-fade-up absolute right-0 z-30 min-w-[168px] overflow-hidden rounded-xl border border-border bg-surface py-1 shadow-xl shadow-black/30",
-            openUp ? "bottom-full mb-1" : "top-full mt-1",
-          )}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              setOpen(false);
-              onOpen();
-            }}
-            className="flex w-full cursor-pointer items-center gap-2.5 px-3 py-2.5 text-left text-xs text-text transition-colors hover:bg-surface2"
-          >
-            {isFolder ? (
-              <FolderOpen className="h-4 w-4 text-accent" />
-            ) : (
-              <Eye className="h-4 w-4 text-muted" />
-            )}
-            <span>{isFolder ? t("workspace.openFolder") : t("workspace.previewFile")}</span>
-          </button>
-
-          {downloadUrl ? (
-            <a
-              href={downloadUrl}
-              role="menuitem"
-              onClick={() => setOpen(false)}
-              className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-xs text-text transition-colors hover:bg-surface2"
-            >
-              <Download className="h-4 w-4 text-muted" />
-              <span>{t("workspace.downloadFile")}</span>
-            </a>
-          ) : null}
-
-          {!isFolder && onAskOvo ? (
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setOpen(false);
-                onAskOvo(entry);
-              }}
-              className="flex w-full cursor-pointer items-center gap-2.5 px-3 py-2.5 text-left text-xs text-text transition-colors hover:bg-surface2"
-            >
-              <Sparkles className="h-4 w-4 text-accent" />
-              <span>{t("workspace.askOvo")}</span>
-            </button>
-          ) : null}
-
-          {!isFolder && !readOnly && onRequestDelete ? (
-            <>
-              <div className="my-1 border-t border-border/70" />
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setOpen(false);
-                  onRequestDelete(entry);
-                }}
-                className="flex w-full cursor-pointer items-center gap-2.5 px-3 py-2.5 text-left text-xs text-danger transition-colors hover:bg-danger/10"
-              >
-                <Trash2 className="h-4 w-4" />
-                <span>{t("workspace.deleteFile")}</span>
-              </button>
-            </>
-          ) : null}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function SortHeaderButton({
-  label,
-  field,
-  sort,
-  onToggleSort,
-  align = "left",
-}: {
-  label: string;
-  field: WorkspaceSortField;
-  sort: WorkspaceSortState;
-  onToggleSort: (field: WorkspaceSortField) => void;
-  align?: "left" | "right";
-}) {
-  const active = sort.field === field;
-  return (
-    <button
-      type="button"
-      onClick={() => onToggleSort(field)}
-      className={cn(
-        "inline-flex cursor-pointer items-center gap-1 text-[10px] font-semibold tracking-wider uppercase transition-colors hover:text-text",
-        align === "right" && "justify-end",
-        active ? "text-text" : "text-faint",
-      )}
-    >
-      <span>{label}</span>
-      {active ? (
-        sort.dir === "asc" ? (
-          <ArrowUp className="h-3 w-3 text-accent" />
-        ) : (
-          <ArrowDown className="h-3 w-3 text-accent" />
-        )
-      ) : null}
-    </button>
-  );
-}
-
-export function WorkspaceFileList({
-  workspaceId,
-  entries,
-  selectedPath,
-  onOpenFolder,
-  onSelectFile,
-  onAskOvo,
-  onRequestDelete,
-  readOnly,
-  confirmPath,
-  setConfirmPath,
-  onDelete,
-  busyPath,
-  sort,
-  onToggleSort,
-  viewMode = "list",
-}: {
-  workspaceId?: string | null;
+export type FileAction = "ask" | "share" | "move" | "delete" | "link" | "unlink";
+interface Props {
+  place?: Workspace;
+  places: Workspace[];
   entries: FileEntry[];
   selectedPath?: string;
-  onOpenFolder: (entry: FileEntry) => void;
-  onSelectFile: (entry: FileEntry) => void;
-  onAskOvo?: (entry: FileEntry) => void;
-  onRequestDelete?: (entry: FileEntry) => void;
-  readOnly: boolean;
-  confirmPath: string | null;
-  setConfirmPath: (path: string | null) => void;
-  onDelete: (entry: FileEntry) => void;
-  busyPath: string | null;
-  sort?: WorkspaceSortState;
-  onToggleSort?: (field: WorkspaceSortField) => void;
-  viewMode?: "list" | "grid";
-}) {
-  const { t, lang } = useI18n();
-  const tz = null;
+  owns: boolean;
+  canAsk?: boolean;
+  readOnly?: boolean;
+  grid: boolean;
+  sort: WorkspaceSortState;
+  onSort: (field: WorkspaceSortField) => void;
+  onOpen: (entry: FileEntry) => void;
+  onAction: (action: FileAction, entry: FileEntry) => void;
+}
 
-  return (
-    <div
-      className={cn(
-        viewMode === "grid"
-          ? "grid grid-cols-2 gap-2 md:block md:space-y-0.5"
-          : "divide-y divide-border/60 md:divide-y-0 md:space-y-0.5",
-      )}
-    >
-      <div className="hidden items-center gap-3 px-3 pb-1.5 md:flex">
-        <div className="min-w-0 flex-1">
-          {sort && onToggleSort ? (
-            <SortHeaderButton
-              label={t("common.name")}
-              field="name"
-              sort={sort}
-              onToggleSort={onToggleSort}
-            />
-          ) : (
-            <span className="text-[10px] font-semibold tracking-wider text-faint uppercase">
-              {t("common.name")}
-            </span>
-          )}
-        </div>
-        <div className="flex w-28 justify-end">
-          {sort && onToggleSort ? (
-            <SortHeaderButton
-              label={t("workspace.modified")}
-              field="modified"
-              sort={sort}
-              onToggleSort={onToggleSort}
-              align="right"
-            />
-          ) : (
-            <span className="text-[10px] font-semibold tracking-wider text-faint uppercase">
-              {t("workspace.modified")}
-            </span>
-          )}
-        </div>
-        <div className="flex w-16 justify-end">
-          {sort && onToggleSort ? (
-            <SortHeaderButton
-              label={t("workspace.size")}
-              field="size"
-              sort={sort}
-              onToggleSort={onToggleSort}
-              align="right"
-            />
-          ) : (
-            <span className="text-[10px] font-semibold tracking-wider text-faint uppercase">
-              {t("workspace.size")}
-            </span>
-          )}
-        </div>
-        <span className="w-16" />
-      </div>
+interface MenuPosition { x: number; y: number; entry: FileEntry }
 
-      {entries.map((entry, idx) => {
-        const isFolder = entry.type === "folder";
-        const selected = selectedPath === entry.path;
-        const formattedDate = formatDateTime(entry.updatedAt, tz, lang);
-        const formattedSize = isFolder ? "" : formatBytes(entry.size);
-        const mobileMeta = [formattedDate, formattedSize].filter(Boolean).join(" · ");
-        const openUp = entries.length >= 3 && idx >= entries.length - 2;
-        const openEntry = () => {
-          if (isFolder) onOpenFolder(entry);
-          else onSelectFile(entry);
-        };
-
-        const fileIcon = isFolder ? (
-          <Folder className="h-4.5 w-4.5 fill-current md:h-4 md:w-4" />
-        ) : isImageName(entry.name) ? (
-          <ImageIcon className="h-4.5 w-4.5 md:h-4 md:w-4" />
-        ) : isCodeName(entry.name) ? (
-          <FileCode className="h-4.5 w-4.5 md:h-4 md:w-4" />
-        ) : (
-          <FileText className="h-4.5 w-4.5 md:h-4 md:w-4" />
-        );
-
-        return (
-          <div
-            key={entry.path}
-            className={cn(
-              "group transition-colors",
-              viewMode === "grid"
-                ? "relative flex min-w-0 flex-col rounded-xl border border-border bg-surface p-2.5 md:flex-row md:items-center md:gap-3 md:border-transparent md:bg-transparent md:px-3 md:py-2.5"
-                : "flex min-h-[56px] items-center gap-2 rounded-none px-2.5 py-2 md:min-h-0 md:gap-3 md:rounded-xl md:border md:border-transparent md:px-3 md:py-2.5",
-              selected
-                ? "bg-accent/10 md:border-accent/25"
-                : "hover:bg-surface2/50 active:bg-surface2/70 md:hover:border-border",
-            )}
-          >
-            {viewMode === "grid" ? (
-              <div className="mb-2 flex items-start justify-between gap-1 md:hidden">
-                <button
-                  type="button"
-                  onClick={openEntry}
-                  aria-label={entry.name}
-                  className={cn(
-                    "flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-xl border",
-                    isFolder
-                      ? "border-accent/20 bg-accent/10 text-accent"
-                      : "border-border bg-surface2 text-muted",
-                  )}
-                >
-                  {fileIcon}
-                </button>
-                <EntryActionMenu
-                  entry={entry}
-                  workspaceId={workspaceId ?? null}
-                  readOnly={readOnly}
-                  openUp={openUp}
-                  onOpen={openEntry}
-                  onAskOvo={onAskOvo}
-                  onRequestDelete={onRequestDelete ?? ((target) => setConfirmPath(target.path))}
-                />
-              </div>
-            ) : null}
-
-            <button
-              type="button"
-              onClick={openEntry}
-              className={cn(
-                "flex min-w-0 flex-1 cursor-pointer text-left focus-visible:ring-2 focus-visible:ring-accent/40 focus-visible:outline-none",
-                viewMode === "grid"
-                  ? "flex-col items-start gap-0.5 md:flex-row md:items-center md:gap-3"
-                  : "items-center gap-3",
-              )}
-            >
-              <span
-                className={cn(
-                  "flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border md:h-8 md:w-8",
-                  viewMode === "grid" && "hidden md:flex",
-                  isFolder
-                    ? "border-accent/20 bg-accent/10 text-accent"
-                    : "border-border bg-surface2 text-muted",
-                )}
-              >
-                {fileIcon}
-              </span>
-              <span className="min-w-0 w-full flex-1">
-                <span className="block truncate text-sm font-medium text-text">
-                  {entry.name}
-                </span>
-                <span className="block truncate text-xs text-faint md:hidden">
-                  {mobileMeta || "—"}
-                </span>
-              </span>
-            </button>
-
-            <span className="hidden w-28 shrink-0 text-right text-[11px] text-faint md:block">
-              {formattedDate}
-            </span>
-            <span className="hidden w-16 shrink-0 text-right font-mono text-[11px] text-faint md:block">
-              {isFolder ? "—" : formattedSize}
-            </span>
-
-            {/* Mobile ⋮ overflow action menu (list mode) */}
-            {viewMode === "list" ? (
-              <EntryActionMenu
-                entry={entry}
-                workspaceId={workspaceId ?? null}
-                readOnly={readOnly}
-                openUp={openUp}
-                onOpen={openEntry}
-                onAskOvo={onAskOvo}
-                onRequestDelete={onRequestDelete ?? ((target) => setConfirmPath(target.path))}
-              />
-            ) : null}
-
-            {/* Desktop inline delete confirmation */}
-            <span className="hidden w-16 shrink-0 items-center justify-end md:flex">
-              {!isFolder && !readOnly ? (
-                confirmPath === entry.path ? (
-                  <span className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => onDelete(entry)}
-                      disabled={busyPath === entry.path}
-                      className="cursor-pointer rounded-md bg-danger/15 px-1.5 py-1 text-[10px] font-medium text-danger hover:bg-danger/25"
-                    >
-                      {busyPath === entry.path ? "…" : t("common.confirm")}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmPath(null)}
-                      aria-label={t("common.cancel")}
-                      className="cursor-pointer rounded-md p-1 text-faint hover:text-text"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setConfirmPath(entry.path)}
-                    title={t("workspace.deleteFile")}
-                    aria-label={t("workspace.deleteFile")}
-                    className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-faint opacity-0 transition-opacity group-hover:opacity-100 hover:bg-danger/10 hover:text-danger focus:opacity-100"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                )
-              ) : null}
-            </span>
-          </div>
-        );
-      })}
-    </div>
+function EntryMenu({ menu, close, children }: { menu: MenuPosition; close: () => void; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const { t } = useI18n();
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.left = Math.max(8, Math.min(menu.x, innerWidth - el.offsetWidth - 8)) + "px";
+    el.style.top = Math.max(8, Math.min(menu.y, innerHeight - el.offsetHeight - 8)) + "px";
+    el.querySelector<HTMLElement>('[role="menuitem"]')?.focus({ preventScroll: true });
+    const outside = (e: Event) => { if (!el.contains(e.target as Node)) close(); };
+    const keydown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" || e.key === "Tab") { close(); return; }
+      if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+      e.preventDefault();
+      const links = Array.from(el.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+      const i = links.indexOf(document.activeElement as HTMLElement);
+      links[(i + (e.key === "ArrowDown" ? 1 : -1) + links.length) % links.length]?.focus();
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", keydown);
+    document.addEventListener("scroll", outside, true);
+    window.addEventListener("resize", close);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", keydown);
+      document.removeEventListener("scroll", outside, true);
+      window.removeEventListener("resize", close);
+    };
+  }, [menu, close]);
+  return createPortal(
+    <div ref={ref} role="menu" aria-label={t("workspace.moreActions")}
+      className="fixed z-[70] max-h-[90dvh] w-56 max-w-[90vw] overflow-y-auto rounded-xl border border-border-strong bg-surface p-1.5 text-sm shadow-xl"
+      style={{ top: menu.y, left: menu.x }} onClick={close}>
+      <div className="truncate border-b border-border px-2.5 py-2 text-xs text-muted">{menu.entry.name}</div>
+      {children}
+    </div>, document.body,
   );
+}
+
+export function WorkspaceFileList({ place, places, entries, selectedPath, owns, canAsk = true, readOnly = Boolean(place?.readOnly || place?.role === "viewer"), grid, onOpen, onAction, sort, onSort }: Props) {
+  const { t, lang } = useI18n();
+  const [menu, setMenu] = useState<MenuPosition>();
+  const close = () => setMenu(undefined);
+  const entry = menu?.entry;
+  const linked = entry?.folderId ? places.find(p => p.id === entry.folderId) : undefined;
+  const folder = entry?.type === "folder";
+  const item = "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left hover:bg-surface2 focus-visible:bg-surface2 [&>svg]:size-4";
+  const action = (key: FileAction, label: string, icon: ReactNode) => (
+    <button type="button" role="menuitem" className={cn(item, key === "delete" && "text-danger")} onClick={() => entry && onAction(key, entry)}>
+      {icon}{label}
+    </button>
+  );
+  return <>
+    {!grid && <div className="sticky top-0 z-10 hidden items-center gap-4 border-b border-border bg-bg py-2 pr-16 pl-5 text-xs text-faint @lg/list:flex">
+      {(["name", "modified", "size"] as const).map((id, i) => (
+        <button key={id} type="button" className={cn("flex items-center gap-1 hover:text-text",
+          i === 0 ? "flex-1" : i === 1 ? "w-36" : "w-20 justify-end", sort.field === id && "text-muted")}
+          onClick={() => onSort(id)}>
+          {[t("workspace.sortName"), t("workspace.modified"), t("workspace.size")][i]}
+          {sort.field === id && (sort.dir === "asc" ? <ArrowUp className="size-3" /> : <ArrowDown className="size-3" />)}
+        </button>
+      ))}
+    </div>}
+    <ul className={grid ? "grid grid-cols-[repeat(auto-fill,minmax(min(146px,100%),1fr))] gap-3 p-3 @lg/list:p-5" : "divide-y divide-border/55"}>
+      {entries.map(file => {
+        const shared = file.folderId && places.find(p => p.id === file.folderId);
+        const isFolder = file.type === "folder";
+        const [Icon, tone] = file.systemEntry === "settings" ? [FileJson, "text-accent"] as const :
+          file.systemEntry ? [Folder, "fill-accent/15 text-accent"] as const : file.folderId ? [FolderSymlink, "text-accent"] as const :
+          isFolder ? [Folder, "fill-amber-400/20 text-amber-500 dark:text-amber-400"] as const : fileIcon(file.name);
+        const modified = file.updatedAt ? formatDateTime(file.updatedAt, null, lang) : "";
+        const detail = shared ? [shared.ownerName, shared.readOnly ? t("workspace.readOnly") : t("computer.canEdit")].filter(Boolean).join(" · ")
+          : [modified, isFolder || file.systemEntry ? "" : formatBytes(file.size)].filter(Boolean).join(" · ");
+        const active = (!file.systemEntry && file.path === selectedPath) || file === entry;
+        return <li key={file.path} className={cn("group relative min-w-0 hover:bg-surface2/60 focus-within:bg-surface2/60",
+          grid && "rounded-xl border border-border bg-surface", active && "bg-accent/10")}
+          onContextMenu={e => { e.preventDefault(); setMenu({ entry: file, x: e.clientX, y: e.clientY }); }}>
+          <button type="button" onClick={() => onOpen(file)} title={file.name}
+            className={cn("flex w-full min-w-0 items-center gap-3 text-left text-sm",
+              grid ? "flex-col rounded-xl px-3 pt-7 pb-3" : "py-3 pr-16 pl-4 @lg/list:gap-4 @lg/list:pl-5")}>
+            <span className={cn("flex min-w-0 flex-1 items-center gap-3", grid && "w-full flex-col text-center")}>
+              <Icon className={cn("shrink-0", grid ? "size-9" : "size-5", tone)} />
+              <span className="min-w-0 flex-1 max-w-full">
+                <span className="block truncate">{file.name}</span>
+                {detail && <span className={cn("mt-1 block truncate text-xs text-muted", !grid && !shared && "@lg/list:hidden")}>{detail}</span>}
+              </span>
+            </span>
+            {!grid && <>
+              <span className="hidden w-36 shrink-0 truncate text-xs text-muted @lg/list:block">{modified || "—"}</span>
+              <span className="hidden w-20 shrink-0 text-right text-xs text-muted tabular-nums @lg/list:block">{isFolder || file.systemEntry ? "—" : formatBytes(file.size)}</span>
+            </>}
+          </button>
+          <button type="button" aria-label={t("workspace.moreActions") + " · " + file.name} aria-haspopup="menu"
+            aria-expanded={entry === file} className={cn("absolute grid size-8 place-items-center rounded-lg text-muted hover:bg-surface3 hover:text-text",
+              grid ? "top-1 right-1" : "top-1/2 right-3 -translate-y-1/2")}
+            onClick={e => { const box = e.currentTarget.getBoundingClientRect(); setMenu({ entry: file, x: box.right - 224, y: box.bottom }); }}>
+            <Ellipsis className="size-4" />
+          </button>
+        </li>;
+      })}
+    </ul>
+    {menu && entry && <EntryMenu menu={menu} close={close}>
+      <button role="menuitem" className={item} onClick={() => onOpen(entry)}>
+        {folder ? <FolderOpen /> : <FileText />}{folder ? t("workspace.openFolder") : entry.systemEntry === "settings" ? t("computer.openSettings") : t("workspace.previewFile")}
+      </button>
+      {folder && !readOnly && !entry.systemEntry && !entry.folderId && owns && <>
+        {action("share", t("computer.share"), <Share2 />)}
+        {action("move", t("computer.move"), <Pencil />)}
+        {action("delete", t("computer.deleteFolder"), <Trash2 />)}
+      </>}
+      {linked?.folder && <>
+        {action("link", linked.folder.entryPath ? t("computer.moveLink") : t("computer.addLink"), <FolderUp />)}
+        {linked.folder.entryPath && action("unlink", t("computer.removeLink"), <Link2Off />)}
+      </>}
+      {!folder && !entry.systemEntry && place && <>
+        {canAsk && action("ask", t("workspace.askOvo"), <Sparkles />)}
+        <a role="menuitem" className={item} href={api.getFileRawUrl(place.id, entry.path, true)}><Download />{t("workspace.downloadFile")}</a>
+        {!readOnly && action("delete", t("workspace.deleteFile"), <Trash2 />)}
+      </>}
+    </EntryMenu>}
+  </>;
 }

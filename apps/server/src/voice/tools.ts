@@ -10,7 +10,7 @@ import { appendMessagesAtomic } from "../db/conversation-repo.js";
 import { isGroupChannelConversation } from "../channels/formatting.js";
 import { clampSubagentMode } from "../security/permission-engine.js";
 import { workspaceStorage } from "../storage/index.js";
-import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
+import { loadComputerScope } from "../agent/computer-scope.js";
 import { createSandboxProvider } from "../agent/sandbox.js";
 import {
   VOICE_TOOL_NAMES,
@@ -171,7 +171,10 @@ export async function executeVoiceToolCall(input: {
     .from(userPreferences)
     .where(eq(userPreferences.userId, input.userId))
     .limit(1);
-  const defaultWs = await getOrCreateDefaultWorkspace(input.userId);
+  const computer = await loadComputerScope({
+    userId: input.userId, conversationId: input.conversation.id,
+    permissionMode: effectivePermissionMode, triggerSource: "web",
+  }, isGroupChannel);
   const savedApprovalRows = await db
     .select({
       toolPattern: savedApprovals.toolPattern,
@@ -201,7 +204,7 @@ export async function executeVoiceToolCall(input: {
         }
       : input.args;
 
-  const mappedSavedApprovals = mapSavedApprovalRows(savedApprovalRows);
+  const mappedSavedApprovals = isGroupChannel ? [] : mapSavedApprovalRows(savedApprovalRows);
   const subagentHandlerDeps = {
     conversationId: input.conversation.id,
     userId: input.userId,
@@ -210,8 +213,10 @@ export async function executeVoiceToolCall(input: {
     permissionMode: effectivePermissionMode,
     unattended: false,
     triggerSource: "web" as const,
-    workspaceId: defaultWs.id,
-    workspacePrefix: defaultWs.storagePrefix,
+    computer,
+    mountedWorkspaces: computer.plans,
+    workspaceId: computer.workspaceId,
+    workspacePrefix: computer.workspacePrefix,
     storage: workspaceStorage,
     sandboxProvider,
     savedApprovals: mappedSavedApprovals,
@@ -219,6 +224,7 @@ export async function executeVoiceToolCall(input: {
     userDefaultSubagentModel: preference?.subagentModelJson ?? null,
     fallbackModelRef,
     parent: null,
+    bindDevice: sharedCallbacks.bindDevice,
     callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
     forceBackground: true,
     onBackgroundWakeup: (convId: string) => triggerBackgroundWakeupRun(convId),
@@ -231,8 +237,10 @@ export async function executeVoiceToolCall(input: {
     permissionMode: effectivePermissionMode,
     unattended: false,
     triggerSource: "web",
-    workspaceId: defaultWs.id,
-    workspacePrefix: defaultWs.storagePrefix,
+    computer,
+    mountedWorkspaces: computer.plans,
+    workspaceId: computer.workspaceId,
+    workspacePrefix: computer.workspacePrefix,
     storage: workspaceStorage,
     sandboxProvider,
     savedApprovals: mappedSavedApprovals,
@@ -251,6 +259,7 @@ export async function executeVoiceToolCall(input: {
       reason:
         "Voice call cannot prompt for human approval directly; ask the user to confirm in text chat.",
     }),
+    bindDevice: sharedCallbacks.bindDevice,
     callDeviceBuiltin: sharedCallbacks.callDeviceBuiltin,
     runSubagent: createRunSubagentHandler(subagentHandlerDeps),
     manageTasks: createManageTasksHandler(subagentHandlerDeps),

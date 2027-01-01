@@ -3,9 +3,9 @@
 // than BACKUP_RETENTION_DAYS (default: 30). Intended to run inside an app
 // container so @aws-sdk/client-s3 and S3_* env vars are already present:
 //
-//   docker exec helloovo-postgres-1 pg_dump -U ovo -d helloovo \
+//   docker exec "$POSTGRES_CONTAINER" pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
 //     | gzip -9 \
-//     | docker exec -i helloovo-app-1-1 node /app/scripts/backup-pg-to-r2.mjs
+//     | docker exec -i "$APP_CONTAINER" node /app/scripts/backup-pg-to-r2.mjs
 
 import {
   S3Client,

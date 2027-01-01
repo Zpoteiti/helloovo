@@ -43,7 +43,7 @@ describe("memory chunking, scoring, and soft limits", () => {
   it("splits markdown by headings and scores English + CJK queries", () => {
     const doc = [
       "# Profile",
-      "Name is Yucheng. Works on HelloOvO.",
+      "Name is Casey. Works on HelloOvO.",
       "",
       "## Preferences",
       "Prefers npm over pnpm and concise Chinese replies.",
@@ -178,13 +178,13 @@ describe("background exec tool routing", () => {
     const res = await executeFrozenTool(
       baseCtx({ runBackgroundExec }),
       "exec",
-      { command: "pytest -q", background: true, ovo_target_device: "xiaoshu" },
+      { command: "pytest -q", background: true, ovo_target_device: "lab-pc" },
       "tc-exec-1",
     );
     expect(runBackgroundExec).toHaveBeenCalledWith(
       expect.objectContaining({
         command: "pytest -q",
-        targetDevice: "xiaoshu",
+        targetDevice: "lab-pc",
         toolCallId: "tc-exec-1",
       }),
     );
@@ -194,7 +194,7 @@ describe("background exec tool routing", () => {
     const denied = await executeFrozenTool(
       baseCtx({ permissionMode: "plan", runBackgroundExec }),
       "exec",
-      { command: "pytest -q", background: true },
+      { ovo_target_device: "cloud", command: "pytest -q", background: true },
       "tc-exec-2",
     );
     expect(denied).toMatchObject({ ok: false, error: { code: "forbidden" } });

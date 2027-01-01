@@ -4,13 +4,13 @@ import { NavLink, useLocation, useNavigate } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import {
   BarChart3,
+  Bot,
   Building2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
   FolderOpen,
-  Globe,
   Menu,
   MessageCircle,
   MessagesSquare,
@@ -19,13 +19,15 @@ import {
   Settings,
   X,
 } from "lucide-react";
-import { api } from "../lib/api";
+import { conversationList } from "../lib/conversations";
 import { useAuth } from "../lib/auth";
 import { useIsMobile } from "../lib/hooks";
 import { useI18n } from "../lib/i18n";
+import { BrowserDraftContext, useBrowserDraft } from "../lib/browserDraft";
 import { useDesktopAutoPair } from "../lib/useDesktopAutoPair";
 import type { Conversation } from "../lib/types";
 import { OvOLogo } from "./Logo";
+import { ComputerPanel } from "./computer/ComputerPanel";
 import { MobileBottomNav } from "./MobileBottomNav";
 import { Avatar, cn } from "./ui";
 
@@ -139,7 +141,8 @@ function ConversationLink({
         )
       }
     >
-      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current opacity-50" />
+      <span className={cn("size-1.5 shrink-0 rounded-full", conversation.status === "running"
+        ? "bg-accent" : conversation.status === "failed" ? "bg-danger" : "bg-current opacity-50")} />
       <span className="truncate">{label}</span>
       {conversation.unreadCount ? (
         <span className="ml-auto h-1.5 w-1.5 rounded-full bg-emerald-400" />
@@ -176,6 +179,8 @@ function CollapsibleList({
       <button
         type="button"
         title={collapsed ? label : undefined}
+        aria-expanded={!collapsed && open}
+        aria-label={label}
         onClick={() => {
           if (collapsed) onRequestExpand();
           else onToggle();
@@ -226,6 +231,8 @@ export function Layout({ children }: { children: ReactNode }) {
   useDesktopAutoPair(Boolean(me));
   const navigate = useNavigate();
   const location = useLocation();
+  const openChat = useCallback(() => { void navigate("/"); }, [navigate]);
+  const browserDraft = useBrowserDraft(openChat);
   const isMobile = useIsMobile(640);
   const isShortLandscape = useIsShortLandscape();
   const isTablet = useIsMobile(1024) && !isMobile;
@@ -240,21 +247,24 @@ export function Layout({ children }: { children: ReactNode }) {
   const collapsed = isMobile ? false : isTablet ? !tabletExpanded : storedCollapsed;
   const [channelsOpen, setChannelsOpen] = useState(false);
   const [sideOpen, setSideOpen] = useState(false);
+  const [agentsOpen, setAgentsOpen] = useState(false);
 
   const conversationsQuery = useQuery({
-    queryKey: ["conversations"],
-    queryFn: api.getConversations,
-    staleTime: 15_000,
-    retry: false,
+    ...conversationList,
+    refetchInterval: q => q.state.data?.subagents?.some(item => item.status === "running") ? 5000 : false,
   });
   const conversations = conversationsQuery.data;
   const unreadAutomations = conversations?.unreadAutomations ?? 0;
   const channelMirrors = conversations?.channelMirrors ?? [];
   const sideQuests = conversations?.sideQuests ?? [];
+  const subagents = conversations?.subagents ?? [];
   const activeConversationId = location.pathname.startsWith("/c/")
     ? location.pathname.slice(3)
     : null;
 
+  useEffect(() => {
+    if (activeConversationId && subagents.some(item => item.id === activeConversationId)) setAgentsOpen(true);
+  }, [activeConversationId, conversations?.subagents]);
   const toggleCollapsed = () => {
     if (isMobile) return;
     if (isTablet) {
@@ -382,14 +392,6 @@ export function Layout({ children }: { children: ReactNode }) {
   }, []);
 
   const isChatRoute = location.pathname === "/" || location.pathname.startsWith("/c/");
-
-  const hasCobrowser =
-    typeof window !== "undefined" &&
-    typeof (
-      window as unknown as {
-        ovoDesktop?: { cobrowserToggle?: () => Promise<unknown> };
-      }
-    ).ovoDesktop?.cobrowserToggle === "function";
 
   const renderSidebarBody = (isCollapsed: boolean, onClose?: () => void) => {
     // Portrait mobile keeps top-level page nav in the bottom 4-tab bar / More sheet.
@@ -526,36 +528,22 @@ export function Layout({ children }: { children: ReactNode }) {
             fallback={t("nav.btwHint")}
             hint={t("nav.btwHint")}
           />
+          <CollapsibleList
+            icon={<Bot />}
+            label={t("nav.subagents")}
+            open={agentsOpen}
+            onToggle={() => setAgentsOpen(prev => !prev)}
+            collapsed={isCollapsed}
+            onRequestExpand={() => { setStoredCollapsed(false); setAgentsOpen(true); }}
+            emptyLabel={t("nav.noSubagents")}
+            items={subagents}
+            fallback={t("nav.subagent")}
+          />
         </div>
         {activeConversationId && isCollapsed ? (
           <span className="sr-only">{activeConversationId}</span>
         ) : null}
       </nav>
-
-      {hasCobrowser ? (
-        <div className="shrink-0 border-t border-border/70 px-2 py-2">
-          <button
-            type="button"
-            data-ovo-cobrowser-trigger="1"
-            title={isCollapsed ? t("nav.browser") : undefined}
-            onClick={() => {
-              onClose?.();
-              void (
-                window as unknown as {
-                  ovoDesktop: { cobrowserToggle: () => Promise<unknown> };
-                }
-              ).ovoDesktop.cobrowserToggle();
-            }}
-            className={cn(
-              "flex h-9 w-full cursor-pointer items-center rounded-lg border border-accent/30 bg-accent/10 text-xs font-medium text-accent transition-colors hover:bg-accent/15",
-              isCollapsed ? "justify-center px-0" : "gap-2.5 px-2.5",
-            )}
-          >
-            <Globe className="h-4 w-4 shrink-0" />
-            {!isCollapsed ? <span className="truncate">{t("nav.browser")}</span> : null}
-          </button>
-        </div>
-      ) : null}
 
       {!compactMobileDrawer ? (
         <button
@@ -653,7 +641,11 @@ export function Layout({ children }: { children: ReactNode }) {
         <MobileMenuContext.Provider
           value={{ isMobile, drawerOpen, openMobileDrawer: () => void openMobileDrawer() }}
         >
-          <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">{children}</main>
+          <BrowserDraftContext.Provider value={browserDraft}>
+            <ComputerPanel key={me?.user.id} userId={me?.user.id}>
+              <main className={cn("flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden", !isChatRoute && "ovo-page")}>{children}</main>
+            </ComputerPanel>
+          </BrowserDraftContext.Provider>
         </MobileMenuContext.Provider>
       </div>
       {isMobile ? <MobileBottomNav unreadAutomations={unreadAutomations} /> : null}

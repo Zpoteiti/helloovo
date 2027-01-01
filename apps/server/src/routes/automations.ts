@@ -25,19 +25,28 @@ import {
 } from "../lib/crypto.js";
 import {
   enqueueWebhookRun,
-  syncDreamSchedule,
-  syncHeartbeatSchedule,
+  setPersonalSchedule,
 } from "../scheduler/boss.js";
 import {
   createCronJob,
   deleteCronJob,
   updateCronJob,
+  type CronServiceFailure,
 } from "../scheduler/cron-service.js";
 import {
   buildWebhookUpdatePatch,
   decorateCronJobsForModel,
+  webhookAutomationKey,
+  webhookConversationTitle,
 } from "../scheduler/automation-helpers.js";
 import { ApiHttpError, parseJsonBody, requireUser, throwServiceError } from "./helpers.js";
+
+function throwCronError(err: CronServiceFailure): never {
+  if (err.code === "scheduler_unavailable") {
+    throw new ApiHttpError(err.status, err.code, err.message);
+  }
+  throwServiceError(err);
+}
 
 export const automationRoutes = new Hono();
 
@@ -98,33 +107,40 @@ function sanitizeWebhook(row: typeof inboundWebhooks.$inferSelect) {
 
 automationRoutes.get("/api/automations", async (c) => {
   const user = await requireUser(c);
-  const [prefs] = await db
-    .select()
-    .from(userPreferences)
-    .where(eq(userPreferences.userId, user.id))
-    .limit(1);
-  const crons = await db
-    .select()
-    .from(automationJobs)
-    .where(and(eq(automationJobs.userId, user.id), eq(automationJobs.kind, "cron")))
-    .orderBy(desc(automationJobs.createdAt));
-  const webhooks = await db
-    .select()
-    .from(inboundWebhooks)
-    .where(eq(inboundWebhooks.userId, user.id))
-    .orderBy(desc(inboundWebhooks.createdAt));
-  const runRows = await db
-    .select({ run: agentRuns })
-    .from(agentRuns)
-    .innerJoin(conversations, eq(conversations.id, agentRuns.conversationId))
-    .where(
-      and(
-        eq(conversations.ownerUserId, user.id),
-        eq(conversations.kind, "automation"),
-      ),
-    )
-    .orderBy(desc(agentRuns.createdAt))
-    .limit(50);
+  const [[prefs], crons, webhooks, runRows] = await Promise.all([
+    db
+      .select({ heartbeatJson: userPreferences.heartbeatJson, dreamJson: userPreferences.dreamJson })
+      .from(userPreferences)
+      .where(eq(userPreferences.userId, user.id))
+      .limit(1),
+    db
+      .select()
+      .from(automationJobs)
+      .where(and(eq(automationJobs.userId, user.id), eq(automationJobs.kind, "cron")))
+      .orderBy(desc(automationJobs.createdAt)),
+    db
+      .select()
+      .from(inboundWebhooks)
+      .where(eq(inboundWebhooks.userId, user.id))
+      .orderBy(desc(inboundWebhooks.createdAt)),
+    db
+      .select({
+        id: agentRuns.id, title: conversations.title, conversationId: agentRuns.conversationId,
+        triggerSource: agentRuns.triggerSource, status: agentRuns.status,
+        createdAt: agentRuns.createdAt, updatedAt: agentRuns.updatedAt,
+      })
+      .from(agentRuns)
+      .innerJoin(conversations, eq(conversations.id, agentRuns.conversationId))
+      .where(
+        and(
+          eq(conversations.ownerUserId, user.id),
+          eq(agentRuns.userId, user.id),
+          eq(conversations.kind, "automation"),
+        ),
+      )
+      .orderBy(desc(agentRuns.createdAt))
+      .limit(50),
+  ]);
   const decorated = decorateCronJobsForModel(crons, new Date());
   return c.json({
     now: decorated.now,
@@ -132,40 +148,21 @@ automationRoutes.get("/api/automations", async (c) => {
     dream: prefs?.dreamJson ?? null,
     crons: decorated.crons,
     webhooks: webhooks.map(sanitizeWebhook),
-    runs: runRows.map((row) => row.run),
+    runs: runRows,
   });
 });
 
 automationRoutes.put("/api/automations/heartbeat", async (c) => {
   const user = await requireUser(c);
   const body = await parseJsonBody(c, HeartbeatConfigSchema);
-  await db
-    .insert(userPreferences)
-    .values({ userId: user.id, heartbeatJson: body })
-    .onConflictDoUpdate({
-      target: userPreferences.userId,
-      set: { heartbeatJson: body, updatedAt: new Date() },
-    });
-  await syncHeartbeatSchedule(user.id, body.interval);
+  await setPersonalSchedule(user.id, body);
   return c.json({ ok: true, heartbeat: body });
 });
 
 automationRoutes.put("/api/automations/dream", async (c) => {
   const user = await requireUser(c);
   const body = await parseJsonBody(c, DreamConfigSchema);
-  await db
-    .insert(userPreferences)
-    .values({ userId: user.id, dreamJson: body })
-    .onConflictDoUpdate({
-      target: userPreferences.userId,
-      set: { dreamJson: body, updatedAt: new Date() },
-    });
-  const [prefs] = await db
-    .select({ timezone: userPreferences.timezone })
-    .from(userPreferences)
-    .where(eq(userPreferences.userId, user.id))
-    .limit(1);
-  await syncDreamSchedule(user.id, { ...body, timezone: prefs?.timezone ?? "UTC" });
+  await setPersonalSchedule(user.id, body);
   return c.json({ ok: true, dream: body });
 });
 
@@ -183,7 +180,7 @@ automationRoutes.post("/api/automations/crons", async (c) => {
     cancelOnTaskId: body.cancelOnTaskId,
     allowUnrestricted: true,
   });
-  if (!res.ok) throwServiceError(res);
+  if (!res.ok) throwCronError(res);
   return c.json(res.cron, 201);
 });
 
@@ -196,14 +193,14 @@ automationRoutes.patch("/api/automations/crons/:id", async (c) => {
     rawPatch: body as Record<string, unknown>,
     allowUnrestricted: true,
   });
-  if (!res.ok) throwServiceError(res);
+  if (!res.ok) throwCronError(res);
   return c.json(res.cron);
 });
 
 automationRoutes.delete("/api/automations/crons/:id", async (c) => {
   const user = await requireUser(c);
   const res = await deleteCronJob(user.id, c.req.param("id"));
-  if (!res.ok) throwServiceError(res);
+  if (!res.ok) throwCronError(res);
   return c.json({ ok: true });
 });
 
@@ -247,16 +244,35 @@ automationRoutes.patch("/api/automations/webhooks/:id", async (c) => {
   if (!row) {
     throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Webhook not found");
   }
-  const patch = buildWebhookUpdatePatch(row, body as Record<string, unknown>, new Date());
+  const now = new Date();
+  const patch = buildWebhookUpdatePatch(row, body as Record<string, unknown>, now);
   if (!patch.ok) {
     throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, patch.message);
   }
-  const [updated] = await db
-    .update(inboundWebhooks)
-    .set(patch.updates)
-    .where(eq(inboundWebhooks.id, id))
-    .returning();
-  return c.json(sanitizeWebhook(updated!));
+  const updated = await db.transaction(async (tx) => {
+    const [next] = await tx
+      .update(inboundWebhooks)
+      .set(patch.updates)
+      .where(and(eq(inboundWebhooks.id, id), eq(inboundWebhooks.userId, user.id)))
+      .returning();
+    if (next && patch.changedFields.includes("name")) {
+      await tx
+        .update(conversations)
+        .set({ title: webhookConversationTitle(next.name), updatedAt: now })
+        .where(
+          and(
+            eq(conversations.ownerUserId, user.id),
+            eq(conversations.kind, "automation"),
+            eq(conversations.automationKey, webhookAutomationKey(id)),
+          ),
+        );
+    }
+    return next;
+  });
+  if (!updated) {
+    throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Webhook not found");
+  }
+  return c.json(sanitizeWebhook(updated));
 });
 
 automationRoutes.delete("/api/automations/webhooks/:id", async (c) => {
@@ -270,7 +286,9 @@ automationRoutes.delete("/api/automations/webhooks/:id", async (c) => {
   if (!row) {
     throw new ApiHttpError(404, ErrorCodes.NOT_FOUND, "Webhook not found");
   }
-  await db.delete(inboundWebhooks).where(eq(inboundWebhooks.id, id));
+  await db
+    .delete(inboundWebhooks)
+    .where(and(eq(inboundWebhooks.id, id), eq(inboundWebhooks.userId, user.id)));
   return c.json({ ok: true });
 });
 
@@ -362,6 +380,23 @@ automationRoutes.post("/api/webhooks/:id", async (c) => {
       payload = { raw: rawBody };
     }
   }
-  const jobId = await enqueueWebhookRun(id, payload);
+  let jobId: string | null;
+  try {
+    jobId = await enqueueWebhookRun(id, payload);
+  } catch (error) {
+    console.error(`[webhooks] failed to enqueue webhook run id=${id}`, error);
+    throw new ApiHttpError(
+      503,
+      ErrorCodes.SCHEDULER_UNAVAILABLE,
+      "Webhook scheduler is unavailable. Try again later.",
+    );
+  }
+  if (!jobId) {
+    throw new ApiHttpError(
+      503,
+      ErrorCodes.SCHEDULER_UNAVAILABLE,
+      "Webhook scheduler is unavailable. Try again later.",
+    );
+  }
   return c.json({ ok: true, jobId });
 });

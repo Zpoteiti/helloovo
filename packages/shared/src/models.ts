@@ -212,6 +212,23 @@ export function findProviderPresetForCredential(
   return PROVIDER_PRESETS.find((preset) => preset.id === provider);
 }
 
+/** A wire protocol alone does not identify who sets prices. */
+export function isCustomModelEndpoint(provider: string, baseUrl?: string | null) {
+  const preset = findProviderPresetForCredential(provider, baseUrl);
+  if (!preset || preset.isCustom) return true;
+  if (!baseUrl?.trim()) return false;
+  try {
+    const native: Record<string, string> = {
+      openai: "https://api.openai.com", anthropic: "https://api.anthropic.com",
+      google: "https://generativelanguage.googleapis.com",
+    };
+    const origin = preset.baseUrl ? new URL(preset.baseUrl).origin : native[preset.id];
+    return new URL(baseUrl).origin !== origin;
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Normalize a LiteLLM catalog model key into the ID expected by that provider's API.
  * Example: `deepseek/deepseek-chat` -> `deepseek-chat`, `openrouter/openai/gpt-4.1` -> `openai/gpt-4.1`.

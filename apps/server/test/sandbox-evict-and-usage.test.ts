@@ -6,7 +6,7 @@ import {
   registerActiveSandbox,
   unregisterActiveSandbox,
 } from "../src/agent/sandbox-registry.js";
-import { bucketDateKey } from "../src/routes/models.js";
+import { bucketDateKey, usageSeries } from "@helloovo/shared";
 
 describe("active sandbox eviction & usage aggregation buckets", () => {
   it("evicts sandboxes mounting a revoked workspace while preserving owner and unrelated sessions", async () => {
@@ -58,5 +58,20 @@ describe("active sandbox eviction & usage aggregation buckets", () => {
     // 2026-12-27 is a Sunday; still belongs to Monday 2026-12-21 week.
     const sun = new Date("2026-12-27T01:00:00.000Z");
     expect(bucketDateKey(sun, "week")).toBe("2026-12-21");
+  });
+
+  it("preserves request counts, costs and tokens across UTC week and month boundaries", () => {
+    const day = { inputTokens: 3, outputTokens: 7, costUsd: 0.125, requests: 4 };
+    const pair = { inputTokens: 6, outputTokens: 14, costUsd: 0.25, requests: 8 };
+    const rows = ["2026-12-28", "2026-12-27", "2027-01-01"].map(date => ({ date, ...day }));
+    expect(usageSeries(rows, "week")).toEqual([
+      { period: "2026-12-21", ...day },
+      { period: "2026-12-28", ...pair },
+    ]);
+    expect(usageSeries(rows, "month")).toEqual([
+      { period: "2026-12", ...pair },
+      { period: "2027-01", ...day },
+    ]);
+    expect(usageSeries([], "day")).toEqual([]);
   });
 });

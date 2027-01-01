@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { Download, ExternalLink, FileText, Image as ImageIcon, Sparkles, Trash2, X } from "lucide-react";
-import { api } from "../../lib/api";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Download, ExternalLink, FileText, Image as ImageIcon, Pencil, Sparkles, Trash2, X } from "lucide-react";
+import { api, ApiError, errorText } from "../../lib/api";
 import { formatBytes, formatDateTime, isImageName } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import type { FileEntry } from "../../lib/types";
-import { Button, CopyButton, InlineAlert, Spinner } from "../ui";
+import { homePath, inSkills } from "./homePaths";
+import { Button, CopyButton, InlineAlert, Modal, Spinner } from "../ui";
 
 const INLINE_IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp"]);
 
@@ -16,15 +17,18 @@ function getExtLower(name: string): string {
 
 export function WorkspacePreview({
   workspaceId,
+  personal = false,
   file,
   readOnly,
   onClose,
   onDelete,
   onAskOvo,
   deleting,
+  compact = false,
   escapeDisabled = false,
 }: {
   workspaceId: string;
+  personal?: boolean;
   file: FileEntry;
   readOnly: boolean;
   onClose: () => void;
@@ -32,18 +36,23 @@ export function WorkspacePreview({
   onAskOvo?: (entry: FileEntry) => void;
   deleting: boolean;
   escapeDisabled?: boolean;
+  compact?: boolean;
 }) {
   const { t, lang } = useI18n();
-  const [confirm, setConfirm] = useState(false);
+  const client = useQueryClient();
+  const [draft, setDraft] = useState<{ original: string; text: string; version: string }>();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [conflict, setConflict] = useState(false);
 
   useEffect(() => {
-    if (escapeDisabled) return;
+    if (escapeDisabled || draft) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [escapeDisabled, onClose]);
+  }, [escapeDisabled, draft, onClose]);
   const ext = getExtLower(file.name);
   const isInlineImage = INLINE_IMAGE_EXTS.has(ext);
   const isPdf = ext === "pdf";
@@ -51,7 +60,7 @@ export function WorkspacePreview({
   const downloadUrl = api.getFileRawUrl(workspaceId, file.path, true);
   const previewQuery = useQuery({
     queryKey: ["fileContent", workspaceId, file.path],
-    queryFn: () => api.getFileContent(workspaceId, file.path),
+    queryFn: ({ signal }) => api.getFileContent(workspaceId, file.path, signal),
     enabled: !isInlineImage && !isPdf,
     retry: false,
   });
@@ -66,12 +75,46 @@ export function WorkspacePreview({
         previewQuery.data.content.includes("\u0000")),
   );
 
+  const canEdit = !readOnly && !previewBinary && !previewQuery.isError && !previewQuery.data?.truncated && previewQuery.data?.etag;
+  const closeEditor = () => {
+    if (saving || (draft?.text !== draft?.original && !window.confirm(t("computer.discard")))) return;
+    setDraft(undefined);
+    if (conflict) void previewQuery.refetch();
+  };
+  const save = async (copy = false) => {
+    if (readOnly || saving || !draft) return;
+    setSaving(true); setError("");
+    try {
+      const name = copy ? file.path + ".copy-" + crypto.randomUUID().slice(0, 8) : file.path;
+      const result = await api.putFileContent(workspaceId, name, draft.text, "text/plain", copy ? null : draft.version);
+      if (!copy) client.setQueryData(["fileContent", workspaceId, file.path], { content: draft.text, etag: result.etag });
+      setDraft(undefined); setConflict(false);
+      for (const key of ["files", "fileContent", "computer", ...(personal && inSkills(file.path) ? ["skills"] : [])]) void client.invalidateQueries({ queryKey: [key] });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 412) {
+        setConflict(true); setError(t("computer.fileChanged"));
+      } else setError(errorText(err, t("common.error")));
+    } finally { setSaving(false); }
+  };
+
   return (
     <aside
       aria-label={file.name}
-      className="fixed inset-0 z-40 flex flex-col bg-surface pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] md:static md:inset-auto md:z-auto md:w-[340px] md:shrink-0 md:border-l md:border-border md:pt-0 md:pb-0 xl:w-[420px]"
+      className={compact ? "absolute inset-0 z-20 flex min-w-0 flex-col bg-surface" : "fixed inset-0 z-40 flex flex-col bg-surface pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] lg:static lg:inset-auto lg:z-auto lg:w-[340px] lg:shrink-0 lg:border-l lg:border-border lg:pt-0 lg:pb-0 xl:w-[420px]"}
     >
-      <div className="flex items-start gap-2.5 border-b border-border px-4 py-3">
+      {draft && <Modal open title={file.name} maxWidth="max-w-3xl" onClose={closeEditor}
+        footer={<>
+          <Button variant="ghost" disabled={saving} onClick={closeEditor}>{t("common.cancel")}</Button>
+          <Button variant="primary" disabled={saving || draft.text === draft.original || readOnly} onClick={() => void save(conflict)}>
+            {saving && <Spinner className="size-4" />}{t(conflict ? "computer.saveCopy" : "common.save")}
+          </Button>
+        </>}>
+        <textarea autoFocus spellCheck={false} value={draft.text} aria-label={file.name} disabled={saving}
+          className="h-[50dvh] w-full rounded-lg border border-border bg-bg p-3 font-mono text-sm leading-relaxed text-text outline-none focus:border-accent"
+          onChange={e => setDraft({ ...draft, text: e.target.value })} />
+        {error && <InlineAlert tone="error">{error}</InlineAlert>}
+      </Modal>}
+      <div className="flex items-start gap-1 border-b border-border px-3 py-3">
         <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border bg-surface2 text-accent">
           {isImageName(file.name) ? (
             <ImageIcon className="h-4 w-4" />
@@ -81,7 +124,7 @@ export function WorkspacePreview({
         </span>
         <div className="min-w-0 flex-1">
           <p className="truncate text-sm font-semibold text-text">{file.name}</p>
-          <p className="truncate font-mono text-[10px] text-faint">{file.path}</p>
+          {file.path !== file.name && <p className="truncate font-mono text-[10px] text-faint">{personal ? homePath(file.path) : file.path}</p>}
         </div>
         {!isInlineImage && !isPdf && !previewBinary && previewQuery.data?.content ? (
           <CopyButton text={previewQuery.data.content} />
@@ -115,31 +158,9 @@ export function WorkspacePreview({
             <Sparkles className="h-3.5 w-3.5 text-accent" />
           </Button>
         ) : null}
-        {!readOnly ? (
-          confirm ? (
-            <Button
-              variant="danger"
-              size="iconSm"
-              onClick={() => {
-                onDelete(file);
-                setConfirm(false);
-              }}
-              disabled={deleting}
-              title={t("common.confirm")}
-            >
-              {deleting ? <Spinner className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
-            </Button>
-          ) : (
-            <Button
-              variant="ghost"
-              size="iconSm"
-              onClick={() => setConfirm(true)}
-              title={t("workspace.deleteFile")}
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </Button>
-          )
-        ) : null}
+        {!readOnly && <Button variant="ghost" size="iconSm" disabled={deleting}
+          title={t("workspace.deleteFile")} aria-label={t("workspace.deleteFile")}
+          onClick={() => onDelete({ ...file, etag: previewQuery.data?.etag ?? file.etag })}><Trash2 className="size-3.5" /></Button>}
         <Button
           variant="ghost"
           size="iconSm"
@@ -153,7 +174,11 @@ export function WorkspacePreview({
         <span>
           {t("workspace.modified")}: {formatDateTime(file.updatedAt, null, lang)}
         </span>
-        <span>{formatBytes(file.size)}</span>
+        <span>{formatBytes(previewQuery.data?.size ?? file.size)}</span>
+        {canEdit && <Button size="sm" className="ml-auto" onClick={() => {
+          const text = previewQuery.data!.content;
+          setDraft({ text, original: text, version: previewQuery.data!.etag! }); setConflict(false); setError("");
+        }}><Pencil className="size-3.5" />{t("common.edit")}</Button>}
       </div>
       <div className="min-h-0 flex-1 overflow-auto">
         {isInlineImage ? (

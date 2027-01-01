@@ -9,6 +9,7 @@ import { Badge, Button, Field, InlineAlert, Modal, Select, Spinner } from "./ui"
 export type ShareableResourceType =
   | "device"
   | "workspace"
+  | "folder"
   | "mcp_server"
   | "provider_credential";
 
@@ -18,9 +19,38 @@ const ROLE_OPTIONS_BY_TYPE: Record<
 > = {
   device: ["operator", "viewer", "admin"],
   workspace: ["viewer", "editor", "admin"],
+  folder: ["viewer", "editor"],
   mcp_server: ["operator", "viewer", "admin"],
   provider_credential: ["operator", "viewer"],
 };
+
+export async function saveResourceShares(params: {
+  resourceType: ShareableResourceType;
+  resourceId: string;
+  ensureResourceId?: () => Promise<string>;
+  draft: ReadonlyArray<Pick<ResourceShareEntry, "targetType" | "targetId" | "role">>;
+  getShares: typeof api.getResourceShares;
+  putShares: typeof api.putResourceShares;
+}): Promise<
+  | { status: "noop" }
+  | { status: "conflict"; id: string; shares: ResourceShareEntry[] }
+  | { status: "saved"; id: string; shares: ResourceShareEntry[] }
+> {
+  const sharesInput = params.draft.map((item) => ({
+    targetType: item.targetType,
+    targetId: item.targetId,
+    role: item.role,
+  }));
+  let id = params.resourceId;
+  if (!id) {
+    if (!params.ensureResourceId || sharesInput.length === 0) return { status: "noop" };
+    id = await params.ensureResourceId();
+    const existing = await params.getShares(params.resourceType, id);
+    if (existing.length > 0) return { status: "conflict", id, shares: existing };
+  }
+  const { shares } = await params.putShares(params.resourceType, id, sharesInput);
+  return { status: "saved", id, shares };
+}
 
 export function ResourceShareDialog({
   open,
@@ -28,6 +58,7 @@ export function ResourceShareDialog({
   resourceType,
   resourceId,
   resourceName,
+  ensureResourceId,
   onSaved,
 }: {
   open: boolean;
@@ -35,6 +66,7 @@ export function ResourceShareDialog({
   resourceType: ShareableResourceType;
   resourceId: string;
   resourceName: string;
+  ensureResourceId?: () => Promise<string>;
   onSaved?: () => void;
 }) {
   const { t, lang } = useI18n();
@@ -42,12 +74,16 @@ export function ResourceShareDialog({
   const zh = lang === "zh";
   const roles = ROLE_OPTIONS_BY_TYPE[resourceType];
 
-  const [draft, setDraft] = useState<ResourceShareEntry[]>([]);
+  const [edits, setEdits] = useState<ResourceShareEntry[]>();
+  const [resolvedId, setResolvedId] = useState("");
   const [targetType, setTargetType] = useState<"org" | "org_group" | "user">("org");
   const [targetId, setTargetId] = useState("");
   const [role, setRole] = useState<"viewer" | "editor" | "operator" | "admin">(roles[0]!);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const effectiveId = resourceId || resolvedId;
+  const needsEnsure = !effectiveId && Boolean(ensureResourceId);
 
   const targetsQuery = useQuery({
     queryKey: ["shareTargets"],
@@ -57,15 +93,18 @@ export function ResourceShareDialog({
   });
 
   const sharesQuery = useQuery({
-    queryKey: ["shares", resourceType, resourceId],
-    queryFn: () => api.getResourceShares(resourceType, resourceId),
-    enabled: open && Boolean(resourceId),
+    queryKey: ["shares", resourceType, effectiveId],
+    queryFn: () => api.getResourceShares(resourceType, effectiveId),
+    enabled: open && Boolean(effectiveId),
     retry: false,
   });
 
+  const draft = edits ?? sharesQuery.data ?? [];
+  const ready = needsEnsure || (sharesQuery.isSuccess && !sharesQuery.isFetching);
   useEffect(() => {
-    if (sharesQuery.data) setDraft(sharesQuery.data);
-  }, [sharesQuery.data]);
+    setEdits(undefined);
+    setResolvedId("");
+  }, [open, resourceType, resourceId]);
 
   useEffect(() => {
     if (!open) {
@@ -99,46 +138,44 @@ export function ResourceShareDialog({
   const addEntry = () => {
     if (!targetId) return;
     const option = options.find((o) => o.id === targetId);
-    setDraft((prev) => {
-      const next = prev.filter(
-        (item) => !(item.targetType === targetType && item.targetId === targetId),
-      );
-      next.push({
-        targetType,
-        targetId,
-        role,
-        targetLabel: option?.label ?? targetId,
-      });
-      return next;
-    });
+    setEdits([
+      ...draft.filter((item) => item.targetType !== targetType || item.targetId !== targetId),
+      { targetType, targetId, role, targetLabel: option?.label ?? targetId },
+    ]);
   };
 
   const removeEntry = (entry: ResourceShareEntry) => {
-    setDraft((prev) =>
-      prev.filter(
-        (item) => !(item.targetType === entry.targetType && item.targetId === entry.targetId),
-      ),
-    );
+    setEdits(draft.filter(
+      (item) => item.targetType !== entry.targetType || item.targetId !== entry.targetId,
+    ));
   };
 
   const handleSave = async () => {
+    if (saving || !ready) return;
     setSaving(true);
     setError(null);
     try {
-      await api.putResourceShares(
+      const result = await saveResourceShares({
         resourceType,
-        resourceId,
-        draft.map((item) => ({
-          targetType: item.targetType,
-          targetId: item.targetId,
-          role: item.role,
-        })),
-      );
-      await queryClient.invalidateQueries({ queryKey: ["shares", resourceType, resourceId] });
-      await queryClient.invalidateQueries({ queryKey: ["devices"] });
-      await queryClient.invalidateQueries({ queryKey: ["workspaces"] });
-      await queryClient.invalidateQueries({ queryKey: ["credentials"] });
-      await queryClient.invalidateQueries({ queryKey: ["voice-models"] });
+        resourceId: effectiveId,
+        ensureResourceId,
+        draft,
+        getShares: api.getResourceShares,
+        putShares: (kind, id, shares) => api.putResourceShares(kind, id, shares, needsEnsure),
+      });
+      if (result.status === "noop") {
+        onClose();
+        return;
+      }
+      const queryKey = ["shares", resourceType, result.id];
+      await queryClient.cancelQueries({ queryKey });
+      queryClient.setQueryData(queryKey, result.shares);
+      if (result.status === "conflict") {
+        setResolvedId(result.id);
+        setEdits(undefined);
+        setError(t("computer.shareConflict"));
+        return;
+      }
       onSaved?.();
       onClose();
     } catch (err) {
@@ -160,7 +197,7 @@ export function ResourceShareDialog({
       onClose={() => !saving && onClose()}
       title={zh ? `共享「${resourceName}」` : `Share "${resourceName}"`}
       description={
-        zh
+        resourceType === "folder" ? t("computer.shareHint") : zh
           ? "仅可共享给你所在的组织、用户组或同组织成员；模型密钥不会向他人明文暴露。"
           : "Share with your organizations, groups, or fellow org members. API keys are never exposed."
       }
@@ -169,7 +206,7 @@ export function ResourceShareDialog({
           <Button variant="ghost" onClick={onClose} disabled={saving}>
             {zh ? "取消" : "Cancel"}
           </Button>
-          <Button variant="primary" onClick={() => void handleSave()} disabled={saving}>
+          <Button variant="primary" onClick={() => void handleSave()} disabled={saving || !ready || (needsEnsure && draft.length === 0)}>
             {saving ? <Spinner className="h-3.5 w-3.5" /> : <Share2 className="h-3.5 w-3.5" />}
             {zh ? "保存" : "Save"}
           </Button>
@@ -177,7 +214,7 @@ export function ResourceShareDialog({
       }
     >
       <div className="space-y-4">
-        {resourceType === "workspace" ? (
+        {resourceType === "workspace" || resourceType === "folder" ? (
           <p className="text-xs leading-relaxed text-muted">
             {t("workspace.shareQuotaNote")}
           </p>
@@ -232,13 +269,15 @@ export function ResourceShareDialog({
               ))}
             </Select>
           </Field>
-          <Button size="sm" variant="secondary" onClick={addEntry} disabled={!targetId}>
+          <Button size="sm" variant="secondary" onClick={addEntry} disabled={saving || !ready || !targetId}>
             <Plus className="h-3.5 w-3.5" />
             {zh ? "添加" : "Add"}
           </Button>
         </div>
 
-        {sharesQuery.isLoading || targetsQuery.isLoading ? (
+        {sharesQuery.isError || targetsQuery.isError ? (
+          <InlineAlert tone="error">{t("common.networkError")}</InlineAlert>
+        ) : sharesQuery.isLoading || targetsQuery.isLoading ? (
           <div className="flex items-center gap-2 py-4 text-xs text-muted">
             <Spinner className="h-3.5 w-3.5" />
             {zh ? "加载中..." : "Loading..."}
@@ -263,10 +302,11 @@ export function ResourceShareDialog({
                 <div className="flex shrink-0 items-center gap-2">
                   <Select
                     value={entry.role}
+                    disabled={saving || !ready}
                     onChange={(event) => {
                       const nextRole = event.target.value as ResourceShareEntry["role"];
-                      setDraft((prev) =>
-                        prev.map((item) =>
+                      setEdits(
+                        draft.map((item) =>
                           item.targetType === entry.targetType && item.targetId === entry.targetId
                             ? { ...item, role: nextRole }
                             : item,
@@ -284,6 +324,7 @@ export function ResourceShareDialog({
                   <Button
                     size="iconSm"
                     variant="ghost"
+                    disabled={saving || !ready}
                     onClick={() => removeEntry(entry)}
                     title={zh ? "撤销共享" : "Revoke"}
                   >

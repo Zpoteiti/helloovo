@@ -1,3 +1,4 @@
+import { isComposing } from "../../lib/keyboard";
 import { useId, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import {
@@ -110,7 +111,7 @@ export function AskQuestionCard({
   };
 
   const handleOtherKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "Enter" && event.nativeEvent.isComposing) {
+    if (event.key === "Enter" && isComposing(event)) {
       event.preventDefault();
     }
   };

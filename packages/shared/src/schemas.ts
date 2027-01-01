@@ -8,6 +8,9 @@ import {
   ReasoningTierSchema,
 } from "./enums.js";
 
+export const MemoryRollbackSchema = z.strictObject({ doc: z.literal("memory"), version: z.number().int().positive() });
+export type MemoryRollback = z.infer<typeof MemoryRollbackSchema>;
+
 export const ModelRefSchema = z.object({
   credentialId: z.string().min(1),
   modelId: z.string().min(1),
@@ -30,7 +33,8 @@ export const SendMessageInputSchema = z.object({
   model: ModelRefSchema.optional(),
   permissionMode: PermissionModeSchema.optional(),
   steer: z.boolean().default(false),
-  interrupt: z.boolean().default(false),
+  // Old clients sent false. Stopping a run has its own explicit API.
+  interrupt: z.literal(false).optional(),
 });
 export type SendMessageInput = z.infer<typeof SendMessageInputSchema>;
 
@@ -43,11 +47,17 @@ const ConcreteReasoningLevelsSchema = z
   .array(ConcreteReasoningTierSchema)
   .transform((tiers) => Array.from(new Set(tiers)));
 
+const NullableCostPerMillionSchema = z.number().finite().nonnegative().nullable().optional();
+
 export const ModelEndpointConfigSchema = z.object({
   modelId: z.string().trim().min(1).max(200),
   supportsVision: z.boolean().optional(),
   contextWindow: z.number().int().positive().max(10_000_000).nullable().optional(),
   reasoningLevels: ConcreteReasoningLevelsSchema.nullable().optional(),
+  inputCostPerMillion: NullableCostPerMillionSchema,
+  outputCostPerMillion: NullableCostPerMillionSchema,
+  cacheReadCostPerMillion: NullableCostPerMillionSchema,
+  cacheWriteCostPerMillion: NullableCostPerMillionSchema,
 });
 export type ModelEndpointConfig = z.infer<typeof ModelEndpointConfigSchema>;
 
@@ -130,7 +140,10 @@ export type HeartbeatConfig = z.infer<typeof HeartbeatConfigSchema>;
 
 export const DreamConfigSchema = z.object({
   enabled: z.boolean(),
-  timeOfDay: z.string().regex(/^\d{2}:\d{2}$/),
+  timeOfDay: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
   model: ModelRefSchema.nullable().default(null),
 });
 export type DreamConfig = z.infer<typeof DreamConfigSchema>;
+
+/** Groups are read-only mirrors and never opt into private resources. */
+export const ConversationPatchSchema = z.object({ permissionMode: PermissionModeSchema.optional() });

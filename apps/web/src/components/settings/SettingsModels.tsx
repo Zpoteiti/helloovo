@@ -1,21 +1,26 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Cpu, Globe, Sparkles } from "lucide-react";
 import { api } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { useI18n } from "../../lib/i18n";
 import { CAPABILITIES, providerLabel } from "../../lib/models";
 import { useOpenRouterOAuthStatus } from "../../lib/openRouterOAuth";
-import type { ModelRef } from "../../lib/types";
+import { useModelPreferences } from "../../lib/useModelPreferences";
 import { ModelPicker } from "../ModelPicker";
 import { ModelProviderPanel } from "../ModelProviderPanel";
 import { InlineAlert, Spinner } from "../ui";
 
+const defaults = [
+  ["lastUsedModel", "settings.defaultChatModel", "settings.defaultChatModelDesc"],
+  ["subagentModel", "settings.defaultSubagentModel", "settings.defaultSubagentModelDesc"],
+] as const;
+
 export function SettingsModels() {
   const { t } = useI18n();
-  const { me, setMe } = useAuth();
+  const { me } = useAuth();
+  const savePreferences = useModelPreferences();
   const { isConnected: openrouterConnected, isError: openrouterError } =
     useOpenRouterOAuthStatus();
-  const queryClient = useQueryClient();
   const credentialsQuery = useQuery({
     queryKey: ["credentials"],
     queryFn: api.getCredentials,
@@ -23,22 +28,6 @@ export function SettingsModels() {
   });
   const personal = credentialsQuery.data?.personal ?? [];
   const globalCreds = credentialsQuery.data?.global ?? [];
-
-  const handleDefaultModel = (next: ModelRef | null) => {
-    if (me) setMe({ ...me, lastUsedModel: next });
-    void api
-      .patchMe({ lastUsedModel: next })
-      .then(() => queryClient.invalidateQueries({ queryKey: ["me"] }))
-      .catch(() => undefined);
-  };
-
-  const handleSubagentModel = (next: ModelRef | null) => {
-    if (me) setMe({ ...me, subagentModel: next });
-    void api
-      .patchMe({ subagentModel: next })
-      .then(() => queryClient.invalidateQueries({ queryKey: ["me"] }))
-      .catch(() => undefined);
-  };
 
   return (
     <div className="space-y-4">
@@ -74,69 +63,41 @@ export function SettingsModels() {
               topContent={
                 capability === "chat" ? (
                   <div className="space-y-2.5">
-                    <div className="rounded-xl border border-border bg-surface2/40 p-3.5">
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div className="flex min-w-0 items-start gap-2.5">
-                          <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-accent/25 bg-accent/10 text-accent">
-                            <Cpu className="h-3.5 w-3.5" />
-                          </span>
-                          <div>
-                            <p className="text-xs font-semibold text-text">
-                              {t("settings.defaultChatModel")}
-                            </p>
-                            <p className="mt-0.5 text-[11px] leading-relaxed text-muted">
-                              {t("settings.defaultChatModelDesc")}
-                            </p>
+                    {defaults.map(([field, title, description]) => (
+                      <div key={field} className="rounded-xl border border-border bg-surface2/40 p-3.5">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex min-w-0 items-start gap-2.5">
+                            <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-accent/25 bg-accent/10 text-accent">
+                              <Cpu className="h-3.5 w-3.5" />
+                            </span>
+                            <div>
+                              <p className="text-xs font-semibold text-text">{t(title)}</p>
+                              <p className="mt-0.5 text-[11px] leading-relaxed text-muted">
+                                {t(description)}
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex min-w-0 items-center gap-2">
+                            <ModelPicker
+                              value={me?.[field] ?? null}
+                              onChange={(next) => savePreferences({ [field]: next })}
+                              allowClear={field === "subagentModel"}
+                              align="right"
+                              showCapabilityFilter={false}
+                            />
+                            {field === "subagentModel" && me?.subagentModel ? (
+                              <button
+                                type="button"
+                                onClick={() => savePreferences({ subagentModel: null })}
+                                className="cursor-pointer rounded-md border border-border px-2 py-1 text-[11px] text-muted transition-colors hover:border-border-strong hover:text-text"
+                              >
+                                {t("settings.inheritMainModel")}
+                              </button>
+                            ) : null}
                           </div>
                         </div>
-                        <ModelPicker
-                          capability="chat"
-                          value={me?.lastUsedModel ?? null}
-                          onChange={handleDefaultModel}
-                          placement="bottom"
-                          align="right"
-                          showCapabilityFilter={false}
-                        />
                       </div>
-                    </div>
-
-                    <div className="rounded-xl border border-border bg-surface2/40 p-3.5">
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div className="flex min-w-0 items-start gap-2.5">
-                          <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-accent/25 bg-accent/10 text-accent">
-                            <Cpu className="h-3.5 w-3.5" />
-                          </span>
-                          <div>
-                            <p className="text-xs font-semibold text-text">
-                              {t("settings.defaultSubagentModel")}
-                            </p>
-                            <p className="mt-0.5 text-[11px] leading-relaxed text-muted">
-                              {t("settings.defaultSubagentModelDesc")}
-                            </p>
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <ModelPicker
-                            capability="chat"
-                            value={me?.subagentModel ?? null}
-                            onChange={handleSubagentModel}
-                            allowClear
-                            placement="bottom"
-                            align="right"
-                            showCapabilityFilter={false}
-                          />
-                          {me?.subagentModel ? (
-                            <button
-                              type="button"
-                              onClick={() => handleSubagentModel(null)}
-                              className="cursor-pointer rounded-md border border-border px-2 py-1 text-[11px] text-muted transition-colors hover:border-border-strong hover:text-text"
-                            >
-                              {t("settings.inheritMainModel")}
-                            </button>
-                          ) : null}
-                        </div>
-                      </div>
-                    </div>
+                    ))}
                   </div>
                 ) : undefined
               }
@@ -186,14 +147,19 @@ export function SettingsModels() {
                         <p className="text-[11px] leading-relaxed text-muted">
                           {t("freeModel.disclaimer")}
                         </p>
-                        <p className="font-mono text-[10px] text-faint">
-                          {cred.dailyTokenLimit && cred.dailyTokenLimit > 0
-                            ? t("freeModel.dailyQuota", {
-                                used: (cred.dailyTokensUsed ?? 0).toLocaleString("en-US"),
-                                limit: cred.dailyTokenLimit.toLocaleString("en-US"),
-                              })
-                            : t("freeModel.unlimitedQuota")}
-                        </p>
+                        <div className="space-y-0.5">
+                          {(cred.endpoints ?? []).map((ep) => (
+                            <p key={ep.modelId} className="font-mono text-[10px] text-faint">
+                              {ep.modelId} ·{" "}
+                              {ep.dailyTokenLimit && ep.dailyTokenLimit > 0
+                                ? t("freeModel.dailyQuota", {
+                                    used: (ep.dailyTokensUsed ?? 0).toLocaleString("en-US"),
+                                    limit: ep.dailyTokenLimit.toLocaleString("en-US"),
+                                  })
+                                : t("freeModel.unlimitedQuota")}
+                            </p>
+                          ))}
+                        </div>
                       </>
                     ) : null}
                   </div>

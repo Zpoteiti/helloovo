@@ -1,7 +1,8 @@
 import { context, trace } from "@opentelemetry/api";
 import { describe, expect, it, vi } from "vitest";
 
-vi.mock("../src/storage/quota.js", () => ({
+vi.mock("../src/storage/quota.js", async (original) => ({
+  ...await original<typeof import("../src/storage/quota.js")>(),
   assertWorkspaceQuota: vi.fn(async () => {}),
   WorkspaceQuotaExceededError: class WorkspaceQuotaExceededError extends Error {
     readonly code = "quota_exceeded";
@@ -36,7 +37,7 @@ function makeFakeSandbox() {
 }
 
 describe("workspace path normalization for cloud write/edit and sandbox mirror", () => {
-  it("routes /workspaces/default and /workspaces/<slug> properly, blocks unmounted /workspaces/*, and enforces read-only", async () => {
+  it("routes /home/ovo and /workspaces/<slug> properly, blocks unmounted /workspaces/*, and enforces read-only", async () => {
     const { storage, map } = makeFakeStorage();
     const mirrored: Array<{ relPath: string; content: string; storagePrefix?: string }> = [];
     const tools = createFrozenTools({
@@ -52,7 +53,7 @@ describe("workspace path normalization for cloud write/edit and sandbox mirror",
           name: "Default",
           ownerUserId: "u1",
           storagePrefix: "users/u1/ws",
-          mountPath: "/workspaces/default",
+          mountPath: "/home/ovo",
           writable: true,
           isDefault: true,
         },
@@ -90,7 +91,7 @@ describe("workspace path normalization for cloud write/edit and sandbox mirror",
     });
 
     const writeRes = await (tools.write_file as any).execute(
-      { path: "/workspaces/default/ibkr-docs/fetch_docs.py", content: "print(1)\n" },
+      { ovo_target_device: "cloud", path: "/home/ovo/ibkr-docs/fetch_docs.py", content: "print(1)\n" },
       { toolCallId: "tc1", abortSignal: new AbortController().signal },
     );
     expect(writeRes).toEqual({
@@ -106,7 +107,7 @@ describe("workspace path normalization for cloud write/edit and sandbox mirror",
     });
 
     const editRes = await (tools.edit_file as any).execute(
-      { path: "/workspaces/default/ibkr-docs/fetch_docs.py", old_text: "1", new_text: "2" },
+      { ovo_target_device: "cloud", path: "/home/ovo/ibkr-docs/fetch_docs.py", old_text: "1", new_text: "2" },
       { toolCallId: "tc2", abortSignal: new AbortController().signal },
     );
     expect(editRes).toEqual({
@@ -122,7 +123,7 @@ describe("workspace path normalization for cloud write/edit and sandbox mirror",
 
     // Secondary workspace routes directly to its own storagePrefix (never default!).
     const sharedWrite = await (tools.write_file as any).execute(
-      { path: "/workspaces/blender-skills/SKILL.md", content: "# Blender\n" },
+      { ovo_target_device: "cloud", path: "/workspaces/blender-skills/SKILL.md", content: "# Blender\n" },
       { toolCallId: "tc3", abortSignal: new AbortController().signal },
     );
     expect(sharedWrite).toEqual({
@@ -140,14 +141,14 @@ describe("workspace path normalization for cloud write/edit and sandbox mirror",
 
     // Unmounted /workspaces/* path fails loudly instead of falling into default.
     const unmounted = await (tools.write_file as any).execute(
-      { path: "/workspaces/fake/a.txt", content: "nope" },
+      { ovo_target_device: "cloud", path: "/workspaces/fake/a.txt", content: "nope" },
       { toolCallId: "tc4", abortSignal: new AbortController().signal },
     );
     expect(unmounted).toMatchObject({ ok: false, error: { code: "workspace_not_found" } });
 
     // Read-only shared workspace refuses writes.
     const roWrite = await (tools.write_file as any).execute(
-      { path: "/workspaces/team-ro/a.txt", content: "nope" },
+      { ovo_target_device: "cloud", path: "/workspaces/team-ro/a.txt", content: "nope" },
       { toolCallId: "tc5", abortSignal: new AbortController().signal },
     );
     expect(roWrite).toMatchObject({ ok: false, error: { code: "read_only_workspace" } });
@@ -161,7 +162,7 @@ describe("workspace path normalization for cloud write/edit and sandbox mirror",
         workspaceId: "ws-def",
         name: "Default",
         storagePrefix: "users/u1/ws",
-        mountPath: "/workspaces/default",
+        mountPath: "/home/ovo",
         writable: true,
         isDefault: true,
       },
@@ -175,10 +176,10 @@ describe("workspace path normalization for cloud write/edit and sandbox mirror",
       },
     ]);
     await session.pullAll();
-    await session.mirrorWrite("users/u1/ws", "/workspaces/default/ibkr-docs/fetch_docs.py", "print(1)\n");
+    await session.mirrorWrite("users/u1/ws", "/home/ovo/ibkr-docs/fetch_docs.py", "print(1)\n");
     await session.mirrorWrite("users/u1/blender", "/workspaces/blender-skills/SKILL.md", "# Blender\n");
     expect(writes).toEqual([
-      { path: "/workspaces/default/ibkr-docs/fetch_docs.py", content: "print(1)\n" },
+      { path: "/home/ovo/ibkr-docs/fetch_docs.py", content: "print(1)\n" },
       { path: "/workspaces/blender-skills/SKILL.md", content: "# Blender\n" },
     ]);
   });
@@ -392,7 +393,7 @@ describe("cloud exec auto-recovery when warm sandbox disappears", () => {
     });
 
     const res = await (tools.exec as any).execute(
-      { command: "echo hi" },
+      { ovo_target_device: "cloud", command: "echo hi" },
       { toolCallId: "tc-rec", abortSignal: new AbortController().signal },
     );
     expect(invalidated).toBe(1);

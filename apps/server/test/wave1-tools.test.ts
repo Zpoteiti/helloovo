@@ -63,13 +63,13 @@ describe("wave1 grep & glob upgrades", () => {
     await storage.write(`${PREFIX}/.screenshots/info.txt`, "FooBar noise\n");
     await storage.write(`${PREFIX}/node_modules/pkg/index.js`, "FooBar noise\n");
     await storage.write(`${PREFIX}/.git/config`, "FooBar noise\n");
-    await storage.write(`${PREFIX}/skills/demo/SKILL.md`, "FooBar skill\n");
+    await storage.write(`${PREFIX}/.ovo/skills/demo/SKILL.md`, "FooBar skill\n");
     const ctx = makeCtx(storage);
 
     const defaultCase = (await executeFrozenTool(
       ctx,
       "grep",
-      { pattern: "FooBar" },
+      { ovo_target_device: "cloud", pattern: "FooBar" },
       "g1",
     )) as { count: number; truncated: boolean; matches: Array<{ path: string }> };
     expect(defaultCase.truncated).toBe(false);
@@ -82,7 +82,7 @@ describe("wave1 grep & glob upgrades", () => {
     const insensitive = (await executeFrozenTool(
       ctx,
       "grep",
-      { pattern: "foobar", case_sensitive: false, include: "*.{ts,tsx}" },
+      { ovo_target_device: "cloud", pattern: "foobar", case_sensitive: false, include: "*.{ts,tsx}" },
       "g2",
     )) as { count: number; matches: Array<{ path: string; line: number }> };
     expect(insensitive.count).toBe(3);
@@ -91,7 +91,7 @@ describe("wave1 grep & glob upgrades", () => {
     const literal = (await executeFrozenTool(
       ctx,
       "grep",
-      { pattern: "needle[1]", literal: true },
+      { ovo_target_device: "cloud", pattern: "needle[1]", literal: true },
       "g3",
     )) as { count: number; matches: Array<{ path: string; line: number }> };
     expect(literal.matches).toEqual([{ path: "src/app.ts", line: 3, text: "needle[1]" }]);
@@ -99,7 +99,7 @@ describe("wave1 grep & glob upgrades", () => {
     const limited = (await executeFrozenTool(
       ctx,
       "grep",
-      { pattern: "FooBar", limit: 2 },
+      { ovo_target_device: "cloud", pattern: "FooBar", limit: 2 },
       "g4",
     )) as { count: number; truncated: boolean; truncatedReason?: string; notice?: string };
     expect(limited.count).toBe(2);
@@ -110,7 +110,7 @@ describe("wave1 grep & glob upgrades", () => {
     const explicitNoise = (await executeFrozenTool(
       ctx,
       "grep",
-      { pattern: "FooBar", path: "node_modules" },
+      { ovo_target_device: "cloud", pattern: "FooBar", path: "node_modules" },
       "g5",
     )) as { matches: Array<{ path: string }> };
     expect(explicitNoise.matches.map((m) => m.path)).toEqual(["node_modules/pkg/index.js"]);
@@ -119,7 +119,7 @@ describe("wave1 grep & glob upgrades", () => {
     const redos = (await executeFrozenTool(
       ctx,
       "grep",
-      { pattern: "(a+)+b" },
+      { ovo_target_device: "cloud", pattern: "(a+)+b" },
       "g6",
     )) as { ok: boolean; error: { code: string } };
     expect(redos.ok).toBe(false);
@@ -187,7 +187,7 @@ describe("wave1 grep & glob upgrades", () => {
     const fast = (await executeFrozenTool(
       ctx,
       "grep",
-      { pattern: "hello warm", limit: 1 },
+      { ovo_target_device: "cloud", pattern: "hello warm", limit: 1 },
       "rg-1",
     )) as { count: number; truncated: boolean; source?: string; matches: Array<{ path: string }> };
     expect(getSandbox).not.toHaveBeenCalled();
@@ -208,7 +208,7 @@ describe("wave1 grep & glob upgrades", () => {
     const fb = (await executeFrozenTool(
       fallbackCtx,
       "grep",
-      { pattern: "hello warm" },
+      { ovo_target_device: "cloud", pattern: "hello warm" },
       "rg-2",
     )) as { source?: string; matches: Array<{ path: string }> };
     expect(fb.source).toBe("storage");
@@ -229,7 +229,7 @@ describe("wave1 grep & glob upgrades", () => {
     await storage.write(`${PREFIX}/.git/HEAD`, "ref: refs/heads/main");
     const ctx = makeCtx(storage);
 
-    const def = (await executeFrozenTool(ctx, "glob", { pattern: "**/*" }, "gl1")) as {
+    const def = (await executeFrozenTool(ctx, "glob", { ovo_target_device: "cloud", pattern: "**/*" }, "gl1")) as {
       files: Array<{ path: string }>;
       truncated: boolean;
     };
@@ -239,7 +239,7 @@ describe("wave1 grep & glob upgrades", () => {
     const hidden = (await executeFrozenTool(
       ctx,
       "glob",
-      { pattern: "**/*", hidden: true },
+      { ovo_target_device: "cloud", pattern: "**/*", hidden: true },
       "gl2",
     )) as { files: Array<{ path: string }> };
     expect(hidden.files.map((f) => f.path).sort()).toEqual([
@@ -253,7 +253,7 @@ describe("wave1 grep & glob upgrades", () => {
     const explicitDot = (await executeFrozenTool(
       ctx,
       "glob",
-      { pattern: ".env" },
+      { ovo_target_device: "cloud", pattern: ".env" },
       "gl3",
     )) as { files: Array<{ path: string }> };
     expect(explicitDot.files.map((f) => f.path)).toEqual([".env"]);
@@ -261,7 +261,7 @@ describe("wave1 grep & glob upgrades", () => {
     const limited = (await executeFrozenTool(
       ctx,
       "glob",
-      { pattern: "*.ts", limit: 2 },
+      { ovo_target_device: "cloud", pattern: "*.ts", limit: 2 },
       "gl4",
     )) as { count: number; truncated: boolean; notice?: string };
     expect(limited.count).toBe(2);
@@ -348,7 +348,7 @@ describe("wave1 write_file safety", () => {
     const w1 = (await executeFrozenTool(
       ctx,
       "write_file",
-      { path: "bom.txt", content: "new text" },
+      { ovo_target_device: "cloud", path: "bom.txt", content: "new text" },
       "w1",
     )) as { ok: boolean; bytes: number };
     expect(w1.ok).toBe(true);
@@ -358,7 +358,7 @@ describe("wave1 write_file safety", () => {
     const w2 = (await executeFrozenTool(
       ctx,
       "write_file",
-      { path: "bom.txt", content: "\uFEFFalready bom" },
+      { ovo_target_device: "cloud", path: "bom.txt", content: "\uFEFFalready bom" },
       "w2",
     )) as { ok: boolean };
     expect(w2.ok).toBe(true);
@@ -369,7 +369,7 @@ describe("wave1 write_file safety", () => {
     const bad = (await executeFrozenTool(
       ctx,
       "write_file",
-      { path: "legacy.bin", content: "oops" },
+      { ovo_target_device: "cloud", path: "legacy.bin", content: "oops" },
       "w3",
     )) as { ok: boolean; error: { code: string } };
     expect(bad.ok).toBe(false);
@@ -379,6 +379,39 @@ describe("wave1 write_file safety", () => {
 });
 
 describe("wave1 read_file recovery", () => {
+  it("keeps generated output addressable by read_file without exposing a writable unmetered directory", async () => {
+    const storage = new InMemoryWorkspaceStorage();
+    const ctx = makeCtx(storage);
+    const result = await offloadToolResult(ctx, "log01", "exec", "ok".repeat(OFFLOAD_THRESHOLD_BYTES));
+    expect(result).toMatchObject({
+      offloaded: true, path: ".offload/log01.txt",
+      readWith: { tool: "read_file", ovo_target_device: "cloud", path: ".offload/log01.txt" },
+    });
+    const path = { path: ".offload/log01.txt", ovo_target_device: "cloud" };
+    expect(await executeFrozenTool(ctx, "read_file", path, "read")).toMatchObject({ ok: true });
+    expect(await executeFrozenTool(ctx, "write_file", { ...path, content: "changed" }, "write"))
+      .toMatchObject({ ok: false, error: { code: "invalid_path" } });
+    expect((await storage.read(PREFIX + "/" + path.path))?.length).toBe(2 * OFFLOAD_THRESHOLD_BYTES);
+  });
+
+  it("paginates actual direct children, even after thousands of hidden logs", async () => {
+    const storage = new InMemoryWorkspaceStorage();
+    for (let i = 0; i < 2012; i++) {
+      await storage.write(`${PREFIX}/.offload/${i}/log`, "hidden");
+      await storage.write(`${PREFIX}/docs/${i}`, "visible child");
+    }
+    await storage.write(`${PREFIX}/zz-readme.txt`, "visible file");
+    const ctx = makeCtx(storage);
+    const read = (path: string, offset: number) => executeFrozenTool(ctx, "read_file",
+      { ovo_target_device: "cloud", path, offset }, "listing");
+    const root = await read(".", 1);
+    expect(JSON.stringify(root)).toContain("zz-readme.txt");
+    expect(JSON.stringify(root)).not.toContain(".offload");
+    expect(root).toMatchObject({ truncated: false });
+    expect(await read("docs/", 1)).toMatchObject({ truncated: true });
+    expect(JSON.stringify(await read("docs/", 2001))).toContain("2001-2012 of 2012");
+  });
+
   it("recovers unique Unicode look-alikes (NFC, NBSP, curly apostrophe) and refuses ambiguous matches", async () => {
     const storage = new InMemoryWorkspaceStorage();
     await storage.write(`${PREFIX}/Alice’s Notes/caf\u00e9\u00a0list.txt`, "espresso\n");
@@ -389,12 +422,23 @@ describe("wave1 read_file recovery", () => {
     const recovered = (await executeFrozenTool(
       ctx,
       "read_file",
-      { path: "Alice's Notes/cafe\u0301 list.txt" },
+      { ovo_target_device: "cloud", path: "Alice's Notes/cafe\u0301 list.txt" },
       "r1",
     )) as { ok: boolean; path: string; content: string };
     expect(recovered.ok).toBe(true);
     expect(recovered.path).toBe("Alice’s Notes/caf\u00e9\u00a0list.txt");
     expect(recovered.content).toContain("1: espresso");
+    const quotaCheck = vi.spyOn(quota, "assertWorkspaceQuota").mockResolvedValue(0);
+    const write = (path: string) => executeFrozenTool(ctx, "write_file",
+      { ovo_target_device: "cloud", path, content: "edited" }, "r2");
+    const requested = "Alice's Notes/cafe\u0301 list.txt";
+    expect(recovered).toMatchObject({ requestedPath: requested, useExactPath: recovered.path });
+    expect(await write(requested)).toMatchObject({ ok: false, error: { code: "path_mismatch" } });
+    expect(await storage.read(`${PREFIX}/${requested}`)).toBeNull();
+    expect(await write(recovered.path)).toMatchObject({ ok: true });
+    expect(quotaCheck).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ existingKey: PREFIX + "/" + recovered.path }));
+    quotaCheck.mockRestore();
+    expect((await storage.read(`${PREFIX}/${recovered.path}`))?.toString()).toBe("edited");
 
     const listEntries = async (dirRel: string) => {
       if (dirRel === "dup") return ["a'b.txt", "a\u2019b.txt"];
@@ -415,7 +459,7 @@ describe("wave1 read_file recovery", () => {
     const missingFolder = (await executeFrozenTool(
       ctx,
       "read_file",
-      { path: "src/apx/nested/file.ts" },
+      { ovo_target_device: "cloud", path: "src/apx/nested/file.ts" },
       "r2",
     )) as { ok: boolean; error: { code: string; message: string } };
     expect(missingFolder.ok).toBe(false);
@@ -427,7 +471,7 @@ describe("wave1 read_file recovery", () => {
     const dropRoot = (await executeFrozenTool(
       ctx,
       "read_file",
-      { path: "repo/src/app/index.ts" },
+      { ovo_target_device: "cloud", path: "repo/src/app/index.ts" },
       "r3",
     )) as { ok: boolean; error: { message: string } };
     expect(dropRoot.error.message).toContain("src/app/index.ts");
@@ -435,7 +479,7 @@ describe("wave1 read_file recovery", () => {
     const addRoot = (await executeFrozenTool(
       ctx,
       "read_file",
-      { path: "docs/guide.md" },
+      { ovo_target_device: "cloud", path: "docs/guide.md" },
       "r4",
     )) as { ok: boolean; error: { message: string } };
     expect(addRoot.error.message).toContain("myproj/docs/guide.md");
@@ -465,7 +509,7 @@ describe("wave1 exec & manage_task forwarding", () => {
     await executeFrozenTool(
       ctx,
       "exec",
-      { command: "python3 train.py", background: true, notify_after_seconds: 120 },
+      { ovo_target_device: "cloud", command: "python3 train.py", background: true, notify_after_seconds: 120 },
       "ex-1",
     );
     expect(runBackgroundExec).toHaveBeenCalledWith(
@@ -509,7 +553,7 @@ describe("wave1 exec & manage_task forwarding", () => {
     const errRes = (await executeFrozenTool(
       errCtx,
       "exec",
-      { command: "ls", cwd: "/workspace/nope" },
+      { ovo_target_device: "cloud", command: "ls", cwd: "/workspace/nope" },
       "ex-2",
     )) as { ok: boolean; error: { code: string } };
     expect(errRes.ok).toBe(false);
@@ -527,7 +571,7 @@ describe("wave1 exec & manage_task forwarding", () => {
     const autoRes = (await executeFrozenTool(
       autoCtx,
       "exec",
-      { command: "sleep 60", notify_after_seconds: 30 },
+      { ovo_target_device: "cloud", command: "sleep 60", notify_after_seconds: 30 },
       "ex-3",
     )) as { autoBackgrounded?: boolean };
     expect(autoRes.autoBackgrounded).toBe(true);

@@ -5,7 +5,6 @@ import { initBackgroundTasksCluster } from "../agent/background-tasks.js";
 import { initEventBusCluster } from "../agent/event-bus.js";
 import { initProgressWakeupCluster } from "../agent/runtime.js";
 import { initSandboxRegistryCluster } from "../agent/sandbox-registry.js";
-import { initChannelManagerCluster } from "../channels/manager.js";
 import { initDeviceGatewayCluster } from "../mcp/device-gateway.js";
 import { initSkillsCluster } from "../skills/registry.js";
 import { initVoiceRegistryCluster } from "../voice/registry.js";
@@ -16,7 +15,6 @@ import { initVoiceRegistryCluster } from "../voice/registry.js";
  */
 export function initClusterListeners(): void {
   initEventBusCluster();
-  initChannelManagerCluster();
   initDeviceGatewayCluster();
   initActiveRunsCluster();
   initBackgroundTasksCluster();

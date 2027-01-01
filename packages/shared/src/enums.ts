@@ -81,6 +81,7 @@ export const ResourceTypeSchema = z.enum([
   "provider_credential",
   "workspace",
   "mcp_server",
+  "folder",
 ]);
 export type ResourceType = z.infer<typeof ResourceTypeSchema>;
 
@@ -140,7 +141,9 @@ export type UsageSource = z.infer<typeof UsageSourceSchema>;
 export const DeviceCapabilitySlotSchema = z.enum(["fs_exec", "browser", "desktop"]);
 export type DeviceCapabilitySlot = z.infer<typeof DeviceCapabilitySlotSchema>;
 
-export const RESERVED_CLOUD_TARGETS = ["server", "cloud", "sandbox"] as const;
+export const CLOUD_TARGET = "cloud";
+// Old aliases stay unavailable for pairing and renames, including after an upgrade.
+export const RESERVED_CLOUD_TARGETS = ["server", CLOUD_TARGET, "sandbox"] as const;
 export type ReservedCloudTarget = (typeof RESERVED_CLOUD_TARGETS)[number];
 
 export function isReservedCloudTarget(name: string | null | undefined): boolean {
@@ -150,26 +153,22 @@ export function isReservedCloudTarget(name: string | null | undefined): boolean 
   return (RESERVED_CLOUD_TARGETS as readonly string[]).includes(normalized);
 }
 
-/** LLM-facing routing parameter for paired devices (stripped before forwarding). */
+/** The only valid cloud destination is the explicit literal "cloud". */
+export function parseComputerTarget(input: unknown): string | null {
+  const target = typeof input === "string" ? input.trim() : "";
+  return target === CLOUD_TARGET || !isReservedCloudTarget(target) ? target : null;
+}
+
+/** LLM-facing routing parameter, stripped before forwarding. */
 export const OVO_TARGET_DEVICE_PARAM = "ovo_target_device";
 
-/**
- * Extract and remove the `ovo_target_device` routing parameter from tool input.
- * Reserved cloud targets (server/cloud/sandbox) resolve to null so callers run
- * in the cloud. The returned args never contain `ovo_target_device`.
- */
+/** A null result never selects a computer. */
 export function extractOvoTargetDevice(input: Record<string, unknown>): {
   targetDevice: string | null;
   args: Record<string, unknown>;
 } {
-  const rawValue = input[OVO_TARGET_DEVICE_PARAM];
-  const raw = typeof rawValue === "string" ? rawValue.trim() : "";
-  const args = { ...input };
-  delete args[OVO_TARGET_DEVICE_PARAM];
-  if (!raw || isReservedCloudTarget(raw)) {
-    return { targetDevice: null, args };
-  }
-  return { targetDevice: raw, args };
+  const { [OVO_TARGET_DEVICE_PARAM]: target, ...args } = input;
+  return { targetDevice: parseComputerTarget(target), args };
 }
 
 /** Remove `ovo_target_device` from arbitrary downstream MCP/device arguments. */

@@ -3,6 +3,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const heartbeatHandlers: Array<() => void | Promise<void>> = [];
 
+vi.mock("../src/db/index.js", async () => {
+  const { createPgMockDb } = await import("./helpers/mock-db.js");
+  const rows = ["u-retry", "u-perfile", "u-orphan"].map((ownerUserId) =>
+    ({ ownerUserId, storagePrefix: `users/${ownerUserId}/workspace` }));
+  return { db: createPgMockDb({ rowsForTable: () => rows }) };
+});
+
 vi.mock("../src/infra/redis.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/infra/redis.js")>();
   return {
@@ -65,13 +72,14 @@ function installRenewLuaSupport() {
     .mockImplementation(async (script: string, numkeys: number, ...args: (string | number)[]) => {
       if (script.includes('redis.call("hget", KEYS[1], ARGV[1])')) {
         const key = String(args[0]);
-        const field = String(args[1]);
-        const exp = String(args[2]);
-        const ttl = Number(args[3]);
+        const field = String(args[numkeys]);
+        const exp = String(args[numkeys + 1]);
+        const ttl = Number(args[numkeys + 2]);
         const cur = await client.hget(key, field);
-        if (!cur) return 0;
+        if (!cur || Number(cur) <= Number(args[numkeys + 3])) return 0;
         await client.hset(key, field, exp);
         await client.expire(key, ttl);
+        if (numkeys === 2) await client.expire(String(args[1]), 3600);
         return 1;
       }
       return origEval(script, numkeys, ...args);
@@ -90,8 +98,7 @@ describe("sandbox-sync parallel curl -K batch pulls", () => {
     const infoSpy = vi.spyOn(console, "info").mockImplementation(() => undefined);
 
     const sandbox: SandboxInstance = {
-      id: "sbx-par-1",
-      provider: "opensandbox",
+      ...createFakeSandbox({ id: "sbx-par-1", provider: "opensandbox" }).sandbox,
       exec: vi.fn(async (cmd: string, opts?: { timeoutSeconds?: number }) => {
         execCalls.push({ cmd, timeoutSeconds: opts?.timeoutSeconds });
         return { exitCode: 0, stdout: "", stderr: "" };
@@ -105,12 +112,14 @@ describe("sandbox-sync parallel curl -K batch pulls", () => {
       {
         id: "ws-par",
         name: "docs-ws",
-        role: "owner",
+        role: "admin",
+        writable: true,
         storagePrefix: "workspaces/ws-par",
         isDefault: true,
         ownerUserId: "user-1",
       },
     ]);
+    expect.assert(plan);
     const session = new SandboxSyncSession(sandbox, storage, [plan]);
     const summary = await session.pullAll();
 
@@ -122,7 +131,7 @@ describe("sandbox-sync parallel curl -K batch pulls", () => {
       expect(call.cmd).toContain('chmod 600 "$cfg"');
       expect(call.cmd).not.toContain("$$cfg");
       expect(call.cmd).not.toContain("\\$cfg");
-      const shCheck = spawnSync("sh", ["-n"], { input: call.cmd, encoding: "utf8" });
+      const shCheck = spawnSync("sh", ["-n", "-c", call.cmd], { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" });
       expect(shCheck.status).toBe(0);
 
       const curlLine = call.cmd.split("\n").find((line) => line.startsWith("curl ")) ?? "";
@@ -138,8 +147,8 @@ describe("sandbox-sync parallel curl -K batch pulls", () => {
       expect(call.timeoutSeconds).toBeGreaterThanOrEqual(120);
     }
 
-    const batch1NextCount = (curlCalls[0].cmd.match(/^next$/gm) ?? []).length;
-    const batch2NextCount = (curlCalls[1].cmd.match(/^next$/gm) ?? []).length;
+    const batch1NextCount = (curlCalls[0]!.cmd.match(/^next$/gm) ?? []).length;
+    const batch2NextCount = (curlCalls[1]!.cmd.match(/^next$/gm) ?? []).length;
     expect(batch1NextCount).toBe(199);
     expect(batch2NextCount).toBe(4);
 
@@ -188,10 +197,12 @@ describe("sandbox-registry warm busy-lock heartbeat renewal", () => {
     await client.hset("ovo:sandbox:leases:sbx-hb-2", "run-other-replica", String(Date.now() + 60_000));
 
     // Trigger heartbeat callback registered by initSandboxRegistryCluster().
-    await heartbeatHandlers[0]();
+    await heartbeatHandlers[0]!();
 
     expect(expireSpy).toHaveBeenCalledWith("ovo:sandbox:leases:sbx-hb-1", 660);
     expect(expireSpy).toHaveBeenCalledWith("ovo:sandbox:leases:sbx-hb-3", 660);
+    expect(expireSpy).toHaveBeenCalledWith("ovo:sandbox:baseline:sbx-hb-1", 3600);
+    expect(expireSpy).not.toHaveBeenCalledWith("ovo:sandbox:baseline:sbx-hb-2", 3600);
     expect(await client.hget("ovo:sandbox:leases:sbx-hb-2", "run-other-replica")).not.toBeNull();
 
     // Releasing sbx-hb-1 directly and sbx-hb-3 by runId stops further renewals;
@@ -261,7 +272,7 @@ describe("sandbox-sync curl retry, per-file fallback, and ETag normalization", (
       },
     });
     sandbox.readFile = async () => Buffer.from(localContent);
-    const plan = makeTestMountPlan({ id: "ws-retry", storagePrefix: prefix, ownerUserId: "u-retry", role: "owner" });
+    const plan = makeTestMountPlan({ id: "ws-retry", storagePrefix: prefix, ownerUserId: "u-retry" });
     const session = new SandboxSyncSession(sandbox, storage, [plan!]);
     const pulled = await session.pullAll();
     expect(downloadAttempts).toBe(2);
@@ -323,7 +334,7 @@ describe("sandbox-sync curl retry, per-file fallback, and ETag normalization", (
       },
     });
     sandbox.readFile = async () => Buffer.from("bad");
-    const plan = makeTestMountPlan({ id: "ws-perfile", storagePrefix: prefix, ownerUserId: "u-perfile", role: "owner" });
+    const plan = makeTestMountPlan({ id: "ws-perfile", storagePrefix: prefix, ownerUserId: "u-perfile" });
     const session = new SandboxSyncSession(sandbox, storage, [plan!]);
     await session.pullAll();
     const pushed = await session.pushAll();
@@ -428,7 +439,7 @@ describe("sandbox-sync curl retry, per-file fallback, and ETag normalization", (
             }
           : undefined,
     });
-    const plan = makeTestMountPlan({ id: "ws-orphan", storagePrefix: prefix, ownerUserId: "u-orphan", role: "owner" });
+    const plan = makeTestMountPlan({ id: "ws-orphan", storagePrefix: prefix, ownerUserId: "u-orphan" });
     const session = new SandboxSyncSession(sandbox, storage, [plan!]);
     await session.pullAll();
     expect(deleted.some((k) => k.endsWith(".tar.gz"))).toBe(true);

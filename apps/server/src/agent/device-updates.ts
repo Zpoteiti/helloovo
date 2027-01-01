@@ -100,6 +100,7 @@ export function buildTrailingDynamicContext(input: {
   selfConfigToolCount?: number;
   defaultSubagentModel?: string | null;
   sandboxWorkspaces?: SandboxWorkspaceSummary[];
+  agentTerminals?: string[];
 }): string | null {
   const blocks: string[] = [];
   const updates = formatDeviceUpdates(input.deviceEvents ?? [], {
@@ -123,12 +124,16 @@ export function buildTrailingDynamicContext(input: {
     lines.push(`Default subagent model: ${input.defaultSubagentModel.trim()}`);
   }
   const sbxWorkspaces = input.sandboxWorkspaces ?? [];
+  if (input.agentTerminals?.length) {
+    lines.push("Collaborative terminals available in this conversation (exec with ovo_target_device=cloud and terminal_id): " +
+      input.agentTerminals.join(", ") + ". Wait for an explicit instruction before sending new input.");
+  }
   if (sbxWorkspaces.length > 0) {
     const rendered = sbxWorkspaces
       .map((ws) => `${ws.mountPath} (${ws.name}, ${ws.writable ? "read-write" : "read-only"})`)
       .join(", ");
     lines.push(
-      `Synced cloud sandbox workspaces (ONLY these /workspaces/* dirs persist to cloud storage; subfolders under /workspaces/default/ stay inside Default, and mkdir /workspaces/<new> does NOT create a new workspace): ${rendered}`,
+      `Cloud home and authorized mounts (regular files persist under these roots): ${rendered}`,
     );
   }
   if (input.selfConfigToolCount && input.selfConfigToolCount > 0) {

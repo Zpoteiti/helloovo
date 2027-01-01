@@ -64,14 +64,14 @@ describe("provider presets & litellm catalog metadata", () => {
     const instructions = buildSystemInstructions(
       { kind: "main" } as Parameters<typeof buildSystemInstructions>[0],
       {
-        userName: "Yucheng",
+        userName: "Casey",
         timezone: "Asia/Shanghai",
         language: "zh",
         soul: "Name: Mimi\nBe direct.",
         memory: "# OvO Onboarding Notes\n- Cloud workspace ready.",
       },
     );
-    expect(instructions).toContain("User name: Yucheng");
+    expect(instructions).toContain("User name: Casey");
     expect(instructions).toContain("User timezone: Asia/Shanghai");
     expect(instructions).toContain("<soul>\nName: Mimi\nBe direct.\n</soul>");
     expect(instructions).toContain("<memory>\n# OvO Onboarding Notes\n- Cloud workspace ready.\n</memory>");

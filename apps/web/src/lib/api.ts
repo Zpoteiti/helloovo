@@ -1,3 +1,4 @@
+import type { CommandOutput, ComputerStatus, DirectoryPage, FolderInfo, FolderLookupResult, SettingsDocument, SkillDetail } from "@helloovo/shared";
 import type {
   AccountPasswordStatus,
   AskQuestionAnswers,
@@ -46,6 +47,7 @@ import type {
   SavedApproval,
   SendMessageInput,
   Skill,
+  SkillDetailResponse,
   StartVoiceCallInput,
   StartVoiceCallResponse,
   TestConnectionInput,
@@ -62,10 +64,15 @@ import type {
   Workspace,
 } from "./types";
 
-import { ApiError, asArray, fetchResponse, getList, normalizeConversation, normalizeMessage, normalizeMessagesWithToolResults, request } from "./api-core";
+import { asArray, fetchResponse, getList, normalizeConversation, normalizeMessage, normalizeMessagesWithToolResults, request } from "./api-core";
 export { ApiError, attachmentRawUrl, errorText } from "./api-core";
 
 export const api = {
+  commandOutput: (id: string) => request<CommandOutput>("/api/computer/commands/" + encodeURIComponent(id)),
+  computer: (usage = false) => request<ComputerStatus>("/api/computer" + (usage ? "?usage=1" : "")),
+  settings: () => request<SettingsDocument>("/api/me/settings"),
+  saveSettings: (document: SettingsDocument, secrets: Record<string, string>) =>
+    request<SettingsDocument>("/api/me/settings", { method: "PUT", body: { document, secrets } }),
   // Auth
   getAuthConfig: () => request<AuthConfig>("/api/auth/config"),
   signInEmail: (email: string, password: string) =>
@@ -157,8 +164,8 @@ export const api = {
     request<unknown>("/api/me/memory/soul", { method: "PUT", body: { content } }),
   putMemory: (content: string) =>
     request<unknown>("/api/me/memory/memory", { method: "PUT", body: { content } }),
-  rollbackMemory: (doc: "memory" | "soul", version: number) =>
-    request<unknown>("/api/me/memory/rollback", { method: "POST", body: { doc, version } }),
+  rollbackMemory: (version: number) =>
+    request<unknown>("/api/me/memory/rollback", { method: "POST", body: { doc: "memory", version } satisfies import("@helloovo/shared").MemoryRollback }),
 
   // Conversations & runs
   getConversations: async (): Promise<ConversationsResponse> => {
@@ -166,6 +173,7 @@ export const api = {
     return {
       main: normalizeConversation(raw.main),
       sideQuests: asArray(raw.sideQuests),
+      subagents: asArray(raw.subagents),
       automations: asArray(raw.automations),
       channelMirrors: asArray(raw.channelMirrors),
       unreadAutomations: raw.unreadAutomations ?? 0,
@@ -176,9 +184,10 @@ export const api = {
       method: "POST",
       body: input,
     }),
-  getMessages: async (conversationId: string): Promise<MessagesResponse> => {
+  getMessages: async (conversationId: string, signal?: AbortSignal): Promise<MessagesResponse> => {
     const raw = await request<Partial<MessagesResponse>>(
       `/api/conversations/${encodeURIComponent(conversationId)}/messages`,
+      { signal },
     );
     return {
       messages: normalizeMessagesWithToolResults(asArray(raw.messages)),
@@ -186,27 +195,27 @@ export const api = {
       activeRunId: raw.activeRunId ?? null,
       lastUsedModel: raw.lastUsedModel ?? null,
       permissionMode: raw.permissionMode,
-      allowOthersPersonalResources: raw.allowOthersPersonalResources ?? false,
       kind: raw.kind,
       conversation: raw.conversation,
     };
   },
   patchConversation: (
     conversationId: string,
-    patch: { permissionMode?: PermissionMode; allowOthersPersonalResources?: boolean },
+    patch: { permissionMode?: PermissionMode },
   ) =>
     request<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}`, {
       method: "PATCH",
       body: patch,
     }),
   sendMessage: (conversationId: string, input: SendMessageInput) =>
-    request<{ runId: string; messageId?: string; queued?: boolean }>(
+    request<{ runId: string; messageId: string; queued: boolean }>(
       `/api/conversations/${encodeURIComponent(conversationId)}/messages`,
       { method: "POST", body: input },
     ),
-  getPendingMessages: async (conversationId: string): Promise<PendingMessageItem[]> => {
+  getPendingMessages: async (conversationId: string, signal?: AbortSignal): Promise<PendingMessageItem[]> => {
     const raw = await request<{ items?: PendingMessageItem[] }>(
       `/api/conversations/${encodeURIComponent(conversationId)}/pending-messages`,
+      { signal },
     );
     return asArray<PendingMessageItem>(raw.items);
   },
@@ -425,10 +434,11 @@ export const api = {
     days = 30,
     orgId?: string,
     bucket: "day" | "week" | "month" = "day",
+    signal?: AbortSignal,
   ): Promise<UsageResponse> => {
     const params = new URLSearchParams({ days: String(days), bucket });
     if (orgId) params.set("orgId", orgId);
-    const raw = await request<Partial<UsageResponse>>(`/api/usage?${params.toString()}`);
+    const raw = await request<Partial<UsageResponse>>(`/api/usage?${params.toString()}`, { signal });
     return {
       bucket: raw.bucket ?? bucket,
       totals: raw.totals ?? {},
@@ -514,6 +524,19 @@ export const api = {
 
   // Workspaces
   getWorkspaces: () => getList<Workspace>("/api/workspaces", ["workspaces"]),
+  getFolder: async (id: string, path: string): Promise<FolderInfo | null> =>
+    (await request<FolderLookupResult>(
+      `/api/workspaces/${encodeURIComponent(id)}/folders?path=${encodeURIComponent(path)}`,
+    )).folder ?? null,
+  ensureFolder: (id: string, path: string) =>
+    request<FolderInfo>(`/api/workspaces/${encodeURIComponent(id)}/folders`, { method: "POST", body: { path } }),
+  moveFolder: (id: string, path: string, to: string) =>
+    request<FolderInfo>(`/api/workspaces/${encodeURIComponent(id)}/folders`, { method: "PATCH", body: { path, to } }),
+  deleteFolder: (id: string, path: string) =>
+    request<{ ok: boolean }>(`/api/workspaces/${encodeURIComponent(id)}/folders?path=${encodeURIComponent(path)}`, { method: "DELETE" }),
+  setFolderEntry: (id: string, path: string | null) =>
+    request<{ ok: boolean; entryPath: string | null }>(`/api/folders/${encodeURIComponent(id)}/entry`,
+      { method: "PUT", body: { path } }),
   createWorkspace: (input: { name: string }) =>
     request<Workspace>("/api/workspaces", { method: "POST", body: input }),
   transferWorkspace: (id: string, targetUserId: string) =>
@@ -525,27 +548,40 @@ export const api = {
     request<{ ok: boolean }>(`/api/workspaces/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
-  listFiles: (workspaceId: string, path = "", q = "") => {
-    const params = new URLSearchParams();
+  listFiles: async (workspaceId: string, path = "", q = "", signal?: AbortSignal) => {
+    const params = new URLSearchParams({ compact: "1" });
     if (path) params.set("path", path);
     if (q) params.set("q", q);
-    const suffix = params.toString() ? `?${params.toString()}` : "";
-    return getList<FileEntry>(
-      `/api/workspaces/${encodeURIComponent(workspaceId)}/files${suffix}`,
-      ["entries", "files", "items"],
-    );
+    const seen = new Set<string>();
+    const entries: FileEntry[] = [];
+    // Fetch metadata for this directory only. Global sorting and filtering
+    // should include the last file even when the provider paginates the list.
+    for (;;) {
+      signal?.throwIfAborted();
+      const raw = await request<(Partial<DirectoryPage> & { files?: FileEntry[]; items?: FileEntry[] }) | FileEntry[]>(
+        `/api/workspaces/${encodeURIComponent(workspaceId)}/files?${params}`, { signal },
+      );
+      if (Array.isArray(raw)) return raw;
+      entries.push(...asArray<FileEntry>(raw.entries ?? raw.files ?? raw.items));
+      if (!raw.nextAfter) return entries;
+      if (seen.has(raw.nextAfter)) throw new Error("The directory cursor did not advance.");
+      seen.add(raw.nextAfter);
+      params.set("after", raw.nextAfter);
+    }
   },
   getFileRawUrl: (workspaceId: string, path: string, download = false): string =>
     `/api/workspaces/${encodeURIComponent(workspaceId)}/files/raw?path=${encodeURIComponent(path)}${download ? "&download=1" : ""}`,
-  getFileContent: async (workspaceId: string, path: string): Promise<FileContentResponse> => {
+  getFileContent: async (workspaceId: string, path: string, signal?: AbortSignal): Promise<FileContentResponse> => {
     const res = await fetchResponse(
       `/api/workspaces/${encodeURIComponent(workspaceId)}/files/content?path=${encodeURIComponent(path)}`,
+      { signal },
     );
     const contentType = res.headers.get("content-type") ?? "";
     if (contentType.includes("application/json")) {
       const data = (await res.json()) as Record<string, unknown>;
       return {
         content: String(data.content ?? data.text ?? ""),
+        etag: typeof data.etag === "string" ? data.etag : undefined,
         mimeType: (data.mimeType ?? data.mime_type ?? null) as string | null,
         binary: Boolean(data.binary),
         truncated: Boolean(data.truncated),
@@ -562,21 +598,23 @@ export const api = {
     path: string,
     content: Blob | string,
     mimeType = "application/octet-stream",
-  ): Promise<{ storageKey?: string }> => {
-    const raw = await request<{ storageKey?: string }>(
+    expected?: string | null,
+  ): Promise<{ storageKey?: string; etag?: string }> => {
+    const raw = await request<{ storageKey?: string; etag?: string }>(
       `/api/workspaces/${encodeURIComponent(workspaceId)}/files/content?path=${encodeURIComponent(path)}`,
       {
         method: "PUT",
         rawBody: content,
-        headers: { "Content-Type": mimeType },
+        headers: { "Content-Type": mimeType, ...(expected === null ? { "If-None-Match": "*" }
+          : expected ? { "If-Match": expected } : {}) },
       },
     );
     return raw ?? {};
   },
-  deleteFile: (workspaceId: string, path: string) =>
+  deleteFile: (workspaceId: string, path: string, etag?: string) =>
     request<{ ok: boolean }>(
       `/api/workspaces/${encodeURIComponent(workspaceId)}/files?path=${encodeURIComponent(path)}`,
-      { method: "DELETE" },
+      { method: "DELETE", headers: etag ? { "If-Match": etag } : {} },
     ),
   uploadAttachment: async (
     workspaceId: string,
@@ -620,20 +658,17 @@ export const api = {
     request<{ ok: boolean }>(`/api/mcp/servers/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
-  getSkills: async (): Promise<Skill[]> => {
-    try {
-      return await getList<Skill>("/api/skills", ["skills"]);
-    } catch {
-      return [];
-    }
-  },
+  initializeSkills: () => request<import("@helloovo/shared").SkillsInitialization>(
+    "/api/skills/builtin/initialize", { method: "POST" },
+  ),
+  getSkills: () => getList<Skill>("/api/skills", ["skills"]),
   createSkill: (input: {
     name: string;
     description: string;
     category: string;
     content: string;
-  }) => request<Skill>("/api/skills", { method: "POST", body: input }),
-  updateSkill: (
+  }) => request<SkillDetailResponse>("/api/skills", { method: "POST", body: input }),
+  updateSkill: async (
     id: string,
     patch: {
       name?: string;
@@ -642,13 +677,25 @@ export const api = {
       content?: string;
       enabled?: boolean;
     },
-  ) =>
-    request<Skill>(`/api/skills/${encodeURIComponent(id)}`, {
+    expectedEtag?: string,
+  ): Promise<SkillDetailResponse> => {
+    const res = await fetchResponse(`/api/skills/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: patch,
-    }),
-  getSkillDetail: (id: string) =>
-    request<Skill & { body?: string; path?: string }>(`/api/skills/${encodeURIComponent(id)}`),
+      headers: expectedEtag ? { "If-Match": `"${expectedEtag.replace(/^"+|"+$/g, "")}"` } : {},
+    });
+    const data = (await res.json()) as SkillDetailResponse;
+    const rawHeader = res.headers.get("etag")?.trim();
+    const headerEtag = rawHeader && /^"[^"]+"$/.test(rawHeader) ? rawHeader.slice(1, -1) : undefined;
+    return { ...data, etag: headerEtag ?? data.etag };
+  },
+  getSkillDetail: async (id: string, signal?: AbortSignal): Promise<SkillDetailResponse> => {
+    const res = await fetchResponse(`/api/skills/${encodeURIComponent(id)}`, { signal });
+    const data = (await res.json()) as SkillDetailResponse & Pick<SkillDetail, "etag" | "frontmatterError">;
+    const rawHeader = res.headers.get("etag")?.trim();
+    const headerEtag = rawHeader && /^"[^"]+"$/.test(rawHeader) ? rawHeader.slice(1, -1) : undefined;
+    return { ...data, etag: headerEtag ?? data.etag };
+  },
   resetBuiltinSkill: (id: string) =>
     request<{ ok: boolean; id: string }>(
       `/api/skills/builtin/${encodeURIComponent(id)}/reset`,
@@ -659,9 +706,9 @@ export const api = {
       method: "POST",
       body: {},
     }),
-  deleteSkill: (id: string) =>
+  deleteSkill: (id: string, etag?: string) =>
     request<{ ok: boolean }>(`/api/skills/${encodeURIComponent(id)}`, {
-      method: "DELETE",
+      method: "DELETE", ...(etag && { headers: { "If-Match": `"${etag}"` } }),
     }),
 
   // Automations
@@ -793,7 +840,7 @@ export const api = {
   // Fine-grained resource sharing
   getShareTargets: () => request<ShareTargetsResponse>("/api/shares/targets"),
   getResourceShares: async (
-    resourceType: "device" | "workspace" | "mcp_server" | "provider_credential",
+    resourceType: "device" | "workspace" | "folder" | "mcp_server" | "provider_credential",
     resourceId: string,
   ): Promise<ResourceShareEntry[]> => {
     const raw = await request<{ shares?: ResourceShareEntry[] }>(
@@ -802,17 +849,18 @@ export const api = {
     return asArray<ResourceShareEntry>(raw?.shares);
   },
   putResourceShares: (
-    resourceType: "device" | "workspace" | "mcp_server" | "provider_credential",
+    resourceType: "device" | "workspace" | "folder" | "mcp_server" | "provider_credential",
     resourceId: string,
     shares: Array<{
       targetType: "user" | "org" | "org_group";
       targetId: string;
       role: "viewer" | "editor" | "operator" | "admin";
     }>,
+    onlyIfUnshared = false,
   ) =>
     request<{ ok: boolean; shares: ResourceShareEntry[] }>(
       `/api/shares/${encodeURIComponent(resourceType)}/${encodeURIComponent(resourceId)}`,
-      { method: "PUT", body: { shares } },
+      { method: "PUT", body: { shares }, ...(onlyIfUnshared && { headers: { "If-None-Match": "*" } }) },
     ),
   getOrgChannelsDetailed: async (orgId: string): Promise<OrgChannelsResponse> => {
     const raw = await request<Partial<OrgChannelsResponse>>(

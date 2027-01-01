@@ -5,6 +5,7 @@ import {
   stripReasoningFields,
   stripThinkBlocks,
 } from "../src/channels/formatting.js";
+import { ConversationPatchSchema as patchConversationSchema } from "@helloovo/shared";
 import { assertConversationWritable } from "../src/routes/conversations.js";
 
 vi.mock("../src/auth/context.js", () => ({
@@ -117,5 +118,21 @@ describe("IM approval safety", () => {
     expect(response.status).toBe(403);
     const body = (await response.json()) as { error: { code: string } };
     expect(body.error.code).toBe("channel_mirror_readonly");
+
+    const patchRes = await app.request("/api/conversations/mirror-1", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ allowOthersPersonalResources: true }),
+    });
+    expect(patchRes.status).toBe(403);
+    const patchBody = (await patchRes.json()) as { error: { code: string } };
+    expect(patchBody.error.code).toBe("channel_mirror_readonly");
+
+    expect(
+      patchConversationSchema.parse({
+        permissionMode: "plan",
+        allowOthersPersonalResources: true,
+      }),
+    ).toEqual({ permissionMode: "plan" });
   });
 });

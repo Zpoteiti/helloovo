@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, ilike, or, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, or, sql, type SQL } from "drizzle-orm";
 import { db, type Database } from "../db/index.js";
 import {
   memoryChunks,
@@ -149,22 +149,16 @@ export function getMemorySoftLimitWarning(content: string): string | null {
   return null;
 }
 
-export async function ensureMemoryDocuments(
+export async function getMemoryDocuments(
   userId: string,
   database: Database = db,
 ) {
-  for (const docKey of ["SOUL.md", "MEMORY.md"] as const) {
-    const [existing] = await database
-      .select()
-      .from(memoryDocuments)
-      .where(
-        and(
-          eq(memoryDocuments.userId, userId),
-          eq(memoryDocuments.docKey, docKey),
-        ),
-      )
-      .limit(1);
-    if (!existing) {
+  const read = () => database.select().from(memoryDocuments).where(eq(memoryDocuments.userId, userId));
+  let docs = await read();
+  const keys = ["SOUL.md", "MEMORY.md"] as const;
+  const missing = keys.filter((key) => !docs.some((doc) => doc.docKey === key));
+  if (missing.length) {
+    for (const docKey of missing) {
       const [inserted] = await database
         .insert(memoryDocuments)
         .values({
@@ -193,27 +187,29 @@ export async function ensureMemoryDocuments(
         }
       }
     }
+    // A concurrent initializer can win the insert.
+    docs = await read();
   }
-}
-
-export async function getMemoryDocuments(
-  userId: string,
-  database: Database = db,
-) {
-  await ensureMemoryDocuments(userId, database);
-  const docs = await database
-    .select()
-    .from(memoryDocuments)
-    .where(eq(memoryDocuments.userId, userId));
   const soul = docs.find((doc) => doc.docKey === "SOUL.md");
   const memory = docs.find((doc) => doc.docKey === "MEMORY.md");
-  const versions = await database
-    .select()
+  if (!soul || !memory) throw new Error("Memory document missing after initialization");
+  return { soul, memory };
+}
+
+export async function listMemoryVersions(userId: string, database: Database = db) {
+  return database
+    .select({
+      id: memoryDocumentVersions.id,
+      docKey: memoryDocumentVersions.docKey,
+      version: memoryDocumentVersions.version,
+      createdBy: memoryDocumentVersions.createdBy,
+      preview: sql<string>`left(${memoryDocumentVersions.content}, 180)`,
+      createdAt: memoryDocumentVersions.createdAt,
+    })
     .from(memoryDocumentVersions)
-    .where(eq(memoryDocumentVersions.userId, userId))
+    .where(and(eq(memoryDocumentVersions.userId, userId), eq(memoryDocumentVersions.docKey, "MEMORY.md")))
     .orderBy(desc(memoryDocumentVersions.createdAt))
     .limit(50);
-  return { soul: soul!, memory: memory!, versions };
 }
 
 export async function updateMemoryDocument(input: {
@@ -222,7 +218,7 @@ export async function updateMemoryDocument(input: {
   content: string;
   createdBy: "user" | "agent";
 }, database: Database = db) {
-  await ensureMemoryDocuments(input.userId, database);
+  await getMemoryDocuments(input.userId, database);
   return database.transaction(async (tx) => {
     const [current] = await tx
       .select()
@@ -233,7 +229,7 @@ export async function updateMemoryDocument(input: {
           eq(memoryDocuments.docKey, input.docKey),
         ),
       )
-      .limit(1);
+      .limit(1).for("update");
     if (!current) throw new Error("Memory document missing after ensure");
     const nextVersion = current.version + 1;
     const now = new Date();
@@ -242,14 +238,13 @@ export async function updateMemoryDocument(input: {
       .set({ content: input.content, version: nextVersion, updatedAt: now })
       .where(eq(memoryDocuments.id, current.id))
       .returning();
-    await tx.insert(memoryDocumentVersions).values({
-      documentId: current.id,
-      userId: input.userId,
-      docKey: input.docKey,
-      version: nextVersion,
-      content: input.content,
-      createdBy: input.createdBy,
-    });
+    if (input.docKey === "MEMORY.md") {
+      const item = { documentId: current.id, userId: input.userId, docKey: input.docKey };
+      await tx.insert(memoryDocumentVersions).values([
+        { ...item, version: current.version, content: current.content, createdBy: "user", createdAt: current.updatedAt },
+        { ...item, version: nextVersion, content: input.content, createdBy: input.createdBy },
+      ]).onConflictDoNothing();
+    }
     // Sync heading/paragraph chunks inside the same transaction so search stays accurate.
     await tx.delete(memoryChunks).where(eq(memoryChunks.documentId, current.id));
     if (input.docKey === "MEMORY.md") {
@@ -274,11 +269,11 @@ export async function updateMemoryDocument(input: {
 }
 
 export async function rollbackMemoryDocument(input: {
+  docKey?: MemoryDocKey;
   userId: string;
-  docKey: MemoryDocKey;
   version: number;
 }, database: Database = db) {
-  await ensureMemoryDocuments(input.userId, database);
+  if (input.docKey !== undefined && input.docKey !== "MEMORY.md") return null;
   const [target] = await database
     .select({
       content: memoryDocumentVersions.content,
@@ -287,7 +282,7 @@ export async function rollbackMemoryDocument(input: {
     .where(
       and(
         eq(memoryDocumentVersions.userId, input.userId),
-        eq(memoryDocumentVersions.docKey, input.docKey),
+        eq(memoryDocumentVersions.docKey, "MEMORY.md"),
         eq(memoryDocumentVersions.version, input.version),
       ),
     )
@@ -295,7 +290,7 @@ export async function rollbackMemoryDocument(input: {
   if (!target) return null;
   return updateMemoryDocument({
     userId: input.userId,
-    docKey: input.docKey,
+    docKey: "MEMORY.md",
     content: target.content,
     createdBy: "user",
   }, database);
@@ -307,18 +302,8 @@ export async function appendToMemory(
   createdBy: "user" | "agent" = "agent",
   database: Database = db,
 ) {
-  await ensureMemoryDocuments(userId, database);
-  const [current] = await database
-    .select()
-    .from(memoryDocuments)
-    .where(
-      and(
-        eq(memoryDocuments.userId, userId),
-        eq(memoryDocuments.docKey, "MEMORY.md"),
-      ),
-    )
-    .limit(1);
-  const existing = current?.content ?? "";
+  const { memory } = await getMemoryDocuments(userId, database);
+  const existing = memory.content;
   const separator = existing.trim() ? "\n\n" : "";
   return updateMemoryDocument({
     userId,

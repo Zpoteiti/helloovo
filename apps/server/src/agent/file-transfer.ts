@@ -1,26 +1,20 @@
+import { isHomeFile, CLOUD_TARGET, parseComputerTarget } from "@helloovo/shared";
 import path from "node:path";
-import { isReservedCloudTarget } from "@helloovo/shared";
 import {
-  TRANSFER_MAX_FILES,
-  TRANSFER_MAX_FILE_BYTES,
-  TRANSFER_MAX_TOTAL_BYTES,
-  issueTransferTicketAsync,
-  type TransferTicketInput,
+  TRANSFER_MAX_FILES, TRANSFER_MAX_FILE_BYTES, TRANSFER_MAX_TOTAL_BYTES,
+  closeTransferBatch, issueTransferTicketAsync, type TransferTicketInput,
 } from "../mcp/transfer-tickets.js";
-import {
-  callDeviceTool,
-  createAmbiguousDeviceError,
-  resolveConnectedDevice,
-  unwrapMcpJsonResult,
-} from "../mcp/device-gateway.js";
-import { listAccessibleDeviceIds } from "../security/access.js";
-import {
-  invalidateSkillsIndex,
-  shouldInvalidateSkillsForPath,
-} from "../skills/registry.js";
+import { callDeviceTool, unwrapMcpJsonResult } from "../mcp/device-gateway.js";
+import { invalidateFileChanges } from "../skills/registry.js";
 import { sanitizeStorageKey, type WorkspaceStorage } from "../storage/index.js";
 import { assertWorkspaceQuota } from "../storage/quota.js";
-import { invalidateWorkspaceArchive } from "./workspace-archive-cache.js";
+import { assertFolderAccess, assertFolderWrite, within, type FileRoot } from "../workspaces/folder-access.js";
+import { moveFolderTree } from "../workspaces/folders.js";
+import { withOwnerLocks } from "../workspaces/folder-grants.js";
+import { isSettingsFile } from "../settings/virtual-file.js";
+import { resolveCloudWorkspaceTarget, targetKey, type ResolvedCloudWorkspace } from "./computer-files.js";
+import { checkDevice } from "./device-target.js";
+import type { ToolContext } from "./tools.js";
 
 export interface FileTransferInput {
   src_device: string;
@@ -31,394 +25,250 @@ export interface FileTransferInput {
   overwrite?: boolean;
 }
 
-export interface FileTransferResult {
+export interface FileTransferResult extends Required<Omit<FileTransferInput, "overwrite">> {
   ok: true;
-  src_device: string;
-  src_path: string;
-  dst_device: string;
-  dst_path: string;
   kind: "file" | "dir";
-  mode: "copy" | "move";
   transferredFiles: number;
   transferredBytes: number;
 }
 
-function normalizeRel(raw: string): string {
-  const cleaned = raw.replace(/\\/g, "/").replace(/^\.?\//, "").replace(/^\/+|\/+$/g, "");
-  if (!cleaned || cleaned.includes("\0") || cleaned.split("/").some((s) => s === "..")) {
-    throw Object.assign(new Error(`Invalid path: ${raw}`), { code: "invalid_path" });
-  }
-  return cleaned;
-}
-
-interface CloudSourcePlan {
-  kind: "file" | "dir";
-  files: Array<{ relPath: string; key: string; size: number }>;
-  totalBytes: number;
-}
-
-async function inspectCloudSource(
-  storage: Pick<WorkspaceStorage, "list" | "read" | "exists">,
-  workspacePrefix: string,
-  rel: string,
-): Promise<CloudSourcePlan> {
-  const directKey = sanitizeStorageKey(`${workspacePrefix}/${rel}`);
-  if (await storage.exists(directKey)) {
-    const data = await storage.read(directKey);
-    const size = data?.byteLength ?? 0;
-    if (size > TRANSFER_MAX_FILE_BYTES) {
-      throw Object.assign(
-        new Error(`File exceeds ${TRANSFER_MAX_FILE_BYTES} bytes limit: ${rel}`),
-        { code: "file_too_large" },
-      );
-    }
-    return {
-      kind: "file",
-      files: [{ relPath: path.posix.basename(rel), key: directKey, size }],
-      totalBytes: size,
-    };
-  }
-  const objects = await storage.list(directKey, { limit: TRANSFER_MAX_FILES + 1 });
-  if (objects.length === 0) {
-    throw Object.assign(new Error(`Source not found in cloud workspace: ${rel}`), {
-      code: "not_found",
-    });
-  }
-  if (objects.length > TRANSFER_MAX_FILES) {
-    throw Object.assign(new Error(`Transfer exceeds ${TRANSFER_MAX_FILES} files limit`), {
-      code: "too_many_files",
-    });
-  }
-  const prefixSlash = `${directKey}/`;
-  let totalBytes = 0;
-  const files: CloudSourcePlan["files"] = [];
-  for (const obj of objects) {
-    if (!obj.key.startsWith(prefixSlash)) continue;
-    const childRel = obj.key.slice(prefixSlash.length);
-    if (!childRel || childRel === "skills/.index.json") continue;
-    if (obj.size > TRANSFER_MAX_FILE_BYTES) {
-      throw Object.assign(
-        new Error(`File exceeds ${TRANSFER_MAX_FILE_BYTES} bytes limit: ${childRel}`),
-        { code: "file_too_large" },
-      );
-    }
-    totalBytes += obj.size;
-    if (totalBytes > TRANSFER_MAX_TOTAL_BYTES) {
-      throw Object.assign(
-        new Error(`Transfer exceeds ${TRANSFER_MAX_TOTAL_BYTES} bytes total limit`),
-        { code: "transfer_too_large" },
-      );
-    }
-    files.push({ relPath: childRel, key: obj.key, size: obj.size });
-  }
-  if (files.length === 0) {
-    throw Object.assign(new Error(`Source directory is empty: ${rel}`), { code: "not_found" });
-  }
-  return { kind: "dir", files, totalBytes };
-}
-
-function assertDeviceResultOk(raw: unknown, fallbackMessage: string): Record<string, unknown> {
-  const obj = raw as { isError?: boolean; content?: Array<{ text?: string }> } | undefined;
-  if (obj?.isError) {
-    const msg = obj.content?.[0]?.text ?? fallbackMessage;
-    throw Object.assign(new Error(msg), { code: "transfer_failed" });
-  }
-  return unwrapMcpJsonResult(raw);
-}
-
+interface Device { deviceId: string; name: string; ownerUserId?: string }
 export interface FileTransferDeps {
   callDevice?: typeof callDeviceTool;
-  resolveDevice?: (
-    userId: string,
-    target: string,
-  ) => Promise<{ deviceId: string; name: string }>;
-  issueTicket?: (
-    input: TransferTicketInput,
-  ) => string | Promise<string>;
+  resolveDevice?: (userId: string, target: string) => Promise<Device>;
+  issueTicket?: (input: TransferTicketInput) => string | Promise<string>;
 }
 
-async function defaultResolveDevice(
-  userId: string,
-  target: string,
-): Promise<{ deviceId: string; name: string }> {
-  const allowed = await listAccessibleDeviceIds(userId);
-  const resolved = resolveConnectedDevice(target, allowed, userId);
-  if (resolved.status === "ambiguous") {
-    throw createAmbiguousDeviceError(target, resolved.candidates);
-  }
-  if (resolved.status !== "ok") {
-    throw Object.assign(
-      new Error(`Device "${target}" is offline or not accessible`),
-      { code: "device_offline" },
-    );
-  }
-  return { deviceId: resolved.device.deviceId, name: resolved.device.name };
+type TransferContext = Pick<ToolContext, "userId" | "workspaceId" | "workspacePrefix" | "computer" |
+  "mountedWorkspaces" | "runId" | "storage"> & { ownerUserId?: string };
+interface Item { relPath: string; size: number; key: string; etag?: string }
+interface Manifest { kind: "file" | "dir"; files: Item[]; total: number }
+function fail(code: string, message: string): never {
+  throw Object.assign(new Error(message), { code });
 }
 
-/**
- * Execute a unified single-file or recursive-directory `file_transfer` across
- * any combination of `server` and online paired devices.
- */
+function validate(kind: unknown, files: Item[]): Manifest {
+  if (!files.length) fail("not_found", "Source is missing or empty.");
+  if (files.length > TRANSFER_MAX_FILES) fail("too_many_files", "Too many files in transfer.");
+  if ((kind !== "file" && kind !== "dir") || (kind === "file" && files.length !== 1)) {
+    fail("invalid_manifest", "Invalid transfer manifest.");
+  }
+  let total = 0;
+  const seen = new Set<string>();
+  for (const { relPath, size } of files) {
+    if (typeof relPath !== "string" || !relPath || relPath.includes("\\") || /^[A-Za-z]:/.test(relPath) ||
+        sanitizeStorageKey(relPath) !== relPath || seen.has(relPath) || !Number.isSafeInteger(size) || size < 0) {
+      fail("invalid_manifest", "Invalid file name or size.");
+    }
+    if (size > TRANSFER_MAX_FILE_BYTES) fail("file_too_large", "File exceeds transfer limit.");
+    seen.add(relPath);
+    total += size;
+    if (total > TRANSFER_MAX_TOTAL_BYTES) fail("transfer_too_large", "Transfer exceeds total byte limit.");
+  }
+  for (const name of seen) {
+    for (let i = name.indexOf("/"); i >= 0; i = name.indexOf("/", i + 1)) {
+      if (seen.has(name.slice(0, i))) fail("invalid_manifest", "Cannot use a file as a directory.");
+    }
+  }
+  return { kind, files, total };
+}
+
+async function metadata(storage: WorkspaceStorage, key: string): Promise<{ size: number; etag?: string } | null> {
+  if (storage.head) {
+    const entry = await storage.head(key);
+    if (entry && !entry.etag) fail("conflict", "Storage did not return a file version.");
+    return entry;
+  }
+  const value = await storage.read(key);
+  return value ? { size: value.length } : null;
+}
+
+async function inspect(storage: WorkspaceStorage, src: ResolvedCloudWorkspace) {
+  const key = targetKey(src);
+  const info = await metadata(storage, key);
+  if (info) return validate("file", [{ relPath: path.posix.basename(src.relPath), key, ...info }]);
+  const objects = await storage.list(key, { limit: TRANSFER_MAX_FILES + 2 });
+  const files: Item[] = [];
+  for (const obj of objects) {
+    if (!obj.key.startsWith(key + "/") || (src.isDefault && !isHomeFile(obj.key.slice(src.storagePrefix.length + 1)))) continue;
+    const etag = obj.etag ?? (await metadata(storage, obj.key))?.etag;
+    if (storage.head && !etag) fail("conflict", "A source file was removed.");
+    files.push({ key: obj.key, relPath: obj.key.slice(key.length + 1), size: obj.size, etag });
+  }
+  return validate("dir", files);
+}
+
+function cloud(ctx: TransferContext, raw: string, write: boolean) {
+  const resolved = resolveCloudWorkspaceTarget(ctx, raw);
+  if (!resolved.ok) fail(resolved.code, resolved.message);
+  const root = resolved.target;
+  if (!ctx.mountedWorkspaces?.length && ctx.ownerUserId) root.ownerUserId = ctx.ownerUserId;
+  if (!root.relPath || isSettingsFile(raw) || (root.isDefault && !isHomeFile(root.relPath))) {
+    fail("invalid_path", "Choose a file or directory inside a mounted folder.");
+  }
+  if (write && !root.writable) fail("read_only_workspace", "This folder is read-only.");
+  return root;
+}
+
+function ticketRoot({ ownerUserId, workspaceId, storagePrefix, folder }: FileRoot) {
+  return { ownerUserId, workspaceId, storagePrefix, folder };
+}
+
 export async function executeFileTransfer(
-  ctx: {
-    userId: string;
-    /** Owner of `workspacePrefix` charged against quota (defaults to `userId`). */
-    ownerUserId?: string;
-    runId: string;
-    workspacePrefix: string;
-    storage: Pick<WorkspaceStorage, "list" | "read" | "write" | "delete" | "exists">;
-  },
-  input: FileTransferInput,
-  deps: FileTransferDeps = {},
+  ctx: TransferContext, input: FileTransferInput, deps: FileTransferDeps = {},
 ): Promise<FileTransferResult> {
-  const quotaOwnerUserId = ctx.ownerUserId ?? ctx.userId;
+  const { userId, storage } = ctx;
   const mode = input.mode ?? "copy";
-  const overwrite = Boolean(input.overwrite);
-  const srcRel = normalizeRel(input.src_path);
-  const dstRel = normalizeRel(input.dst_path);
-  const srcIsCloud = isReservedCloudTarget(input.src_device);
-  const dstIsCloud = isReservedCloudTarget(input.dst_device);
-  const callDevice = deps.callDevice ?? callDeviceTool;
-  const resolveDev = deps.resolveDevice ?? defaultResolveDevice;
-  const mkTicket = deps.issueTicket ?? issueTransferTicketAsync;
-
-  if (mode === "move" && !srcIsCloud) {
-    throw Object.assign(
-      new Error("mode='move' from a device source is not supported; use mode='copy'"),
-      { code: "validation_error" },
-    );
+  const moving = mode === "move";
+  const src = parseComputerTarget(input.src_device);
+  const dst = parseComputerTarget(input.dst_device);
+  if (!src || !dst) fail("validation_error", 'Specify "cloud" or a paired device for both endpoints.');
+  if (ctx.computer?.audience === "group") fail("forbidden", "Private transfers are unavailable in groups.");
+  if (moving && src !== CLOUD_TARGET) fail("validation_error", "Cannot move from a device. Use copy.");
+  const from = src === CLOUD_TARGET ? cloud(ctx, input.src_path, moving) : null;
+  const to = dst === CLOUD_TARGET ? cloud(ctx, input.dst_path, true) : null;
+  if (from && to && (within(targetKey(to), targetKey(from)) || within(targetKey(from), targetKey(to)))) {
+    fail("invalid_path", "Source and destination overlap.");
   }
-
-  // 1. server -> server
-  if (srcIsCloud && dstIsCloud) {
-    const plan = await inspectCloudSource(ctx.storage, ctx.workspacePrefix, srcRel);
-    let transferredBytes = 0;
-    const dstBase = sanitizeStorageKey(`${ctx.workspacePrefix}/${dstRel}`);
-    for (const file of plan.files) {
-      const targetKey = plan.kind === "file" ? dstBase : `${dstBase}/${file.relPath}`;
-      if (!overwrite && (await ctx.storage.exists(targetKey))) {
-        throw Object.assign(new Error(`Destination already exists: ${targetKey}`), {
-          code: "destination_exists",
-        });
-      }
-      const data = await ctx.storage.read(file.key);
-      if (!data) continue;
-      if (mode !== "move") {
-        await assertWorkspaceQuota({
-          ownerUserId: quotaOwnerUserId,
-          storage: ctx.storage as WorkspaceStorage,
-          existingKey: targetKey,
-          newBytes: data.byteLength,
-        });
-      }
-      await ctx.storage.write(targetKey, data);
-      transferredBytes += data.byteLength;
+  const guard = async (root: ResolvedCloudWorkspace, paths?: string[]) => {
+    if (root.workspaceId || ctx.computer || root.folder) {
+      if (paths) await assertFolderWrite(userId, root, paths);
+      else await assertFolderAccess(userId, root);
     }
-    if (mode === "move") {
-      for (const file of plan.files) {
-        await ctx.storage.delete(file.key).catch((err) => console.warn(`[file-transfer] move delete failed key=${file.key}`, err));
-      }
-    }
-    await invalidateWorkspaceArchive(ctx.workspacePrefix).catch((err) => console.warn("[file-transfer] archive invalidate failed", err));
-    if (shouldInvalidateSkillsForPath(srcRel) || shouldInvalidateSkillsForPath(dstRel)) {
-      await invalidateSkillsIndex(ctx.userId, ctx.storage, ctx.workspacePrefix);
-    }
-    return {
-      ok: true,
-      src_device: "server",
-      src_path: srcRel,
-      dst_device: "server",
-      dst_path: dstRel,
-      kind: plan.kind,
-      mode,
-      transferredFiles: plan.files.length,
-      transferredBytes,
-    };
-  }
-
-  // 2. server -> device (single batched RPC with concurrent HTTP downloads)
-  if (srcIsCloud && !dstIsCloud) {
-    const dstDev = await resolveDev(ctx.userId, input.dst_device);
-    const plan = await inspectCloudSource(ctx.storage, ctx.workspacePrefix, srcRel);
-    const items = await Promise.all(
-      plan.files.map(async (file) => ({
-        relPath: file.relPath,
-        ticket: await mkTicket({
-          deviceId: dstDev.deviceId,
-          direction: "download",
-          storageKey: file.key,
-          maxBytes: TRANSFER_MAX_FILE_BYTES,
-        }),
-      })),
-    );
-    const raw = await callDevice(dstDev.deviceId, "file_pull_batch", {
-      dstPath: input.dst_path,
-      kind: plan.kind,
-      overwrite,
-      items,
-    });
-    const res = assertDeviceResultOk(raw, "Batch pull transfer failed");
-    if (mode === "move") {
-      for (const file of plan.files) {
-        await ctx.storage.delete(file.key).catch((err) => console.warn(`[file-transfer] move delete failed key=${file.key}`, err));
-      }
-      await invalidateWorkspaceArchive(ctx.workspacePrefix).catch((err) => console.warn("[file-transfer] archive invalidate failed", err));
-      if (shouldInvalidateSkillsForPath(srcRel)) {
-        await invalidateSkillsIndex(ctx.userId, ctx.storage, ctx.workspacePrefix);
-      }
-    }
-    return {
-      ok: true,
-      src_device: "server",
-      src_path: srcRel,
-      dst_device: dstDev.name,
-      dst_path: input.dst_path,
-      kind: plan.kind,
-      mode,
-      transferredFiles: Number(res.transferredFiles ?? plan.files.length),
-      transferredBytes: Number(res.transferredBytes ?? plan.totalBytes),
-    };
-  }
-
-  // 3. device -> server (manifest + single batched RPC with concurrent HTTP uploads)
-  if (!srcIsCloud && dstIsCloud) {
-    const srcDev = await resolveDev(ctx.userId, input.src_device);
-    const manifestRaw = await callDevice(srcDev.deviceId, "file_manifest", {
-      path: input.src_path,
-    });
-    const manifest = assertDeviceResultOk(manifestRaw, "Failed to inspect source on device") as {
-      kind?: "file" | "dir";
-      totalBytes?: number;
-      files?: Array<{ relPath: string; size: number }>;
-    };
-    const files = Array.isArray(manifest.files) ? manifest.files : [];
-    const kind = manifest.kind === "file" ? "file" : "dir";
-    if (files.length === 0) {
-      throw Object.assign(new Error(`Source directory is empty on ${srcDev.name}`), {
-        code: "not_found",
-      });
-    }
-    if (files.length > TRANSFER_MAX_FILES) {
-      throw Object.assign(new Error(`Transfer exceeds ${TRANSFER_MAX_FILES} files limit`), {
-        code: "too_many_files",
-      });
-    }
-    const dstBase = sanitizeStorageKey(`${ctx.workspacePrefix}/${dstRel}`);
-    const items = [];
-    for (const file of files) {
-      const targetKey = kind === "file" ? dstBase : `${dstBase}/${file.relPath}`;
-      if (!overwrite && (await ctx.storage.exists(targetKey))) {
-        throw Object.assign(new Error(`Destination already exists: ${targetKey}`), {
-          code: "destination_exists",
-        });
-      }
-      items.push({
-        relPath: file.relPath,
-        ticket: await mkTicket({
-          deviceId: srcDev.deviceId,
-          direction: "upload",
-          storageKey: targetKey,
-          maxBytes: TRANSFER_MAX_FILE_BYTES,
-          ownerUserId: quotaOwnerUserId,
-          workspacePrefix: ctx.workspacePrefix,
-        }),
-      });
-    }
-    const pushRaw = await callDevice(srcDev.deviceId, "file_push_batch", {
-      srcPath: input.src_path,
-      kind,
-      items,
-    });
-    const res = assertDeviceResultOk(pushRaw, "Batch push transfer failed");
-    if (shouldInvalidateSkillsForPath(dstRel)) {
-      await invalidateSkillsIndex(ctx.userId, ctx.storage, ctx.workspacePrefix);
-    }
-    return {
-      ok: true,
-      src_device: srcDev.name,
-      src_path: input.src_path,
-      dst_device: "server",
-      dst_path: dstRel,
-      kind,
-      mode,
-      transferredFiles: Number(res.transferredFiles ?? files.length),
-      transferredBytes: Number(res.transferredBytes ?? manifest.totalBytes ?? 0),
-    };
-  }
-
-  // 4. device A -> device B (relay via temporary S3 prefix, always cleaned up)
-  const srcDev = await resolveDev(ctx.userId, input.src_device);
-  const dstDev = await resolveDev(ctx.userId, input.dst_device);
-  const manifestRaw = await callDevice(srcDev.deviceId, "file_manifest", {
-    path: input.src_path,
-  });
-  const manifest = assertDeviceResultOk(manifestRaw, "Failed to inspect source on device") as {
-    kind?: "file" | "dir";
-    totalBytes?: number;
-    files?: Array<{ relPath: string; size: number }>;
   };
-  const files = Array.isArray(manifest.files) ? manifest.files : [];
-  const kind = manifest.kind === "file" ? "file" : "dir";
-  if (files.length === 0) {
-    throw Object.assign(new Error(`Source directory is empty on ${srcDev.name}`), {
-      code: "not_found",
-    });
+  if (moving && from && to && from.workspaceId && from.workspaceId === to.workspaceId &&
+      !from.folder && !to.folder && from.ownerUserId === userId && to.ownerUserId === userId) {
+    await assertFolderAccess(userId, from, true);
+    if (!await metadata(storage, targetKey(from))) {
+      const { transferredFiles, transferredBytes } = await moveFolderTree(userId, from.workspaceId, from.relPath, to.relPath);
+      return { ok: true, kind: "dir", mode, transferredFiles, transferredBytes,
+        src_device: CLOUD_TARGET, dst_device: CLOUD_TARGET, src_path: from.displayPath, dst_path: to.displayPath };
+    }
   }
-  const relayPrefix = `transfers/${ctx.runId}/${crypto.randomUUID()}`;
-  const relayKeys: string[] = [];
-  try {
-    const pushItems = await Promise.all(
-      files.map(async (file) => {
-        const relayKey = sanitizeStorageKey(`${relayPrefix}/${file.relPath}`);
-        relayKeys.push(relayKey);
-        return {
-          relPath: file.relPath,
-          ticket: await mkTicket({
-            deviceId: srcDev.deviceId,
-            direction: "upload",
-            storageKey: relayKey,
-            maxBytes: TRANSFER_MAX_FILE_BYTES,
-          }),
-        };
-      }),
-    );
-    const pushRaw = await callDevice(srcDev.deviceId, "file_push_batch", {
-      srcPath: input.src_path,
-      kind,
-      items: pushItems,
-    });
-    assertDeviceResultOk(pushRaw, "Source batch push failed");
-
-    const pullItems = await Promise.all(
-      files.map(async (file, i) => ({
-        relPath: file.relPath,
-        ticket: await mkTicket({
-          deviceId: dstDev.deviceId,
-          direction: "download",
-          storageKey: relayKeys[i]!,
-          maxBytes: TRANSFER_MAX_FILE_BYTES,
-        }),
-      })),
-    );
-    const pullRaw = await callDevice(dstDev.deviceId, "file_pull_batch", {
-      dstPath: input.dst_path,
-      kind,
-      overwrite,
-      items: pullItems,
-    });
-    const pullRes = assertDeviceResultOk(pullRaw, "Destination batch pull failed");
-    return {
-      ok: true,
-      src_device: srcDev.name,
-      src_path: input.src_path,
-      dst_device: dstDev.name,
-      dst_path: input.dst_path,
-      kind,
-      mode,
-      transferredFiles: Number(pullRes.transferredFiles ?? files.length),
-      transferredBytes: Number(pullRes.transferredBytes ?? manifest.totalBytes ?? 0),
-    };
-  } finally {
-    await Promise.all(relayKeys.map((key) => ctx.storage.delete(key).catch(() => undefined)));
+  if (from) await guard(from, moving ? [from.relPath] : undefined);
+  if (to) await guard(to, [to.relPath]);
+  const resolve = (target: string, operation: string): Promise<Device> => deps.resolveDevice
+    ? deps.resolveDevice(userId, target) : checkDevice(userId, target, operation);
+  const sender = from ? null : await resolve(src, "read_file");
+  const receiver = to ? null : await resolve(dst, "write_file");
+  const rpc = async (device: Device, method: string, args: Record<string, unknown>) => {
+    const outgoing = method === "file_pull_batch";
+    const live = await resolve(outgoing ? dst : src, outgoing ? "write_file" : "read_file");
+    if (device.deviceId !== live.deviceId || device.ownerUserId !== live.ownerUserId) {
+      fail("device_offline", "Device ownership changed.");
+    }
+    const raw = await (deps.callDevice ? deps.callDevice(device.deviceId, method, args)
+      : callDeviceTool(device.deviceId, method, args, device.ownerUserId));
+    if ((raw as { isError?: boolean })?.isError) fail("transfer_failed", "Device could not complete the transfer.");
+    return unwrapMcpJsonResult(raw);
+  };
+  const inspectDevice = async (device: Device) => {
+    const manifest = await rpc(device, "file_manifest", { path: input.src_path });
+    if (!Array.isArray(manifest.files)) fail("invalid_manifest", "Missing manifest.");
+    const plan = validate(manifest.kind, manifest.files.map(entry => ({
+      relPath: entry?.relPath, size: entry?.size, key: "",
+    })));
+    if (manifest.totalBytes !== plan.total) fail("invalid_manifest", "File sizes do not match the total.");
+    return plan;
+  };
+  const plan = from ? await inspect(storage, from) : await inspectDevice(sender!);
+  const { kind, files, total } = plan;
+  const relay = "transfers/" + sanitizeStorageKey(ctx.runId) + "/" + crypto.randomUUID();
+  const targetPaths = to ? files.map(f => to.relPath + (kind === "dir" ? "/" + f.relPath : "")) : [];
+  if (to) await guard(to, targetPaths);
+  const destinations: Item[] = [];
+  for (const [i, file] of files.entries()) {
+    const key = to ? targetKey(to, targetPaths[i]) : relay + "/" + file.relPath;
+    const existing = to ? await metadata(storage, key) : null;
+    if (existing && !input.overwrite) fail("destination_exists", "Destination already exists.");
+    destinations.push({ key, size: file.size, relPath: file.relPath, etag: existing?.etag });
   }
+  const transfer = async (device: Device, upload: boolean, root: FileRoot | null, objects: Item[]) => {
+    const items: Array<{ relPath: string; ticket: string }> = [];
+    let completed = false;
+    try {
+      for (const f of objects) {
+        const ticket = await (deps.issueTicket ?? issueTransferTicketAsync)({
+          deviceId: device.deviceId, storageKey: f.key, maxBytes: f.size,
+          direction: upload ? "upload" : "download", requireReceipt: moving,
+          ...(upload && root && { ownerUserId: root.ownerUserId }),
+          authorization: {
+            userId, deviceOwnerId: device.ownerUserId ?? userId,
+            source: root ? { kind: "file", root: ticketRoot(root), expected: f.etag ?? null }
+              : { kind: "relay", prefix: relay },
+          },
+        });
+        items.push({ relPath: f.relPath, ticket });
+      }
+      const result = upload
+        ? await rpc(device, "file_push_batch", { kind, items, srcPath: input.src_path })
+        : await rpc(device, "file_pull_batch", { kind, items, dstPath: input.dst_path, overwrite: !!input.overwrite });
+      if (result.transferredFiles !== files.length || result.transferredBytes !== total) {
+        fail("transfer_failed", "Incomplete transfer. Originals kept.");
+      }
+      completed = true;
+    } finally {
+      await closeTransferBatch(items.map(i => i.ticket), moving && completed);
+    }
+  };
+  const invalidate = async (root: ResolvedCloudWorkspace) => {
+    await invalidateFileChanges(root.ownerUserId, storage, root.storagePrefix, [root.relPath]);
+  };
+  const removeSource = async (root: ResolvedCloudWorkspace) => {
+    await guard(root, [root.relPath, ...files.map(f => f.key.slice(root.storagePrefix.length + 1))]);
+    // Check every version before deleting the first file, then condition each delete too.
+    for (const file of files) {
+      const live = await metadata(storage, file.key);
+      if (!live || live.size !== file.size || live.etag !== file.etag) fail("conflict", "Source changed. Originals kept.");
+    }
+    try {
+      for (const f of files) await storage.delete(f.key, f.etag);
+    } finally {
+      await invalidate(root);
+    }
+  };
+  if (from && to) {
+    await withOwnerLocks([from.ownerUserId, to.ownerUserId], async () => {
+      await guard(from, moving ? [from.relPath] : undefined);
+      await guard(to, targetPaths);
+      if (!moving || from.ownerUserId !== to.ownerUserId) {
+        await assertWorkspaceQuota({
+          ownerUserId: to.ownerUserId, storage, existingKey: destinations.map(d => d.key), newBytes: total,
+        });
+      }
+      try {
+        for (const [i, item] of files.entries()) {
+          const target = destinations[i]!;
+          const read = await storage.readWithMeta?.(item.key);
+          const data = read === undefined ? await storage.read(item.key) : read?.data;
+          if (!data || data.length !== item.size || (read && read.etag !== item.etag)) {
+            fail("conflict", "Source changed. Originals kept.");
+          }
+          if (storage.writeWithMeta) await storage.writeWithMeta(target.key, data, undefined, target.etag ?? null);
+          else await storage.write(target.key, data);
+        }
+      } finally {
+        await invalidate(to);
+      }
+      if (moving) await removeSource(from);
+    });
+  } else {
+    // Device requests take the owner lock when committing an upload. Never hold it across the RPC.
+    try {
+      if (sender) await transfer(sender, true, to, destinations);
+      if (receiver) await transfer(receiver, false, from, from ? files : destinations);
+      if (moving && from) {
+        await resolve(dst, "write_file");
+        await withOwnerLocks([from.ownerUserId], () => removeSource(from));
+      }
+    } finally {
+      if (sender && receiver) await Promise.all(destinations.map(f => storage.delete(f.key)));
+      if (to) await invalidate(to);
+    }
+  }
+  return {
+    ok: true, kind, mode, transferredBytes: total, transferredFiles: files.length,
+    src_device: sender?.name ?? CLOUD_TARGET, src_path: from?.displayPath ?? input.src_path,
+    dst_device: receiver?.name ?? CLOUD_TARGET, dst_path: to?.displayPath ?? input.dst_path,
+  };
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  createFrozenTools,
   executeFrozenTool,
   type ToolContext,
 } from "../src/agent/tools.js";
@@ -31,6 +32,100 @@ function baseCtx(overrides: Partial<ToolContext> = {}): ToolContext {
 }
 
 describe("ovo_target_device routing", () => {
+  it("pins targets before policy and passes only the approved IDs to command, transfer and background dispatch", async () => {
+    const bindDevice = vi.fn(async (name: string) => name === "A" ? "a/id1" : "b/id2");
+    const callDeviceBuiltin = vi.fn();
+    const fileTransfer = vi.fn();
+    const runBackgroundExec = vi.fn();
+    const ctx = baseCtx({ bindDevice, callDeviceBuiltin, fileTransfer, runBackgroundExec, resumingApproval: true });
+    await executeFrozenTool(ctx, "exec", { command: "ls", ovo_target_device: "A" }, "1");
+    expect(ctx.requestApproval).toHaveBeenCalledWith(expect.objectContaining({ targetDevice: "a/id1" }));
+    expect(callDeviceBuiltin).toHaveBeenCalledWith("a/id1", "exec", { command: "ls" });
+    await executeFrozenTool(ctx, "exec", { command: "ls", background: true, ovo_target_device: "B" }, "2");
+    expect(runBackgroundExec).toHaveBeenCalledWith(expect.objectContaining({ targetDevice: "b/id2" }));
+    await executeFrozenTool(ctx, "file_transfer", { src_device: "A", dst_device: "B", src_path: "x", dst_path: "y" }, "3");
+    const targets = { src_device: "a/id1", dst_device: "b/id2" };
+    expect(ctx.requestApproval).toHaveBeenLastCalledWith(expect.objectContaining({ args: expect.objectContaining(targets) }));
+    expect(fileTransfer).toHaveBeenCalledWith(expect.objectContaining(targets));
+  });
+
+  it("blocks a shared device before policy when the binding cannot be verified", async () => {
+    const bindDevice = vi.fn().mockRejectedValue(Object.assign(new Error("revoked"), { code: "forbidden" }));
+    const callDeviceBuiltin = vi.fn();
+    const ctx = baseCtx({ bindDevice, callDeviceBuiltin });
+    expect(await executeFrozenTool(ctx, "exec", { command: "ls", ovo_target_device: "A" }, "1")).toMatchObject({
+      ok: false, error: { code: "forbidden" },
+    });
+    expect(ctx.requestApproval).not.toHaveBeenCalled();
+    expect(callDeviceBuiltin).not.toHaveBeenCalled();
+  });
+
+  it.each(["exec", "read_file", "write_file", "edit_file", "glob", "grep"])(
+    "%s requires an explicit target before any I/O, approval or background dispatch",
+    async (name) => {
+      const getSandbox = vi.fn();
+      const getWarmSandbox = vi.fn();
+      const ensureReachable = vi.fn();
+      const callDeviceBuiltin = vi.fn();
+      const runBackgroundExec = vi.fn();
+      const ctx = baseCtx({
+        permissionMode: "unrestricted", getSandbox, getWarmSandbox, callDeviceBuiltin, runBackgroundExec,
+        sandboxProvider: { ...baseCtx().sandboxProvider, enabled: true, ensureReachable },
+      });
+      const schema = createFrozenTools(ctx)[name]!.inputSchema;
+      expect(await schema.jsonSchema).toMatchObject({ required: expect.arrayContaining(["ovo_target_device"]) });
+      for (const target of [{}, { target_device: "cloud" }, ...[null, "", " ", "server", "Sandbox", 7].map(
+        (ovo_target_device) => ({ ovo_target_device }),
+      )]) {
+        const result = await executeFrozenTool(ctx, name, {
+          ...target, path: "a", command: "ls", background: true, pattern: "*",
+        }, "missing-target");
+        expect(result).toMatchObject({ ok: false, error: { code: "validation_error", message: expect.stringContaining("cloud") } });
+      }
+      for (const fn of [ctx.requestApproval, getSandbox, getWarmSandbox, ensureReachable, callDeviceBuiltin, runBackgroundExec]) {
+        expect(fn).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("keeps cloud in approval checks and background tasks, including unattended runs", async () => {
+    const runBackgroundExec = vi.fn(async () => ({ ok: true, taskId: "bg" }));
+    const ctx = baseCtx({
+      sandboxProvider: { ...baseCtx().sandboxProvider, enabled: true },
+      runBackgroundExec, resumingApproval: true,
+    });
+    const args = { command: "ls", background: true };
+    expect(await executeFrozenTool(ctx, "exec", args, "legacy")).toMatchObject({
+      ok: false, error: { code: "validation_error" },
+    });
+    expect(ctx.requestApproval).not.toHaveBeenCalled();
+    expect(runBackgroundExec).not.toHaveBeenCalled();
+    const input = { ...args, ovo_target_device: "cloud" };
+    await executeFrozenTool(ctx, "exec", input, "resume");
+    expect(ctx.requestApproval).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      toolName: "exec", targetDevice: "cloud", args,
+    }));
+    await executeFrozenTool({ ...ctx, resumingApproval: false, unattended: true }, "exec", input, "cron");
+    expect(runBackgroundExec).toHaveBeenCalledTimes(2);
+    for (const id of ["resume", "cron"]) {
+      expect(runBackgroundExec).toHaveBeenCalledWith(expect.objectContaining({ targetDevice: "cloud", toolCallId: id }));
+    }
+  });
+
+  it("does not let reserved names fall back to MCP auto-selection", async () => {
+    const resolveMcpTool = vi.fn();
+    const mcpCallTool = vi.fn();
+    const ctx = baseCtx({ resolveMcpTool, mcpCallTool });
+    for (const ovo_target_device of ["cloud", "server", "sandbox"]) {
+      const result = await executeFrozenTool(ctx, "call_tool", {
+        tool_name: "exec", ovo_target_device, arguments: { command: "ls" },
+      }, "mcp");
+      expect(result).toMatchObject({ ok: false, error: { code: "validation_error" } });
+    }
+    expect(resolveMcpTool).not.toHaveBeenCalled();
+    expect(mcpCallTool).not.toHaveBeenCalled();
+  });
+
   it("strips ovo_target_device before forwarding and matches saved approvals by device", async () => {
     const callDeviceBuiltin = vi.fn(async () => ({ ok: true }));
     const requestApproval = vi.fn(async () => ({ approved: true }));
@@ -143,16 +238,17 @@ describe("ovo_target_device routing", () => {
     expect(mcpCallTool).toHaveBeenCalledWith("exec", { command: "rm -rf /tmp/hi" }, "mac-1");
   });
 
-  it("treats reserved cloud targets as cloud (no device routing)", async () => {
+  it("only sends an explicit cloud target to the sandbox availability check", async () => {
     const callDeviceBuiltin = vi.fn(async () => ({ ok: true }));
     const requestApproval = vi.fn(async () => ({ approved: false, reason: "denied" }));
     const ctx = baseCtx({ callDeviceBuiltin, requestApproval });
-    await executeFrozenTool(
+    const result = await executeFrozenTool(
       ctx,
       "exec",
-      { command: "ls", ovo_target_device: "server" },
+      { command: "ls", ovo_target_device: "cloud" },
       "call-4",
     );
+    expect(result).toMatchObject({ ok: false, error: { code: "sandbox_disabled" } });
     expect(callDeviceBuiltin).not.toHaveBeenCalled();
     // Cloud exec is sandbox_disabled and short-circuits before approval.
     expect(requestApproval).not.toHaveBeenCalled();

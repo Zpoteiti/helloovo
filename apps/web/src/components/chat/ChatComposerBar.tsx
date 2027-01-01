@@ -8,7 +8,7 @@ import type {
   PermissionMode,
   Skill,
 } from "../../lib/types";
-import { Composer, type ComposerCommandPayload } from "./Composer";
+import { Composer, type ComposerCommandHandler } from "./Composer";
 import { QueuedMessagesBar } from "./QueuedMessagesBar";
 
 export function ChatComposerBar({
@@ -16,6 +16,7 @@ export function ChatComposerBar({
   hasNoModel,
   onSend,
   onStop,
+  stopping,
   streaming,
   model,
   onModelChange,
@@ -42,6 +43,7 @@ export function ChatComposerBar({
     permissionMode: PermissionMode,
   ) => Promise<boolean>;
   onStop: () => void;
+  stopping: boolean;
   streaming: boolean;
   model: ModelRef | null;
   onModelChange: (model: ModelRef | null) => void;
@@ -49,7 +51,7 @@ export function ChatComposerBar({
   onPermissionModeChange: (mode: PermissionMode) => void;
   contextUsed?: number;
   contextLimit?: number | null;
-  onCommand: (command: string, payload?: ComposerCommandPayload) => void | Promise<void>;
+  onCommand: ComposerCommandHandler;
   skills: Skill[];
   onAttach: (file: File) => Promise<Attachment>;
   initialText?: string;
@@ -97,6 +99,7 @@ export function ChatComposerBar({
         <Composer
           onSend={onSend}
           onStop={onStop}
+          stopping={stopping}
           streaming={streaming}
           model={model}
           onModelChange={onModelChange}

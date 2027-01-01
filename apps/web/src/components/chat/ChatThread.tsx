@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { ArrowDown, RefreshCw } from "lucide-react";
 import { useStickToBottom } from "use-stick-to-bottom";
 import { useI18n } from "../../lib/i18n";
@@ -20,6 +20,7 @@ import { OvOLogo } from "../Logo";
 import {
   appendPersistedStepToSegments,
   assistantSegmentsOverlapLive,
+  collectSeenSegmentState,
   mergeLiveSegmentsOntoPersisted,
   mergeToolCallLists,
   stripPersistedSegmentsFromLive,
@@ -82,10 +83,12 @@ function collectPriorOverlappingSegments(
   items: DisplayMessage[],
   liveSegments: MessageSegment[],
 ): MessageSegment[] {
+  if (!liveSegments.length) return [];
+  const live = collectSeenSegmentState(liveSegments);
   const prior: MessageSegment[] = [];
   for (const item of items) {
     if (item.role !== "assistant") continue;
-    if (assistantSegmentsOverlapLive(item.segments, liveSegments)) {
+    if (assistantSegmentsOverlapLive(item.segments, live)) {
       prior.push(...item.segments);
     }
   }
@@ -100,11 +103,7 @@ export interface LiveRemainder {
 
 const COMPACTED_HEADER_RE = /^\[Compacted summary of (\d+) messages\]\s*/i;
 
-export function groupDisplayMessages(
-  persisted: ChatMessage[],
-  live: LiveRun | null,
-  opts: { canMergeLive: boolean; streaming: boolean },
-): { items: DisplayMessage[]; liveMerged: boolean; liveRemainder: LiveRemainder | null } {
+export function groupPersistedMessages(persisted: ChatMessage[]): DisplayMessage[] {
   const items: DisplayMessage[] = [];
   for (const message of persisted) {
     const content = message.content ?? message.text ?? "";
@@ -215,11 +214,24 @@ export function groupDisplayMessages(
     });
   }
 
+  return items;
+}
+
+export function groupDisplayMessages(
+  persisted: ChatMessage[],
+  live: LiveRun | null,
+  opts: { canMergeLive: boolean; streaming: boolean },
+  history = groupPersistedMessages(persisted),
+): { items: DisplayMessage[]; liveMerged: boolean; liveRemainder: LiveRemainder | null } {
+  // Live deltas can only extend the tail. Reuse the other rows and their segment arrays.
+  const items = history.slice();
   let liveMerged = false;
   let liveRemainder: LiveRemainder | null = null;
   if (opts.canMergeLive && live) {
-    const last = items[items.length - 1];
-    if (last && last.role === "assistant") {
+    const tail = items.at(-1);
+    if (tail?.role === "assistant") {
+      const last = { ...tail };
+      items[items.length - 1] = last;
       // Mid-run steering or wakeup dividers split one live run across multiple
       // persisted assistant groups; strip earlier groups' segments first so
       // they are not replayed inside the trailing assistant bubble.
@@ -386,6 +398,7 @@ export function ChatThread({
     initial: "instant",
   });
   const prevOptimisticCountRef = useRef(optimistic.length);
+  const history = useMemo(() => groupPersistedMessages(persisted), [persisted]);
 
   // Ensure a freshly submitted message or in-flight command indicator scrolls into view.
   useEffect(() => {
@@ -430,10 +443,8 @@ export function ChatThread({
           const { items: displayItems, liveMerged, liveRemainder } = groupDisplayMessages(
             persisted,
             live,
-            {
-              canMergeLive,
-              streaming,
-            },
+            { canMergeLive, streaming },
+            history,
           );
           return (
           <div className="flex flex-col gap-7">

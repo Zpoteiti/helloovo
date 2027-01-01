@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 export const DAEMON_BUNDLE_FILENAME = "ovo.mjs";
 export const DAEMON_BUNDLE_SHA256_FILENAME = "ovo.mjs.sha256";
-export const DAEMON_NODE_VERSION = "v24.24.0";
+export const DAEMON_NODE_VERSION = "v26.15.1";
 
 const INSTALL_SCRIPT_TEMPLATE = readFileSync(
   new URL("./install.sh", import.meta.url),

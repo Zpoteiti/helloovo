@@ -170,4 +170,39 @@ describe("usage cost tiering", () => {
     expect(rates.outputCostPerMillion).toBe(6);
     expect(rates.cacheReadCostPerMillion).toBe(3);
   });
+
+  it("never falls back to LiteLLM when pricing is explicitly null", () => {
+    expect(
+      computeUsageCost({
+        modelId: "gpt-4.1",
+        pricing: null,
+        inputTokens: 1_000_000,
+        outputTokens: 100_000,
+      }),
+    ).toBe(0);
+    expect(
+      computeUsageCost({
+        modelId: "gpt-4.1",
+        pricing: null,
+        override: {
+          inputCostPerMillion: null,
+          outputCostPerMillion: null,
+          cacheReadCostPerMillion: null,
+          cacheWriteCostPerMillion: null,
+        },
+        inputTokens: 1_000_000,
+        outputTokens: 100_000,
+      }),
+    ).toBe(0);
+    expect(
+      computeUsageCost({
+        modelId: "gpt-4.1",
+        pricing: null,
+        override: { inputCostPerMillion: 5, outputCostPerMillion: 10 },
+        inputTokens: 300_000,
+        outputTokens: 100_000,
+        cacheReadTokens: 100_000,
+      }),
+    ).toBeCloseTo((200_000 * 5 + 100_000 * 5 + 100_000 * 10) / 1_000_000, 6);
+  });
 });

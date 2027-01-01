@@ -41,7 +41,7 @@ vi.mock("../src/scheduler/boss.js", () => ({
   syncCronSchedule: vi.fn(async () => true),
   syncDreamSchedule: vi.fn(async () => undefined),
   syncHeartbeatSchedule: vi.fn(async () => undefined),
-  unscheduleCron: vi.fn(async () => undefined),
+  unscheduleCron: vi.fn(async () => true),
   enqueueWebhookRun: vi.fn(async () => "job-1"),
 }));
 
@@ -65,62 +65,85 @@ vi.mock("../src/db/index.js", async () => {
       innerJoin: () => chain,
       where: () => chain,
       orderBy: () => chain,
-      limit: async (n: number) => rowsForTable(table).slice(0, n),
+      for: async () => rowsForTable(table).slice(0, 1),
+      limit: (n: number) => {
+        const sliced = () => rowsForTable(table).slice(0, n);
+        return {
+          for: async () => sliced(),
+          then: (onFulfilled: (value: unknown) => unknown, onRejected?: (reason: unknown) => unknown) =>
+            Promise.resolve(sliced()).then(onFulfilled, onRejected),
+        };
+      },
       then: (onFulfilled: (value: unknown) => unknown, onRejected?: (reason: unknown) => unknown) =>
         Promise.resolve(rowsForTable(table)).then(onFulfilled, onRejected),
     };
     return chain;
   }
 
-  return {
-    db: {
-      select: () => ({
-        from: (table: unknown) => makeSelectChain(table),
-      }),
-      insert: (table: unknown) => ({
-        values: (vals: Record<string, unknown>) => {
-          mockState.lastInsertValues = vals;
-          const row = {
-            id: "created-1",
-            enabled: true,
-            createdAt: new Date("2026-12-28T00:00:00.000Z"),
-            updatedAt: new Date("2026-12-28T00:00:00.000Z"),
-            lastRunAt: null,
-            modelJson: null,
-            ...vals,
-          };
-          return {
-            returning: async () => {
-              if (table === schema.automationJobs) mockState.crons.push(row);
-              return [row];
-            },
-            onConflictDoUpdate: async () => undefined,
-          };
-        },
-      }),
-      update: (table: unknown) => ({
-        set: (vals: Record<string, unknown>) => {
+  const dbMock = {
+    select: () => ({
+      from: (table: unknown) => makeSelectChain(table),
+    }),
+    insert: (table: unknown) => ({
+      values: (vals: Record<string, unknown>) => {
+        mockState.lastInsertValues = vals;
+        const row = {
+          id: "created-1",
+          enabled: true,
+          createdAt: new Date("2026-12-28T00:00:00.000Z"),
+          updatedAt: new Date("2026-12-28T00:00:00.000Z"),
+          lastRunAt: null,
+          modelJson: null,
+          ...vals,
+        };
+        return {
+          returning: async () => {
+            if (table === schema.automationJobs) mockState.crons.push(row);
+            return [row];
+          },
+          onConflictDoUpdate: async () => undefined,
+        };
+      },
+    }),
+    update: (table: unknown) => ({
+      set: (vals: Record<string, unknown>) => {
+        if (table === schema.inboundWebhooks || table === schema.automationJobs) {
           mockState.lastUpdateValues = vals;
-          return {
-            where: () => ({
-              returning: async () => {
-                const target =
-                  table === schema.inboundWebhooks ? mockState.webhooks : mockState.crons;
-                const first = target[0];
-                if (!first) return [];
-                const updated = { ...first, ...vals };
-                target[0] = updated;
-                return [updated];
-              },
-            }),
-          };
+        }
+        return {
+          where: () => ({
+            returning: async () => {
+              const target =
+                table === schema.inboundWebhooks
+                  ? mockState.webhooks
+                  : table === schema.automationJobs
+                    ? mockState.crons
+                    : [];
+              const first = target[0];
+              if (!first) return [];
+              const updated = { ...first, ...vals };
+              target[0] = updated;
+              return [updated];
+            },
+          }),
+        };
+      },
+    }),
+    delete: (table: unknown) => ({
+      where: () => ({
+        returning: async () => {
+          if (table !== schema.automationJobs) return [];
+          const removed = mockState.crons.shift();
+          return removed ? [removed] : [];
         },
+        then: (onFulfilled: (value: unknown) => unknown, onRejected?: (reason: unknown) => unknown) =>
+          Promise.resolve(undefined).then(onFulfilled, onRejected),
       }),
-      delete: () => ({
-        where: async () => undefined,
-      }),
-    },
+    }),
+    transaction: async <T>(fn: (tx: typeof dbMock) => Promise<T>) => fn(dbMock),
   };
+
+  return { db: dbMock };
 });
 
 import {

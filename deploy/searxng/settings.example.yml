@@ -1,4 +1,4 @@
-# Copy to searxng/settings.yml at the repo/deploy root (replace secret_key).
+# Copy to searxng/settings.yml at the repository root (replace secret_key).
 use_default_settings: true
 server:
   secret_key: "replace-with-openssl-rand-hex-32"

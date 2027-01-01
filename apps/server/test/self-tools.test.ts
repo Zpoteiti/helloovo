@@ -11,6 +11,8 @@ import { executeFrozenTool, type ToolContext } from "../src/agent/tools.js";
 import { PermissionEngine, SELF_CONFIG_READ_TOOLS } from "../src/security/permission-engine.js";
 import { BUILTIN_SKILLS, filterSkillsForPrompt } from "../src/skills/registry.js";
 import { buildTrailingDynamicContext } from "../src/agent/device-updates.js";
+import * as access from "../src/security/access.js";
+import { db } from "../src/db/index.js";
 
 function baseCtx(overrides: Partial<ToolContext> = {}): ToolContext {
   return {
@@ -39,6 +41,26 @@ function baseCtx(overrides: Partial<ToolContext> = {}): ToolContext {
 }
 
 describe("self-config deferred toolset", () => {
+  it.each(["upsert", "revoke"])("checks workspace management rights before recipient lookup for %s", async (action) => {
+    const check = vi.spyOn(access, "canManageResourceShares").mockResolvedValue({
+      ok: false, status: 403, message: "Workspace admin required",
+    });
+    const select = vi.spyOn(db, "select").mockImplementation(() => {
+      throw new Error("unexpected lookup");
+    });
+    try {
+      const result = await callSelfConfigTool("user-1", "ovo_workspace_share", {
+        workspaceId: "shared-drive", action, targetType: "user", targetEmail: "someone@example.com",
+      });
+      expect(result).toMatchObject({ ok: false, error: { code: "forbidden" } });
+      expect(check).toHaveBeenCalledWith("user-1", "workspace", "shared-drive");
+      expect(select).not.toHaveBeenCalled();
+    } finally {
+      select.mockRestore();
+      check.mockRestore();
+    }
+  });
+
   it("exposes discovery via searchSelfConfigTools and gates self-config skill out of group chats", () => {
     expect(SELF_CONFIG_TOOLS.length).toBeGreaterThanOrEqual(20);
     expect(isSelfConfigTool("ovo_mcp_add")).toBe(true);
@@ -72,7 +94,7 @@ describe("self-config deferred toolset", () => {
       id: b.id,
       name: b.name,
       description: b.description,
-      path: `skills/${b.id}/SKILL.md`,
+      path: `.ovo/skills/${b.id}/SKILL.md`,
       source: "builtin" as const,
       enabled: true,
     }));

@@ -37,7 +37,7 @@ export function buildConversationDeepLink(conversationId: string): string {
 }
 
 function defaultVapidSubject(): string {
-  if (process.env.VAPID_SUBJECT?.trim()) return process.env.VAPID_SUBJECT.trim();
+  if (config.vapid?.subject?.trim()) return config.vapid.subject.trim();
   const origin = new URL(config.publicBaseUrl).hostname;
   return origin.includes(".") ? `mailto:noreply@${origin}` : "mailto:admin@helloovo.local";
 }
@@ -46,8 +46,8 @@ export async function getVapidKeys(): Promise<VapidKeys> {
   if (cachedVapid) return cachedVapid;
   if (vapidPromise) return vapidPromise;
   vapidPromise = (async () => {
-    const envPub = process.env.VAPID_PUBLIC_KEY?.trim();
-    const envPriv = process.env.VAPID_PRIVATE_KEY?.trim();
+    const envPub = config.vapid?.publicKey?.trim();
+    const envPriv = config.vapid?.privateKey?.trim();
     const subject = defaultVapidSubject();
     if (envPub && envPriv) {
       cachedVapid = { publicKey: envPub, privateKey: envPriv, subject };

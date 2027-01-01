@@ -1,0 +1,2 @@
+ALTER TABLE "conversations" ADD COLUMN "automation_key" text;--> statement-breakpoint
+CREATE UNIQUE INDEX "conversations_owner_automation_key_uidx" ON "conversations" USING btree ("owner_user_id","automation_key") WHERE "conversations"."kind" = 'automation' AND "conversations"."automation_key" IS NOT NULL;

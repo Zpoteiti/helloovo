@@ -3,7 +3,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ApiError, errorText, normalizeMessagesWithToolResults } from "../src/lib/api-core";
 import { Markdown } from "../src/components/Markdown";
-import { detectClientPlatform, formatDuration } from "../src/lib/format";
+import { detectClientPlatform, formatDuration, formatTime } from "../src/lib/format";
 import {
   composeMessageWithSkills,
   findActiveSlashToken,
@@ -19,7 +19,7 @@ import {
 import { extractToolPreview } from "../src/components/chat/WorkSegmentGroup";
 import { ChatMessageView } from "../src/components/chat/ChatMessage";
 import { I18nProvider } from "../src/lib/i18n";
-import { groupDisplayMessages } from "../src/components/chat/ChatThread";
+import { groupDisplayMessages, groupPersistedMessages } from "../src/components/chat/ChatThread";
 import {
   buildAskQuestionAnswers,
   createInitialQuestionDrafts,
@@ -183,7 +183,35 @@ describe("approvalArgsOf", () => {
   });
 });
 
+it("renders the current time zone and locale after changing preferences", () => {
+  const date = new Date("2026-01-01T03:15:00Z");
+  for (const [locale, timeZone] of [["en", "UTC"], ["zh", "UTC"], ["zh", "Asia/Shanghai"]] as const) {
+    const expected = new Intl.DateTimeFormat(locale === "zh" ? "zh-CN" : "en-US", {
+      timeZone, hour: "2-digit", minute: "2-digit",
+    }).format(date);
+    expect(formatTime(date, timeZone, locale)).toBe(expected);
+    expect(formatTime(date, timeZone, locale)).toBe(expected);
+  }
+});
+
 describe("groupDisplayMessages", () => {
+  it("reuses settled rows without accumulating live text on the cached tail", () => {
+    const rows = [
+      { id: "u1", role: "user", content: "Hello" },
+      { id: "a1", role: "assistant", content: "Step one" },
+    ];
+    const history = groupPersistedMessages(rows);
+    const initial = structuredClone(history);
+    for (const content of ["Step", "Step two"]) {
+      const live = { ...createInitialLiveRun("r1"), content };
+      const { items } = groupDisplayMessages(rows, live, { canMergeLive: true, streaming: true }, history);
+      expect(items[0]).toBe(history[0]);
+      expect(items[1]).not.toBe(history[1]);
+      expect(items[1]?.content).toBe("Step one\n\n" + content);
+      expect(history).toEqual(initial);
+    }
+  });
+
   it("merges consecutive assistant steps across invisible tool rows, merges trailing live, respects boundaries, and dedupes toolCallIds", () => {
     const persisted: ChatMessage[] = [
       { id: "u1", role: "user", content: "hi" },
@@ -1427,7 +1455,7 @@ describe("slashTokens", () => {
     expect(findActiveSlashToken("你好啊 /")).toEqual({ start: 4, end: 5, query: "" });
     expect(findActiveSlashToken("你好啊/compact")).toBeNull();
     expect(findActiveSlashToken("https://example.com/compact")).toBeNull();
-    expect(findActiveSlashToken("/workspaces/default")).toBeNull();
+    expect(findActiveSlashToken("/home/ovo")).toBeNull();
     expect(findActiveSlashToken("你好 /compact 后文", 11)).toEqual({
       start: 3,
       end: 11,

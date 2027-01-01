@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -57,11 +58,11 @@ async function waitForUrl(app, matcher, timeoutMs = 20_000) {
   while (Date.now() < deadline) {
     for (const win of app.windows()) {
       const url = win.url();
-      if (matcher(url)) return win;
+      if (await matcher(url, win)) return win;
     }
     await new Promise((r) => setTimeout(r, 250));
   }
-  throw new Error(`Timed out waiting for window matching URL. Current: ${app.windows().map((w) => w.url()).join(", ")}`);
+  throw new Error("Timed out waiting for the desktop window");
 }
 
 function attachListeners(win) {
@@ -86,8 +87,30 @@ function attachListeners(win) {
 
 function markQaUserVerified() {
   if (SKIP_DB_VERIFY) return;
-  const cmd = `DB_USER="$(docker exec helloovo-postgres-1 sh -c 'printf %s "\${POSTGRES_USER:-ovo}"')" && DB_NAME="$(docker exec helloovo-postgres-1 sh -c 'printf %s "\${POSTGRES_DB:-helloovo}"')" && docker exec helloovo-postgres-1 psql -U "$DB_USER" -d "$DB_NAME" -c "UPDATE users SET email_verified = true WHERE email = '${QA_EMAIL.replace(/'/g, "")}';"`;
-  execFileSync("ssh", ["-o", "BatchMode=yes", "aliyun-ph", cmd], { stdio: "pipe" });
+  const readSetting = (envName, fileName, pattern) => {
+    const file = path.join(REPO_ROOT, ".local", fileName);
+    const value = process.env[envName]?.trim() ||
+      (fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim() : "");
+    if (!value) throw new Error(`Set ${envName} for QA database verification.`);
+    if (!pattern.test(value)) throw new Error(`Invalid ${envName} value.`);
+    return value;
+  };
+  const sshHost = readSetting(
+    "OVO_QA_SSH_HOST",
+    "qa-ssh-host",
+    /^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._:-]*$/,
+  );
+  const dbContainer = readSetting(
+    "OVO_QA_DB_CONTAINER",
+    "qa-db-container",
+    /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/,
+  );
+  if (typeof QA_EMAIL !== "string" || !QA_EMAIL || /[\r\n\0]/.test(QA_EMAIL)) {
+    throw new Error("Invalid OVO_QA_EMAIL value.");
+  }
+  const cmd = `docker exec -i '${dbContainer}' sh -c 'exec psql -X -v ON_ERROR_STOP=1 -U "\${POSTGRES_USER:-ovo}" -d "\${POSTGRES_DB:-helloovo}"'`;
+  const sql = `UPDATE users SET email_verified = true WHERE email = '${QA_EMAIL.replaceAll("'", "''")}';\n`;
+  execFileSync("ssh", ["-o", "BatchMode=yes", "--", sshHost, cmd], { input: sql, stdio: "pipe" });
 }
 
 function ensureCleanExit() {
@@ -137,7 +160,9 @@ async function run() {
   });
 
   try {
-    let win = await app.firstWindow();
+    // The hidden Co-Browser toolbar can attach before the main BrowserWindow.
+    let win = await waitForUrl(app, (url, page) => /^https?:/.test(url) ||
+      (url.startsWith("data:text/html") && page.locator("#connect").count()));
     attachListeners(win);
     await win.setViewportSize({ width: 1280, height: 800 }).catch(() => undefined);
 
@@ -399,8 +424,14 @@ async function run() {
       await win.waitForTimeout(800);
       const browserBtn = win.getByRole("button", { name: /browser|浏览器/i }).first();
       if (await browserBtn.isVisible().catch(() => false)) {
+        const hostPadding = () => parseFloat(getComputedStyle(document.getElementById("root")).paddingRight);
+        const originalPadding = await win.evaluate(hostPadding);
+        const shell = await app.browserWindow(win);
+        const childCount = () => shell.evaluate(host => host.contentView.children.length);
+        const originalChildren = await childCount();
         await browserBtn.click();
-        await win.waitForTimeout(1500);
+        await win.locator("#ovo-cobrowser-resizer").waitFor({ state: "visible" });
+        record("cobrowser-reserves-room", (await win.evaluate(hostPadding)) > originalPadding);
         await shot(win, "23-cobrowser-open");
         const navOk = await win.evaluate(async () => {
           try {
@@ -416,21 +447,49 @@ async function run() {
         await win.waitForTimeout(2500);
         await shot(win, "24-cobrowser-example");
         record("cobrowser-open-and-navigate", navOk);
-        // Collapse
-        const collapsedOk = await win.evaluate(async () => {
-          try {
-            if (window.ovoDesktop?.cobrowserSetVisible) {
-              await window.ovoDesktop.cobrowserSetVisible(false);
-              return true;
-            }
-            return false;
-          } catch {
-            return false;
-          }
-        });
-        await win.waitForTimeout(700);
+        // The toolbar belongs to a different WebContentsView. Exercise its actual
+        // hit target and preload instead of hiding the panel via the chat bridge.
+        const before = await win.evaluate(() => window.ovoDesktop.cobrowserTabOpen(""));
+        assert.ok(before.tabs.length >= 2);
+        for (const [index, width] of [57, 15, 80].entries()) {
+          if (index > 0) await browserBtn.click();
+          const open = await win.evaluate(pct => window.ovoDesktop.cobrowserSetWidth(pct), width);
+          assert.equal(open.visible, true);
+          assert.equal(open.activeTabId, before.activeTabId);
+          assert.equal(await childCount(), originalChildren + 2);
+          await win.locator("#ovo-cobrowser-resizer").waitFor({ state: "visible" });
+          assert.ok((await win.evaluate(hostPadding)) > originalPadding);
+          await shell.evaluate(async host => {
+            const toolbar = host.contentView.children.find(view =>
+              view.webContents?.getURL().startsWith("data:text/html") &&
+              view.webContents.getTitle() === "helloovo Co-Browser");
+            if (!toolbar) throw new Error("Missing Co-Browser toolbar");
+            const wc = toolbar.webContents;
+            const point = await wc.executeJavaScript(`(() => {
+              const button = document.getElementById("collapse");
+              const rect = button.getBoundingClientRect();
+              const x = Math.floor(rect.x + rect.width / 2);
+              const y = Math.floor(rect.y + rect.height / 2);
+              if (document.elementFromPoint(x, y) !== button) throw new Error("Collapse button is obscured");
+              return { x, y };
+            })()`);
+            host.focus();
+            wc.focus();
+            wc.sendInputEvent({ type: "mouseDown", ...point, button: "left", clickCount: 1 });
+            wc.sendInputEvent({ type: "mouseUp", ...point, button: "left", clickCount: 1 });
+          });
+          await win.locator("#ovo-cobrowser-resizer").waitFor({ state: "detached" });
+          const after = await win.evaluate(() => window.ovoDesktop.cobrowserState());
+          assert.equal(after.visible, false);
+          assert.equal(after.activeTabId, before.activeTabId);
+          assert.deepEqual(after.tabs.map(t => t.id), before.tabs.map(t => t.id));
+          assert.equal(await childCount(), originalChildren);
+          assert.equal(await win.evaluate(hostPadding), originalPadding);
+        }
+        await shell.dispose();
         await shot(win, "25-cobrowser-collapsed");
-        record("cobrowser-collapse", collapsedOk);
+        record("cobrowser-collapse", true, "Clicked the native toolbar at 57%, 15% and 80%");
+        record("cobrowser-reclaims-room", (await win.evaluate(hostPadding)) === originalPadding);
       } else {
         record("cobrowser-open-and-navigate", false, "Browser button not visible");
       }

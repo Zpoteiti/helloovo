@@ -1,17 +1,13 @@
-import { and, eq, inArray, isNull, lt, or } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, like, lt, or } from "drizzle-orm";
 import { db } from "../db/index.js";
-import {
-  agentRuns,
-  pendingApprovals,
-} from "../db/schema.js";
+import { agentRuns } from "../db/schema.js";
 import {
   appendMessage,
   findActiveRun,
   listMessages,
-  listPendingApprovalsForConversation,
   repairDanglingToolCalls,
 } from "../db/conversation-repo.js";
-import { approvalManager } from "./approvals.js";
+import { claimCancelledApprovals } from "./approvals.js";
 import { eventBus } from "./event-bus.js";
 import {
   getActiveRunHandle,
@@ -34,9 +30,12 @@ export const REAPABLE_RUN_STATUSES = ["queued", "running"] as const;
 
 export function isRestartResumeEligible(run: {
   triggerSource: string;
+  sourceRef?: string | null;
   cancelRequested?: boolean | null;
 }): boolean {
-  if (run.cancelRequested) return false;
+  // The durable inbox owns retries. A detached successor could repeat an
+  // already dispatched command or send a reply without its delivery key.
+  if (run.cancelRequested || run.sourceRef?.startsWith("channel:")) return false;
   return RESTART_RESUME_ELIGIBLE_TRIGGERS.has(run.triggerSource);
 }
 
@@ -74,29 +73,27 @@ export function collectDanglingToolCalls(
 export async function reapStaleRuns(): Promise<number> {
   const now = new Date();
   const cutoff = new Date(now.getTime() - LEASE_DURATION_MS);
-  const stale = await db
-    .select()
-    .from(agentRuns)
-    .where(
+  const stale = and(
+    inArray(agentRuns.status, [...REAPABLE_RUN_STATUSES]),
+    or(
+      lt(agentRuns.leaseExpiresAt, now),
       and(
-        inArray(agentRuns.status, [...REAPABLE_RUN_STATUSES]),
+        isNull(agentRuns.leaseExpiresAt),
         or(
-          lt(agentRuns.leaseExpiresAt, now),
-          and(
-            isNull(agentRuns.leaseExpiresAt),
-            lt(agentRuns.startedAt, cutoff),
-          ),
-          and(
-            eq(agentRuns.status, "queued"),
-            isNull(agentRuns.startedAt),
-            lt(agentRuns.createdAt, cutoff),
-          ),
+          lt(agentRuns.startedAt, cutoff),
+          // Unclaimed messages belong to queued-run recovery. Never mark a
+          // large backlog interrupted just because one sweep handles 50 rows.
+          and(eq(agentRuns.status, "queued"), isNull(agentRuns.startedAt), lt(agentRuns.createdAt, cutoff),
+            or(isNotNull(agentRuns.leaseOwner), eq(agentRuns.cancelRequested, true), like(agentRuns.sourceRef, "channel:%"))),
         ),
       ),
-    );
+    ),
+  );
+  const candidates = await db.select({ id: agentRuns.id }).from(agentRuns).where(stale);
   let reapedCount = 0;
-  for (const run of stale) {
-    const [reaped] = await db
+  for (const candidate of candidates) {
+    // A heartbeat or another replica may have taken the lease since the scan.
+    const [run] = await db
       .update(agentRuns)
       .set({
         status: "interrupted",
@@ -107,14 +104,9 @@ export async function reapStaleRuns(): Promise<number> {
         errorMessage: "Run lease expired; marked interrupted without automatic retry",
         updatedAt: now,
       })
-      .where(
-        and(
-          eq(agentRuns.id, run.id),
-          inArray(agentRuns.status, [...REAPABLE_RUN_STATUSES]),
-        ),
-      )
-      .returning({ id: agentRuns.id });
-    if (!reaped) continue;
+      .where(and(eq(agentRuns.id, candidate.id), stale))
+      .returning();
+    if (!run) continue;
     reapedCount += 1;
     const handle = getActiveRunHandle(run.id);
     if (handle) {
@@ -128,22 +120,7 @@ export async function reapStaleRuns(): Promise<number> {
     }
     await releaseWarmSandboxLockByRunId(run.id).catch((err) => { console.warn(`[reaper] warm lock release failed run=${run.id}`, err); return 0; });
     await releaseSystemFreeRunSlotByRunId(run.userId, run.id).catch((err) => console.warn(`[reaper] free slot release failed run=${run.id}`, err));
-    const approvals = await listPendingApprovalsForConversation(run.conversationId);
-    const relevant = approvals.filter((approval) => approval.runId === run.id);
-    if (relevant.length > 0) {
-      await db
-        .update(pendingApprovals)
-        .set({
-          status: "cancelled",
-          decisionReason: "run_interrupted",
-          secretValuesEncrypted: null,
-          resolvedAt: now,
-        })
-        .where(inArray(pendingApprovals.id, relevant.map((item) => item.id)));
-      for (const approval of relevant) {
-        approvalManager.resolve(approval.id, { approved: false, reason: "run_interrupted" });
-      }
-    }
+    const relevant = await claimCancelledApprovals(run.conversationId, "run_interrupted", run.id);
     const messages = await listMessages(run.conversationId).catch((err) => { console.warn(`[reaper] listMessages failed conv=${run.conversationId}`, err); return []; });
     const dangling = collectDanglingToolCalls(messages);
     const approvalCallIds = new Set(relevant.map((approval) => approval.toolCallId));
@@ -193,6 +170,7 @@ export async function reapStaleRuns(): Promise<number> {
         ],
       });
     }
+    await eventBus.restoreRun(run.id);
     eventBus.appendDone(run.id, "interrupted");
     if (canAutoResume) {
       await appendMessage({

@@ -6,6 +6,11 @@ const mockWorkspaces = vi.hoisted(() => ({
   rows: [] as AccessibleWorkspaceInfo[],
 }));
 
+vi.mock("../src/db/index.js", async () => {
+  const { createSimpleSelectDb } = await import("./helpers/mock-db.js");
+  return { db: createSimpleSelectDb(() => mockWorkspaces.rows) };
+});
+
 vi.mock("../src/security/access.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/security/access.js")>();
   return {
@@ -72,7 +77,7 @@ describe("shared warm sandbox leases, safe reconnect, and idle archive packing",
     });
     const { fs, kill, close, renew, sandbox } = createFakeSandbox({
       id: "sbx-bg-1",
-      initial: { "/workspaces/default/a.txt": "v1" },
+      initial: { "/home/ovo/a.txt": "v1" },
     });
 
     const provider: SandboxProvider = {
@@ -105,7 +110,7 @@ describe("shared warm sandbox leases, safe reconnect, and idle archive packing",
     expect(await getActiveWarmLeaseCount("sbx-bg-1")).toBe(1);
 
     // Background exec writes a new file and finishes -> afterSandboxExec pushes it, then lease release parks container.
-    fs.set("/workspaces/default/bg-out.txt", Buffer.from("bg-result", "utf8"));
+    fs.set("/home/ovo/bg-out.txt", Buffer.from("bg-result", "utf8"));
     await parent.afterSandboxExec();
     expect(store.get("users/u-shared/workspace/bg-out.txt")?.toString()).toBe("bg-result");
     expect(writtenKeys.some((k) => k.endsWith(".manifest.json"))).toBe(false);
@@ -125,7 +130,7 @@ describe("shared warm sandbox leases, safe reconnect, and idle archive packing",
     });
     const { fs, sandbox } = createFakeSandbox({
       id: "sbx-2runs",
-      initial: { "/workspaces/default/local.txt": "orig-local" },
+      initial: { "/home/ovo/local.txt": "orig-local" },
     });
     const create = vi.fn(async () => sandbox);
     const provider: SandboxProvider = {
@@ -162,14 +167,14 @@ describe("shared warm sandbox leases, safe reconnect, and idle archive packing",
     expect(create).toHaveBeenCalledTimes(1);
 
     // Local dirty edit must NOT be overwritten when refreshFromRemote pulls a new external file.
-    fs.set("/workspaces/default/local.txt", Buffer.from("dirty-local", "utf8"));
+    fs.set("/home/ovo/local.txt", Buffer.from("dirty-local", "utf8"));
     store.set("users/u-shared/workspace/local.txt", Buffer.from("remote-overwrite", "utf8"));
     store.set("users/u-shared/workspace/external.txt", Buffer.from("from-other-replica", "utf8"));
     await invalidateWorkspaceArchive("users/u-shared/workspace");
 
     await run2.refreshFromRemote();
-    expect(fs.get("/workspaces/default/local.txt")?.toString()).toBe("dirty-local");
-    expect(fs.get("/workspaces/default/external.txt")?.toString()).toBe("from-other-replica");
+    expect(fs.get("/home/ovo/local.txt")?.toString()).toBe("dirty-local");
+    expect(fs.get("/home/ovo/external.txt")?.toString()).toBe("from-other-replica");
 
     await run1.cleanup();
     await run2.cleanup();
@@ -179,7 +184,7 @@ describe("shared warm sandbox leases, safe reconnect, and idle archive packing",
     const prefix = "users/u-idle/workspace";
     const uploadedTarballs: string[] = [];
     const uploadedManifests: string[] = [];
-    const { storage } = createFakeStorage({
+    const { storage, store } = createFakeStorage({
       initial: { [`${prefix}/doc.txt`]: "hello" },
       presign: true,
       includeEtagInList: true,
@@ -195,7 +200,13 @@ describe("shared warm sandbox leases, safe reconnect, and idle archive packing",
     });
     const { sandbox } = createFakeSandbox({
       id: "sbx-idle-pack",
-      initial: { "/workspaces/default/doc.txt": "hello" },
+      initial: { "/home/ovo/doc.txt": "hello" },
+      extraExec(cmd, fs) {
+        if (!cmd.includes("create-dirs")) return;
+        // This download must copy the actual remote bytes for idle verification.
+        fs.set("/home/ovo/doc.txt", Buffer.from(store.get(`${prefix}/doc.txt`)!));
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
     });
     const plans = [makeTestMountPlan({ id: "ws-idle", storagePrefix: prefix, ownerUserId: "u-idle" })];
 
@@ -267,8 +278,8 @@ describe("shared warm sandbox leases, safe reconnect, and idle archive packing",
       createFakeSandbox({
         id,
         initial: {
-          "/workspaces/default/unchanged.txt": "same",
-          "/workspaces/default/changed.txt": "v1",
+          "/home/ovo/unchanged.txt": "same",
+          "/home/ovo/changed.txt": "v1",
         },
       }).sandbox;
 

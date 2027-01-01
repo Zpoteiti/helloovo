@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { Hono } from "hono";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { auth } from "./auth/index.js";
+import { computerRoutes } from "./routes/computer.js";
 import { authSecurityMiddleware } from "./auth/middleware.js";
 import {
   deviceWebSocketHandler,
@@ -72,6 +73,7 @@ export function createApp(): Hono {
   app.get("/ws/device", deviceWebSocketHandler);
 
   app.route("/", meRoutes);
+  app.route("/", computerRoutes);
   app.route("/", conversationRoutes);
   app.route("/", approvalRoutes);
   app.route("/", askQuestionRoutes);

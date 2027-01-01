@@ -101,6 +101,44 @@ describe("cluster HA Redis coordination", () => {
     expect(await redis.get("ovo:lock:test")).toBeNull();
   });
 
+  it("times out during a stalled Redis PUBLISH and ignores its late acknowledgement", async () => {
+    vi.useFakeTimers();
+    let acknowledge!: (listeners: number) => void;
+    vi.spyOn(redis, "publish").mockImplementationOnce(() => new Promise((resolve) => {
+      acknowledge = resolve;
+    }));
+    const settled = vi.fn();
+    const result = sendRpcToChannel("test:stalled", {}, 100).then(settled, settled);
+    try {
+      await vi.advanceTimersByTimeAsync(100);
+      expect(settled).toHaveBeenCalledWith(expect.objectContaining({ code: "rpc_timeout" }));
+    } finally {
+      acknowledge(0);
+      await result;
+      vi.useRealTimers();
+    }
+    expect(settled).toHaveBeenCalledTimes(1);
+  });
+
+  it("accepts an RPC reply before the publish acknowledgement arrives", async () => {
+    const publish = redis.publish.bind(redis);
+    let acknowledge!: (listeners: number) => void;
+    vi.spyOn(redis, "publish").mockImplementationOnce((channel, payload) => {
+      void publish(channel, payload);
+      return new Promise((resolve) => { acknowledge = resolve; });
+    });
+    registerRpcHandler("test:fast", async () => "ok");
+    const settled = vi.fn();
+    const result = sendRpcToChannel("test:fast", {}).then(settled, settled);
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(settled).toHaveBeenCalledWith("ok");
+    } finally {
+      acknowledge(1);
+      await result;
+    }
+  });
+
   it("replays RunEventBus events via Redis Stream and wakes remote waiters", async () => {
     initEventBusCluster();
     const runId = "run-ha-1";
@@ -172,8 +210,6 @@ describe("cluster HA Redis coordination", () => {
       conversationId: "conv-1",
       parentRunId: "run-1",
       userId: "user-1",
-      kind: "subagent",
-      role: "helper",
       abort,
     });
     expect(await hasActiveBackgroundTaskAsync("task-1")).toBe(true);

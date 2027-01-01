@@ -34,7 +34,6 @@ import {
   buildWaitConditionExpression,
   condenseAxTree,
   isCobrowserAction,
-  normalizeUserAgent,
   parseRefFromPayload,
   planAction,
   truncateEvaluateValue,
@@ -43,10 +42,10 @@ import {
   type CondensedAxNode,
   type CobrowserAction,
 } from "./cdp-actions";
-import { buildSyncHostChromeScript } from "./chrome-scripts";
+import { IPC_CHANNELS } from "../../shared/ipc-contract";
 import { detectSensitivePage } from "./heuristics";
 import { clearInspect, inspectNodeToElement, startInspect } from "./inspector";
-import { computeCobrowserLayout, clampCobrowserWidthPercent, type CobrowserLayout } from "./layout";
+import { computeCobrowserLayout, clampCobrowserWidthPercent } from "./layout";
 import {
   buildClearOverlayExpression,
   buildExtractPageContextExpression,
@@ -93,6 +92,7 @@ export interface Tab {
   canGoForward: boolean;
   refMap: Map<string, RefEntry>;
   lastError: string | null;
+  signInSite?: string;
 }
 
 interface ExtractedPageContext {
@@ -168,6 +168,13 @@ export function normalizeNavigableUrl(raw: string): string | null {
   }
 }
 
+// Google Account pages require the user's own browser. Neither OAuth URLs
+// nor cookies are passed between that profile and this isolated partition.
+function googleAccount(raw: string): boolean {
+  if (!isHttpUrl(raw)) return false;
+  return new URL(raw).hostname.replace(/\.$/, "") === "accounts.google.com";
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -217,13 +224,7 @@ export class CobrowserManager {
   private _inspectActive = false;
   private _inspectTabId: string | null = null;
   private inspectSequence = 0;
-  private insertedCssKey: string | null = null;
-  private layoutSync: Promise<void> = Promise.resolve();
-  private hostDidFinishLoadListener: (() => void) | null = null;
-
-  private readonly _onHostResize = (): void => {
-    this._relayout();
-  };
+  private readonly _onHostResize = (): void => this._relayout();
 
   constructor(options: CobrowserOptions = {}) {
     this.options = options;
@@ -240,21 +241,15 @@ export class CobrowserManager {
     }
   }
 
-  private _detachHostListeners(): void {
+  private _detachHostListeners(nextHost?: BrowserWindow): void {
     const win = this.hostWindow;
-    if (win && !win.isDestroyed()) {
-      win.removeListener("resize", this._onHostResize);
-      if (this.hostDidFinishLoadListener) {
-        try {
-          if (!win.webContents.isDestroyed()) {
-            win.webContents.removeListener("did-finish-load", this.hostDidFinishLoadListener);
-          }
-        } catch {
-          // webContents already destroyed
-        }
-      }
+    if (!win || win.isDestroyed()) return;
+    win.removeListener("resize", this._onHostResize);
+    if (!win.webContents.isDestroyed()) {
+      win.webContents.removeListener("did-finish-load", this._onHostResize);
+      win.webContents.removeListener("did-navigate-in-page", this._onHostResize);
+      if (win !== nextHost) win.webContents.send(IPC_CHANNELS.cobrowserLayout, null);
     }
-    this.hostDidFinishLoadListener = null;
   }
 
   attach(hostWindow: BrowserWindow): void {
@@ -268,7 +263,7 @@ export class CobrowserManager {
         this.toolbarAttached = false;
       }
     }
-    this._detachHostListeners();
+    this._detachHostListeners(hostWindow);
     if (this.toolbarView && !this._isViewAlive(this.toolbarView)) {
       this.toolbarView = null;
       this.toolbarAttached = false;
@@ -289,16 +284,13 @@ export class CobrowserManager {
     }
     this.hostWindow = hostWindow;
     hostWindow.on("resize", this._onHostResize);
-    this.hostDidFinishLoadListener = () => {
-      void this._syncHostChrome();
-    };
-    hostWindow.webContents.on("did-finish-load", this.hostDidFinishLoadListener);
+    hostWindow.webContents.on("did-finish-load", this._onHostResize);
+    hostWindow.webContents.on("did-navigate-in-page", this._onHostResize);
     this._ensureToolbarView();
     if (this.visible && this.activeTabId === null) {
       void this.newTab("about:blank").catch(() => undefined);
     } else {
       this._relayout();
-      void this._syncHostChrome();
     }
   }
 
@@ -376,6 +368,7 @@ export class CobrowserManager {
   setViewportBounds(bounds: CoBrowserBounds | null): void {
     this.viewportBounds = bounds
       ? {
+          hostManaged: bounds.hostManaged,
           x: Number.isFinite(bounds.x) ? bounds.x : 0,
           y: Number.isFinite(bounds.y) ? bounds.y : 0,
           width: Math.max(0, Number.isFinite(bounds.width) ? bounds.width : 0),
@@ -385,37 +378,32 @@ export class CobrowserManager {
     this._relayout();
   }
 
-  private getLayout(): CobrowserLayout {
+  private _relayout(): void {
     const host = this.hostWindow;
-    if (!host || host.isDestroyed()) {
-      return computeCobrowserLayout({
-        windowWidth: 0,
-        windowHeight: 0,
-        widthPercent: this.widthPercent,
-        visible: false,
-      });
+    if (!host || host.isDestroyed()) return;
+    // Removing native views must not depend on the chat renderer being ready.
+    if (!this.visible) {
+      for (const tab of this.tabs) this._detachView(tab);
+      this._detachToolbarView();
     }
-    const [width, height] = host.getContentSize();
-    return computeCobrowserLayout({
-      windowWidth: width ?? 0,
-      windowHeight: height ?? 0,
+    if (host.webContents.isDestroyed()) return;
+    const [windowWidth = 0, windowHeight = 0] = host.getContentSize();
+    const layout = computeCobrowserLayout({
+      windowWidth,
+      windowHeight,
       widthPercent: this.widthPercent,
       visible: this.visible,
       viewportBounds: this.viewportBounds,
     });
-  }
-
-  private _relayout(): void {
-    const host = this.hostWindow;
-    if (!host || host.isDestroyed()) return;
-    const layout = this.getLayout();
-    const active = this._activeTab();
-    if (!this.visible) {
-      for (const tab of this.tabs) this._detachView(tab);
-      this._detachToolbarView();
-      void this._syncHostChrome();
-      return;
+    // Keep the host and native views on the same layout, including zero on collapse.
+    try {
+      host.webContents.send(IPC_CHANNELS.cobrowserLayout, layout.reservedRightPx);
+    } catch (error) {
+      // A navigation can replace the host frame mid-send. did-finish-load replays the current layout.
+      console.warn("Co-Browser host layout delivery failed", error);
     }
+    if (!this.visible) return;
+    const active = this._activeTab();
     if (this._isViewAlive(this.toolbarView)) {
       this.toolbarView.setBounds(layout.toolbar);
       if (!this.toolbarAttached) {
@@ -433,7 +421,6 @@ export class CobrowserManager {
     for (const tab of this.tabs) {
       if (tab !== active) this._detachView(tab);
     }
-    void this._syncHostChrome();
   }
 
   private toolbarAttached = false;
@@ -452,29 +439,6 @@ export class CobrowserManager {
       }
     }
     this.toolbarAttached = false;
-  }
-
-  /**
-   * Reserve space on the host renderer so the Co-Browser panel never covers
-   * the chat/content area, and show a small launcher pill while collapsed.
-   */
-  private async _syncHostChrome(): Promise<void> {
-    const host = this.hostWindow;
-    if (!host || host.isDestroyed()) return;
-    const layout = this.getLayout();
-    const reserved = layout.visible ? layout.panelWidthPx : 0;
-    this.layoutSync = this.layoutSync
-      .then(async () => {
-        if (!this.hostWindow || this.hostWindow.isDestroyed()) return;
-        const script = this._syncHostChromeScript(reserved, layout.visible);
-        await this.hostWindow.webContents.executeJavaScript(script, true).catch(() => undefined);
-      })
-      .catch(() => undefined);
-    await this.layoutSync;
-  }
-
-  private _syncHostChromeScript(reserved: number, visible: boolean): string {
-    return buildSyncHostChromeScript(reserved, visible);
   }
 
   private _ensureToolbarView(): void {
@@ -522,20 +486,12 @@ export class CobrowserManager {
         spellcheck: false,
       },
     });
-    const normalizedUa = normalizeUserAgent(view.webContents.getUserAgent());
-    if (normalizedUa) {
-      try {
-        view.webContents.setUserAgent(normalizedUa);
-      } catch {
-        // Best effort.
-      }
-    }
     try {
       view.webContents.debugger.attach("1.3");
     } catch {
       // Already attached; CDP calls surface errors later.
     }
-    const initialUrl = url || "about:blank";
+    const initialUrl = googleAccount(url) ? "about:blank" : url || "about:blank";
     const tab: Tab = {
       id: `tab-${++this.tabSequence}`,
       view,
@@ -559,15 +515,28 @@ export class CobrowserManager {
     return tab;
   }
 
+  private _requestSystemSignIn(tab: Tab, direct = false) {
+    const prior = tab.view.webContents.getURL();
+    const source = isHttpUrl(prior) ? prior : tab.url;
+    // A third party must start its own flow again (state, nonce and any
+    // initiating session cookie belong to the original browser).
+    tab.signInSite = !direct && isHttpUrl(source) && new URL(source).protocol === "https:"
+      ? new URL(source).origin : "https://accounts.google.com";
+    tab.loading = false;
+    this.takeover("login", "Use your system browser for Google sign-in. Its session stays there.");
+  }
+
   private _wireTabEvents(tab: Tab): void {
     const wc = tab.view.webContents;
     wc.setWindowOpenHandler(({ url }) => {
-      if (isHttpUrl(url)) {
-        void this.newTab(url, tab.id).catch(() => undefined);
+      if (googleAccount(url)) this._requestSystemSignIn(tab);
+      else if (isHttpUrl(url)) {
+        void this.newTab(url, tab.id).catch(err => console.warn("[co-browser] popup failed", err));
       }
       return { action: "deny" };
     });
     wc.on("did-navigate", (_event, url) => {
+      delete tab.signInSite;
       tab.url = url;
       tab.refMap.clear();
       this._refreshTab(tab);
@@ -581,7 +550,19 @@ export class CobrowserManager {
     wc.on("will-attach-webview", (event) => {
       event.preventDefault();
     });
-    wc.on("will-navigate", (event, navUrl) => {
+    wc.on("will-redirect", event => {
+      if (event.isMainFrame && googleAccount(event.url)) {
+        event.preventDefault();
+        this._requestSystemSignIn(tab);
+      }
+    });
+    wc.on("will-navigate", event => {
+      const navUrl = event.url;
+      if (googleAccount(navUrl)) {
+        event.preventDefault();
+        this._requestSystemSignIn(tab);
+        return;
+      }
       if (navUrl === "about:blank") return;
       try {
         const parsed = new URL(navUrl);
@@ -752,7 +733,7 @@ export class CobrowserManager {
     if (targetUrl !== "about:blank") {
       const result = await this._loadUrlInTab(tab, targetUrl);
       if (!result.ok) tab.lastError = result.error?.message ?? "navigation failed";
-      await this._waitForPageReady(tab, PAGE_READY_TIMEOUT_MS);
+      else await this._waitForPageReady(tab, PAGE_READY_TIMEOUT_MS);
     } else {
       this._refreshTab(tab);
     }
@@ -803,6 +784,7 @@ export class CobrowserManager {
       id: tab.id,
       url: tab.url,
       title: tab.title,
+      ...(tab.signInSite && { signInSite: tab.signInSite }),
       active: tab.id === this.activeTabId,
       loading: tab.loading,
       canGoBack: tab.canGoBack,
@@ -850,6 +832,11 @@ export class CobrowserManager {
     url: string,
   ): Promise<{ ok: boolean; error?: { code: string; message: string } }> {
     const wc = tab.view.webContents;
+    if (googleAccount(url)) {
+      this._requestSystemSignIn(tab, true);
+      return Promise.resolve({ ok: false, error: { code: "external_sign_in", message: this.lock.detail! } });
+    }
+    delete tab.signInSite;
     return new Promise((resolve) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | null = null;
@@ -861,7 +848,8 @@ export class CobrowserManager {
         wc.removeListener("did-fail-load", onFail);
         this._refreshTab(tab);
         this._emitState();
-        if (ok) resolve({ ok: true });
+        if (tab.signInSite) resolve({ ok: false, error: { code: "external_sign_in", message: "Sign in with your system browser." } });
+        else if (ok) resolve({ ok: true });
         else {
           resolve({
             ok: false,
@@ -938,7 +926,7 @@ export class CobrowserManager {
     tab.lastError = null;
     const result = await this._loadUrlInTab(tab, normalized);
     if (!result.ok) tab.lastError = result.error?.message ?? "navigation failed";
-    await this._waitForPageReady(tab, PAGE_READY_TIMEOUT_MS);
+    else await this._waitForPageReady(tab, PAGE_READY_TIMEOUT_MS);
     this._emitState();
   }
 
@@ -1092,21 +1080,24 @@ export class CobrowserManager {
 
   private _openExternal(url: string): void {
     if (!isHttpUrl(url)) return;
+    const target = new URL(url);
+    if (target.username || target.password) return;
+    if (googleAccount(url)) url = "https://accounts.google.com";
     if (this.options.openExternalUrl) {
       try {
-        void Promise.resolve(this.options.openExternalUrl(url)).catch(() => undefined);
+        void Promise.resolve(this.options.openExternalUrl(url)).catch(() => console.warn("[co-browser] external open failed"));
       } catch {
-        // best effort
+        console.warn("[co-browser] external open failed");
       }
       return;
     }
-    void shell.openExternal(url).catch(() => undefined);
+    void shell.openExternal(url).catch(() => console.warn("[co-browser] system browser unavailable"));
   }
 
   openInSystemBrowser(): void {
     const tab = this._activeTab();
     if (!tab) return;
-    this._openExternal(tab.view.webContents.getURL() || tab.url);
+    this._openExternal(tab.signInSite ?? (tab.view.webContents.getURL() || tab.url));
   }
 
   // -- takeover / kill-switch lock --------------------------------------------------
@@ -1132,6 +1123,7 @@ export class CobrowserManager {
 
   handBack(): { url: string; title: string } | null {
     const state = this.lock.handBack();
+    for (const tab of this.tabs) delete tab.signInSite;
     this._clearOverlayBestEffort();
     this.options.onTakeoverChange?.(state);
     const active = this._activeTab();
@@ -1352,7 +1344,7 @@ export class CobrowserManager {
     if (!outcome.ok) {
       return {
         ok: false,
-        result: { action, url: normalized },
+        result: { action, url: tab.signInSite ?? normalized },
         error: outcome.error ?? { code: "navigation_failed", message: "navigation failed" },
       };
     }

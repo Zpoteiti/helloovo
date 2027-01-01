@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { isEnter } from "../lib/keyboard";
+import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Building2,
@@ -11,11 +12,11 @@ import {
   UserPlus,
   Users,
 } from "lucide-react";
+import type { Organization } from "../lib/types";
 import { api, errorText } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useI18n } from "../lib/i18n";
 import { CAPABILITIES } from "../lib/models";
-import type { Organization } from "../lib/types";
 import {
   Badge,
   Button,
@@ -63,21 +64,12 @@ export function OrganizationsPage() {
   const credentialsQuery = useQuery({
     queryKey: ["credentials"],
     queryFn: api.getCredentials,
+    enabled: tab === "models",
     retry: false,
   });
   const organizations = orgsQuery.data ?? [];
   const selectedOrg =
     organizations.find((org) => org.id === selectedOrgId) ?? organizations[0] ?? null;
-
-  useEffect(() => {
-    if (organizations.length === 0) {
-      setSelectedOrgId(null);
-      return;
-    }
-    if (!selectedOrgId || !organizations.some((org) => org.id === selectedOrgId)) {
-      setSelectedOrgId(organizations[0]?.id ?? null);
-    }
-  }, [organizations, selectedOrgId]);
 
   const closeModals = () => {
     if (modalBusy) return;
@@ -88,14 +80,19 @@ export function OrganizationsPage() {
     setModalError(null);
   };
 
-  const refreshOrgList = async (preferredId?: string) => {
-    const fresh = await api.getOrganizations();
-    queryClient.setQueryData(["organizations"], fresh);
-    if (preferredId) setSelectedOrgId(preferredId);
-    else if (fresh[0]) setSelectedOrgId((prev) => (prev && fresh.some((o) => o.id === prev) ? prev : fresh[0]!.id));
-    void queryClient.invalidateQueries({ queryKey: ["me"] });
-    void queryClient.invalidateQueries({ queryKey: ["credentials"] });
-    void queryClient.invalidateQueries({ queryKey: ["voice-models"] });
+  const updateOrganizations = async (org: Organization, removed = false) => {
+    const queryKey = ["organizations"];
+    await queryClient.cancelQueries({ queryKey });
+    queryClient.setQueryData<Organization[]>(queryKey, (rows) => {
+      if (!rows) return;
+      if (removed) return rows.filter((row) => row.id !== org.id);
+      if (!rows.some((row) => row.id === org.id)) return [...rows, org];
+      return rows.map((row) => row.id === org.id ? { ...row, ...org } : row);
+    });
+    setSelectedOrgId(removed ? null : org.id);
+    for (const key of ["me", "credentials", "voice-models", "shareTargets"]) {
+      void queryClient.invalidateQueries({ queryKey: [key] });
+    }
   };
 
   const handleCreate = async () => {
@@ -108,7 +105,7 @@ export function OrganizationsPage() {
     setModalError(null);
     try {
       const created = await api.createOrganization(name);
-      await refreshOrgList(created?.id);
+      await updateOrganizations(created);
       setCreateName("");
       setCreateOpen(false);
       setNotice(t("orgs.orgSaved"));
@@ -128,21 +125,10 @@ export function OrganizationsPage() {
     setModalBusy(true);
     setModalError(null);
     try {
-      const previousIds = new Set(organizations.map((org) => org.id));
-      const joined = await api.joinOrganization(code);
-      const fresh = await api.getOrganizations();
-      queryClient.setQueryData(["organizations"], fresh);
-      const target =
-        (joined?.id ? fresh.find((org) => org.id === joined.id) : undefined) ??
-        fresh.find((org) => !previousIds.has(org.id)) ??
-        fresh[0];
-      if (target) setSelectedOrgId(target.id);
+      await updateOrganizations(await api.joinOrganization(code));
       setJoinCode("");
       setJoinOpen(false);
       setNotice(t("orgs.joinSuccess"));
-      void queryClient.invalidateQueries({ queryKey: ["me"] });
-      void queryClient.invalidateQueries({ queryKey: ["credentials"] });
-      void queryClient.invalidateQueries({ queryKey: ["voice-models"] });
     } catch (err) {
       setModalError(errorText(err, t("common.error")));
     } finally {
@@ -160,8 +146,8 @@ export function OrganizationsPage() {
     setModalBusy(true);
     setModalError(null);
     try {
-      await api.updateOrganization(selectedOrg.id, { name });
-      await refreshOrgList(selectedOrg.id);
+      const updated = await api.updateOrganization(selectedOrg.id, { name });
+      await updateOrganizations(updated);
       setRenameOpen(false);
       setNotice(t("orgs.orgSaved"));
     } catch (err) {
@@ -177,14 +163,9 @@ export function OrganizationsPage() {
     setModalError(null);
     try {
       await api.deleteOrganization(selectedOrg.id);
-      const fresh = await api.getOrganizations();
-      queryClient.setQueryData(["organizations"], fresh);
-      setSelectedOrgId(fresh[0]?.id ?? null);
+      await updateOrganizations(selectedOrg, true);
       setDeleteOpen(false);
       setNotice(t("common.success"));
-      void queryClient.invalidateQueries({ queryKey: ["me"] });
-      void queryClient.invalidateQueries({ queryKey: ["credentials"] });
-      void queryClient.invalidateQueries({ queryKey: ["voice-models"] });
     } catch (err) {
       setModalError(errorText(err, t("common.error")));
     } finally {
@@ -272,7 +253,7 @@ export function OrganizationsPage() {
                       onChange={(event) => setCreateName(event.target.value)}
                       placeholder={t("orgs.orgNamePlaceholder")}
                       onKeyDown={(event) => {
-                        if (event.key === "Enter") void handleCreate();
+                        if (isEnter(event)) void handleCreate();
                       }}
                     />
                   </Field>
@@ -298,7 +279,7 @@ export function OrganizationsPage() {
                       onChange={(event) => setJoinCode(event.target.value)}
                       placeholder={t("orgs.invitePlaceholder")}
                       onKeyDown={(event) => {
-                        if (event.key === "Enter") void handleJoin();
+                        if (isEnter(event)) void handleJoin();
                       }}
                     />
                   </Field>
@@ -389,7 +370,11 @@ export function OrganizationsPage() {
             {tab === "models" ? (
               <div className="space-y-3">
                 <p className="text-xs leading-relaxed text-muted">{t("orgs.orgModelsDesc")}</p>
-                {CAPABILITIES.map((capability) => (
+                {credentialsQuery.isLoading ? (
+                  <Spinner className="h-4 w-4" />
+                ) : credentialsQuery.isError ? (
+                  <InlineAlert tone="error">{t("common.networkError")}</InlineAlert>
+                ) : CAPABILITIES.map((capability) => (
                   <ModelProviderPanel
                     key={capability}
                     capability={capability}

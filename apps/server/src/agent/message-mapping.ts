@@ -1,6 +1,5 @@
-import type { Conversation } from "../db/schema.js";
-import type { ModelMessage, UserContent } from "ai";
-import type { listMessages } from "../db/conversation-repo.js";
+import type { Conversation, MessageRow } from "../db/schema.js";
+import type { AssistantContent, ModelMessage, ToolContent, UserContent } from "ai";
 import type { WorkspaceStorage } from "../storage/index.js";
 
 export const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -24,12 +23,6 @@ function isImageRefPart(part: unknown): part is ImageRefPart {
   );
 }
 
-/**
- * Hydrate persisted conversation rows into AI SDK ModelMessages.
- * Dual-writes image attachments: the text path note is always preserved, while
- * raw bytes (<= 10 MiB) are lazily read from object storage ONLY when the
- * target model supports vision and the key passes access control.
- */
 export function attachmentWorkspacePath(
   storageKey: string | null | undefined,
   fallbackFilename: string,
@@ -40,11 +33,36 @@ export function attachmentWorkspacePath(
   const actual =
     idx >= 0 ? normalized.slice(idx + marker.length) : normalized.split("/").pop();
   const clean = actual?.replace(/^\/+/, "").trim() || fallbackFilename;
-  return `/workspaces/default/attachments/${clean}`;
+  return `/home/ovo/attachments/${clean}`;
 }
 
+// Both replay paths accept the same persisted SDK parts and ignore UI-only events.
+function appendHistory(out: ModelMessage[], role: Exclude<MessageRow["role"], "user">, parts: unknown[]) {
+  const tagged = parts.filter((p): p is { type: string; text?: unknown } =>
+    !!p && typeof p === "object" && "type" in p && typeof p.type === "string",
+  );
+  if (role === "assistant") {
+    const content = tagged.filter(p => ["text", "reasoning", "reasoning-file", "tool-call", "file"].includes(p.type));
+    if (content.length) out.push({ role, content: content as AssistantContent });
+  } else if (role === "tool") {
+    const content = tagged.filter(p => p.type === "tool-result" || p.type === "tool-approval-response");
+    if (content.length) out.push({ role, content: content as ToolContent });
+  } else if (role === "system_divider") {
+    const notices = tagged.filter(p =>
+      (p.type === "background-task-notice" || p.type === "restart-resume-notice") && typeof p.text === "string",
+    );
+    if (notices.length) out.push({ role: "user", content: notices.map(n => n.text).filter(Boolean).join("\n\n") });
+  }
+}
+
+/**
+ * Hydrate persisted conversation rows into AI SDK ModelMessages.
+ * Dual-writes image attachments: the text path note is always preserved, while
+ * raw bytes (<= 10 MiB) are lazily read from object storage ONLY when the
+ * target model supports vision and the key passes access control.
+ */
 export async function hydrateModelMessages(
-  rows: Awaited<ReturnType<typeof listMessages>>,
+  rows: MessageRow[],
   options: {
     storage: Pick<WorkspaceStorage, "read">;
     supportsVision: boolean;
@@ -59,7 +77,6 @@ export async function hydrateModelMessages(
     const parts = Array.isArray(row.partsJson) ? row.partsJson : [];
     if (row.role === "user") {
       const content: Exclude<UserContent, string> = [];
-      let textCount = 0;
       for (const p of parts) {
         if (!p || typeof p !== "object") continue;
         const partType = (p as { type?: string }).type;
@@ -69,7 +86,6 @@ export async function hydrateModelMessages(
             : "";
           if (text) {
             content.push({ type: "text", text });
-            textCount += 1;
           }
           continue;
         }
@@ -81,7 +97,6 @@ export async function hydrateModelMessages(
             type: "text",
             text: `[Image attachment at ${attachmentWorkspacePath(p.storageKey, p.filename)} (${p.mimeType}); this model does not support inline vision.]`,
           });
-          textCount += 1;
           continue;
         }
         if (typeof p.sizeBytes === "number" && p.sizeBytes > maxBytes) {
@@ -89,7 +104,6 @@ export async function hydrateModelMessages(
             type: "text",
             text: `[Image attachment at ${attachmentWorkspacePath(p.storageKey, p.filename)} (${p.mimeType}) exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB inline limit.]`,
           });
-          textCount += 1;
           continue;
         }
         const bytes = await options.storage.read(p.storageKey).catch((err) => { console.warn(`[message-mapping] image read failed key=${p.storageKey}`, err); return null; });
@@ -98,7 +112,6 @@ export async function hydrateModelMessages(
             type: "text",
             text: `[Image attachment at ${attachmentWorkspacePath(p.storageKey, p.filename)} (${p.mimeType}) could not be inlined.]`,
           });
-          textCount += 1;
           continue;
         }
         content.push({
@@ -110,48 +123,13 @@ export async function hydrateModelMessages(
       }
       if (content.length === 0) {
         out.push({ role: "user", content: "(empty message)" });
-      } else if (content.length === 1 && textCount === 1 && content[0]!.type === "text") {
+      } else if (content.length === 1 && content[0]?.type === "text") {
         out.push({ role: "user", content: content[0]!.text });
       } else {
         out.push({ role: "user", content });
       }
-    } else if (row.role === "assistant") {
-      const content = parts.filter(
-        (p) =>
-          !!p &&
-          typeof p === "object" &&
-          ["text", "reasoning", "reasoning-file", "tool-call", "file"].includes(
-            (p as { type?: string }).type ?? "",
-          ),
-      );
-      if (content.length === 0) continue;
-      out.push({ role: "assistant", content: content as never });
-    } else if (row.role === "tool") {
-      const content = parts.filter(
-        (p) =>
-          !!p &&
-          typeof p === "object" &&
-          ["tool-result", "tool-approval-response"].includes(
-            (p as { type?: string }).type ?? "",
-          ),
-      );
-      if (content.length === 0) continue;
-      out.push({ role: "tool", content: content as never });
-    } else if (row.role === "system_divider") {
-      const notices = parts.filter(
-        (p): p is { type: string; text?: string } =>
-          !!p &&
-          typeof p === "object" &&
-          ((p as { type?: string }).type === "background-task-notice" ||
-            (p as { type?: string }).type === "restart-resume-notice") &&
-          typeof (p as { text?: unknown }).text === "string",
-      );
-      if (notices.length > 0) {
-        out.push({
-          role: "user",
-          content: notices.map((n) => n.text ?? "").filter(Boolean).join("\n\n"),
-        });
-      }
+    } else {
+      appendHistory(out, row.role, parts);
     }
   }
   return out;
@@ -168,7 +146,7 @@ export interface SystemInstructionContext {
 }
 
 export function partsToModelMessages(
-  rows: Awaited<ReturnType<typeof listMessages>>,
+  rows: MessageRow[],
 ): ModelMessage[] {
   const out: ModelMessage[] = [];
   for (const row of rows) {
@@ -185,43 +163,8 @@ export function partsToModelMessages(
         .map((p) => p.text ?? "")
         .join("\n");
       out.push({ role: "user", content: text || "(empty message)" });
-    } else if (row.role === "assistant") {
-      const content = parts.filter(
-        (p) =>
-          !!p &&
-          typeof p === "object" &&
-          ["text", "reasoning", "reasoning-file", "tool-call", "file"].includes(
-            (p as { type?: string }).type ?? "",
-          ),
-      );
-      if (content.length === 0) continue;
-      out.push({ role: "assistant", content: content as never });
-    } else if (row.role === "tool") {
-      const content = parts.filter(
-        (p) =>
-          !!p &&
-          typeof p === "object" &&
-          ["tool-result", "tool-approval-response"].includes(
-            (p as { type?: string }).type ?? "",
-          ),
-      );
-      if (content.length === 0) continue;
-      out.push({ role: "tool", content: content as never });
-    } else if (row.role === "system_divider") {
-      const notices = parts.filter(
-        (p): p is { type: string; text?: string } =>
-          !!p &&
-          typeof p === "object" &&
-          ((p as { type?: string }).type === "background-task-notice" ||
-            (p as { type?: string }).type === "restart-resume-notice") &&
-          typeof (p as { text?: unknown }).text === "string",
-      );
-      if (notices.length > 0) {
-        out.push({
-          role: "user",
-          content: notices.map((n) => n.text ?? "").filter(Boolean).join("\n\n"),
-        });
-      }
+    } else {
+      appendHistory(out, row.role, parts);
     }
   }
   return out;
@@ -238,34 +181,16 @@ export function appendTrailingUserContext(
 ): ModelMessage[] {
   const block = context?.trim();
   if (!block) return messages;
-  let index = -1;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]!.role === "user") {
-      index = i;
-      break;
-    }
-  }
-  if (index === -1) return messages;
-  const message = messages[index]!;
-  if (typeof message.content === "string") {
-    const next = [...messages];
-    next[index] = {
-      ...message,
-      content: message.content.trim()
-        ? `${message.content}\n\n${block}`
-        : block,
-    } as ModelMessage;
-    return next;
-  }
-  if (Array.isArray(message.content)) {
-    const next = [...messages];
-    next[index] = {
-      ...message,
-      content: [...message.content, { type: "text", text: block }],
-    } as ModelMessage;
-    return next;
-  }
-  return messages;
+  const index = messages.findLastIndex(message => message.role === "user");
+  const message = messages[index];
+  if (message?.role !== "user") return messages;
+  const { content } = message;
+  return messages.with(index, {
+    ...message,
+    content: typeof content === "string"
+      ? content.trim() ? `${content}\n\n${block}` : block
+      : [...content, { type: "text", text: block }],
+  });
 }
 
 export function buildSystemInstructions(
@@ -276,14 +201,17 @@ export function buildSystemInstructions(
     "You are OvO, a helpful personal agent with a single persistent brain.",
     [
       "Core tool rules:",
-      "- Skills: When a task matches <available_skills>, call read_file with its server path before acting.",
-      "- Workspace paths: Each persistent cloud workspace is mounted under /workspaces/ (default is /workspaces/default). Pass relative paths (for default) or /workspaces/<slug>/<path> to read_file, write_file, edit_file, glob, and grep. Creating folders directly under /workspaces/ does NOT create a new persisted workspace.",
+      '- Computer targets: exec, read_file, write_file, edit_file, glob and grep require ovo_target_device. Set it to "cloud" for the cloud computer or a specific paired device name or ID. Do not switch computers on failure.',
+      '- Skills: When a task matches <available_skills>, call read_file with ovo_target_device="cloud" and its workspace path before acting.',
+      '- Private settings: use read_file then edit_file on ~/.ovo/settings.json with ovo_target_device="cloud" for profile, models, providers, heartbeat and dream. Preserve revision, IDs and organization scope. Use "{prompt}" for a new key, never include a secret. Sensitive changes require Web approval. The virtual file is unavailable to shell commands, groups, subagents and unattended tasks.',
+      '- Share a folder only on request. Find its existing folder ID with ovo_workspace_list or register the path with ovo_folder (action=create). Use the folder ID as workspaceId in ovo_workspace_share. Registration alone grants no access. Never share the private root.',
+      "- Cloud paths: Shell and file tools start at ~ (/home/ovo). Use relative paths, ~/..., /home/ovo/... or a listed mount. Skills live in ~/.ovo/skills/<id>/. Private environment directories like ~/.config and ~/.local are available only inside the shell, outside the shared file APIs.",
       "- Shell commands: For long-running jobs (crawls, builds, tests), pass background=true to exec and stop waiting — never run '&'/'nohup' jobs with 'sleep' polling loops. Use 'python3 -u' for unbuffered background logs.",
       "- Tasks & subagents: Use delegate_subagent (background=true to run async) to offload multi-step research or parallel work in an isolated context; subagents inherit your permission mode and return concise summaries. Use manage_task to list/status/kill/steer/resume/fork tasks (never poll in a loop). If a subagent needs human approval, handle it in the parent turn.",
       "- Planning: Use todowrite only for tasks with 3+ distinct steps or explicit plans; send the full updated list each time.",
-      "- External & device tools: Use tool_search and call_tool for MCP/device tools (call_tool directly if you already know the authorized name). Use file_transfer to copy/move files or folders between 'server' and online paired devices.",
-      "- Co-Browser: When opening/browsing pages interactively and cobrowser tools appear in <dynamic_context>, read skills/co-browser/SKILL.md and use cobrowser_* via call_tool (never open/xdg-open/cmd.exe). Otherwise ask the user to open or sign into the helloovo desktop app.",
-      "- Self-config: To configure helloovo (models/BYOK keys, MCP servers, skills, Cron/Heartbeat/Dream, orgs/groups, devices), read skills/self-config/SKILL.md and use ovo_* tools via tool_search/call_tool instead of asking for secrets in chat.",
+      "- External & device tools: Use tool_search and call_tool for MCP/device tools (call_tool directly if you already know the authorized name). For file_transfer specify both src_device and dst_device using 'cloud' or the paired device name or ID.",
+      "- Co-Browser: When opening/browsing pages interactively and cobrowser tools appear in <dynamic_context>, read ~/.ovo/skills/co-browser/SKILL.md and use cobrowser_* via call_tool (never open/xdg-open/cmd.exe). Otherwise ask the user to open or sign into the helloovo desktop app.",
+      "- Self-config: To configure helloovo (models/BYOK keys, MCP servers, skills, Cron/Heartbeat/Dream, orgs/groups, devices), read ~/.ovo/skills/self-config/SKILL.md and use ovo_* tools via tool_search/call_tool instead of asking for secrets in chat.",
       "- Memory: Long-term Memory is database-backed (use memory_search, memory_save, memory_update_doc). Soul is user-only and read-only.",
       "- Automations: Report back via the message tool, or reply NO_ACTION/no_reply to finish silently.",
     ].join("\n"),
@@ -309,12 +237,13 @@ export function buildSystemInstructions(
       `Preferred interface language: ${context.language === "zh" ? "Simplified Chinese (zh)" : context.language.trim()}`,
     );
   }
-  if (profileLines.length > 0) {
+  if (profileLines.length > 0 && !context.isGroup) {
     parts.push(`<user_profile>\n${profileLines.join("\n")}\n</user_profile>`);
   }
   if (context.isGroup) {
     parts.push(
       "This is a group chat. Personal long-term Memory is hard-forbidden here: never inject, reveal, or write the owner's private memory. Only use the group conversation context.",
+      'Cloud exec in this chat has temporary scratch space only. Personal files, settings, device and MCP connections are unavailable. Use read_channel_attachment for files sent here.',
     );
   } else {
     if (context.soul?.trim()) {

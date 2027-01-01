@@ -153,10 +153,11 @@ export async function runChannelWebSocket(opts: {
     raw: WebSocket.RawData,
     ws: WebSocket,
     closeAndFinish: () => void,
-  ) => void;
+  ) => void | Promise<void>;
   onCleanup?: () => void;
   cooldownMs?: number;
 }): Promise<void> {
+  let pending = Promise.resolve();
   await new Promise<void>((resolve) => {
     let settled = false;
     const finish = () => {
@@ -178,9 +179,25 @@ export async function runChannelWebSocket(opts: {
     }
     opts.signal.addEventListener("abort", onAbort, { once: true });
     if (opts.onOpen) ws.on("open", () => opts.onOpen!(ws));
-    ws.on("message", (raw) => opts.onMessage(raw, ws, closeAndFinish));
+    // Preserve socket order through receipt commits. A failed commit must not
+    // let later frames advance a protocol sequence or acknowledge lost data.
+    let failed = false;
+    let backlog = 0;
+    ws.on("message", raw => {
+      if (++backlog === 64) ws.pause();
+      pending = pending.then(async () => {
+        if (!failed && !opts.signal.aborted) await opts.onMessage(raw, ws, closeAndFinish);
+      }).catch(error => {
+        failed = true;
+        console.warn("[channels] socket receipt failed", error instanceof Error ? error.name : "unknown");
+        closeAndFinish();
+      }).finally(() => {
+        if (--backlog === 32 && ws.isPaused && !settled) ws.resume();
+      });
+    });
     ws.on("close", finish);
     ws.on("error", closeAndFinish);
   });
+  await pending;
   await sleepAbortable(opts.cooldownMs ?? 1_000, opts.signal);
 }

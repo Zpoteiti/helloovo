@@ -1,6 +1,72 @@
 import type { ToolResultImage } from "@helloovo/shared";
 import { extractReadImage, extractReadPdf } from "./read-format.js";
-import { extractCobrowserScreenshot } from "./tools.js";
+import { asRecord } from "../lib/value.js";
+
+export interface ExtractedScreenshot {
+  data: string;
+  mime: string;
+  format: "jpeg" | "png";
+  metadata: Record<string, unknown>;
+}
+
+/**
+ * Extract a Co-Browser screenshot payload from either a direct action result
+ * or an MCP `callTool` wrapper (`{ ok: true, result: { content: [{ text }] } }`).
+ */
+export function extractCobrowserScreenshot(output: unknown): ExtractedScreenshot | null {
+  const outer = asRecord(output);
+  if (outer.ok === false) return null;
+
+  const isShot = (item: Record<string, unknown>) =>
+    item.action === "screenshot" && typeof item.data === "string";
+  const inner = outer.result;
+  let candidate = outer;
+  if (inner && typeof inner === "object") {
+    candidate = asRecord(inner);
+    if (!isShot(candidate) && candidate.result && typeof candidate.result === "object") {
+      candidate = asRecord(candidate.result);
+    } else if (!isShot(candidate) && Array.isArray(candidate.content)) {
+      for (const item of candidate.content) {
+        const part = asRecord(item);
+        if (part.type !== "text" || typeof part.text !== "string") continue;
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = asRecord(JSON.parse(part.text));
+        } catch {
+          // Ordinary MCP text is not a screenshot payload.
+          continue;
+        }
+        const result = parsed.result && typeof parsed.result === "object" ? asRecord(parsed.result) : parsed;
+        if (parsed.ok !== false && isShot(result)) {
+          candidate = result;
+          break;
+        }
+      }
+    }
+  }
+  if (!isShot(candidate)) return null;
+  const { data, base64: _omitted, ...metadata } = candidate;
+  const { mime } = metadata;
+  if (typeof data !== "string" || !data || typeof mime !== "string" || !mime.startsWith("image/")) return null;
+  const format = metadata.format === "png" || mime === "image/png" ? "png" : "jpeg";
+  return { data, mime, format, metadata };
+}
+
+/** One byte-free representation for both live event summaries and persisted history. */
+export function describeToolMedia(output: unknown) {
+  const shot = extractCobrowserScreenshot(output);
+  if (shot) {
+    return { shot, value: { ok: true, result: { ...shot.metadata, dataOmitted: true } } };
+  }
+  const image = extractReadImage(output);
+  const file = image ?? extractReadPdf(output);
+  if (!file) return null;
+  const { path, mime, sizeBytes } = file;
+  return {
+    shot: null,
+    value: { ok: true, type: image ? "image" : "pdf", path, mime, sizeBytes, dataOmitted: true },
+  };
+}
 
 const AI_SDK_TOOL_OUTPUT_TYPES = new Set([
   "text",
@@ -20,54 +86,13 @@ export function serializeToolOutputForPersistence(
   output: unknown,
   images?: ToolResultImage[],
 ): Record<string, unknown> {
-  const shot = extractCobrowserScreenshot(output);
-  if (shot) {
-    return {
-      type: "json",
-      value: {
-        ok: true,
-        result: { ...shot.metadata, dataOmitted: true },
-        ...(images && images.length > 0 ? { images } : {}),
-      },
-    };
+  const media = describeToolMedia(output);
+  if (media) {
+    const value = media.shot && images?.length ? { ...media.value, images } : media.value;
+    return { type: "json", value };
   }
-  const readImg = extractReadImage(output);
-  if (readImg) {
-    return {
-      type: "json",
-      value: {
-        ok: true,
-        type: "image",
-        path: readImg.path,
-        mime: readImg.mime,
-        sizeBytes: readImg.sizeBytes,
-        dataOmitted: true,
-      },
-    };
-  }
-  const readPdf = extractReadPdf(output);
-  if (readPdf) {
-    return {
-      type: "json",
-      value: {
-        ok: true,
-        type: "pdf",
-        path: readPdf.path,
-        mime: readPdf.mime,
-        sizeBytes: readPdf.sizeBytes,
-        dataOmitted: true,
-      },
-    };
-  }
-  if (
-    output &&
-    typeof output === "object" &&
-    "type" in (output as object) &&
-    typeof (output as { type?: unknown }).type === "string" &&
-    AI_SDK_TOOL_OUTPUT_TYPES.has((output as { type: string }).type)
-  ) {
-    return output as Record<string, unknown>;
-  }
+  const record = asRecord(output);
+  if (typeof record.type === "string" && AI_SDK_TOOL_OUTPUT_TYPES.has(record.type)) return record;
   return { type: "json", value: output ?? null };
 }
 

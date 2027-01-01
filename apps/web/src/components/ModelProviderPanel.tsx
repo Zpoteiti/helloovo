@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import type { ReactNode } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
   ChevronDown,
@@ -13,7 +13,15 @@ import {
   TriangleAlert,
   X,
 } from "lucide-react";
-import { api } from "../lib/api";
+import { api, errorText } from "../lib/api";
+import { isEnter } from "../lib/keyboard";
+import {
+  addModels,
+  credentialToDrafts,
+  draftsToEndpoints,
+  legacyOverridesForCredential,
+  type CustomEndpointDraft,
+} from "../lib/modelProvider";
 import { useI18n } from "../lib/i18n";
 import { ResourceShareDialog } from "./ResourceShareDialog";
 import { parseModelIds } from "../lib/format";
@@ -27,15 +35,7 @@ import {
   isCustomProviderCredential,
   providerLabel,
 } from "../lib/models";
-import type {
-  ConcreteReasoningTier,
-  CreateProviderCredentialInput,
-  DiscoveredModel,
-  ModelCapability,
-  ModelEndpointConfig,
-  ProviderCredential,
-  UpdateProviderCredentialInput,
-} from "../lib/types";
+import type { DiscoveredModel, ModelCapability, ProviderCredential } from "../lib/types";
 import {
   Badge,
   Button,
@@ -49,138 +49,12 @@ import {
   cn,
 } from "./ui";
 
-interface CustomEndpointDraft {
-  modelId: string;
-  supportsVision: boolean;
-  contextWindowRaw: string;
-  reasoningLevels: ConcreteReasoningTier[];
-  fromModelsEndpoint: boolean;
-  inputCostRaw: string;
-  outputCostRaw: string;
-  cacheReadRaw: string;
-  cacheWriteRaw: string;
-  pricingOverrideId?: string;
-}
-
-function priceOrNull(value: string): number | null {
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  const parsed = Number(trimmed);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
-}
-
-function formatPriceRaw(value: number | null | undefined): string {
-  return value != null && Number.isFinite(value) ? String(value) : "";
-}
-
-function CapabilityIcon({ capability }: { capability: ModelCapability }) {
-  return capability === "voice_realtime" ? (
-    <Phone className="h-4 w-4" />
-  ) : (
-    <Cpu className="h-4 w-4" />
-  );
-}
-
-function discoveredToDraft(model: DiscoveredModel): CustomEndpointDraft {
-  const levels = Array.isArray(model.reasoningLevels)
-    ? model.reasoningLevels.filter((tier) =>
-        (CONCRETE_REASONING_TIERS as readonly string[]).includes(tier),
-      )
-    : [];
-  const hasMetadata =
-    model.supportsVision !== undefined ||
-    (model.contextWindow != null && model.contextWindow > 0) ||
-    levels.length > 0;
-  return {
-    modelId: model.id,
-    supportsVision: model.supportsVision === true,
-    contextWindowRaw:
-      model.contextWindow != null && model.contextWindow > 0
-        ? String(model.contextWindow)
-        : "",
-    reasoningLevels: Array.from(new Set(levels)),
-    fromModelsEndpoint: hasMetadata,
-    inputCostRaw: "",
-    outputCostRaw: "",
-    cacheReadRaw: "",
-    cacheWriteRaw: "",
-  };
-}
-
-function credentialToDrafts(
-  cred: ProviderCredential,
-  overrideByModelId?: Map<
-    string,
-    {
-      id: string;
-      inputCostPerMillion?: number | null;
-      outputCostPerMillion?: number | null;
-      cacheReadCostPerMillion?: number | null;
-      cacheWriteCostPerMillion?: number | null;
-    }
-  >,
-): CustomEndpointDraft[] {
-  const withOverride = (base: Omit<CustomEndpointDraft, "inputCostRaw" | "outputCostRaw" | "cacheReadRaw" | "cacheWriteRaw" | "pricingOverrideId">): CustomEndpointDraft => {
-    const ov = overrideByModelId?.get(base.modelId.toLowerCase());
-    return {
-      ...base,
-      inputCostRaw: formatPriceRaw(ov?.inputCostPerMillion),
-      outputCostRaw: formatPriceRaw(ov?.outputCostPerMillion),
-      cacheReadRaw: formatPriceRaw(ov?.cacheReadCostPerMillion),
-      cacheWriteRaw: formatPriceRaw(ov?.cacheWriteCostPerMillion),
-      pricingOverrideId: ov?.id,
-    };
-  };
-  if (cred.endpoints && cred.endpoints.length > 0) {
-    return cred.endpoints.map((ep) =>
-      withOverride({
-        modelId: ep.modelId,
-        supportsVision: Boolean(ep.supportsVision),
-        contextWindowRaw:
-          ep.contextWindow != null && ep.contextWindow > 0
-            ? String(ep.contextWindow)
-            : "",
-        reasoningLevels: ep.reasoningLevels ? [...ep.reasoningLevels] : [],
-        fromModelsEndpoint: false,
-      }),
-    );
-  }
-  return (cred.modelIds ?? []).filter(Boolean).map((modelId) =>
-    withOverride({
-      modelId,
-      supportsVision: Boolean(cred.supportsVision),
-      contextWindowRaw: "",
-      reasoningLevels: [],
-      fromModelsEndpoint: false,
-    }),
-  );
-}
-
-function draftsToEndpoints(drafts: CustomEndpointDraft[]): ModelEndpointConfig[] {
-  const result: ModelEndpointConfig[] = [];
-  for (const draft of drafts) {
-    const modelId = draft.modelId.trim();
-    if (!modelId) continue;
-    const parsedCtx = draft.contextWindowRaw.trim()
-      ? Number.parseInt(draft.contextWindowRaw.trim(), 10)
-      : NaN;
-    const contextWindow =
-      Number.isFinite(parsedCtx) && parsedCtx > 0
-        ? Math.min(10_000_000, parsedCtx)
-        : null;
-    const reasoningLevels =
-      draft.reasoningLevels.length > 0
-        ? Array.from(new Set(draft.reasoningLevels))
-        : null;
-    result.push({
-      modelId,
-      supportsVision: draft.supportsVision,
-      contextWindow,
-      reasoningLevels,
-    });
-  }
-  return result;
-}
+const priceFields = [
+  ["inputCostRaw", "usage.pricingInput"],
+  ["outputCostRaw", "usage.pricingOutput"],
+  ["cacheReadRaw", "usage.pricingCacheRead"],
+  ["cacheWriteRaw", "usage.pricingCacheWrite"],
+] as const;
 
 export function ModelProviderPanel({
   capability,
@@ -213,15 +87,8 @@ export function ModelProviderPanel({
   const [modelIdsRaw, setModelIdsRaw] = useState("");
   const [customEndpoints, setCustomEndpoints] = useState<CustomEndpointDraft[]>([]);
   const [newModelId, setNewModelId] = useState("");
-  const [discoveredModels, setDiscoveredModels] = useState<DiscoveredModel[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState<{
-    ok: boolean;
-    message: string;
-    latencyMs?: number;
-  } | null>(null);
   const [saving, setSaving] = useState(false);
   const [connectingOAuth, setConnectingOAuth] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -244,21 +111,36 @@ export function ModelProviderPanel({
     findProviderPreset(presetId);
   const isCustom = !isVoice && Boolean(preset.isCustom);
   const isEditing = editingId !== null;
+  const targetBaseUrl = baseUrl.trim() || preset.baseUrl;
+  const trimmedKey = apiKey.trim();
+  // Reset detaches the previous observer, so a slow test cannot populate a new form.
+  // Do not put the API key in mutation variables or cache keys.
+  const connection = useMutation({
+    networkMode: "always",
+    retry: false,
+    mutationFn: () => api.testConnection({
+      provider: preset.provider,
+      baseUrl: targetBaseUrl,
+      apiKey: trimmedKey,
+      modelId: isCustom ? customEndpoints[0]?.modelId : parseModelIds(modelIdsRaw)[0],
+      capability,
+    }),
+  });
+  const testing = connection.isPending;
+  const testResult = connection.error
+    ? { ok: false as const, message: errorText(connection.error, t("common.error")) }
+    : connection.data;
+  const discoveredModels = isCustom && testResult?.ok && Array.isArray(testResult.models)
+    ? testResult.models
+    : [];
 
   const overridesQuery = useQuery({
     queryKey: ["pricing-overrides"],
     queryFn: api.getPricingOverrides,
-    enabled: !isVoice,
+    enabled: !isVoice && !orgId,
     staleTime: 30_000,
     retry: false,
   });
-  const overrideByModelId = useMemo(() => {
-    const map = new Map<string, (NonNullable<typeof overridesQuery.data>)[number]>();
-    for (const row of overridesQuery.data ?? []) {
-      map.set(row.modelId.toLowerCase(), row);
-    }
-    return map;
-  }, [overridesQuery.data]);
 
   const grouped = useMemo(() => {
     const map = new Map<string, ProviderCredential[]>();
@@ -282,235 +164,77 @@ export function ModelProviderPanel({
     await Promise.all(tasks);
   };
 
-  const resetForm = () => {
-    setEditingId(null);
-    setPresetId("openai");
-    setApiKey("");
-    setShowAdvanced(false);
-    setLabel("");
-    setBaseUrl("");
-    setModelIdsRaw("");
-    setCustomEndpoints([]);
-    setNewModelId("");
-    setDiscoveredModels([]);
-    setTestResult(null);
-    setFormError(null);
+  const changeBaseUrl = (url: string) => {
+    connection.reset();
+    setBaseUrl(url);
   };
 
-  const startEdit = (cred: ProviderCredential) => {
-    const custom = !isVoice && isCustomProviderCredential(cred);
-    const matchedPreset = findProviderPresetForCredential(cred.provider, cred.baseUrl);
-    setEditingId(cred.id);
-    setPresetId(custom ? "openai_compatible" : (matchedPreset?.id ?? cred.provider));
-    setLabel(cred.label);
-    setBaseUrl(cred.baseUrl ?? "");
+  const resetForm = (cred?: ProviderCredential) => {
+    const matched = cred && findProviderPresetForCredential(cred.provider, cred.baseUrl);
+    const custom = !isVoice && matched?.isCustom;
+    setEditingId(cred?.id ?? null);
+    setPresetId(matched?.id ?? cred?.provider ?? "openai");
     setApiKey("");
-    setModelIdsRaw((cred.modelIds ?? []).join(", "));
-    setCustomEndpoints(custom ? credentialToDrafts(cred, overrideByModelId) : []);
+    setShowAdvanced(Boolean(cred && !custom));
+    setLabel(cred?.label ?? "");
+    setBaseUrl(cred?.baseUrl ?? "");
+    setModelIdsRaw(cred?.modelIds?.join(", ") ?? "");
+    const legacyOverrides =
+      custom && cred && !orgId && !cred.orgId
+        ? legacyOverridesForCredential(cred, credentials, overridesQuery.data ?? [])
+        : undefined;
+    setCustomEndpoints(custom && cred ? credentialToDrafts(cred, legacyOverrides) : []);
     setNewModelId("");
-    setDiscoveredModels([]);
-    setShowAdvanced(!custom);
-    setTestResult(null);
+    connection.reset();
     setFormError(null);
     setNotice(null);
-    setShowForm(true);
   };
 
-  const effectiveBaseUrl = () => {
-    const trimmed = baseUrl.trim();
-    if (trimmed) return trimmed;
-    return preset.baseUrl;
+  const addCustomModel = (model: DiscoveredModel) => {
+    setCustomEndpoints((prev) => addModels(prev, [model]));
   };
 
-  const addCustomModel = (modelIdRaw: string, discovered?: DiscoveredModel) => {
-    const modelId = modelIdRaw.trim();
-    if (!modelId) return;
-    setCustomEndpoints((prev) => {
-      if (prev.some((item) => item.modelId.toLowerCase() === modelId.toLowerCase())) {
-        return prev;
-      }
-      const ov = overrideByModelId.get(modelId.toLowerCase());
-      const base = discovered
-        ? discoveredToDraft({ ...discovered, id: modelId })
-        : {
-            modelId,
-            supportsVision: false,
-            contextWindowRaw: "",
-            reasoningLevels: [],
-            fromModelsEndpoint: false,
-            inputCostRaw: "",
-            outputCostRaw: "",
-            cacheReadRaw: "",
-            cacheWriteRaw: "",
-          };
-      return [
-        ...prev,
-        ov
-          ? {
-              ...base,
-              inputCostRaw: formatPriceRaw(ov.inputCostPerMillion),
-              outputCostRaw: formatPriceRaw(ov.outputCostPerMillion),
-              cacheReadRaw: formatPriceRaw(ov.cacheReadCostPerMillion),
-              cacheWriteRaw: formatPriceRaw(ov.cacheWriteCostPerMillion),
-              pricingOverrideId: ov.id,
-            }
-          : base,
-      ];
-    });
+  const addManualModel = () => {
+    addCustomModel({ id: newModelId });
+    setNewModelId("");
   };
 
-  const handleAddAllDiscovered = () => {
-    setCustomEndpoints((prev) => {
-      const existing = new Set(prev.map((item) => item.modelId.toLowerCase()));
-      const additions = discoveredModels
-        .filter((item) => !existing.has(item.id.toLowerCase()))
-        .map((item) => discoveredToDraft(item));
-      return additions.length > 0 ? [...prev, ...additions] : prev;
-    });
-  };
-
-  const updateCustomEndpoint = (
-    index: number,
-    updater: (current: CustomEndpointDraft) => CustomEndpointDraft,
-  ) => {
+  const updateCustomEndpoint = (index: number, patch: Partial<CustomEndpointDraft>) => {
     setCustomEndpoints((prev) =>
-      prev.map((item, idx) => (idx === index ? updater(item) : item)),
+      prev.map((item, idx) => idx === index ? { ...item, ...patch } : item),
     );
   };
 
-  const toggleReasoningTier = (index: number, tier: ConcreteReasoningTier) => {
-    updateCustomEndpoint(index, (current) => {
-      const has = current.reasoningLevels.includes(tier);
-      const next = has
-        ? current.reasoningLevels.filter((item) => item !== tier)
-        : [...current.reasoningLevels, tier];
-      return {
-        ...current,
-        reasoningLevels: CONCRETE_REASONING_TIERS.filter((item) => next.includes(item)),
-      };
-    });
-  };
-
-  const handleTest = async () => {
-    setFormError(null);
+  const validateConnection = (requireKey: boolean) => {
     setNotice(null);
-    if (!apiKey.trim()) {
-      setFormError(t("settings.modelsApiKeyRequired"));
-      return;
-    }
-    const targetBaseUrl = effectiveBaseUrl();
-    if (isCustom && !targetBaseUrl) {
-      setFormError(t("settings.modelsCustomBaseUrlRequired"));
-      return;
-    }
-    setTesting(true);
-    setTestResult(null);
-    setDiscoveredModels([]);
-    try {
-      const modelIds = isCustom
-        ? customEndpoints.map((ep) => ep.modelId.trim()).filter(Boolean)
-        : parseModelIds(modelIdsRaw);
-      const result = await api.testConnection({
-        provider: preset.provider,
-        baseUrl: targetBaseUrl,
-        apiKey: apiKey.trim(),
-        modelId: modelIds[0],
-        capability,
-      });
-      setTestResult({
-        ok: Boolean(result.ok),
-        message: result.message || (result.ok ? "OK" : "Failed"),
-        latencyMs: result.latencyMs,
-      });
-      if (isCustom && result.ok && Array.isArray(result.models)) {
-        setDiscoveredModels(result.models);
-      }
-    } catch (error) {
-      setTestResult({
-        ok: false,
-        message: error instanceof Error ? error.message : t("common.error"),
-      });
-    } finally {
-      setTesting(false);
-    }
+    const error = requireKey && !trimmedKey
+      ? t("settings.modelsApiKeyRequired")
+      : isCustom && !targetBaseUrl
+        ? t("settings.modelsCustomBaseUrlRequired")
+        : null;
+    setFormError(error);
+    return !error;
   };
 
   const handleSave = async () => {
-    setFormError(null);
-    setNotice(null);
-    if (!isEditing && !apiKey.trim()) {
-      setFormError(t("settings.modelsApiKeyRequired"));
-      return;
-    }
-    const targetBaseUrl = effectiveBaseUrl();
-    if (isCustom && !targetBaseUrl) {
-      setFormError(t("settings.modelsCustomBaseUrlRequired"));
-      return;
-    }
-    const resolvedLabel = label.trim() || preset.label;
-    const endpoints = isCustom ? draftsToEndpoints(customEndpoints) : undefined;
-    const modelIds = isCustom
-      ? (endpoints ?? []).map((ep) => ep.modelId)
-      : parseModelIds(modelIdsRaw);
+    if (!validateConnection(!isEditing)) return;
+    const endpoints = isCustom ? draftsToEndpoints(customEndpoints, true) : undefined;
+    const fields = {
+      label: label.trim() || preset.label,
+      provider: preset.provider,
+      baseUrl: targetBaseUrl,
+      capability,
+      modelIds: endpoints?.map((ep) => ep.modelId) ?? parseModelIds(modelIdsRaw),
+      ...(endpoints && { endpoints }),
+    };
 
     setSaving(true);
     try {
-      let saved: ProviderCredential;
-      if (editingId) {
-        const patch: UpdateProviderCredentialInput = {
-          label: resolvedLabel,
-          provider: preset.provider,
-          baseUrl: targetBaseUrl,
-          ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
-          capability,
-          modelIds,
-          ...(isCustom ? { endpoints: endpoints ?? [] } : {}),
-        };
-        saved = await api.updateCredential(editingId, patch);
-      } else {
-        const input: CreateProviderCredentialInput = {
-          label: resolvedLabel,
-          orgId: orgId ?? null,
-          provider: preset.provider,
-          baseUrl: targetBaseUrl,
-          apiKey: apiKey.trim(),
-          capability,
-          modelIds,
-          ...(isCustom ? { endpoints: endpoints ?? [] } : {}),
-        };
-        saved = await api.createCredential(input);
-      }
-      if (isCustom && customEndpoints.length > 0) {
-        for (const draft of customEndpoints) {
-          const modelId = draft.modelId.trim();
-          if (!modelId) continue;
-          const inputCost = priceOrNull(draft.inputCostRaw);
-          const outputCost = priceOrNull(draft.outputCostRaw);
-          const cacheRead = priceOrNull(draft.cacheReadRaw);
-          const cacheWrite = priceOrNull(draft.cacheWriteRaw);
-          const hasAnyPrice =
-            inputCost !== null ||
-            outputCost !== null ||
-            cacheRead !== null ||
-            cacheWrite !== null;
-          if (hasAnyPrice) {
-            await api.putPricingOverride({
-              modelId,
-              provider: resolvedLabel,
-              inputCostPerMillion: inputCost,
-              outputCostPerMillion: outputCost,
-              cacheReadCostPerMillion: cacheRead,
-              cacheWriteCostPerMillion: cacheWrite,
-              contextWindow: null,
-            });
-          } else if (draft.pricingOverrideId) {
-            await api.deletePricingOverride(draft.pricingOverrideId).catch(() => undefined);
-          }
-        }
-        await Promise.all([
-          queryClient.invalidateQueries({ queryKey: ["pricing-overrides"] }),
-          queryClient.invalidateQueries({ queryKey: ["usage"] }),
-        ]);
+      const saved = editingId
+        ? await api.updateCredential(editingId, { ...fields, ...(trimmedKey && { apiKey: trimmedKey }) })
+        : await api.createCredential({ ...fields, apiKey: trimmedKey, orgId: orgId ?? null });
+      if (isCustom) {
+        await queryClient.invalidateQueries({ queryKey: ["usage"] });
       }
       resetForm();
       setShowForm(false);
@@ -568,7 +292,7 @@ export function ModelProviderPanel({
   return (
     <CollapsibleSection
       defaultOpen={defaultOpen}
-      icon={<CapabilityIcon capability={capability} />}
+      icon={isVoice ? <Phone className="h-4 w-4" /> : <Cpu className="h-4 w-4" />}
       title={
         <span className="flex items-center gap-2">
           {t(capabilityTitleKey(capability))}
@@ -695,7 +419,11 @@ export function ModelProviderPanel({
                             <Button
                               size="iconSm"
                               variant="ghost"
-                              onClick={() => startEdit(cred)}
+                              disabled={saving}
+                              onClick={() => {
+                                resetForm(cred);
+                                setShowForm(true);
+                              }}
                               title={t("settings.editProvider")}
                               aria-label={t("settings.editProvider")}
                             >
@@ -762,8 +490,7 @@ export function ModelProviderPanel({
                   const nextId = event.target.value;
                   setPresetId(nextId);
                   setBaseUrl("");
-                  setDiscoveredModels([]);
-                  setTestResult(null);
+                  connection.reset();
                   setFormError(null);
                 }}
               >
@@ -787,7 +514,7 @@ export function ModelProviderPanel({
                 <Field label={t("settings.baseUrl")} hint={preset.displayBaseUrl}>
                   <Input
                     value={baseUrl}
-                    onChange={(event) => setBaseUrl(event.target.value)}
+                    onChange={(event) => changeBaseUrl(event.target.value)}
                     placeholder={preset.displayBaseUrl}
                   />
                 </Field>
@@ -817,7 +544,10 @@ export function ModelProviderPanel({
                 type="password"
                 autoComplete="off"
                 value={apiKey}
-                onChange={(event) => setApiKey(event.target.value)}
+                onChange={(event) => {
+                  connection.reset();
+                  setApiKey(event.target.value);
+                }}
                 placeholder={
                   isEditing
                     ? t("settings.apiKeyKeepPlaceholder")
@@ -849,10 +579,9 @@ export function ModelProviderPanel({
                     placeholder={t("settings.customAddModelPlaceholder")}
                     className="min-w-[180px] flex-1 font-mono text-xs"
                     onKeyDown={(event) => {
-                      if (event.key === "Enter") {
+                      if (isEnter(event)) {
                         event.preventDefault();
-                        addCustomModel(newModelId);
-                        setNewModelId("");
+                        addManualModel();
                       }
                     }}
                   />
@@ -860,10 +589,7 @@ export function ModelProviderPanel({
                     variant="secondary"
                     size="sm"
                     disabled={!newModelId.trim()}
-                    onClick={() => {
-                      addCustomModel(newModelId);
-                      setNewModelId("");
-                    }}
+                    onClick={addManualModel}
                   >
                     <Plus className="h-3.5 w-3.5" />
                     {t("settings.customAddModelBtn")}
@@ -880,7 +606,7 @@ export function ModelProviderPanel({
                         variant="ghost"
                         size="sm"
                         className="h-6 px-2 text-[11px] text-accent"
-                        onClick={handleAddAllDiscovered}
+                        onClick={() => setCustomEndpoints((prev) => addModels(prev, discoveredModels))}
                       >
                         <Plus className="h-3 w-3" />
                         {t("settings.customAddAllDiscovered")}
@@ -894,7 +620,7 @@ export function ModelProviderPanel({
                             key={model.id}
                             type="button"
                             disabled={added}
-                            onClick={() => addCustomModel(model.id, model)}
+                            onClick={() => addCustomModel(model)}
                             className={cn(
                               "inline-flex items-center gap-1 rounded-md border px-2 py-1 font-mono text-[11px] transition-colors",
                               added
@@ -959,10 +685,7 @@ export function ModelProviderPanel({
                               type="checkbox"
                               checked={ep.supportsVision}
                               onChange={(event) =>
-                                updateCustomEndpoint(index, (current) => ({
-                                  ...current,
-                                  supportsVision: event.target.checked,
-                                }))
+                                updateCustomEndpoint(index, { supportsVision: event.target.checked })
                               }
                               className="h-4 w-4 accent-[#2DD4BF]"
                             />
@@ -980,10 +703,7 @@ export function ModelProviderPanel({
                               max={10000000}
                               value={ep.contextWindowRaw}
                               onChange={(event) =>
-                                updateCustomEndpoint(index, (current) => ({
-                                  ...current,
-                                  contextWindowRaw: event.target.value,
-                                }))
+                                updateCustomEndpoint(index, { contextWindowRaw: event.target.value })
                               }
                               placeholder={t("settings.customContextWindowPlaceholder")}
                               className="h-7 min-w-0 flex-1 bg-surface font-mono text-xs"
@@ -1007,7 +727,12 @@ export function ModelProviderPanel({
                                 <button
                                   key={tier}
                                   type="button"
-                                  onClick={() => toggleReasoningTier(index, tier)}
+                                  aria-pressed={active}
+                                  onClick={() => updateCustomEndpoint(index, {
+                                    reasoningLevels: CONCRETE_REASONING_TIERS.filter((level) =>
+                                      level === tier ? !active : ep.reasoningLevels.includes(level),
+                                    ),
+                                  })}
                                   className={cn(
                                     "cursor-pointer rounded-md border px-2 py-1 font-mono text-[11px] transition-colors",
                                     active
@@ -1028,70 +753,21 @@ export function ModelProviderPanel({
                             <ChevronDown className="h-3 w-3 shrink-0" />
                           </summary>
                           <div className="mt-2 grid grid-cols-2 gap-2 pb-1 sm:grid-cols-4">
-                            <Field label={t("usage.pricingInput")}>
-                              <Input
-                                type="number"
-                                min="0"
-                                step="any"
-                                value={ep.inputCostRaw}
-                                onChange={(event) =>
-                                  updateCustomEndpoint(index, (current) => ({
-                                    ...current,
-                                    inputCostRaw: event.target.value,
-                                  }))
-                                }
-                                placeholder="0"
-                                className="h-7 bg-surface font-mono text-xs"
-                              />
-                            </Field>
-                            <Field label={t("usage.pricingOutput")}>
-                              <Input
-                                type="number"
-                                min="0"
-                                step="any"
-                                value={ep.outputCostRaw}
-                                onChange={(event) =>
-                                  updateCustomEndpoint(index, (current) => ({
-                                    ...current,
-                                    outputCostRaw: event.target.value,
-                                  }))
-                                }
-                                placeholder="0"
-                                className="h-7 bg-surface font-mono text-xs"
-                              />
-                            </Field>
-                            <Field label={t("usage.pricingCacheRead")}>
-                              <Input
-                                type="number"
-                                min="0"
-                                step="any"
-                                value={ep.cacheReadRaw}
-                                onChange={(event) =>
-                                  updateCustomEndpoint(index, (current) => ({
-                                    ...current,
-                                    cacheReadRaw: event.target.value,
-                                  }))
-                                }
-                                placeholder="0"
-                                className="h-7 bg-surface font-mono text-xs"
-                              />
-                            </Field>
-                            <Field label={t("usage.pricingCacheWrite")}>
-                              <Input
-                                type="number"
-                                min="0"
-                                step="any"
-                                value={ep.cacheWriteRaw}
-                                onChange={(event) =>
-                                  updateCustomEndpoint(index, (current) => ({
-                                    ...current,
-                                    cacheWriteRaw: event.target.value,
-                                  }))
-                                }
-                                placeholder="0"
-                                className="h-7 bg-surface font-mono text-xs"
-                              />
-                            </Field>
+                            {priceFields.map(([field, labelKey]) => (
+                              <Field key={field} label={t(labelKey)}>
+                                <Input
+                                  type="number"
+                                  min="0"
+                                  step="any"
+                                  value={ep[field]}
+                                  onChange={(event) =>
+                                    updateCustomEndpoint(index, { [field]: event.target.value })
+                                  }
+                                  placeholder="0"
+                                  className="h-7 bg-surface font-mono text-xs"
+                                />
+                              </Field>
+                            ))}
                           </div>
                         </details>
                       </div>
@@ -1129,7 +805,7 @@ export function ModelProviderPanel({
                     >
                       <Input
                         value={baseUrl}
-                        onChange={(event) => setBaseUrl(event.target.value)}
+                        onChange={(event) => changeBaseUrl(event.target.value)}
                         placeholder={preset.displayBaseUrl}
                       />
                     </Field>
@@ -1139,7 +815,10 @@ export function ModelProviderPanel({
                     >
                       <Textarea
                         value={modelIdsRaw}
-                        onChange={(event) => setModelIdsRaw(event.target.value)}
+                        onChange={(event) => {
+                          connection.reset();
+                          setModelIdsRaw(event.target.value);
+                        }}
                         placeholder={
                           isVoice
                             ? t("settings.voiceModelIdsPlaceholder")
@@ -1164,10 +843,10 @@ export function ModelProviderPanel({
                   )}
                   {testResult.ok
                     ? t("settings.testSuccess", { latency: testResult.latencyMs ?? 0 })
-                    : `${t("settings.testFailed")}: ${testResult.message}`}
+                    : `${t("settings.testFailed")}: ${testResult.message || "Failed"}`}
                 </span>
-                {testResult.ok && testResult.message ? (
-                  <span className="mt-0.5 block text-[11px] text-muted">{testResult.message}</span>
+                {testResult.ok ? (
+                  <span className="mt-0.5 block text-[11px] text-muted">{testResult.message || "OK"}</span>
                 ) : null}
               </InlineAlert>
             ) : null}
@@ -1180,7 +859,9 @@ export function ModelProviderPanel({
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={handleTest}
+                onClick={() => {
+                  if (validateConnection(true)) connection.mutate();
+                }}
                 disabled={testing || saving}
               >
                 {testing ? <Spinner className="h-3.5 w-3.5" /> : null}

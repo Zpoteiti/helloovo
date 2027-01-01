@@ -1,6 +1,6 @@
-import { createContext, useCallback, useContext, useMemo } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo } from "react";
 import type { ReactNode } from "react";
-import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { queryOptions, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { api, ApiError } from "./api";
 import type { MeResponse } from "./types";
 
@@ -11,7 +11,6 @@ export async function clearClientSession(queryClient: QueryClient): Promise<void
     // ignore
   }
   await queryClient.cancelQueries();
-  queryClient.setQueryData(["me"], undefined);
   queryClient.clear();
 }
 
@@ -21,31 +20,57 @@ interface AuthContextValue {
   error: unknown;
   isUnauthorized: boolean;
   refetch: () => Promise<unknown>;
-  setMe: (me: MeResponse | undefined) => void;
+  updateMe: (update: (me: MeResponse) => MeResponse) => void;
   logout: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+export const sessionQuery = queryOptions({
+  queryKey: ["me"],
+  queryFn: async () => {
+    try {
+      return await api.getMe();
+    } catch (error) {
+      // A failed refetch keeps the last successful data. A 401 must replace it.
+      if (error instanceof ApiError && error.status === 401) return null;
+      throw error;
+    }
+  },
+  retry: false,
+  staleTime: 30_000,
+});
+
+export async function loadSignedInSession(client: QueryClient) {
+  const me = await api.getMe();
+  // A slower anonymous request from the login page must not replace this session.
+  await client.cancelQueries({ queryKey: sessionQuery.queryKey, exact: true });
+  client.setQueryData(sessionQuery.queryKey, me);
+  return me;
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
-  const query = useQuery({
-    queryKey: ["me"],
-    queryFn: api.getMe,
-    retry: false,
-    staleTime: 30_000,
-  });
+  const query = useQuery(sessionQuery);
+  const isUnauthorized = query.data === null;
+
+  useEffect(() => {
+    if (!isUnauthorized || queryClient.getQueryData(sessionQuery.queryKey) !== null) return;
+    queryClient.removeQueries({
+      predicate: ({ queryKey }) => queryKey[0] !== "me" && queryKey[0] !== "authConfig",
+    });
+  }, [isUnauthorized, queryClient]);
 
   const refetch = useCallback(async () => {
-    return queryClient.invalidateQueries({ queryKey: ["me"] });
+    return queryClient.invalidateQueries({ queryKey: sessionQuery.queryKey });
   }, [queryClient]);
 
-  const setMe = useCallback(
-    (me: MeResponse | undefined) => {
-      queryClient.setQueryData(["me"], me);
-    },
-    [queryClient],
-  );
+  const userId = query.data?.user.id;
+  const updateMe = useCallback((update: (me: MeResponse) => MeResponse) => {
+    queryClient.setQueryData(sessionQuery.queryKey, (current) =>
+      current && current.user.id === userId ? update(current) : undefined,
+    );
+  }, [queryClient, userId]);
 
   const logout = useCallback(async () => {
     const desktop =
@@ -81,20 +106,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await clearClientSession(queryClient);
   }, [queryClient]);
 
-  const isUnauthorized =
-    query.error instanceof ApiError ? query.error.status === 401 : false;
-
   const value = useMemo<AuthContextValue>(
     () => ({
-      me: query.data,
+      me: query.data ?? undefined,
       isLoading: query.isLoading,
       error: query.error,
       isUnauthorized,
       refetch,
-      setMe,
+      updateMe,
       logout,
     }),
-    [query.data, query.isLoading, query.error, isUnauthorized, refetch, setMe, logout],
+    [query.data, query.isLoading, query.error, isUnauthorized, refetch, updateMe, logout],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

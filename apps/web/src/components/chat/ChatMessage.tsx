@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { AlertCircle, CreditCard, ExternalLink, FileText, Phone } from "lucide-react";
 import { formatBytes, formatTime } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
@@ -96,7 +97,7 @@ export interface ChatMessageViewProps {
   source?: "voice";
 }
 
-export function ChatMessageView({
+export const ChatMessageView = memo(function ChatMessageView({
   role,
   userName,
   content,
@@ -401,4 +402,4 @@ export function ChatMessageView({
       </div>
     </div>
   );
-}
+});

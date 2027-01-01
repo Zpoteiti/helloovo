@@ -47,14 +47,12 @@ import {
   getActiveProfile,
   getProfile,
   loadConfigStoreFromFile,
-  normalizeServerOrigin,
   removeServerProfile,
   setActiveServer,
   upsertServerProfile,
   writeConfigStoreToFile,
   type ConfigStore,
   type DeviceProfile,
-  type SafeStorageLike,
 } from "./config-store";
 import {
   DIALOG_APPROVE_URL,
@@ -85,7 +83,6 @@ import {
 } from "./desktop-auth";
 import { isToggleCobrowserShortcut, statusToTrayDot, trayIconPath, trayIconSize, trayTooltip } from "./tray-status";
 import {
-  CoBrowserBoundsSchema,
   CoBrowserNavigatePayloadSchema,
   CoBrowserSendContextPayloadSchema,
   CoBrowserSetBoundsPayloadSchema,
@@ -101,7 +98,6 @@ import {
   ServerUrlPayloadSchema,
   ThemePayloadSchema,
   type AppState,
-  type CoBrowserBounds,
   type CoBrowserState,
   type DeviceConnectionStatus,
   type DeviceProbeServerResult,
@@ -140,27 +136,13 @@ let pendingDeepLink: string | null = null;
 let securityAlertDialogOpen = false;
 let showingOfflineScreen = false;
 let offlineFallbackPending = false;
-let dragBounds: CoBrowserBounds | null = null;
 
 function configFilePath(): string {
   return path.join(app.getPath("userData"), "helloovo-desktop-config.json");
 }
 
-function getSafeStorage(): SafeStorageLike | null {
-  try {
-    if (!safeStorage.isEncryptionAvailable()) return null;
-    return {
-      isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
-      encryptString: (value) => safeStorage.encryptString(value),
-      decryptString: (buffer) => safeStorage.decryptString(buffer),
-    };
-  } catch {
-    return null;
-  }
-}
-
 async function loadStore(): Promise<void> {
-  store = await loadConfigStoreFromFile(configFilePath(), getSafeStorage());
+  store = await loadConfigStoreFromFile(configFilePath(), safeStorage);
   const persistedActive = store.activeServerOrigin
     ? validateServerUrl(store.activeServerOrigin)
     : null;
@@ -168,8 +150,12 @@ async function loadStore(): Promise<void> {
     persistedActive && persistedActive.ok ? persistedActive.normalizedUrl : DEFAULT_SERVER_URL;
 }
 
-async function persistStore(): Promise<void> {
-  await writeConfigStoreToFile(configFilePath(), store, getSafeStorage());
+let saving = Promise.resolve();
+function persistStore(): Promise<void> {
+  const snapshot = store;
+  const next = saving.then(() => writeConfigStoreToFile(configFilePath(), snapshot, safeStorage));
+  saving = next.catch(() => console.warn("[desktop] could not persist device profiles"));
+  return next;
 }
 
 function profileToDaemonConfig(profile: DeviceProfile): DeviceConfig {
@@ -467,7 +453,6 @@ function createWindow(): void {
 
   mainWindow.on("closed", () => {
     mainWindow = null;
-    dragBounds = null;
     cobrowser?.detach();
   });
 
@@ -1572,10 +1557,7 @@ function registerIpc(): void {
   handleCobrowserPayload(
     IPC_CHANNELS.cobrowserSetBounds,
     (raw) => CoBrowserSetBoundsPayloadSchema.parse(raw),
-    (parsed) => {
-      dragBounds = parsed.bounds ? CoBrowserBoundsSchema.parse(parsed.bounds) : null;
-      cobrowser?.setViewportBounds(dragBounds);
-    },
+    ({ bounds }) => cobrowser?.setViewportBounds(bounds),
   );
   handleCobrowserPayload(
     IPC_CHANNELS.cobrowserNavigate,

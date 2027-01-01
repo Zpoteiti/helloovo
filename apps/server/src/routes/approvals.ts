@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { and, desc, eq } from "drizzle-orm";
 import { z } from "zod";
-import { ErrorCodes } from "@helloovo/shared";
+import { ErrorCodes, INTERACTIVE_CHANGES } from "@helloovo/shared";
 import { db } from "../db/index.js";
 import { agentRuns, pendingApprovals, savedApprovals } from "../db/schema.js";
 import {
@@ -15,7 +15,6 @@ import {
   sendRpcToReplica,
 } from "../infra/redis.js";
 import { enqueueApprovalResume } from "../scheduler/boss.js";
-import { eventBus } from "../agent/event-bus.js";
 import { encryptAtRest, verifyApprovalSignature } from "../lib/crypto.js";
 import { ApiHttpError, parseJsonBody, requireUser, sanitizeApproval } from "./helpers.js";
 
@@ -187,7 +186,8 @@ approvalRoutes.post("/api/approvals/:id/decision", async (c) => {
       409,
     );
   }
-  if (status === "approved" && body.alwaysAllow && !requiresSecret) {
+  if (status === "approved" && body.alwaysAllow && !requiresSecret && !argsObj.settingsRevision &&
+      !INTERACTIVE_CHANGES.has(approval.toolName)) {
     const rawCommand =
       approval.toolName === "exec" &&
       approval.argumentsJson &&
@@ -204,12 +204,8 @@ approvalRoutes.post("/api/approvals/:id/decision", async (c) => {
   const decision: ApprovalDecision = {
     approved: status === "approved",
     reason: expired ? "approval_expired" : body.reason,
-    ...(status === "approved" && cleanedSecrets && Object.keys(cleanedSecrets).length > 0
-      ? { secretValues: cleanedSecrets }
-      : {}),
   };
-  const resolvedInMemory = approvalManager.resolve(id, decision);
-  let resolved = resolvedInMemory;
+  let resolved = approvalManager.resolve(id, decision);
   if (!resolved) {
     const [run] = await db
       .select({ leaseOwner: agentRuns.leaseOwner })
@@ -236,16 +232,7 @@ approvalRoutes.post("/api/approvals/:id/decision", async (c) => {
       }
     }
   }
-  // Only emit directly on the owning replica so a non-owning replica never
-  // injects a colliding seq: 1 or poisons getSinceAsync(runId).
-  if (resolvedInMemory) {
-    eventBus.append(approval.runId, {
-      type: "approval_resolved",
-      approvalId: id,
-      status,
-      decidedByUserId: user.id,
-    });
-  }
+  // The owning waiter emits the resolution once, after verifying the committed row.
   if (!resolved) {
     try {
       await enqueueApprovalResume(id);

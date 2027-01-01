@@ -1,8 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { and, desc, eq, isNull } from "drizzle-orm";
 import { db } from "../../db/index.js";
+import { getRedisClient, withRedisLock } from "../../infra/redis.js";
 import { channelConnections, type ChannelConnection } from "../../db/schema.js";
-import { decryptAtRest, encryptAtRest } from "../../lib/crypto.js";
+import { decryptAtRest, encryptAtRest, sha256Hex } from "../../lib/crypto.js";
 import { renderQrDataUri } from "../qr-svg.js";
 import type {
   AdapterStartContext,
@@ -160,7 +161,7 @@ function parseIlinkAttachments(item: Record<string, unknown>): InboundAttachment
 }
 
 export function parseIlinkInboundMessage(
-  rawItem: unknown,
+  rawItem: unknown, replayScope = "",
 ): ILinkInboundMessage | null {
   const item = asRecord(rawItem);
   const fromUserId = asString(item.from_user_id);
@@ -181,7 +182,7 @@ export function parseIlinkInboundMessage(
     asString(item.message_id) ||
     asString(item.client_id) ||
     asString(item.seq) ||
-    crypto.randomUUID();
+    sha256Hex(JSON.stringify([replayScope, item]));
   return {
     messageId: rawId,
     fromUserId,
@@ -197,8 +198,8 @@ export function parseIlinkUpdatesResponse(
   previousCursor: string,
 ): ILinkUpdatesResult {
   const messages: ILinkInboundMessage[] = [];
-  for (const raw of asArray(data.msgs)) {
-    const parsed = parseIlinkInboundMessage(raw);
+  for (const [index, raw] of asArray(data.msgs).entries()) {
+    const parsed = parseIlinkInboundMessage(raw, `${previousCursor}:${index}`);
     if (parsed) messages.push(parsed);
   }
   const nextBuf = asString(data.get_updates_buf);
@@ -452,26 +453,20 @@ export class WeChatILinkAdapter implements ChannelAdapter {
       }
       backoffMs = 2_000;
 
-      let lastContextToken =
-        getString(credentials, "last_context_token") || undefined;
-      for (const message of result.messages) {
-        if (message.contextToken) lastContextToken = message.contextToken;
-      }
-      const cursorChanged = result.getUpdatesBuf !== cursor;
-      const contextChanged =
-        lastContextToken !== (getString(credentials, "last_context_token") || undefined);
-      if (cursorChanged || contextChanged) {
-        cursor = result.getUpdatesBuf;
-        const patch: Record<string, unknown> = {
-          get_updates_buf: cursor,
-          ...(lastContextToken ? { last_context_token: lastContextToken } : {}),
-        };
-        const updated = await ctx.updateCredentials(patch);
-        credentials = { ...credentials, ...updated, ...patch };
-      }
-
+      const paired = getString(credentials, "ilink_user_id");
+      let context: ILinkInboundMessage | undefined;
       for (const message of result.messages) {
         await ctx.onEvent(ilinkMessageToEvent(message));
+        if (message.contextToken && (!paired || message.fromUserId === paired)) context = message;
+      }
+      const cursorChanged = result.getUpdatesBuf !== cursor;
+      if (cursorChanged || (context && (context.contextToken !== credentials.last_context_token
+          || context.fromUserId !== credentials.last_context_user_id))) {
+        credentials = await ctx.updateCredentials({
+          get_updates_buf: result.getUpdatesBuf,
+          ...(context ? { last_context_token: context.contextToken, last_context_user_id: context.fromUserId } : {}),
+        });
+        cursor = result.getUpdatesBuf;
       }
 
       if (result.messages.length === 0 && !cursorChanged) {
@@ -560,13 +555,19 @@ interface QrSessionRecord {
   sessionId: string;
   userId: string;
   qrcode: string;
-  qrcodeUrl: string;
-  qrcodeDataUri: string;
   expiresAt: number;
 }
 
+function qrKey(userId: string) {
+  return "ovo:channels:wechat:qr:" + sha256Hex(userId);
+}
+
+async function qrSessions(userId: string): Promise<QrSessionRecord[]> {
+  const value = await getRedisClient().get(qrKey(userId));
+  return value ? JSON.parse(decryptAtRest(value)) : [];
+}
+
 export class WeChatQrManager {
-  private readonly sessions = new Map<string, QrSessionRecord>();
   private readonly client: WeChatILinkClient;
   private readonly clock: () => number;
   private readonly ttlMs: number;
@@ -596,13 +597,11 @@ export class WeChatQrManager {
     const qrcodeDataUri = renderQrDataUri(qr.qrcodeImgContent);
     const sessionId = crypto.randomUUID();
     const expiresAtMs = this.clock() + this.ttlMs;
-    this.sessions.set(sessionId, {
-      sessionId,
-      userId,
-      qrcode: qr.qrcode,
-      qrcodeUrl: qr.qrcodeImgContent,
-      qrcodeDataUri,
-      expiresAt: expiresAtMs,
+    const key = qrKey(userId);
+    await withRedisLock(key + ":lock", async () => {
+      const active = (await qrSessions(userId)).filter(record => record.expiresAt > this.clock());
+      active.push({ sessionId, userId, qrcode: qr.qrcode, expiresAt: expiresAtMs });
+      await getRedisClient().set(key, encryptAtRest(JSON.stringify(active)), "PX", this.ttlMs);
     });
     return {
       sessionId,
@@ -620,22 +619,14 @@ export class WeChatQrManager {
     connectionId?: string;
     connection?: PersonalWechatConnectionSummary;
   }> {
-    const session = this.sessions.get(sessionId);
-    if (!session || session.userId !== userId) {
-      return { status: "not_found" };
-    }
-    if (this.clock() >= session.expiresAt) {
-      this.sessions.delete(sessionId);
-      return { status: "expired" };
-    }
+    const key = qrKey(userId);
+    const find = async () => (await qrSessions(userId)).find(s => s.sessionId === sessionId && s.userId === userId);
+    const session = await find();
+    if (!session) return { status: "not_found" };
+    if (this.clock() >= session.expiresAt) return { status: "expired" };
     const polled = await this.client.getQrcodeStatus(session.qrcode);
-    if (polled.status === "expired") {
-      this.sessions.delete(sessionId);
-      return { status: "expired" };
-    }
-    if (polled.status !== "confirmed" || !polled.botToken) {
-      return { status: polled.status };
-    }
+    if (polled.status !== "confirmed") return { status: polled.status };
+    if (!polled.botToken) throw new ILinkRequestError("Missing confirmation token");
     const credentials: Record<string, unknown> = {
       mode: "ilink",
       bot_token: polled.botToken,
@@ -646,27 +637,27 @@ export class WeChatQrManager {
       last_context_token: null,
       last_error: null,
     };
-    const row = await upsertPersonalWechatConnection(userId, credentials);
-    this.sessions.delete(sessionId);
-    return {
-      status: "confirmed",
-      connectionId: row.id,
-      connection: {
-        id: row.id,
-        channelType: "wechat_ilink",
-        name: row.name,
-        status: row.status,
-        configJson: row.configJson,
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
-      },
-    };
+    // Do not hold the lock during the provider's long poll. Deleting a
+    // connection while the poll is outstanding must invalidate its result.
+    return withRedisLock(key + ":lock", async () => {
+      const current = await find();
+      if (!current) return { status: "not_found" as const };
+      if (this.clock() >= current.expiresAt) return { status: "expired" as const };
+      const row = await upsertPersonalWechatConnection(userId, credentials);
+      await getRedisClient().del(key);
+      return {
+        status: "confirmed" as const, connectionId: row.id,
+        connection: {
+          id: row.id, channelType: "wechat_ilink" as const, name: row.name, status: row.status,
+          configJson: row.configJson, createdAt: row.createdAt, updatedAt: row.updatedAt,
+        },
+      };
+    }, { renew: true });
   }
 
-  clearSessionsForUser(userId: string): void {
-    for (const [id, session] of this.sessions.entries()) {
-      if (session.userId === userId) this.sessions.delete(id);
-    }
+  async clearSessionsForUser(userId: string): Promise<void> {
+    const key = qrKey(userId);
+    await withRedisLock(key + ":lock", () => getRedisClient().del(key));
   }
 }
 

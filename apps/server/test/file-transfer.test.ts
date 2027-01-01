@@ -49,25 +49,43 @@ describe("cross-device file_transfer & tickets", () => {
     expect(engine.evaluate({ mode: "build", toolName: "file_transfer" }).verdict).toBe("allow");
   });
 
-  it("handles server->server copy/move, server->device batch pull, device->server batch push, and device->device relay cleanup", async () => {
+  it("rejects an invalid source or destination before resolving devices or reading storage", async () => {
+    const storage = new InMemoryWorkspaceStorage();
+    const read = vi.spyOn(storage, "read");
+    const resolveDevice = vi.fn();
+    for (const bad of ["", " ", "server", "sandbox"]) {
+      for (const [src_device, dst_device] of [[bad, "cloud"], ["laptop", bad]]) {
+        await expect(executeFileTransfer(
+          { userId: "u1", runId: "r", workspacePrefix: "ws", storage },
+          { src_device, dst_device, src_path: "a", dst_path: "b" },
+          { resolveDevice },
+        )).rejects.toMatchObject({ code: "validation_error" });
+      }
+    }
+    expect(read).not.toHaveBeenCalled();
+    expect(resolveDevice).not.toHaveBeenCalled();
+  });
+
+  it("handles cloud->cloud copy/move, cloud->device batch pull, device->cloud batch push, and device->device relay cleanup", async () => {
     const storage = new InMemoryWorkspaceStorage();
     const prefix = "users/u1/workspace";
-    await storage.write(`${prefix}/skills/blender/SKILL.md`, "# Blender");
-    await storage.write(`${prefix}/skills/blender/scripts/run.py`, "print(42)");
+    await storage.write(`${prefix}/.ovo/skills/blender/SKILL.md`, "# Blender");
+    await storage.write(`${prefix}/.ovo/skills/blender/scripts/run.py`, "print(42)");
 
-    // 1. server -> server copy & move
+    // 1. cloud -> cloud copy & move
     const s2s = await executeFileTransfer(
       { userId: "u1", runId: "r1", workspacePrefix: prefix, storage },
-      { src_device: "server", src_path: "skills/blender", dst_device: "server", dst_path: "backup/blender" },
+      { src_device: "cloud", src_path: ".ovo/skills/blender", dst_device: "cloud", dst_path: "backup/blender" },
     );
     expect(s2s.transferredFiles).toBe(2);
+    expect(s2s).toMatchObject({ src_device: "cloud", dst_device: "cloud" });
     expect(await storage.exists(`${prefix}/backup/blender/scripts/run.py`)).toBe(true);
 
-    // 2. server -> device batched pull
+    // 2. cloud -> device batched pull
     const callDevice = vi.fn(async (_deviceId: string, tool: string, args: Record<string, unknown>) => {
       if (tool === "file_pull_batch") {
         const items = args.items as Array<{ relPath: string }>;
-        return { content: [{ type: "text", text: JSON.stringify({ transferredFiles: items.length, transferredBytes: 18 }) }] };
+        return { content: [{ type: "text", text: JSON.stringify({ transferredFiles: items.length, transferredBytes: _deviceId === "dev-a" ? 18 : 10 }) }] };
       }
       if (tool === "file_manifest") {
         return {
@@ -101,16 +119,16 @@ describe("cross-device file_transfer & tickets", () => {
 
     const s2d = await executeFileTransfer(
       { userId: "u1", runId: "r1", workspacePrefix: prefix, storage },
-      { src_device: "server", src_path: "skills/blender", dst_device: "laptop", dst_path: "./blender" },
+      { src_device: "cloud", src_path: ".ovo/skills/blender", dst_device: "laptop", dst_path: "./blender" },
       { callDevice, resolveDevice },
     );
     expect(s2d.transferredFiles).toBe(2);
     expect(callDevice).toHaveBeenCalledWith("dev-a", "file_pull_batch", expect.objectContaining({ kind: "dir" }));
 
-    // 3. device -> server batched push
+    // 3. device -> cloud batched push
     const d2s = await executeFileTransfer(
       { userId: "u1", runId: "r1", workspacePrefix: prefix, storage },
-      { src_device: "laptop", src_path: "./out", dst_device: "server", dst_path: "from-laptop" },
+      { src_device: "laptop", src_path: "./out", dst_device: "cloud", dst_path: "from-laptop" },
       { callDevice, resolveDevice },
     );
     expect(d2s.transferredFiles).toBe(1);
@@ -123,6 +141,7 @@ describe("cross-device file_transfer & tickets", () => {
       { callDevice, resolveDevice },
     );
     expect(d2d.transferredFiles).toBe(1);
+    expect(d2d.transferredBytes).toBe(10);
     const leftover = await storage.list("transfers/r1");
     expect(leftover).toHaveLength(0);
 
@@ -130,7 +149,7 @@ describe("cross-device file_transfer & tickets", () => {
     await expect(
       executeFileTransfer(
         { userId: "u1", runId: "r1", workspacePrefix: prefix, storage },
-        { src_device: "laptop", src_path: "./out", dst_device: "server", dst_path: "x", mode: "move" },
+        { src_device: "laptop", src_path: "./out", dst_device: "cloud", dst_path: "x", mode: "move" },
         { callDevice, resolveDevice },
       ),
     ).rejects.toThrow(/move/);
