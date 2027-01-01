@@ -142,7 +142,8 @@ helloovo/
   - `WorkTraceCard` rendered **above** error banner on failed turns; intermediate text visible alongside collapsible Thinking (`已思考` / `思考中`), synced to IM.
   - User message timestamps + user/agent-settable timezone.
   - **Automations**: Heartbeat = single big prompt + interval picker (`off / 30m / 1h / 2h / 6h`, no name field); Dream = built-in daily toggle + time picker + model selector (no raw cron / prompt / permission mode).
-  - **My computer** provides directory navigation, [folder sharing](FOLDER_SHARING.md), file preview, editing and one disk meter. Files, skills and the latest saved private environment share the same 2 GiB default limit.
+  - **My computer** opens at `~`. Its [personal directory view](../apps/web/src/components/workspace/homePaths.ts) presents the managed skills at `~/.ovo/skills` and opens the settings editor from `~/.ovo/settings.json`. The default sandbox mount and storage keys remain unchanged. **MCP & Skills** opens on the skill catalog. Each installed package links to its own folder.
+  - The file manager provides directory navigation, [folder sharing](FOLDER_SHARING.md), file preview, editing and one disk meter. Files, skills and the latest saved private environment share the same 2 GiB default limit.
   - **Chat** hosts a resizable [side panel](../apps/web/src/components/computer/ComputerPanel.tsx) for multiple independent terminal sessions, files, skill details, background tasks and the desktop Co-Browser. Overview also shows the current conversation’s working plan.
   - **Automations** separates heartbeat, schedules and webhook management from links to past run conversations. See `/automations?tab=history`.
   - **Usage**: token/cost heatmap (members can inspect usage).

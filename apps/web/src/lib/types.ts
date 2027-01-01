@@ -387,6 +387,7 @@ export interface Workspace {
 }
 
 export interface FileEntry {
+  shortcut?: "ovo" | "skills" | "settings";
   name: string;
   folderId?: string;
   etag?: string;

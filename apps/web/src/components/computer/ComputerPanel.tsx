@@ -10,6 +10,7 @@ import {
 import type { ComputerCommand, ComputerStatus, SubagentThread } from "@helloovo/shared";
 import { api, errorText } from "../../lib/api";
 import { useIsMobile, useClickOutside } from "../../lib/hooks";
+import { homePath, SKILLS_PAGE } from "../workspace/homePaths";
 import { runLabel } from "../../lib/runLabels";
 import { useI18n } from "../../lib/i18n";
 import { formatDateTime } from "../../lib/format";
@@ -54,8 +55,8 @@ function SkillView({ id }: { id: string }) {
   if (!skill.data) return <PanelLoading failed={skill.isError} />;
   return <article className="min-h-0 flex-1 overflow-auto px-5 py-4">
     <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
-      <code className="break-all text-xs text-muted">{skill.data.path}</code>
-      <Link className="text-xs text-accent" to="/mcp">{t("panel.manageSkills")}</Link>
+      <code className="break-all text-xs text-muted">{skill.data.path && homePath(skill.data.path)}</code>
+      <Link className="text-xs text-accent" to={SKILLS_PAGE}>{t("panel.manageSkills")}</Link>
     </div>
     <DeferredMarkdown content={skill.data.body ?? skill.data.content ?? ""} />
   </article>;

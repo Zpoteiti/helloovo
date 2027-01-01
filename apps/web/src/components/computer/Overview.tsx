@@ -7,6 +7,7 @@ import {
 import { api } from "../../lib/api";
 import { useClickOutside } from "../../lib/hooks";
 import { useI18n } from "../../lib/i18n";
+import { skillLabel } from "../../lib/skills";
 import type { TodoItem } from "../../lib/types";
 import { cn, Spinner } from "../ui";
 import { TodoListBody, summarizeTodos } from "../chat/TodoPanel";
@@ -36,7 +37,8 @@ export function ComputerActions({ todos }: { todos?: readonly TodoItem[] | null 
   const client = useQueryClient();
   const tasks = useComputerTasks();
   const skills = useQuery({ queryKey: ["skills"], queryFn: api.getSkills, enabled: open, staleTime: 30_000 });
-  const enabled = (skills.data ?? []).filter(item => item.enabled !== false && item.id && item.builtinStatus !== "deleted");
+  const enabled = (skills.data ?? []).filter(item => item.enabled !== false && item.id && item.builtinStatus !== "deleted")
+    .map(item => ({ id: item.id, ...skillLabel(item, t) }));
   const launch = (fn: () => void) => { close(); fn(); };
   const terminal = () => launch(panel.toggleTerminal);
   const progress = summarizeTodos(todos ?? []);
@@ -86,7 +88,7 @@ export function ComputerActions({ todos }: { todos?: readonly TodoItem[] | null 
                 onClick={() => launch(() => panel.show({ kind: "skill", id: skill.id!, name: skill.name }))}>{skill.name}</button>
             </li>)}
           </ul>
-          {!enabled.length && <div className="px-2.5 py-2 text-xs text-faint">{skills.isLoading ? <Spinner /> : t("panel.noSkills")}</div>}
+          {!enabled.length && <div className="px-2.5 py-2 text-xs text-faint">{skills.isLoading ? <Spinner /> : t(skills.isError ? "common.networkError" : "panel.noSkills")}</div>}
         </Section>
         {(["running", "past"] as const).map(key => <Section key={key} label={t(key === "running" ? "panel.running" : "panel.history")}
           icon={key === "running" ? <Activity /> : <Clock3 />} count={tasks.loading ? undefined : tasks[key].length}>

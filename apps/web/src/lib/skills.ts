@@ -61,6 +61,22 @@ export const BUILTIN_SKILL_DEFS: BuiltinSkillDef[] = [
   },
 ];
 
+// Skill frontmatter is written for model discovery. Use concise translated
+// copy on cards only while the package still matches its official version.
+const officialSkills = new Map<string, Pick<BuiltinSkillDef, "nameKey" | "descKey">>([
+  ...BUILTIN_SKILL_DEFS.map(def => [def.id, def] as const),
+  ["self-config", { nameKey: "mcp.selfName", descKey: "mcp.selfDesc" }],
+  ["configure-models", { nameKey: "mcp.modelsName", descKey: "mcp.modelsDesc" }],
+  ["daily-brief", { nameKey: "mcp.briefName", descKey: "mcp.briefDesc" }],
+  ["pair-client", { nameKey: "mcp.pairName", descKey: "mcp.pairDesc" }],
+]);
+
+export function skillLabel(skill: Skill, t: (key: TranslationKey) => string): Pick<Skill, "name" | "description"> {
+  const def = skill.source === "builtin" && (skill.builtinStatus === "official" || skill.builtinStatus === "deleted")
+    && skill.id && officialSkills.get(skill.id);
+  return def ? { name: t(def.nameKey), description: t(def.descKey) } : skill;
+}
+
 export function buildBuiltinSkills(
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string,
 ): Skill[] {
