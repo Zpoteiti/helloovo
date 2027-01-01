@@ -125,6 +125,15 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
   const discover = useQuery({
     queryKey: ["skills"], queryFn: api.getSkills, staleTime: 60_000, enabled: active && skillPath, retry: false,
   });
+  useEffect(() => {
+    // First discovery can install built-ins after the meter has already loaded.
+    // Reuse newer readings when the user moves between packages.
+    const queryKey = ["computer", userId, "usage"];
+    const usage = client.getQueryState(queryKey);
+    if (active && usage?.dataUpdatedAt && usage.dataUpdatedAt < discover.dataUpdatedAt && !usage.isInvalidated) {
+      void client.invalidateQueries({ queryKey });
+    }
+  }, [active, client, discover.dataUpdatedAt, userId]);
   const files = useQuery({
     queryKey: ["files", place?.id, path], queryFn: ({ signal }) => api.listFiles(place!.id, path, "", signal),
     enabled: Boolean(place) && active && !(skillPath && discover.isLoading), retry: false, gcTime: place?.folder ? 0 : 60_000,
