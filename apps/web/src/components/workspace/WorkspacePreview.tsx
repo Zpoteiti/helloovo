@@ -5,6 +5,7 @@ import { api, ApiError, errorText } from "../../lib/api";
 import { formatBytes, formatDateTime, isImageName } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import type { FileEntry } from "../../lib/types";
+import { homePath, inSkills } from "./homePaths";
 import { Button, CopyButton, InlineAlert, Modal, Spinner } from "../ui";
 
 const INLINE_IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp"]);
@@ -16,6 +17,7 @@ function getExtLower(name: string): string {
 
 export function WorkspacePreview({
   workspaceId,
+  personal = false,
   file,
   readOnly,
   onClose,
@@ -26,6 +28,7 @@ export function WorkspacePreview({
   escapeDisabled = false,
 }: {
   workspaceId: string;
+  personal?: boolean;
   file: FileEntry;
   readOnly: boolean;
   onClose: () => void;
@@ -86,7 +89,7 @@ export function WorkspacePreview({
       const result = await api.putFileContent(workspaceId, name, draft.text, "text/plain", copy ? null : draft.version);
       if (!copy) client.setQueryData(["fileContent", workspaceId, file.path], { content: draft.text, etag: result.etag });
       setDraft(undefined); setConflict(false);
-      for (const key of ["files", "fileContent", "computer"]) void client.invalidateQueries({ queryKey: [key] });
+      for (const key of ["files", "fileContent", "computer", ...(personal && inSkills(file.path) ? ["skills"] : [])]) void client.invalidateQueries({ queryKey: [key] });
     } catch (err) {
       if (err instanceof ApiError && err.status === 412) {
         setConflict(true); setError(t("computer.fileChanged"));
@@ -121,7 +124,7 @@ export function WorkspacePreview({
         </span>
         <div className="min-w-0 flex-1">
           <p className="truncate text-sm font-semibold text-text">{file.name}</p>
-          {file.path !== file.name && <p className="truncate font-mono text-[10px] text-faint">{file.path}</p>}
+          {file.path !== file.name && <p className="truncate font-mono text-[10px] text-faint">{personal ? homePath(file.path) : file.path}</p>}
         </div>
         {!isInlineImage && !isPdf && !previewBinary && previewQuery.data?.content ? (
           <CopyButton text={previewQuery.data.content} />

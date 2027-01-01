@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { FolderPathSchema } from "@helloovo/shared";
 import { useQuery } from "@tanstack/react-query";
+import { homeDestination, homePath, protectedName } from "./homePaths";
 import { api, ApiError, errorText } from "../../lib/api";
 import { useI18n } from "../../lib/i18n";
 import type { FileEntry, Workspace } from "../../lib/types";
@@ -23,8 +24,10 @@ export function FileDialog({ action, onClose, onSaved }: {
 }) {
   const { t } = useI18n();
   const { type, item, place, path } = action;
-  const [value, setValue] = useState(type === "move" ? item?.path ?? "" :
-    type === "link" ? place.folder?.entryPath ?? place.name : "");
+  const movingHome = type === "move" && place.isDefault;
+  const origin = type === "move" ? item?.path : type === "link" ? place.folder?.entryPath : undefined;
+  const [value, setValue] = useState(origin ? movingHome || type === "link" ? homePath(origin) : origin :
+    type === "link" ? place.name : "");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const folder = useQuery({
@@ -43,13 +46,14 @@ export function FileDialog({ action, onClose, onSaved }: {
       resourceId={type === "share" ? folder.data!.id : place.id} resourceName={item?.name ?? place.name}
       onSaved={() => onSaved(t("computer.shareSaved"))} />;
   }
-  const name = value.trim();
+  const name = movingHome || type === "link" ? homeDestination(value.trim()) : value.trim();
   const newItem = type === "newFile" || type === "newFolder";
   const fullName = (newItem && path ? path + "/" : "") + name;
   const isFolder = item?.type === "folder";
   const destructive = type === "delete" || type === "deleteDrive";
   const needsName = newItem || type === "link" || type === "move";
-  const valid = !needsName || (FolderPathSchema.safeParse(fullName).success && (!newItem || !name.includes("/")) &&
+  const reserved = needsName && (type === "link" || place.isDefault) && protectedName(fullName);
+  const valid = !needsName || (!reserved && FolderPathSchema.safeParse(fullName).success && (!newItem || !name.includes("/")) &&
     (type !== "move" || name !== item?.path) && (type !== "link" || name !== place.folder?.entryPath));
   const labels = {
     newFile: [t("computer.newFile"), t("computer.filename")],
@@ -102,7 +106,8 @@ export function FileDialog({ action, onClose, onSaved }: {
         <Input value={value} autoFocus autoComplete="off" disabled={busy} onChange={e => setValue(e.target.value)}
           placeholder={type === "link" ? t("computer.locationExample") : field} />
       </Field>
-      {type === "link" && <p className="mt-2 break-all text-xs text-muted">{t("computer.myFiles")} / {name}</p>}
+      {reserved && <p role="alert" className="mt-2 text-xs text-warning">{t("computer.reserved")}</p>}
+      {type === "link" && <p className="mt-2 break-all text-xs text-muted">{homePath(name)}</p>}
     </form>}
     {error && <InlineAlert tone="error">{error}</InlineAlert>}
   </Modal>;

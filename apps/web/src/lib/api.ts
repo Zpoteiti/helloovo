@@ -655,13 +655,7 @@ export const api = {
     request<{ ok: boolean }>(`/api/mcp/servers/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
-  getSkills: async (): Promise<Skill[]> => {
-    try {
-      return await getList<Skill>("/api/skills", ["skills"]);
-    } catch {
-      return [];
-    }
-  },
+  getSkills: () => getList<Skill>("/api/skills", ["skills"]),
   createSkill: (input: {
     name: string;
     description: string;

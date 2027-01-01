@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft, ArrowRight, ArrowUp, ArrowRightLeft, ArrowUpDown, ChevronLeft, ChevronRight, FilePlus2, Folder, FolderPlus, FolderSymlink, FolderUp, Grid2X2,
-  HardDrive, Link2Off, List, Monitor, Plus, RefreshCw, Search, Share2, Sparkles, Trash2, Upload, Users,
+  Home, Link2Off, BookOpen, List, Monitor, Plus, RefreshCw, Search, Share2, Sparkles, Trash2, Upload, Users,
 } from "lucide-react";
 import { api, ApiError, errorText } from "../lib/api";
 import { useAuth } from "../lib/auth";
@@ -19,13 +20,16 @@ import {
   DEFAULT_WORKSPACE_SORT, isSharedWorkspace, sortWorkspaceEntries, toggleWorkspaceSort, type WorkspaceSortField,
 } from "../components/workspace/workspaceHelpers";
 
+import { OVO, SKILLS_PAGE, homeEntries, inSkills, initialDirectory, protectedName, skillsLink } from "../components/workspace/homePaths";
+
 const home = { id: "", path: "" };
 const shared = { id: "shared", path: "" };
 type Location = typeof home & { entryPath?: string };
 
 export function WorkspacePage() {
   const { me } = useAuth();
-  return me ? <MyComputer key={me.user.id} userId={me.user.id} /> : null;
+  const route = useLocation();
+  return me ? <MyComputer key={me.user.id + (route.state?.explorerKey ?? route.key)} userId={me.user.id} /> : null;
 }
 
 function diskSize(bytes: number) {
@@ -69,12 +73,16 @@ function MyComputer({ userId }: { userId: string }) {
 }
 
 const PAGE_SIZE = 200;
+const toolButton = "@2xl:w-auto @2xl:gap-1.5 @2xl:px-3 @2xl:text-xs";
 
 export function ComputerFiles({ userId, compact = false, active = true }: { userId: string; compact?: boolean; active?: boolean }) {
   const { t } = useI18n();
   const client = useQueryClient();
-  const [trail, setTrail] = useState<Location[]>([home]);
-  const [cursor, setCursor] = useState(0);
+  const navigate = useNavigate();
+  const route = useLocation();
+  const [params] = useSearchParams();
+  const [trail, setTrail] = useState<Location[]>(() => initialDirectory(compact ? null : params.get("path")).map(path => ({ id: "", path })));
+  const [cursor, setCursor] = useState(trail.length - 1);
   const location: Location = trail[cursor] ?? home;
   const [treeOpen, setTreeOpen] = useState(true);
   const [wide, setWide] = useState(false);
@@ -106,22 +114,42 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
   const place = location.id ? places.find(item => item.id === location.id) : mine;
   const owns = Boolean(place && !place.folder && place.ownerUserId === userId);
   const hasDrive = owns && place && !place.isDefault;
-  const readOnly = !place || Boolean(place.readOnly || place.role === "viewer");
-  const canCreateFolder = owns || (!readOnly && Boolean(place?.folder));
+  const personal = Boolean(place?.isDefault && owns);
+  const atOvo = personal && location.path === OVO;
+  const skillPath = personal && inSkills(location.path);
+  const readOnly = atOvo || !place || Boolean(place.readOnly || place.role === "viewer");
+  const canCreateFolder = !readOnly && (owns || Boolean(place?.folder));
   const alias = location.entryPath && location.entryPath === place?.folder?.entryPath ? location.entryPath : null;
   const { path } = location;
+  // Skill discovery provisions built-ins on a new account. Let it finish before listing packages.
+  const discover = useQuery({
+    queryKey: ["skills"], queryFn: api.getSkills, staleTime: 60_000, enabled: active && skillPath, retry: false,
+  });
+  useEffect(() => {
+    // First discovery can install built-ins after the meter has already loaded.
+    // Reuse newer readings when the user moves between packages.
+    const queryKey = ["computer", userId, "usage"];
+    const usage = client.getQueryState(queryKey);
+    if (active && usage?.dataUpdatedAt && usage.dataUpdatedAt < discover.dataUpdatedAt && !usage.isInvalidated) {
+      void client.invalidateQueries({ queryKey });
+    }
+  }, [active, client, discover.dataUpdatedAt, userId]);
   const files = useQuery({
     queryKey: ["files", place?.id, path], queryFn: ({ signal }) => api.listFiles(place!.id, path, "", signal),
-    enabled: Boolean(place) && active, retry: false, gcTime: place?.folder ? 0 : 60_000,
+    enabled: Boolean(place) && active && !(skillPath && discover.isLoading), retry: false, gcTime: place?.folder ? 0 : 60_000,
     refetchInterval: place && !owns ? state => (state.state.data?.length ?? 0) >= 999 ? 60_000 : 20_000 : false,
   });
   const roots = useQuery({
     queryKey: ["files", mine?.id, ""], queryFn: ({ signal }) => api.listFiles(mine!.id, "", "", signal),
-    enabled: Boolean(mine) && wide && treeOpen, retry: false, staleTime: 60_000,
+    enabled: Boolean(mine) && wide && active && treeOpen, retry: false, staleTime: 60_000,
   });
+  const existingLabel = t("computer.stored");
+  const folders = useMemo(() => homeEntries(roots.data ?? [], "", existingLabel)
+    .filter(file => file.type === "folder"), [roots.data, existingLabel]);
   const entries = useMemo(() => sortWorkspaceEntries(isShared ? incoming.map(p => ({
     name: p.name, path: p.id, folderId: p.id, type: "folder", updatedAt: p.updatedAt,
-  })) : files.data ?? [], filter, sort), [isShared, incoming, files.data, filter, sort]);
+  })) : personal ? homeEntries(files.data ?? [], path, existingLabel) : files.data ?? [], filter, sort),
+  [isShared, incoming, personal, path, existingLabel, files.data, filter, sort]);
   const pages = Math.ceil(entries.length / PAGE_SIZE);
   const currentPage = Math.max(0, Math.min(page, pages - 1));
   const visible = entries.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE);
@@ -132,15 +160,26 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
     if (active && (document.activeElement === document.body || explorer.current?.contains(document.activeElement))) {
       explorer.current?.focus({ preventScroll: true });
     }
-    setSelected(null); setDialog(undefined); setFilter(""); setNotice(""); setError("");
+    setSelected(null); setDialog(undefined); setFilter(""); setNotice(""); setError(""); setMini(false);
+  };
+  // Replace only the managed directory link. Explorer Back/Forward keeps its own
+  // history and private filenames never become part of a shareable URL.
+  const syncDirectory = (next: Location) => {
+    if (compact) return;
+    const url = next.id ? "/workspace" : next.path === OVO ? "/workspace?path=~/.ovo"
+      : inSkills(next.path) ? skillsLink(next.path.split("/")[1]) : "/workspace";
+    if (url === route.pathname + route.search) return;
+    navigate(url, { replace: true, state: { explorerKey: route.state?.explorerKey ?? route.key } });
   };
   const travel = (index: number) => {
-    if (index < 0 || index >= trail.length) return;
-    resetView(); setCursor(index);
+    const next = trail[index];
+    if (!next) return;
+    resetView(); syncDirectory(next); setCursor(index);
   };
   const visit = (next: Location) => {
     resetView();
     if (location.id === next.id && location.path === next.path && location.entryPath === next.entryPath) return;
+    syncDirectory(next);
     const nextTrail = [...trail.slice(0, cursor + 1), next].slice(-100);
     setTrail(nextTrail); setCursor(nextTrail.length - 1);
   };
@@ -157,7 +196,7 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
     }
   }, [files.error, files.isError, client]);
   const refresh = () => {
-    for (const key of ["workspaces", "files", "fileContent", "computer"]) void client.invalidateQueries({ queryKey: [key] });
+    for (const key of ["workspaces", "files", "fileContent", "computer", ...(skillPath ? ["skills"] : [])]) void client.invalidateQueries({ queryKey: [key] });
   };
   const upload = async (list: FileList) => {
     if (!place || readOnly || uploading) return;
@@ -168,6 +207,7 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
       let done = 0;
       for (const file of uploadList) {
         const target = path ? path + "/" + file.name : file.name;
+        if (personal && protectedName(target)) throw new Error(t("computer.reserved"));
         const existing = files.data?.find(f => f.path === target && f.type === "file");
         if (existing && !window.confirm(t("computer.replaced", { name: file.name }))) continue;
         await api.putFileContent(place.id, target, file, file.type || "application/octet-stream", existing?.etag ?? null);
@@ -179,11 +219,13 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
     } finally { setUploading(false); refresh(); }
   };
   const open = (entry: FileEntry) => {
+    if (entry.shortcut === "settings") { navigate("/settings?tab=json"); return; }
     if (entry.folderId) visit({ id: entry.folderId, path: "", entryPath: place?.isDefault ? entry.path : undefined });
     else if (entry.type === "folder") visit({ ...location, path: entry.path });
     else setSelected(entry);
   };
   const act = (type: FileAction, item: FileEntry) => {
+    if (item.shortcut) return;
     if (type === "ask") { setSelected(item); setMini(true); return; }
     const target = item.folderId ? places.find(p => p.id === item.folderId) : place;
     if (target) setDialog({ type, place: target, item, path });
@@ -197,8 +239,9 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
     setDialog(undefined); setError(""); setNotice(message); refresh();
   };
   const breadcrumbs: { label: string; to: Location }[] = [];
-  if (!place || (!owns && !alias)) breadcrumbs.push({ label: t("computer.shared"), to: shared });
-  if (place?.isDefault || alias) breadcrumbs.push({ label: t("computer.myFiles"), to: home });
+  if (!location.id || place?.isDefault || alias) breadcrumbs.push({ label: "~", to: home });
+  else if (!owns) breadcrumbs.push({ label: t("computer.shared"), to: shared });
+  if (skillPath || alias && inSkills(alias)) breadcrumbs.push({ label: OVO, to: { id: "", path: OVO } });
   if (alias) {
     const parents = alias.split("/").slice(0, -1);
     parents.forEach((label, i) => breadcrumbs.push({ label, to: { id: "", path: parents.slice(0, i + 1).join("/") } }));
@@ -208,7 +251,7 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
   });
   const parts = path.split("/").filter(Boolean);
   parts.forEach((label, i) => breadcrumbs.push({ label, to: { ...location, path: parts.slice(0, i + 1).join("/") } }));
-  const current = place?.isDefault || alias ? "" : owns ? place?.id : shared.id;
+  const current = !location.id || place?.isDefault || alias ? "" : owns ? place?.id : shared.id;
   const choose = (id: string, label: string, icon: ReactNode) => (
     <button type="button" key={id} aria-pressed={current === id} onClick={() => visit({ id, path: "" })}
       className={cn("inline-flex min-w-0 shrink-0 cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-[13px] font-medium [&>svg]:shrink-0",
@@ -229,7 +272,7 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
       {iconButton(t("transfer.action"), <ArrowRightLeft className="size-4" />, () => start("transfer"))}
       {iconButton(t("workspace.deleteWorkspace"), <Trash2 className="size-4" />, () => start("deleteDrive"))}
     </>}
-    {path && owns && iconButton(t("computer.share"), <Share2 className="size-4" />,
+    {path && owns && !(personal && protectedName(path)) && iconButton(t("computer.share"), <Share2 className="size-4" />,
       () => act("share", { name: parts.at(-1)!, path, type: "folder" }))}
   </>;
   const up = breadcrumbs.at(-2);
@@ -241,22 +284,23 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
   const locationsNav = <nav inert={compact && Boolean(selected)} aria-label={t("workspace.selectWorkspace")}
     className={cn("no-scrollbar flex min-w-0 shrink-0 gap-1 overflow-x-auto border-b border-border p-2",
       !compact && "@3xl:w-48 @3xl:flex-col @3xl:overflow-y-auto @3xl:border-r @3xl:border-b-0 @3xl:bg-surface/30 @3xl:py-3")}>
-    {choose("", t("computer.myFiles"), <HardDrive className="size-4" />)}
-    {wide && roots.data?.some(file => file.type === "folder") && <div className="hidden @3xl:block">
+    {choose("", t("computer.myFiles"), <Home className="size-4" />)}
+    {wide && mine && folders.length > 0 && <div className="hidden @3xl:block">
       <button type="button" aria-expanded={treeOpen} onClick={() => setTreeOpen(!treeOpen)}
         className="flex w-full cursor-pointer items-center gap-1.5 px-2 py-1.5 text-xs text-muted hover:text-text">
         <ChevronRight className={cn("size-3.5", treeOpen && "rotate-90")} />{t("computer.folders")}
       </button>
       {treeOpen && <div className="mb-1 ml-3 border-l border-border pl-1.5">
-        {roots.data.filter(file => file.type === "folder").map(file => {
+        {folders.map(file => {
           const linked = Boolean(file.folderId);
           const Icon = linked ? FolderSymlink : Folder;
-          const active = (linked ? alias === file.path : place?.isDefault && (path === file.path || path.startsWith(file.path + "/")));
+          const active = linked ? alias === file.path : personal && (path === file.path ||
+            path.startsWith(file.path + "/") || (file.shortcut === "ovo" && skillPath));
           return <button key={file.path} type="button" title={file.name} aria-pressed={Boolean(active)}
             className={cn("flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-[13px] hover:bg-surface2",
               active ? "bg-surface2 text-text" : "text-muted")}
             onClick={() => visit(linked ? { id: file.folderId!, path: "", entryPath: file.path } : { id: "", path: file.path })}>
-            <Icon className={cn("size-4 shrink-0", linked ? "text-accent" : "fill-amber-400/20 text-amber-500 dark:text-amber-400")} />
+            <Icon className={cn("size-4 shrink-0", linked || file.shortcut ? "text-accent" : "fill-amber-400/20 text-amber-500 dark:text-amber-400")} />
             <span className="truncate">{file.name}</span>
           </button>;
         })}
@@ -289,7 +333,7 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
       <nav key={JSON.stringify(location)} className="no-scrollbar ml-1 flex h-9 min-w-24 flex-1 items-center gap-1 overflow-x-auto rounded-lg border border-border bg-bg px-2 text-[13px]"
         aria-label={t("computer.files")} ref={crumbBar}>
         {breadcrumbs.map(({ label, to }, i) => <span key={i} className="inline-flex shrink-0 items-center gap-1">
-          {i > 0 ? <ChevronRight className="size-3.5 text-faint" /> : <Folder className="size-4 text-accent" />}
+          {i > 0 ? <ChevronRight className="size-3.5 text-faint" /> : label === "~" ? <Home className="size-4 text-accent" /> : <Folder className="size-4 text-accent" />}
           <button className={cn("max-w-52 cursor-pointer truncate rounded-md px-1 py-1 hover:bg-surface2", i === breadcrumbs.length - 1 && "font-medium text-text")}
             onClick={() => visit(to)}>{label}</button>
         </span>)}
@@ -302,19 +346,23 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
     </div>
     <div inert={compact && Boolean(selected)} className="no-scrollbar flex min-w-0 shrink-0 items-center gap-1 overflow-x-auto border-b border-border px-2 py-1.5 text-muted @xl:px-4">
       {place && !readOnly && <>
-        {canCreateFolder && <Button variant="ghost" size="sm" title={t("workspace.newFolder")} aria-label={t("workspace.newFolder")} onClick={() => start("newFolder")}>
-          <FolderPlus className="size-4 text-accent" /><span className="hidden @md:inline">{t("workspace.newFolder")}</span>
+        {canCreateFolder && <Button variant="ghost" size="iconSm" className={toolButton} title={t("workspace.newFolder")} aria-label={t("workspace.newFolder")} onClick={() => start("newFolder")}>
+          <FolderPlus className="size-4 text-accent" /><span className="hidden @2xl:inline">{t("workspace.newFolder")}</span>
         </Button>}
-        <Button variant="ghost" size="sm" title={t("computer.newFile")} aria-label={t("computer.newFile")} onClick={() => start("newFile")}>
-          <FilePlus2 className="size-4" /><span className="hidden @md:inline">{t("computer.newFile")}</span>
+        <Button variant="ghost" size="iconSm" className={toolButton} title={t("computer.newFile")} aria-label={t("computer.newFile")} onClick={() => start("newFile")}>
+          <FilePlus2 className="size-4" /><span className="hidden @2xl:inline">{t("computer.newFile")}</span>
         </Button>
-        <Button variant="ghost" size="sm" title={t("workspace.upload")} aria-label={t("workspace.upload")} disabled={uploading} onClick={() => chooser.current?.click()}>
-          {uploading ? <Spinner className="size-4" /> : <Upload className="size-4" />}<span className="hidden @sm:inline">{t("workspace.upload")}</span>
+        <Button variant="ghost" size="iconSm" className={toolButton} title={t("workspace.upload")} aria-label={t("workspace.upload")} disabled={uploading} onClick={() => chooser.current?.click()}>
+          {uploading ? <Spinner className="size-4" /> : <Upload className="size-4" />}<span className="hidden @2xl:inline">{t("workspace.upload")}</span>
         </Button>
       </>}
       {actions}
+      {(atOvo || skillPath) && <Link to={SKILLS_PAGE} aria-label={t("panel.manageSkills")} title={t("panel.manageSkills")}
+        className="flex shrink-0 items-center gap-2 rounded-lg p-2 text-xs text-accent hover:bg-surface2">
+        <BookOpen className="size-4" /><span className={atOvo ? "" : "hidden @md:inline"}>{t("panel.manageSkills")}</span>
+      </Link>}
       <span className="ml-auto" />
-      {place && !compact && iconButton(t("workspace.askOvo"), <Sparkles className="size-4 text-accent" />, () => setMini(!miniOpen))}
+      {place && !atOvo && !compact && iconButton(t("workspace.askOvo"), <Sparkles className="size-4 text-accent" />, () => setMini(!miniOpen))}
         <label className="relative grid size-8 shrink-0 place-items-center rounded-lg hover:bg-surface2">
           <ArrowUpDown className="size-3.5" />
           <select className="absolute inset-0 w-full cursor-pointer opacity-0" aria-label={t("workspace.sortBy")}
@@ -345,11 +393,16 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
           {place.folder.entryPath ? t("computer.moveLink") : t("computer.addLink")}
         </button>}
       </div>}
+      {skillPath && discover.isError && <div className="px-4 pt-3">
+        <InlineAlert tone="warning">{t("computer.discoveryFailed")}{" "}
+          <button type="button" className="underline" onClick={refresh}>{t("common.retry")}</button>
+        </InlineAlert>
+      </div>}
       {(error || notice) && <div className="px-4 pt-3">
         <InlineAlert tone={error ? "error" : "success"}>{error || notice}</InlineAlert>
       </div>}
       <div className="min-h-0 flex-1 overflow-auto" key={JSON.stringify([location.id, path, currentPage, sort.field, sort.dir])}>
-        {locations.isLoading || (place && files.isLoading) ? <div className="grid h-full place-items-center"><Spinner /></div>
+        {locations.isLoading || (skillPath && discover.isLoading) || (place && files.isLoading) ? <div className="grid h-full place-items-center"><Spinner /></div>
           : locations.isError || files.isError || (!place && !isShared) ? <div className="p-5"><InlineAlert tone="error">
             {t("workspace.fileLoadError")} <button type="button" className="underline" onClick={refresh}>{t("common.retry")}</button>
           </InlineAlert></div>
@@ -358,7 +411,7 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
             description={filter || (readOnly && !isShared) ? undefined : isShared ? t("computer.emptySharedHint") : t("workspace.emptyHint")}
             action={filter ? <Button size="sm" onClick={() => setFilter("")}>{t("workspace.clearFilter")}</Button> :
               canCreateFolder && <Button size="sm" onClick={() => start("newFolder")}><Plus className="size-4" />{t("workspace.newFolder")}</Button>} />
-          : <WorkspaceFileList key={place?.id} place={place} places={places} entries={visible} owns={owns} grid={grid} selectedPath={selected?.path}
+          : <WorkspaceFileList key={place?.id} place={place} readOnly={readOnly} places={places} entries={visible} owns={owns} grid={grid} selectedPath={selected?.path}
             canAsk={!compact} sort={sort} onSort={sortBy} onOpen={open} onAction={act} />}
       </div>
       <div className="flex shrink-0 items-center justify-between gap-4 border-t border-border px-4 py-2.5 text-xs text-faint">
@@ -375,10 +428,10 @@ export function ComputerFiles({ userId, compact = false, active = true }: { user
         {t("workspace.dropHere")}
       </div>}
     </div>
-    {selected && place && !miniOpen && <WorkspacePreview key={place.id + "/" + selected.path} file={selected} workspaceId={place.id}
+    {selected && place && !miniOpen && <WorkspacePreview key={place.id + "/" + selected.path} file={selected} workspaceId={place.id} personal={personal}
       readOnly={readOnly} onClose={() => setSelected(null)} onDelete={entry => act("delete", entry)}
       compact={compact} onAskOvo={compact ? undefined : entry => act("ask", entry)} deleting={false} escapeDisabled={!active || Boolean(dialog)} />}
-    {!compact && place && <WorkspaceMiniChat key={place.id} workspace={place} activeFile={selected} collapsed={!miniOpen} onToggle={() => setMini(!miniOpen)} />}
+    {!compact && !atOvo && place && <WorkspaceMiniChat key={place.id} workspace={place} activeFile={selected} collapsed={!miniOpen} onToggle={() => setMini(!miniOpen)} />}
     </div>
     {dialog && <FileDialog action={dialog} onClose={() => setDialog(undefined)} onSaved={saved} />}
   </div>;

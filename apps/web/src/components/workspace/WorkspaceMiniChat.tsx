@@ -1,3 +1,4 @@
+import { homePath } from "./homePaths";
 import { isEnter } from "../../lib/keyboard";
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
@@ -58,8 +59,8 @@ export function WorkspaceMiniChat({
 
   const workspaceName = workspace?.isDefault ? t("computer.myFiles") : workspace?.name || t("workspace.personal");
   const contextTag = t("workspace.miniChatTag", {
-    workspace: workspaceName,
-    file: activeFile ? ` / ${activeFile.path}` : ` / ${t("workspace.noFile")}`,
+    workspace: activeFile && workspace?.isDefault ? homePath(activeFile.path) : workspaceName,
+    file: activeFile && workspace?.isDefault ? "" : " / " + (activeFile?.path || t("workspace.noFile")),
   });
 
   const updateLast = (updater: (message: MiniMessage) => MiniMessage) => {

@@ -45,7 +45,11 @@ export async function panelFixture() {
     }
     const route = pathname.slice(5);
     const directory = searchParams.get("path");
-    const entries = directory ? listing(["Forecast.md", "Results.csv", "Drafts"], directory + "/") : listing(docs);
+    const folders = new Map([
+      [".ovo", []], ["skills", ["guide", ".index.json", ".builtin-manifest.json"]],
+      ["skills/guide", ["SKILL.md", "templates"]], ["skills/guide/templates", ["weekly.txt"]],
+    ]);
+    const entries = directory ? listing(folders.get(directory) ?? ["Forecast.md", "Results.csv", "Drafts"], directory + "/") : listing(docs);
     const user = { id: "qa", name: "Test User" };
     const all = {
       me: { user, hasAnyModel: true, timezone: "Etc/UTC" },
@@ -61,7 +65,9 @@ export async function panelFixture() {
       "devices/pairing-codes": { code: null },
       devices: { devices: [] }, organizations: { organizations: [] }, "voice/models": { models: [] },
       "approvals/saved": { savedApprovals: [] },
-      skills: { skills: [{ id: "guide", name: "Reporting", description: "Write reports", enabled: true },
+      "me/settings": { language: "en", managedOrganizations: [], providers: [] },
+      "mcp/servers": { servers: [] },
+      skills: { skills: [{ id: "guide", name: "Reporting", description: "Write reports", enabled: true, source: "user", supportingFileCount: 1 },
         { id: "archived", name: "Old skill", enabled: false }] },
       "skills/guide": { id: "guide", name: "Reporting", path: "skills/guide/SKILL.md", body: "# Reporting guide\n\nUse the latest workbook." },
       computer: { state: "warm", idleSeconds: 300, terminals: [...sessions.values()], tasks,
@@ -71,7 +77,7 @@ export async function panelFixture() {
       workspaces: { workspaces: [{ id: "home", name: "Home", isDefault: true, ownerUserId: user.id },
         { id: "shared1", name: "Team designs", ownerUserId: "another", ownerName: "Reviewer", folder: {}, role: "viewer", readOnly: true }] },
       "workspaces/home/files": entries,
-      "workspaces/shared1/files": listing(["Review.md"]),
+      "workspaces/shared1/files": listing(["Review.md", "skills"]),
       "shares/targets": { users: [], orgs: [], groups: [] },
     };
     if (route.endsWith("/files/content")) return res.writeHead(200, { "Content-Type": "text/plain" }).end("Previewing " + searchParams.get("path"));
