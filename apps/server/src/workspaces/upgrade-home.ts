@@ -32,11 +32,11 @@ export async function moveHomeFiles(storage: WorkspaceStorage, prefix: string, r
   stage: "prepare" | "skills", verify: () => Promise<void>) {
   const base = prefix + "/";
   const list = await storage.list(stage === "skills" ? base + "skills" : prefix, { limit: Number.MAX_SAFE_INTEGER });
-  for (const { key, size, etag, contentType } of list) {
+  async function move({ key, size, etag, contentType }: (typeof list)[number]) {
     if (!key.startsWith(base)) throw new Error("Invalid home migration prefix");
     const old = key.slice(base.length);
     const next = upgradedPath(old, recovery, stage);
-    if (old === next || old === "skills") continue;
+    if (old === next || old === "skills") return;
     const target = base + next;
     if (sanitizeStorageKey(target) !== target || sanitizeStorageKey(key) !== key || Buffer.byteLength(target) > 1024) {
       throw new Error("Home migration needs a regular object key within the storage limit.");
@@ -48,13 +48,29 @@ export async function moveHomeFiles(storage: WorkspaceStorage, prefix: string, r
     // The destination is write-once. On restart a previous attempt may already
     // have verified the copy but not yet removed the original.
     if (!await storage.exists(target)) {
-      const mime = contentType ?? (await storage.head?.(key))?.contentType;
+      const mime = source.contentType ?? contentType ?? (await storage.head?.(key))?.contentType;
       await storage.writeWithMeta(target, source.data, mime, null);
     }
     const written = await storage.read(target);
     if (!written || !source.data.equals(written)) throw new Error("Home migration collision. Both objects were retained.");
     await verify();
     await storage.delete(key, etag);
+  }
+  // A package can contain hundreds of small files. Bound both parallel I/O and
+  // the buffers held for verification. An oversized object runs on its own.
+  // Finish all in-flight operations before releasing either migration lease.
+  for (let start = 0; start < list.length;) {
+    let end = start, bytes = 0;
+    while (end < list.length && end - start < 12) {
+      const size = list[end]!.size;
+      if (end > start && bytes + size > 8 * 1024 * 1024) break;
+      bytes += size;
+      end++;
+    }
+    const results = await Promise.allSettled(list.slice(start, end).map(move));
+    const failure = results.find(r => r.status === "rejected");
+    if (failure) throw failure.reason;
+    start = end;
   }
 }
 
