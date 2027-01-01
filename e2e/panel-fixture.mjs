@@ -67,6 +67,7 @@ export async function panelFixture() {
       "approvals/saved": { savedApprovals: [] },
       "me/settings": { language: "en", managedOrganizations: [], providers: [] },
       "mcp/servers": { servers: [] },
+      "skills/builtin/initialize": { changed: false },
       skills: { skills: [{ id: "guide", name: "Reporting", description: "Write reports", enabled: true, source: "user", supportingFileCount: 1 },
         { id: "archived", name: "Old skill", enabled: false }] },
       "skills/guide": { id: "guide", name: "Reporting", path: ".ovo/skills/guide/SKILL.md", body: "# Reporting guide\n\nUse the latest workbook." },

@@ -77,6 +77,7 @@ export async function purgeStoragePrefix(
   prefix: string,
   storage: WorkspaceStorage = workspaceStorage,
   deleteLast?: string,
+  deleteLastEtag?: string,
 ): Promise<{ deleted: number; failed: number }> {
   const attempted = new Set<string>();
   // Leave a package's entry point discoverable if deleting a page fails.
@@ -104,7 +105,8 @@ export async function purgeStoragePrefix(
     if (objects.length < 1000) break;
   }
   if (deleteLast && deferred && !failed) {
-    await storage.delete(deleteLast);
+    if (deleteLastEtag) await storage.delete(deleteLast, deleteLastEtag);
+    else await storage.delete(deleteLast);
     deleted++;
   }
   if (failed > 0) {

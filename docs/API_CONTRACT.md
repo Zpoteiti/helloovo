@@ -94,9 +94,10 @@ The owner’s disk allowance includes files, skill packages and the published en
 
 ### Skill directories
 
-- `GET /api/skills` returns `{skills, builtin, custom}`. Each [SkillSummary](../packages/shared/src/skills.ts) points to `.ovo/skills/<id>/SKILL.md` under the caller's default file root. When present, `supportingFileCount` counts all other files in that directory tree. `supportingFiles` previews up to 100 relative paths. The registry indexes up to 200 skills.
-- `GET /api/skills/:id`, `POST /api/skills` and `PATCH /api/skills/:id` read, create or edit the entry point. A write that expands usage beyond the disk allowance returns HTTP 413 and `quota_exceeded`. Use the workspace file endpoints for supporting files, including binary assets.
-- `DELETE /api/skills/:id` removes the skill and its supporting files. A directory without a root `SKILL.md` returns 404. A failed supporting-file deletion leaves the entry point in place for retry. Earlier deletions may have completed.
+- `POST /api/skills/builtin/initialize` returns `{changed}`. The signed-in client calls this idempotent endpoint at startup. It provisions missing first-install packages and upgrades pristine copies. A previously installed package deleted through any file interface stays removed until reset.
+- `GET /api/skills` returns `{skills, builtin, custom}`. Each [SkillSummary](../packages/shared/src/skills.ts) points to `.ovo/skills/<id>/SKILL.md` under the caller's default file root. When present, `supportingFileCount` counts all other files in that directory tree. `supportingFiles` previews up to 100 relative paths. The list and detail reads never install or update skills. The registry covers all packages. Only prompt injection is capped at 200 enabled skills.
+- `GET /api/skills/:id`, `POST /api/skills` and `PATCH /api/skills/:id` read, create or edit the entry point. Unicode IDs are URL-encoded. The detail includes `etag` and an optional `frontmatterError`. PATCH accepts `If-Match`. The Web editor sends the last ETag and preserves its draft on HTTP 412. Invalid UTF-8 and malformed YAML cannot be overwritten by a structured edit. A write that expands usage beyond the disk allowance returns HTTP 413 and `quota_exceeded`. Use the workspace file endpoints for supporting files, including binary assets.
+- `DELETE /api/skills/:id` removes the skill and its supporting files. The editor includes `If-Match` for the entry point. A stale tag returns 412 before removing supporting files. A directory without a root `SKILL.md` returns 404. A failed supporting-file deletion leaves the entry point in place for retry. Earlier deletions may have completed.
 
 ## MCP Servers (Personal vs Org Shared separated in UI)
 - `GET /api/mcp/servers?scope=personal|<orgId>` → list (never leaks other users' OAuth tokens)
@@ -272,6 +273,7 @@ The owner’s disk allowance includes files, skill packages and the published en
 - `GET /api/skills/:id`
 - `PATCH /api/skills/:id`
 - `POST /api/skills/builtin/:id/reset`
+- `POST /api/skills/builtin/initialize`
 - `POST /api/skills/builtin/reset-all`
 
 ### `voice.ts`

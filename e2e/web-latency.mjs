@@ -57,6 +57,7 @@ async function measure(width, latency) {
       "GET me": { user: { id: "tester", name: "Tester" }, hasAnyModel: true, timezone: "Asia/Shanghai" },
       "GET conversations": { main },
       "GET devices": { devices: [] },
+      "POST skills/builtin/initialize": { changed: false },
       "GET skills": { skills: [] },
       "GET voice/models": { models: [] },
       "GET conversations/main/messages": { messages, kind: "main", permissionMode: "build" },

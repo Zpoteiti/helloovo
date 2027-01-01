@@ -1,7 +1,8 @@
-import { ARTIFACT_ROOTS as SKIP_TOP_DIRS, CLOUD_HOME, ENVIRONMENT_ROOTS, parseCloudPath, isHomeFile, isSkillPath, SKILL_METADATA, SKILLS_DIR } from "@helloovo/shared";
+import { ARTIFACT_ROOTS as SKIP_TOP_DIRS, CLOUD_HOME, ENVIRONMENT_ROOTS, parseCloudPath, isHomeFile, SKILL_METADATA, SKILLS_DIR } from "@helloovo/shared";
 import path from "node:path";
 import { config } from "../config.js";
 import { getRedisClient, withRedisLock } from "../infra/redis.js";
+import { affectsSkills, invalidateFileChanges } from "../skills/registry.js";
 import { sha256Hex } from "../lib/crypto.js";
 import { getUserWorkspaceUsage, withWorkspaceMutation } from "../storage/quota.js";
 import { assertFolderWrite, within } from "../workspaces/folder-access.js";
@@ -12,7 +13,6 @@ import {
   getOrBuildWorkspaceArchive,
   getWorkspaceArchiveGen,
   getWorkspaceArchivePointer,
-  invalidateWorkspaceArchive,
   manifestKeyForGen,
   setWorkspaceArchivePointer,
   type WorkspaceArchivePointer,
@@ -1866,11 +1866,12 @@ export class SandboxSyncSession {
         const actor = this.options.userId;
         if (actor) await assertFolderWrite(actor, plan, [...candidates.map((c) => c.relPath), ...deletes]);
         let used = candidates.length ? (await getUserWorkspaceUsage(plan.ownerUserId, this.storage)).usedBytes : 0;
-        let changed = false;
+        const changes: string[] = [];
         const committed = (path: string) => {
-          changed = true;
-          if (plan.isDefault && isSkillPath(path)) summary.skillsChanged = true;
+          changes.push(path);
+          if (affectsSkills(plan.ownerUserId, prefix, path)) summary.skillsChanged = true;
         };
+        const invalidate = () => invalidateFileChanges(plan.ownerUserId, this.storage, prefix, changes.splice(0));
         const skip = (rel: string, warning: string, blocksRemoval = true) => {
           if (blocksRemoval) uploadsSafe = false;
           summary.skippedFiles++;
@@ -1971,13 +1972,13 @@ export class SandboxSyncSession {
             }
           }
           if (removed) {
-            const gen = await invalidateWorkspaceArchive(prefix);
+            const gen = await invalidate();
             await this.markSynced(prefix, uploadsSafe && this.pulledGens.get(prefix) === gen - 1 ? gen : null);
           } else if (!uploadsSafe) await this.markSynced(prefix, null);
         }));
         const complete = !truncated && summary.skippedFiles === skippedBefore;
-        if (changed) {
-          const nextGen = await invalidateWorkspaceArchive(prefix);
+        if (changes.length) {
+          const nextGen = await invalidate();
           const current = this.pulledGens.get(prefix) === nextGen - 1;
           await this.markSynced(prefix, complete && current ? nextGen : null);
         } else if (!complete) await this.markSynced(prefix, null);

@@ -466,7 +466,7 @@ export interface McpServer {
   createdAt?: string | null;
 }
 
-export interface Skill extends Pick<SkillSummary, "builtinStatus" | "supportingFiles" | "supportingFileCount"> {
+export interface Skill extends Pick<SkillSummary, "etag" | "builtinStatus" | "supportingFiles" | "supportingFileCount"> {
   id?: string;
   name: string;
   description?: string | null;
@@ -475,6 +475,13 @@ export interface Skill extends Pick<SkillSummary, "builtinStatus" | "supportingF
   source?: "builtin" | "user" | "agent" | string | null;
   content?: string | null;
   enabled?: boolean;
+}
+
+export interface SkillDetailResponse extends Skill {
+  body?: string;
+  path?: string;
+  etag?: string;
+  frontmatterError?: string;
 }
 
 export interface OrgMember {

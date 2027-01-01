@@ -17,7 +17,7 @@ import {
   Trash2,
   WandSparkles,
 } from "lucide-react";
-import { api, errorText } from "../lib/api";
+import { api, ApiError, errorText } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { skillLabel } from "../lib/skills";
 import type { Skill } from "../lib/types";
@@ -31,6 +31,7 @@ import {
   Modal,
   PageHeader,
   Spinner,
+  Switch,
   Textarea,
   Tabs,
   cn,
@@ -98,15 +99,38 @@ function Skills() {
   const [modalOpen, setModalOpen] = useState(false);
   const [opening, setOpening] = useState<string>();
   const [editing, setEditing] = useState<Skill | null>(null);
+  const [editingEtag, setEditingEtag] = useState<string | undefined>(undefined);
+  const [frontmatterError, setFrontmatterError] = useState<string | undefined>(undefined);
+  const [initial, setInitial] = useState<{
+    name: string;
+    category: string;
+    description: string;
+    content: string;
+    enabled: boolean;
+  } | null>(null);
+  const [conflict, setConflict] = useState(false);
+  const [reloading, setReloading] = useState(false);
   const [name, setName] = useState("");
   const [category, setCategory] = useState("Custom");
   const [description, setDescription] = useState("");
   const [content, setContent] = useState("");
+  const [enabled, setEnabled] = useState(true);
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [resettingId, setResettingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const normalizeEol = (value: string) => value.replace(/\r\n/g, "\n");
+  const hasChanges = Boolean(
+    !editing ||
+      !initial ||
+      name.trim() !== initial.name ||
+      (category.trim() || "Custom") !== initial.category ||
+      normalizeEol(description) !== normalizeEol(initial.description) ||
+      normalizeEol(content) !== normalizeEol(initial.content) ||
+      enabled !== initial.enabled,
+  );
 
   const allSkills = skillsQuery.data ?? [];
   const customSkills = useMemo(
@@ -118,12 +142,42 @@ function Skills() {
     [allSkills],
   );
 
+  const applyDetail = (skill: Skill, detail: Awaited<ReturnType<typeof api.getSkillDetail>>) => {
+    const nextName = detail.name ?? skill.name;
+    const nextCategory = detail.category || "Custom";
+    const nextDescription = detail.description ?? "";
+    const nextContent = detail.frontmatterError ? (detail.content ?? "") : (detail.body ?? detail.content ?? "");
+    const nextEnabled = detail.enabled !== false;
+    setEditing(skill);
+    setEditingEtag(detail.etag);
+    setFrontmatterError(detail.frontmatterError);
+    setInitial({
+      name: nextName,
+      category: nextCategory,
+      description: nextDescription,
+      content: nextContent,
+      enabled: nextEnabled,
+    });
+    setName(nextName);
+    setCategory(nextCategory);
+    setDescription(nextDescription);
+    setContent(nextContent);
+    setEnabled(nextEnabled);
+    setConflict(false);
+    setError(null);
+  };
+
   const openCreate = () => {
     setEditing(null);
+    setEditingEtag(undefined);
+    setFrontmatterError(undefined);
+    setInitial(null);
+    setConflict(false);
     setName("");
     setCategory("Custom");
     setDescription("");
     setContent("");
+    setEnabled(true);
     setError(null);
     setModalOpen(true);
   };
@@ -136,17 +190,36 @@ function Skills() {
     try {
       // Never offer a blank editable draft while a package's instructions are still loading.
       const detail = await api.getSkillDetail(skill.id);
-      setEditing(skill);
-      setName(detail.name ?? skill.name);
-      setCategory(detail.category || "Custom");
-      setDescription(detail.description || "");
-      setContent(detail.body ?? detail.content ?? "");
+      applyDetail(skill, detail);
       setModalOpen(true);
     } catch (err) {
       setError(errorText(err, t("common.error")));
     } finally {
       setOpening(undefined);
     }
+  };
+
+  const reloadEditing = async () => {
+    if (!editing?.id || reloading || saving) return;
+    if (!frontmatterError && hasChanges && !window.confirm(t("computer.discard"))) return;
+    setReloading(true);
+    setError(null);
+    try {
+      const detail = await api.getSkillDetail(editing.id);
+      applyDetail(editing, detail);
+      await refreshSkills();
+    } catch (err) {
+      setError(errorText(err, t("common.error")));
+    } finally {
+      setReloading(false);
+    }
+  };
+
+  const closeModal = () => {
+    if (saving || reloading) return;
+    if (editing && !frontmatterError && hasChanges && !window.confirm(t("computer.discard"))) return;
+    setModalOpen(false);
+    if (conflict) void refreshSkills();
   };
 
   const handleResetBuiltin = async (id: string, name: string) => {
@@ -182,27 +255,40 @@ function Skills() {
   };
 
   const handleSave = async () => {
+    if (saving || reloading) return;
     setError(null);
     setNotice(null);
+    if (editing && (frontmatterError || conflict || !hasChanges)) return;
     if (!name.trim()) {
       setError(t("mcp.skillNameRequired"));
       return;
     }
     setSaving(true);
     try {
-      if (editing?.id) {
-        await api.updateSkill(editing.id, {
-          name: name.trim(),
-          category: category.trim() || "Custom",
-          description: description.trim(),
-          content,
-        });
+      if (editing?.id && initial) {
+        const nextName = name.trim();
+        const nextCategory = category.trim() || "Custom";
+        const patch: {
+          name?: string;
+          category?: string;
+          description?: string;
+          content?: string;
+          enabled?: boolean;
+        } = {};
+        if (nextName !== initial.name) patch.name = nextName;
+        if (nextCategory !== initial.category) patch.category = nextCategory;
+        if (normalizeEol(description) !== normalizeEol(initial.description)) patch.description = description;
+        if (normalizeEol(content) !== normalizeEol(initial.content)) patch.content = content;
+        if (enabled !== initial.enabled) patch.enabled = enabled;
+        const saved = await api.updateSkill(editing.id, patch, editingEtag);
+        setEditingEtag(saved.etag);
+        setConflict(false);
         setNotice(t("mcp.skillUpdated"));
       } else {
         await api.createSkill({
           name: name.trim(),
           category: category.trim() || "Custom",
-          description: description.trim(),
+          description,
           content,
         });
         setNotice(t("mcp.skillCreated"));
@@ -210,7 +296,12 @@ function Skills() {
       setModalOpen(false);
       await refreshSkills();
     } catch (err) {
-      setError(errorText(err, t("common.error")));
+      if (err instanceof ApiError && err.status === 412) {
+        setConflict(true);
+        setError(t("mcp.skillChanged"));
+      } else {
+        setError(errorText(err, t("common.error")));
+      }
     } finally {
       setSaving(false);
     }
@@ -220,7 +311,7 @@ function Skills() {
     setDeletingId(id);
     setNotice(null);
     try {
-      await api.deleteSkill(id);
+      await api.deleteSkill(id, allSkills.find(skill => skill.id === id)?.etag);
       setNotice(t("mcp.skillDeleted"));
       await refreshSkills();
     } catch (err) {
@@ -252,6 +343,9 @@ function Skills() {
           </span>
           <div className="flex flex-wrap items-center justify-end gap-1.5">
             <Badge tone={badge.tone}>{badge.label}</Badge>
+            {skill.enabled === false && skill.builtinStatus !== "deleted" ? (
+              <Badge tone="warning">{t("mcp.skillDisabled")}</Badge>
+            ) : null}
             {skill.builtinStatus === "customized_outdated" ? (
               <Badge tone="warning">{zh ? "有新版 · 已自定义" : "Update · Customized"}</Badge>
             ) : skill.builtinStatus === "customized" ? (
@@ -398,14 +492,24 @@ function Skills() {
 
     <Modal
       open={modalOpen}
-      onClose={() => !saving && setModalOpen(false)}
+      onClose={closeModal}
       title={editing ? t("mcp.editSkill") : t("mcp.createSkill")}
       footer={
         <>
-          <Button variant="ghost" onClick={() => setModalOpen(false)} disabled={saving}>
+          {editing?.id && (conflict || frontmatterError) ? (
+            <Button variant="secondary" onClick={() => void reloadEditing()} disabled={saving || reloading}>
+              {reloading ? <Spinner className="h-3.5 w-3.5" /> : <RotateCcw className="h-3.5 w-3.5" />}
+              {t("mcp.skillReloadLatest")}
+            </Button>
+          ) : null}
+          <Button variant="ghost" onClick={closeModal} disabled={saving || reloading}>
             {t("common.cancel")}
           </Button>
-          <Button variant="primary" onClick={() => void handleSave()} disabled={saving}>
+          <Button
+            variant="primary"
+            onClick={() => void handleSave()}
+            disabled={saving || reloading || Boolean(editing && (frontmatterError || conflict || !hasChanges))}
+          >
             {saving ? <Spinner className="h-3.5 w-3.5" /> : null}
             {t("common.save")}
           </Button>
@@ -413,39 +517,81 @@ function Skills() {
       }
     >
       <div className="space-y-3">
-        <div className="grid gap-3 sm:grid-cols-2">
-          <Field label={t("mcp.skillName")}>
-            <Input
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              placeholder={t("mcp.skillNamePlaceholder")}
-              autoFocus
+        {editing && frontmatterError ? (
+          <>
+            <InlineAlert tone="error">
+              {t("mcp.skillFrontmatterInvalid", { error: frontmatterError })}
+              {editing.id ? (
+                <>
+                  {" "}
+                  <Link to={skillsLink(editing.id)} className="underline">
+                    {t("workspace.openFolder")}
+                  </Link>
+                </>
+              ) : null}
+            </InlineAlert>
+            <Textarea
+              value={content}
+              readOnly
+              rows={10}
+              className="font-mono text-xs"
             />
-          </Field>
-          <Field label={t("mcp.skillCategory")}>
-            <Input
-              value={category}
-              onChange={(event) => setCategory(event.target.value)}
-              placeholder="Custom"
-            />
-          </Field>
-        </div>
-        <Field label={t("common.description")}>
-          <Input
-            value={description}
-            onChange={(event) => setDescription(event.target.value)}
-            placeholder={t("mcp.skillDescPlaceholder")}
-          />
-        </Field>
-        <Field label={t("mcp.skillContent")}>
-          <Textarea
-            value={content}
-            onChange={(event) => setContent(event.target.value)}
-            placeholder={t("mcp.skillContentPlaceholder")}
-            rows={6}
-            className="font-mono text-xs"
-          />
-        </Field>
+          </>
+        ) : (
+          <>
+            {editing ? (
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-surface2/40 px-3 py-2">
+                <span className="text-sm text-text">
+                  {enabled ? t("mcp.skillEnabled") : t("mcp.skillDisabled")}
+                </span>
+                <Switch
+                  checked={enabled}
+                  onChange={setEnabled}
+                  disabled={saving || reloading}
+                  label={t("mcp.skillEnabled")}
+                />
+              </div>
+            ) : null}
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label={t("mcp.skillName")}>
+                <Input
+                  value={name}
+                  onChange={(event) => setName(event.target.value)}
+                  placeholder={t("mcp.skillNamePlaceholder")}
+                  disabled={saving || reloading}
+                  autoFocus
+                />
+              </Field>
+              <Field label={t("mcp.skillCategory")}>
+                <Input
+                  value={category}
+                  onChange={(event) => setCategory(event.target.value)}
+                  placeholder="Custom"
+                  disabled={saving || reloading}
+                />
+              </Field>
+            </div>
+            <Field label={t("common.description")}>
+              <Textarea
+                value={description}
+                onChange={(event) => setDescription(event.target.value)}
+                placeholder={t("mcp.skillDescPlaceholder")}
+                disabled={saving || reloading}
+                rows={3}
+              />
+            </Field>
+            <Field label={t("mcp.skillContent")}>
+              <Textarea
+                value={content}
+                onChange={(event) => setContent(event.target.value)}
+                placeholder={t("mcp.skillContentPlaceholder")}
+                disabled={saving || reloading}
+                rows={6}
+                className="font-mono text-xs"
+              />
+            </Field>
+          </>
+        )}
         {error ? <InlineAlert tone="error">{error}</InlineAlert> : null}
       </div>
     </Modal>

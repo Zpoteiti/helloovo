@@ -15,7 +15,7 @@ import {
   withWorkspaceMutation,
   assertWorkspaceQuota,
 } from "../storage/quota.js";
-import { invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
+import { invalidateFileChanges } from "../skills/registry.js";
 
 export const TRANSFER_TICKET_TTL_MS = 5 * 60 * 1000;
 export const TRANSFER_MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -237,7 +237,8 @@ deviceTransferRoutes.put("/api/internal/device-transfer/:ticket", async (c) => {
     }
     if (!workspaceStorage.writeWithMeta) throw new Error("Conditional transfer storage required");
     await workspaceStorage.writeWithMeta(ticket.storageKey, bytes, "application/octet-stream", dst?.expected ?? null);
-    if (dst) await invalidateWorkspaceArchive(dst.root.storagePrefix);
+    if (dst) await invalidateFileChanges(dst.root.ownerUserId, workspaceStorage, dst.root.storagePrefix,
+      [ticket.storageKey.slice(dst.root.storagePrefix.length + 1)]);
   };
   const src = ticket.authorization?.source;
   if (src?.kind === "file") await withWorkspaceMutation(src.root.ownerUserId, save);

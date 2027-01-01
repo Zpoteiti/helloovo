@@ -44,14 +44,14 @@ describe("S3 object reads", () => {
       return { Body: { transformToByteArray: async () => Buffer.from("Example") } };
     });
     try {
-      const skills = await listWorkspaceSkills("test", storage, prefix, { ensureBuiltins: false, bypassCache: true });
+      const skills = await listWorkspaceSkills("test", storage, prefix, { bypassCache: true });
       expect(pages).toEqual([0, 1000, 2000]);
       expect(reads).toEqual([base + "a/SKILL.md", base + "z/SKILL.md"]);
       expect(skills.map(s => s.id)).toEqual(["a", "z"]);
       expect(skills[0]?.supportingFileCount).toBe(2051);
       expect(skills[0]?.supportingFiles).toHaveLength(100);
       expect(skills[1]?.supportingFiles).toEqual(["scripts/analyze.py"]);
-      expect(await listWorkspaceSkills("test", storage, prefix, { ensureBuiltins: false })).toEqual(skills);
+      expect(await listWorkspaceSkills("test", storage, prefix)).toEqual(skills);
       expect(pages).toHaveLength(3);
     } finally {
       clearSkillsCacheForTests();

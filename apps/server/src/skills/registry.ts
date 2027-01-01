@@ -1,11 +1,14 @@
-import { BUILTIN_MANIFEST_REL, SKILLS_DIR, SKILLS_INDEX_REL, isSkillPath, type BuiltinSkillStatus, type SkillSummary } from "@helloovo/shared";
+import { BUILTIN_MANIFEST_REL, SKILLS_DIR, SKILLS_INDEX_REL, isValidSkillId, isSkillPath, type BuiltinSkillStatus, type SkillSummary } from "@helloovo/shared";
+import { defaultWorkspacePrefix } from "../workspaces/default.js";
+import { parseSkillFrontmatter } from "./document.js";
+export * from "./document.js";
 import {
   REDIS_CHANNELS,
   REPLICA_ID,
   publishJson,
   subscribeJson,
 } from "../infra/redis.js";
-import { invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
+import { getWorkspaceArchiveGen, invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
 import { sha256Hex } from "../lib/crypto.js";
 import type { WorkspaceStorage } from "../storage/index.js";
 import { assertWorkspaceQuota, withWorkspaceMutation, WorkspaceQuotaExceededError } from "../storage/quota.js";
@@ -35,10 +38,12 @@ interface BuiltinManifestEntry {
 
 interface BuiltinManifest {
   version: 1;
+  buildHash?: string;
   entries: Record<string, BuiltinManifestEntry>;
 }
 
 interface SkillsIndexFile {
+  generation: number;
   buildHash: string;
   updatedAt: string;
   skills: SkillSummary[];
@@ -49,8 +54,6 @@ export const SELF_CONFIG_SKILL_ID = "self-config";
 export { BUILTIN_MANIFEST_REL, SKILLS_DIR, SKILLS_INDEX_REL };
 const SUPPORTING_FILE_PREVIEW = 100;
 const MAX_SKILL_COUNT = 200;
-const MAX_FRONTMATTER_BYTES = 16 * 1024;
-
 export const BUILTIN_SKILLS: readonly BuiltinSkill[] = [
   {
     id: "self-config",
@@ -338,8 +341,11 @@ export const BUILTIN_BUILD_HASH = sha256Hex(
   JSON.stringify(BUILTIN_SKILLS.map((s) => [s.id, BUILTIN_HASHES.get(s.id)])),
 );
 
-const syncedBuildByUser = new Map<string, string>();
-const memoryIndexByUser = new Map<string, SkillSummary[]>();
+const memoryIndexByUser = new Map<string, SkillsIndexFile>();
+function rememberSkills(userId: string, index: SkillsIndexFile) {
+  if (memoryIndexByUser.size >= 64) memoryIndexByUser.delete(memoryIndexByUser.keys().next().value!);
+  memoryIndexByUser.set(userId, index);
+}
 let unsubscribeSkillsInvalidate: (() => void) | null = null;
 
 export function initSkillsCluster(): void {
@@ -356,85 +362,6 @@ export function initSkillsCluster(): void {
   );
 }
 
-export function slugifySkillId(input: string): string {
-  const slug = input
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 64);
-  return slug || "custom-skill";
-}
-
-function stripYamlQuotes(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    try {
-      return String(JSON.parse(trimmed));
-    } catch {
-      return trimmed.slice(1, -1);
-    }
-  }
-  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
-    return trimmed.slice(1, -1).replace(/''/g, "'");
-  }
-  return trimmed;
-}
-
-export interface ParsedSkillFrontmatter {
-  name: string;
-  description: string;
-  category: string;
-  disabled: boolean;
-  body: string;
-}
-
-/**
- * Parse YAML frontmatter from a bounded prefix of SKILL.md.
- * Degrades gracefully when third-party skills omit or vary frontmatter formatting.
- */
-export function parseSkillFrontmatter(
-  rawText: string,
-  fallbackId: string,
-): ParsedSkillFrontmatter {
-  const slice = rawText.length > MAX_FRONTMATTER_BYTES ? rawText.slice(0, MAX_FRONTMATTER_BYTES) : rawText;
-  let name = fallbackId;
-  let description = "";
-  let category = "Custom";
-  let disabled = false;
-  let body = rawText;
-
-  const normalized = slice.replace(/^\uFEFF/, "");
-  if (normalized.startsWith("---\n") || normalized.startsWith("---\r\n")) {
-    const endMatch = normalized.slice(4).match(/\r?\n---(?:\r?\n|$)/);
-    if (endMatch && endMatch.index !== undefined) {
-      const yamlBlock = normalized.slice(4, 4 + endMatch.index);
-      const afterIdx = 4 + endMatch.index + endMatch[0].length;
-      body = rawText.replace(/^\uFEFF/, "").slice(afterIdx).trim();
-      for (const line of yamlBlock.split(/\r?\n/)) {
-        const m = line.match(/^([a-zA-Z0-9_-]+):\s*(.*)$/);
-        if (!m) continue;
-        const key = m[1]!.toLowerCase();
-        const val = stripYamlQuotes(m[2] ?? "");
-        if (key === "name" && val) name = val.slice(0, 80);
-        else if (key === "description" && val) description = val.slice(0, 500);
-        else if (key === "category" && val) category = val.slice(0, 40);
-        else if (key === "disabled") disabled = val.toLowerCase() === "true";
-      }
-    }
-  }
-
-  if (!description) {
-    const firstLine = body
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .find((l) => l && !l.startsWith("#") && !l.startsWith("```"));
-    description = firstLine ? firstLine.slice(0, 240) : "";
-  }
-
-  return { name, description, category, disabled, body };
-}
-
 export function escapeXmlText(value: string): string {
   return value
     .replace(/&/g, "&amp;")
@@ -443,9 +370,22 @@ export function escapeXmlText(value: string): string {
     .replace(/"/g, "&quot;");
 }
 
-export function shouldInvalidateSkillsForPath(relPath: string): boolean {
-  const clean = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
-  return isSkillPath(clean) && clean !== SKILLS_INDEX_REL;
+/** A received subtree, its personal shortcut, and its owner all edit the
+ * same skill. Never derive ownership or cache identity from the viewer. */
+export function affectsSkills(owner: string, prefix: string, path: string) {
+  const base = defaultWorkspacePrefix(owner) + "/";
+  const key = prefix + "/" + path;
+  return key.startsWith(base) && isSkillPath(key.slice(base.length));
+}
+
+export async function invalidateFileChanges(
+  owner: string, storage: Pick<WorkspaceStorage, "delete">, prefix: string, paths: readonly string[],
+) {
+  const generation = await invalidateWorkspaceArchive(prefix);
+  if (paths.some(path => affectsSkills(owner, prefix, path))) {
+    await invalidateSkillsIndex(owner, storage, defaultWorkspacePrefix(owner));
+  }
+  return generation;
 }
 
 export async function invalidateSkillsIndex(
@@ -455,7 +395,7 @@ export async function invalidateSkillsIndex(
 ): Promise<void> {
   memoryIndexByUser.delete(userId);
   if (storage && workspacePrefix) {
-    await storage.delete(`${workspacePrefix}/${SKILLS_INDEX_REL}`).catch(() => undefined);
+    await storage.delete(`${workspacePrefix}/${SKILLS_INDEX_REL}`);
   }
   await publishJson(REDIS_CHANNELS.CTRL_SKILLS_INVALIDATE, {
     userId,
@@ -467,17 +407,14 @@ async function loadManifest(
   storage: Pick<WorkspaceStorage, "read">,
   workspacePrefix: string,
 ): Promise<BuiltinManifest> {
-  const buf = await storage.read(`${workspacePrefix}/${BUILTIN_MANIFEST_REL}`).catch(() => null);
+  const buf = await storage.read(`${workspacePrefix}/${BUILTIN_MANIFEST_REL}`);
   if (!buf) return { version: 1, entries: {} };
-  try {
-    const parsed = JSON.parse(buf.toString("utf8")) as Partial<BuiltinManifest>;
-    if (parsed && typeof parsed.entries === "object" && parsed.entries) {
-      return { version: 1, entries: parsed.entries as Record<string, BuiltinManifestEntry> };
-    }
-  } catch {
-    // ignore corrupt manifest
+  const parsed = JSON.parse(buf.toString("utf8")) as BuiltinManifest;
+  if (!parsed || parsed.version !== 1 || !parsed.entries || Array.isArray(parsed.entries) ||
+      typeof parsed.entries !== "object" || Object.values(parsed.entries).some(v => typeof v?.sha256 !== "string")) {
+    throw new SyntaxError("Invalid built-in skill manifest. Installation stopped without changing files.");
   }
-  return { version: 1, entries: {} };
+  return parsed;
 }
 
 async function saveManifest(
@@ -502,7 +439,8 @@ async function installBuiltins(
   return withWorkspaceMutation(userId, async () => {
     const manifest = await loadManifest(storage, workspacePrefix);
     const writes = new Map<string, string>();
-    let manifestDirty = false;
+    let manifestDirty = !reset && manifest.buildHash !== BUILTIN_BUILD_HASH;
+    if (!reset) manifest.buildHash = BUILTIN_BUILD_HASH;
     for (const builtin of reset ?? BUILTIN_SKILLS) {
       const key = workspacePrefix + "/" + SKILLS_DIR + "/" + builtin.id + "/SKILL.md";
       const expectedHash = BUILTIN_HASHES.get(builtin.id)!;
@@ -510,8 +448,16 @@ async function installBuiltins(
       const existing = reset ? null : await storage.read(key);
       const actual = existing && sha256Hex(existing);
       if (!reset) {
-        if (!existing && prev?.deleted) continue;
-        if (actual && actual !== expectedHash && actual !== prev?.sha256) continue;
+        // A prior installation that disappeared through shell, sharing, or
+        // regular file APIs stays removed until an explicit reset.
+        if (!existing && prev) {
+          if (!prev.deleted) { prev.deleted = true; manifestDirty = true; }
+          continue;
+        }
+        if (actual && actual !== expectedHash && actual !== prev?.sha256) {
+          if (!prev) { manifest.entries[builtin.id] = { sha256: expectedHash }; manifestDirty = true; }
+          continue;
+        }
         if (actual === expectedHash && prev?.sha256 === expectedHash && !prev.deleted) continue;
       }
       if (actual !== expectedHash) writes.set(key, formatBuiltinSkillMarkdown(builtin));
@@ -536,10 +482,12 @@ async function installBuiltins(
 export async function ensureUserBuiltinSkills(
   userId: string, storage: SkillStorage, workspacePrefix: string, opts: { force?: boolean } = {},
 ): Promise<{ changed: boolean }> {
-  if (!opts.force && syncedBuildByUser.get(userId) === BUILTIN_BUILD_HASH) return { changed: false };
+  if (!opts.force && (await loadManifest(storage, workspacePrefix)).buildHash === BUILTIN_BUILD_HASH) {
+    return { changed: false };
+  }
   try {
     const result = await installBuiltins(userId, storage, workspacePrefix);
-    syncedBuildByUser.set(userId, BUILTIN_BUILD_HASH);
+    if (result.changed) await rebuildSkillsIndex(userId, storage, workspacePrefix);
     return result;
   } catch (error) {
     // A full disk should not make already installed skills unreadable.
@@ -557,7 +505,6 @@ export async function resetBuiltinSkill(userId: string, skillId: string, storage
 
 export async function resetAllBuiltinSkills(userId: string, storage: SkillStorage, workspacePrefix: string) {
   await installBuiltins(userId, storage, workspacePrefix, BUILTIN_SKILLS);
-  syncedBuildByUser.set(userId, BUILTIN_BUILD_HASH);
   return BUILTIN_SKILLS.length;
 }
 
@@ -573,18 +520,19 @@ export async function markBuiltinSkillDeleted(
   await saveManifest(storage, workspacePrefix, manifest);
 }
 
-/**
- * Scan exactly one level deep under `<workspacePrefix>/.ovo/skills/<dir>/SKILL.md`,
- * persist `<workspacePrefix>/.ovo/skills/.index.json`, and return sorted summaries.
- */
-export async function rebuildSkillsIndex(
-  userId: string,
-  storage: Pick<WorkspaceStorage, "list" | "read" | "write">,
-  workspacePrefix: string,
+/** Discover every entry point. Limit the prompt and asset preview, never the registry. */
+async function scanSkills(
+  storage: Pick<WorkspaceStorage, "list" | "read">, workspacePrefix: string,
 ): Promise<SkillSummary[]> {
-  const manifest = await loadManifest(storage, workspacePrefix);
+  // A corrupt optional manifest must never authorize installation. Existing
+  // files can still be discovered without comparing them to previous releases.
+  const manifest = await loadManifest(storage, workspacePrefix).catch((error: unknown): BuiltinManifest => {
+    if (!(error instanceof SyntaxError)) throw error;
+    console.warn("[skills] invalid manifest, listing installed files only");
+    return { version: 1, entries: {} };
+  });
   const basePrefix = `${workspacePrefix}/${SKILLS_DIR}/`;
-  const skillDirs = new Map<string, { hasManifest: boolean; files: string[]; count: number }>();
+  const skillDirs = new Map<string, { hasManifest: boolean; files: string[]; count: number; etag?: string }>();
   // A single package can span many pages. Cap its preview, not discovery
   // of subsequent packages. Only entry points need object-body reads.
   for await (const page of allObjectPages(storage, basePrefix)) {
@@ -594,13 +542,14 @@ export async function rebuildSkillsIndex(
       const slash = rel.indexOf("/");
       if (slash <= 0 || rel.startsWith(".")) continue;
       const dir = rel.slice(0, slash);
+      if (!isValidSkillId(dir)) continue;
       let bucket = skillDirs.get(dir);
       if (!bucket) {
         bucket = { hasManifest: false, files: [], count: 0 };
         skillDirs.set(dir, bucket);
       }
       const inner = rel.slice(slash + 1);
-      if (inner === "SKILL.md") bucket.hasManifest = true;
+      if (inner === "SKILL.md") { bucket.hasManifest = true; bucket.etag = obj.etag; }
       else {
         bucket.count++;
         if (bucket.files.length < SUPPORTING_FILE_PREVIEW) bucket.files.push(inner);
@@ -610,14 +559,13 @@ export async function rebuildSkillsIndex(
 
   const orderedDirs = [...skillDirs.entries()]
     .filter(([, info]) => info.hasManifest)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .slice(0, MAX_SKILL_COUNT);
+    .sort(([a], [b]) => a.localeCompare(b));
 
   const summaries: SkillSummary[] = [];
-  for (const [dir, info] of orderedDirs) {
+  const read = async ([dir, info]: typeof orderedDirs[number]): Promise<SkillSummary | null> => {
     const key = `${basePrefix}${dir}/SKILL.md`;
     const buf = await storage.read(key);
-    if (!buf) continue;
+    if (!buf) return null;
     const parsed = parseSkillFrontmatter(buf.toString("utf8"), dir);
     const builtin = BUILTIN_MAP.get(dir);
     let builtinStatus: BuiltinSkillStatus | undefined;
@@ -633,8 +581,9 @@ export async function rebuildSkillsIndex(
         builtinStatus = "customized";
       }
     }
-    summaries.push({
+    return {
       id: dir,
+      ...(info.etag && { etag: info.etag }),
       name: parsed.name,
       description: parsed.description,
       category: parsed.category,
@@ -643,51 +592,54 @@ export async function rebuildSkillsIndex(
       enabled: !parsed.disabled,
       ...(builtinStatus ? { builtinStatus } : {}),
       ...(info.count > 0 ? { supportingFiles: info.files.sort(), supportingFileCount: info.count } : {}),
-    });
-  }
-
-  const indexPayload: SkillsIndexFile = {
-    buildHash: BUILTIN_BUILD_HASH,
-    updatedAt: new Date().toISOString(),
-    skills: summaries,
+    };
   };
-  await storage.write(
-    `${workspacePrefix}/${SKILLS_INDEX_REL}`,
-    JSON.stringify(indexPayload, null, 2),
-    "application/json",
-  );
-  memoryIndexByUser.set(userId, summaries);
+  for (let i = 0; i < orderedDirs.length; i += 8) {
+    const page = await Promise.all(orderedDirs.slice(i, i + 8).map(read));
+    for (const skill of page) if (skill) summaries.push(skill);
+  }
   return summaries;
 }
 
-export async function listWorkspaceSkills(
-  userId: string,
-  storage: Pick<WorkspaceStorage, "list" | "read" | "write" | "delete">,
-  workspacePrefix: string,
-  opts: { ensureBuiltins?: boolean; bypassCache?: boolean } = {},
-): Promise<SkillSummary[]> {
-  if (opts.ensureBuiltins !== false) {
-    await ensureUserBuiltinSkills(userId, storage, workspacePrefix);
-  }
-  if (!opts.bypassCache) {
-    const cached = memoryIndexByUser.get(userId);
-    if (cached) return cached;
-    const indexBuf = await storage
-      .read(`${workspacePrefix}/${SKILLS_INDEX_REL}`)
-      .catch(() => null);
-    if (indexBuf) {
+// The same generation is bumped by writes through any alias of the owner's
+// tree. A delayed invalidation message can never certify stale metadata.
+async function indexFor(
+  userId: string, storage: Pick<SkillStorage, "list" | "read">, prefix: string, bypass = false,
+): Promise<SkillsIndexFile> {
+  const generation = await getWorkspaceArchiveGen(prefix);
+  if (!bypass) {
+    const memory = memoryIndexByUser.get(userId);
+    if (memory?.generation === generation) return memory;
+    const snapshot = generation && await storage.read(prefix + "/" + SKILLS_INDEX_REL);
+    if (snapshot) {
       try {
-        const parsed = JSON.parse(indexBuf.toString("utf8")) as Partial<SkillsIndexFile>;
-        if (parsed.buildHash === BUILTIN_BUILD_HASH && Array.isArray(parsed.skills)) {
-          memoryIndexByUser.set(userId, parsed.skills);
-          return parsed.skills;
+        const index: SkillsIndexFile = JSON.parse(snapshot.toString("utf8"));
+        if (index?.generation === generation && index.buildHash === BUILTIN_BUILD_HASH && Array.isArray(index.skills)) {
+          rememberSkills(userId, index);
+          return index;
         }
-      } catch {
-        // rebuild below
-      }
+      } catch (error) { console.warn("[skills] ignoring invalid generated index", error); }
     }
   }
-  return rebuildSkillsIndex(userId, storage, workspacePrefix);
+  const skills = await scanSkills(storage, prefix);
+  const index = { generation, buildHash: BUILTIN_BUILD_HASH, updatedAt: new Date().toISOString(), skills };
+  rememberSkills(userId, index);
+  return index;
+}
+
+export async function rebuildSkillsIndex(userId: string, storage: SkillStorage, workspacePrefix: string) {
+  const index = await indexFor(userId, storage, workspacePrefix, true);
+  if (index.generation === await getWorkspaceArchiveGen(workspacePrefix)) {
+    await storage.write(workspacePrefix + "/" + SKILLS_INDEX_REL, JSON.stringify(index), "application/json");
+  }
+  return index.skills;
+}
+
+export async function listWorkspaceSkills(
+  userId: string, storage: Pick<SkillStorage, "list" | "read">, workspacePrefix: string,
+  opts: { bypassCache?: boolean } = {},
+): Promise<SkillSummary[]> {
+  return (await indexFor(userId, storage, workspacePrefix, opts.bypassCache)).skills;
 }
 
 /**
@@ -716,7 +668,7 @@ export function filterSkillsForPrompt(input: {
 
 export function formatAvailableSkillsBlock(skillsList: readonly SkillSummary[]): string | null {
   if (skillsList.length === 0) return null;
-  const entries = skillsList.flatMap((skill) => [
+  const entries = skillsList.slice(0, MAX_SKILL_COUNT).flatMap((skill) => [
     "  <skill>",
     `    <id>${escapeXmlText(skill.id)}</id>`,
     `    <name>${escapeXmlText(skill.name)}</name>`,
@@ -725,7 +677,7 @@ export function formatAvailableSkillsBlock(skillsList: readonly SkillSummary[]):
     "  </skill>",
   ]);
   return [
-    "Skills provide specialized instructions and workflows stored in your Default Workspace.",
+    "Skills provide specialized instructions and workflows stored in ~/.ovo/skills on the cloud computer.",
     "When a task matches a skill description, call read_file with ovo_target_device=\"cloud\" and its path. Resolve supporting files relative to the directory containing SKILL.md.",
     "<available_skills>",
     ...entries,
@@ -734,6 +686,5 @@ export function formatAvailableSkillsBlock(skillsList: readonly SkillSummary[]):
 }
 
 export function clearSkillsCacheForTests(): void {
-  syncedBuildByUser.clear();
   memoryIndexByUser.clear();
 }

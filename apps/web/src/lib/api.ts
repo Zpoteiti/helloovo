@@ -1,5 +1,4 @@
-import type { CommandOutput } from "@helloovo/shared";
-import type { ComputerStatus, DirectoryPage, FolderInfo, FolderLookupResult, SettingsDocument } from "@helloovo/shared";
+import type { CommandOutput, ComputerStatus, DirectoryPage, FolderInfo, FolderLookupResult, SettingsDocument, SkillDetail } from "@helloovo/shared";
 import type {
   AccountPasswordStatus,
   AskQuestionAnswers,
@@ -48,6 +47,7 @@ import type {
   SavedApproval,
   SendMessageInput,
   Skill,
+  SkillDetailResponse,
   StartVoiceCallInput,
   StartVoiceCallResponse,
   TestConnectionInput,
@@ -658,14 +658,17 @@ export const api = {
     request<{ ok: boolean }>(`/api/mcp/servers/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
+  initializeSkills: () => request<import("@helloovo/shared").SkillsInitialization>(
+    "/api/skills/builtin/initialize", { method: "POST" },
+  ),
   getSkills: () => getList<Skill>("/api/skills", ["skills"]),
   createSkill: (input: {
     name: string;
     description: string;
     category: string;
     content: string;
-  }) => request<Skill>("/api/skills", { method: "POST", body: input }),
-  updateSkill: (
+  }) => request<SkillDetailResponse>("/api/skills", { method: "POST", body: input }),
+  updateSkill: async (
     id: string,
     patch: {
       name?: string;
@@ -674,13 +677,25 @@ export const api = {
       content?: string;
       enabled?: boolean;
     },
-  ) =>
-    request<Skill>(`/api/skills/${encodeURIComponent(id)}`, {
+    expectedEtag?: string,
+  ): Promise<SkillDetailResponse> => {
+    const res = await fetchResponse(`/api/skills/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: patch,
-    }),
-  getSkillDetail: (id: string) =>
-    request<Skill & { body?: string; path?: string }>(`/api/skills/${encodeURIComponent(id)}`),
+      headers: expectedEtag ? { "If-Match": `"${expectedEtag.replace(/^"+|"+$/g, "")}"` } : {},
+    });
+    const data = (await res.json()) as SkillDetailResponse;
+    const rawHeader = res.headers.get("etag")?.trim();
+    const headerEtag = rawHeader && /^"[^"]+"$/.test(rawHeader) ? rawHeader.slice(1, -1) : undefined;
+    return { ...data, etag: headerEtag ?? data.etag };
+  },
+  getSkillDetail: async (id: string, signal?: AbortSignal): Promise<SkillDetailResponse> => {
+    const res = await fetchResponse(`/api/skills/${encodeURIComponent(id)}`, { signal });
+    const data = (await res.json()) as SkillDetailResponse & Pick<SkillDetail, "etag" | "frontmatterError">;
+    const rawHeader = res.headers.get("etag")?.trim();
+    const headerEtag = rawHeader && /^"[^"]+"$/.test(rawHeader) ? rawHeader.slice(1, -1) : undefined;
+    return { ...data, etag: headerEtag ?? data.etag };
+  },
   resetBuiltinSkill: (id: string) =>
     request<{ ok: boolean; id: string }>(
       `/api/skills/builtin/${encodeURIComponent(id)}/reset`,
@@ -691,9 +706,9 @@ export const api = {
       method: "POST",
       body: {},
     }),
-  deleteSkill: (id: string) =>
+  deleteSkill: (id: string, etag?: string) =>
     request<{ ok: boolean }>(`/api/skills/${encodeURIComponent(id)}`, {
-      method: "DELETE",
+      method: "DELETE", ...(etag && { headers: { "If-Match": `"${etag}"` } }),
     }),
 
   // Automations

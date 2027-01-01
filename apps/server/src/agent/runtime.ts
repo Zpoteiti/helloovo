@@ -131,7 +131,7 @@ import {
 } from "../notifications/web-push.js";
 import { loadComputerScope } from "./computer-scope.js";
 import { visibleToolInput } from "../settings/virtual-file.js";
-import { getOrCreateDefaultWorkspace } from "../workspaces/default.js";
+import { defaultWorkspacePrefix } from "../workspaces/default.js";
 import {
   recordLangfuseErrorSpan,
   runWithDetachedOtelContext,
@@ -356,12 +356,8 @@ async function attachDynamicTrailingContext(input: {
         device.online &&
         device.deferredToolGroups.some((group) => group.name === "cobrowser"),
     );
-    const defaultWs = await getOrCreateDefaultWorkspace(input.userId);
     const workspaceSkills = await listWorkspaceSkills(
-      input.userId,
-      workspaceStorage,
-      defaultWs.storagePrefix,
-      { ensureBuiltins: true },
+      input.userId, workspaceStorage, defaultWorkspacePrefix(input.userId),
     ).catch((err) => { console.warn(`[runtime] failed to list workspace skills user=${input.userId}`, err); return []; });
     const availableSkills = filterSkillsForPrompt({
       skills: workspaceSkills,

@@ -1,7 +1,6 @@
 import { CLOUD_HOME } from "@helloovo/shared";
 import { config } from "../config.js";
 import { AccessDeniedError, listAccessibleWorkspacesForUser } from "../security/access.js";
-import { invalidateSkillsIndex, shouldInvalidateSkillsForPath } from "../skills/registry.js";
 import type { WorkspaceStorage } from "../storage/index.js";
 import type { SandboxInstance, SandboxProvider } from "./sandbox.js";
 import {
@@ -192,12 +191,6 @@ export function createManagedSandbox(input: {
     if (ctrl.sandboxEvicted) throw new AccessDeniedError("This computer has been retired.");
   };
 
-  const invalidateSkillsIfNeeded = async (skillsChanged: boolean, prefix?: string) => {
-    if (!skillsChanged) return;
-    const targetPrefix = prefix ?? input.workspacePrefix;
-    await invalidateSkillsIndex(input.userId, input.storage, targetPrefix);
-  };
-
   const killById = async (sandboxId: string, nodeId?: string) => {
     if (input.sandboxProvider.control) return input.sandboxProvider.control("kill", sandboxId, nodeId);
     if (!input.sandboxProvider.connect) return;
@@ -218,11 +211,6 @@ export function createManagedSandbox(input: {
         await assertAccess(record);
         if (ctrl.sandboxEvicted) return;
         const pushed = await session.pushAll();
-        const defaultPlan = session.plans.find((p) => p.isDefault);
-        await invalidateSkillsIfNeeded(
-          Boolean(pushed.skillsChanged),
-          defaultPlan?.storagePrefix,
-        );
         if (pushed.warnings.length > 0) {
           console.warn(`${logPrefix} ${warnLabel} warnings`, pushed.warnings);
         }
@@ -717,9 +705,6 @@ export function createManagedSandbox(input: {
       if (!ctrl.ready || ctrl.syncSession !== session) return;
       const targetPrefix = storagePrefix ?? input.workspacePrefix;
       await session.mirrorWrite(targetPrefix, relPath, data);
-      if (targetPrefix === input.workspacePrefix && shouldInvalidateSkillsForPath(relPath)) {
-        await invalidateSkillsIndex(input.userId, input.storage, input.workspacePrefix);
-      }
     },
 
     afterSandboxExec: async () => {

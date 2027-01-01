@@ -35,6 +35,13 @@ function SkillView({ id }: { id: string }) {
       <code className="break-all text-xs text-muted">{skill.data.path && homePath(skill.data.path)}</code>
       <Link className="text-xs text-accent" to={SKILLS_PAGE}>{t("panel.manageSkills")}</Link>
     </div>
+    {skill.data.frontmatterError && (
+      <div className="mb-4">
+        <InlineAlert tone="warning">
+          {t("mcp.skillFrontmatterInvalid", { error: skill.data.frontmatterError })}
+        </InlineAlert>
+      </div>
+    )}
     <DeferredMarkdown content={skill.data.body ?? skill.data.content ?? ""} />
   </article>;
 }

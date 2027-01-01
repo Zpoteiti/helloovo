@@ -112,6 +112,10 @@ try {
   const content = (id, path) => "workspaces/" + id + "/files/content?path=" + encodeURIComponent(path);
   const root = await personal("owner"), recipient = await personal("editor");
   const ensure = (user, id, path, code = 200) => send(user, "POST", "workspaces/" + id + "/folders", { path }, code);
+  const emptyHome = "users/editor/workspace/.ovo/skills";
+  assert.equal((await workspaceStorage.list(emptyHome)).length, 0);
+  assert.deepEqual(await send("editor", "GET", "skills"), { builtin: [], custom: [], skills: [] });
+  assert.equal((await workspaceStorage.list(emptyHome)).length, 0);
   const source = "private-parent/设计 稿";
   const child = "含 空格/100%2F +é#?.txt";
   const { id } = await ensure("owner", root, source);
@@ -288,6 +292,27 @@ try {
   assert.equal((await workspaces("editor")).some((w) => w.id === newly.folderId), false);
   assert.notEqual((await ensure("owner", root, "renamed")).id, newly.folderId);
   console.log("Private tool discovery, concurrent point edits, stable moves, unmount and empty folder deletion passed.");
+  const packagePath = ".ovo/skills/周报";
+  const item = await ensure("owner", root, "~/" + packagePath);
+  await send("owner", "PUT", content(root, packagePath + "/SKILL.md"), "---\nname: Weekly\nlicense: MIT\n---\n\nTest");
+  await send("owner", "PUT", "shares/folder/" + item.id, { shares: [direct] });
+  const findSkill = async () => (await send("owner", "GET", "skills")).custom.find(s => s.id === "周报");
+  const beforeEdit = await findSkill();
+  assert.ok(beforeEdit.etag);
+  const [activeMount] = await listAccessibleFoldersForUser("editor", db, item.id);
+  const { changeTextFile } = await import("../apps/server/src/agent/computer-files.ts");
+  const edit = await changeTextFile({
+    userId: "editor", storage: workspaceStorage, runId: randomUUID(), workspacePrefix: "users/editor/workspace",
+    mountedWorkspaces: [{ ...activeMount, workspaceId: item.id, mountPath: "/workspaces/周报-1" }],
+  }, "/workspaces/周报-1/SKILL.md", { content: "---\nname: Updated\nlicense: MIT\n---\n\nTest" });
+  assert.equal(edit.ok, true);
+  assert.equal((await findSkill()).name, "Updated");
+  const route = "skills/" + encodeURIComponent("周报");
+  await send("owner", "PATCH", route, { content: "Stale" }, 412, { "If-Match": beforeEdit.etag });
+  await send("owner", "DELETE", route, undefined, 412, { "If-Match": beforeEdit.etag });
+  await send("owner", "PUT", "shares/folder/" + item.id, { shares: [] });
+  await send("owner", "DELETE", route, undefined, 200, { "If-Match": (await findSkill()).etag });
+  await send("owner", "DELETE", "workspaces/" + root + "/folders?path=" + encodeURIComponent(packagePath));
   await (await import("./agent-settings.mjs")).checkAgentSettings({ api, send });
 
   // A deep directory preceding a sibling must consume just one slot. Paginate

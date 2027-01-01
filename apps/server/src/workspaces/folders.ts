@@ -1,5 +1,5 @@
-import { isHomeFile, isSkillPath, FolderPathSchema, type FolderInfo } from "@helloovo/shared";
-import { invalidateSkillsIndex } from "../skills/registry.js";
+import { isHomeFile, FolderPathSchema, type FolderInfo } from "@helloovo/shared";
+import { invalidateFileChanges } from "../skills/registry.js";
 import { and, eq, inArray } from "drizzle-orm";
 import { evictSandboxesForWorkspace } from "../agent/sandbox-registry.js";
 import { deleteWorkspaceArchiveCache, invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
@@ -230,10 +230,7 @@ export async function moveFolderTree(userId: string, workspaceId: string, rawPat
       return { ...outcome, moved, aliases, prefix: root.storagePrefix,
         transferredFiles: objects.length, transferredBytes: objects.reduce((n, item) => n + item.size, 0) };
     } finally {
-      await invalidateWorkspaceArchive(root.storagePrefix);
-      if (isDefaultWorkspace(root) && (isSkillPath(path) || isSkillPath(to))) {
-        await invalidateSkillsIndex(userId, workspaceStorage, root.storagePrefix);
-      }
+      await invalidateFileChanges(userId, workspaceStorage, root.storagePrefix, [path, to]);
     }
   });
   // File edits and ordinary renames are refreshed by generation. Only a

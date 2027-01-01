@@ -1,5 +1,5 @@
 import {
-  FolderPathSchema, SETTINGS_FILE, SKILLS_DIR, isHomeFile, isSkillMetadata, isSkillPath, homeRelativePath,
+  SETTINGS_FILE, SKILLS_DIR, isHomeFile, isSkillMetadata, isSkillPath, isValidSkillId, homeRelativePath,
 } from "@helloovo/shared";
 import type { FileEntry } from "../../lib/types";
 
@@ -17,9 +17,8 @@ export function initialDirectory(path: string | null): string[] {
   if (path === SKILLS_HOME) return ["", OVO, SKILLS_DIR];
   if (path?.startsWith(SKILLS_HOME + "/")) {
     const id = path.slice(SKILLS_HOME.length + 1);
-    const directory = SKILLS_DIR + "/" + id;
-    if (!id.includes("/") && !id.startsWith(".") && FolderPathSchema.safeParse(directory).success) {
-      return ["", OVO, SKILLS_DIR, directory];
+    if (isValidSkillId(id)) {
+      return ["", OVO, SKILLS_DIR, SKILLS_DIR + "/" + id];
     }
   }
   return [""];

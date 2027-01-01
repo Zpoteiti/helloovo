@@ -2,13 +2,12 @@ import { CLOUD_HOME, parseCloudPath, isPlatformArtifact, isHomeFile, SKILLS_DIR 
 import { isUtf8 } from "node:buffer";
 import { getRedisClient } from "../infra/redis.js";
 import { sha256Hex } from "../lib/crypto.js";
-import { invalidateSkillsIndex, shouldInvalidateSkillsForPath } from "../skills/registry.js";
+import { invalidateFileChanges } from "../skills/registry.js";
 import { assertWorkspaceQuota, withWorkspaceMutation } from "../storage/quota.js";
 import { sanitizeStorageKey } from "../storage/index.js";
 import { assertFolderWrite, resolveFolderEntry, type FileRoot } from "../workspaces/folder-access.js";
 import { applySmartEdit } from "./edit-format.js";
 import type { ToolContext } from "./tools.js";
-import { invalidateWorkspaceArchive } from "./workspace-archive-cache.js";
 
 export function normalizeCloudWorkspacePath(rawPath: string): string {
   const path = parseCloudPath(rawPath);
@@ -116,15 +115,12 @@ export async function changeTextFile(
     const bytes = Buffer.byteLength(content);
     await assertWorkspaceQuota({ ownerUserId, storage: ctx.storage, newBytes: bytes, existingKey: key, usage });
     await ctx.storage.write(key, content, "text/plain");
-    await invalidateWorkspaceArchive(storagePrefix);
+    await invalidateFileChanges(ownerUserId, ctx.storage, storagePrefix, [relPath]);
     await rememberRead(ctx, key, content);
     return { ok: true as const, content, bytes, replacements };
   });
   if (!result.ok) return result;
   // Mirroring takes the sandbox sync lock, so release the storage lock first.
-  if (target.isDefault && shouldInvalidateSkillsForPath(relPath)) {
-    await invalidateSkillsIndex(ctx.userId, ctx.storage, storagePrefix);
-  }
   await ctx.onCloudFileWrite?.(relPath, result.content, storagePrefix)
     .catch((err) => console.warn("[tools] failed to mirror saved file", err));
   return { ok: true, path: displayPath, ...("content" in mutation ? { bytes: result.bytes }

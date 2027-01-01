@@ -5,7 +5,7 @@ import {
   closeTransferBatch, issueTransferTicketAsync, type TransferTicketInput,
 } from "../mcp/transfer-tickets.js";
 import { callDeviceTool, unwrapMcpJsonResult } from "../mcp/device-gateway.js";
-import { invalidateSkillsIndex, shouldInvalidateSkillsForPath } from "../skills/registry.js";
+import { invalidateFileChanges } from "../skills/registry.js";
 import { sanitizeStorageKey, type WorkspaceStorage } from "../storage/index.js";
 import { assertWorkspaceQuota } from "../storage/quota.js";
 import { assertFolderAccess, assertFolderWrite, within, type FileRoot } from "../workspaces/folder-access.js";
@@ -15,7 +15,6 @@ import { isSettingsFile } from "../settings/virtual-file.js";
 import { resolveCloudWorkspaceTarget, targetKey, type ResolvedCloudWorkspace } from "./computer-files.js";
 import { checkDevice } from "./device-target.js";
 import type { ToolContext } from "./tools.js";
-import { invalidateWorkspaceArchive } from "./workspace-archive-cache.js";
 
 export interface FileTransferInput {
   src_device: string;
@@ -213,10 +212,7 @@ export async function executeFileTransfer(
     }
   };
   const invalidate = async (root: ResolvedCloudWorkspace) => {
-    await invalidateWorkspaceArchive(root.storagePrefix);
-    if (root.isDefault && shouldInvalidateSkillsForPath(root.relPath)) {
-      await invalidateSkillsIndex(root.ownerUserId, storage, root.storagePrefix);
-    }
+    await invalidateFileChanges(root.ownerUserId, storage, root.storagePrefix, [root.relPath]);
   };
   const removeSource = async (root: ResolvedCloudWorkspace) => {
     await guard(root, [root.relPath, ...files.map(f => f.key.slice(root.storagePrefix.length + 1))]);

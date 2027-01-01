@@ -21,7 +21,6 @@ import {
 import { createSandboxProvider } from "./agent/sandbox.js";
 import { computerKey, checkMountAccess, type ComputerScope } from "./agent/computer-scope.js";
 import { privateHome } from "./agent/computer-home.js";
-import { invalidateSkillsIndex } from "./skills/registry.js";
 import { SandboxSyncSession } from "./agent/sandbox-sync.js";
 import {
   setBeforeIdleKillHook,
@@ -93,7 +92,6 @@ if (warmSandboxProvider.connect) {
           shareBaseline: true, userId: record.userId, assertAccess,
         });
         const pushed = await sync.pushAll();
-        if (pushed.skillsChanged) await invalidateSkillsIndex(scope.userId, workspaceStorage, scope.workspacePrefix);
         if (pushed.incomplete) throw new Error("Idle computer still has unsaved changes");
         if (home?.current && !await home.current(handle, scope)) return "retire";
         try {

@@ -17,7 +17,7 @@ import {
   transferResourceSharesOwnerInTx,
 } from "../security/ownership-transfer.js";
 import { sanitizeStorageKey, workspaceStorage } from "../storage/index.js";
-import { defaultWorkspacePrefix, isDefaultWorkspace } from "../workspaces/default.js";
+import { isDefaultWorkspace } from "../workspaces/default.js";
 import { assertFolderAccess, assertFolderWrite, folderChildren, folderTree, resolveFolderEntry, type FileRoot } from "../workspaces/folder-access.js";
 import { deleteEmptyFolder, ensureFolder, getOwnedFolder, moveFolder, setFolderEntry } from "../workspaces/folders.js";
 import { withOwnerLocks } from "../workspaces/folder-grants.js";
@@ -26,12 +26,8 @@ import {
   deleteWorkspace,
   listEnrichedWorkspaces,
 } from "../workspaces/service.js";
-import {
-  invalidateSkillsIndex,
-  shouldInvalidateSkillsForPath,
-} from "../skills/registry.js";
+import { invalidateFileChanges } from "../skills/registry.js";
 import { evictSandboxesForWorkspace } from "../agent/sandbox-registry.js";
-import { invalidateWorkspaceArchive } from "../agent/workspace-archive-cache.js";
 import { assertWorkspaceQuota, withWorkspaceMutation } from "../storage/quota.js";
 import { ApiHttpError, handleRouteError, parseJsonBody, requireUser } from "./helpers.js";
 
@@ -422,11 +418,7 @@ async function mutateFile(c: Context, id: string, deleting: boolean) {
       if (status === 412 || status === 409) throw conflict;
       throw error;
     }
-    await invalidateWorkspaceArchive(workspace.storagePrefix);
-    const base = defaultWorkspacePrefix(workspace.ownerUserId);
-    if (key.startsWith(base + "/") && shouldInvalidateSkillsForPath(key.slice(base.length + 1))) {
-      await invalidateSkillsIndex(workspace.ownerUserId, workspaceStorage, base);
-    }
+    await invalidateFileChanges(workspace.ownerUserId, workspaceStorage, workspace.storagePrefix, [relativePath]);
     return written;
   });
   if (etag) c.header("ETag", '"' + etag + '"');
