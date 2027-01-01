@@ -1,9 +1,12 @@
+import { posix } from "node:path";
 import { CLOUD_TARGET, SETTINGS_FILE, SETTINGS_REL, parseCloudPath, formatTextPage } from "@helloovo/shared";
 import { applySmartEdit } from "../agent/edit-format.js";
 import { parseSettings, readSettings, saveSettings, settingsChanges, SettingsError } from "./service.js";
 
 export function isSettingsFile(value: unknown): boolean {
-  return typeof value === "string" && parseCloudPath(value) === SETTINGS_REL;
+  // Redact even a rejected request that would normalize to settings. Execution
+  // separately requires a valid, non-traversing cloud path.
+  return typeof value === "string" && parseCloudPath(posix.normalize(value.trim().replaceAll("\\", "/"))) === SETTINGS_REL;
 }
 
 /** A malformed edit might contain a pasted API key. Never echo edits into tool logs or chat history. */

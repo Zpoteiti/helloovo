@@ -639,6 +639,9 @@ export const modelEndpoints = pgTable(
     cacheWriteCostPerMillion: numeric("cache_write_cost_per_million", {
       mode: "number",
     }),
+    customPricingUpdatedAt: timestamp("custom_pricing_updated_at", {
+      withTimezone: true,
+    }),
     ...timestamps(),
   },
   (table) => [

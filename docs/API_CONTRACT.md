@@ -42,11 +42,11 @@ For a settings change, the approval binds the normalized patch, original revisio
 - `GET /api/models/catalog?capability=chat|fast_decision|voice_realtime` → LiteLLM-synced catalog entries
 - `GET /api/models/credentials` → `{ personal: [...], orgs: [{ orgId, orgName, credentials: [...] }], global: [...] }` (NEVER returns plaintext `apiKey`; for `isSystemFree` global rows, each entry in `endpoints[]` includes per-model `dailyTokenLimit` and `dailyTokensUsed`)
 - `POST /api/models/credentials` → `CreateProviderCredentialInput`
-- `PATCH /api/models/credentials/:id` → partial update (optional new `apiKey`)
+- `PATCH /api/models/credentials/:id` → partial update (optional new `apiKey`). Custom model entries persist input, output and cache rates on the exact credential and model, including organization credentials. Omit all four `*CostPerMillion` fields to keep the current rates. Explicit nulls clear prices. The API includes `customPricingUpdatedAt` to distinguish a cleared price from a legacy entry. No public catalog fallback is applied to an unknown provider rate. The numeric ledger records zero estimated cost in that case.
 - `DELETE /api/models/credentials/:id` → `{ ok: true }`
 - `POST /api/models/test-connection` → `TestConnectionInput` → `{ ok: boolean, latencyMs, message }` (NEVER saves or mutates DB)
-- `GET /api/models/pricing-overrides` → `{ overrides: [...] }` (global catalog pricing overrides)
-- `PUT /api/models/pricing-overrides` → upsert override scoped to last editor
+- `GET /api/models/pricing-overrides` → `{ overrides: [...] }` (personal overrides scoped by provider and model)
+- `PUT /api/models/pricing-overrides` → upsert a personal override for one provider and model
 - `DELETE /api/models/pricing-overrides/:id` → delete own override
 - `GET /api/usage?days=30&orgId=&bucket=day` → `{ bucket, totals, dailyHeatmap, series, byModel, bySource, byUser }`. UTC dates use Monday as the start of each week. The daily heatmap includes request counts for each date. Only an explicit organization scope returns a member breakdown.
 

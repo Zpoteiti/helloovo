@@ -263,6 +263,11 @@ export interface ProviderCredentialEndpoint {
   supportsVision: boolean;
   contextWindow: number | null;
   reasoningLevels: ConcreteReasoningTier[] | null;
+  inputCostPerMillion?: number | null;
+  outputCostPerMillion?: number | null;
+  cacheReadCostPerMillion?: number | null;
+  cacheWriteCostPerMillion?: number | null;
+  customPricingUpdatedAt?: string | null;
   dailyTokenLimit?: number;
   dailyTokensUsed?: number;
 }

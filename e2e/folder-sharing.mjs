@@ -313,6 +313,7 @@ try {
   await send("owner", "PUT", "shares/folder/" + item.id, { shares: [] });
   await send("owner", "DELETE", route, undefined, 200, { "If-Match": (await findSkill()).etag });
   await send("owner", "DELETE", "workspaces/" + root + "/folders?path=" + encodeURIComponent(packagePath));
+  await (await import("./credential-pricing.mjs")).checkPricing(send);
   await (await import("./agent-settings.mjs")).checkAgentSettings({ api, send });
 
   // A deep directory preceding a sibling must consume just one slot. Paginate

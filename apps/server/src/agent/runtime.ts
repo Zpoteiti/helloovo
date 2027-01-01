@@ -580,6 +580,7 @@ async function executeRun(runId: string): Promise<void> {
       contextWindow,
       reasoningLevels,
       pricingOverride: override,
+      endpointPricing,
     } = await resolveChatModelCapabilities({
       credential,
       modelId,
@@ -850,8 +851,10 @@ async function executeRun(runId: string): Promise<void> {
         const { metrics, batch } = prepareCompletedStep({
           step,
           modelId,
+          isCustom,
           catalogEntry,
           pricingOverride: override,
+          endpointPricing,
           sourceProvider: credential.provider,
           getToolImages: (callId) => toolImagesByCallId.get(callId),
           userId: run.userId,
@@ -879,7 +882,7 @@ async function executeRun(runId: string): Promise<void> {
           outputTokens: metrics.outputTokens,
           cacheReadTokens: metrics.cacheReadTokens,
           cacheWriteTokens: metrics.cacheWriteTokens,
-          costUsd: metrics.costUsd,
+          costUsd: usingFreeModel ? 0 : metrics.costUsd,
           contextLimit: contextWindow ?? catalogEntry?.contextWindow ?? null,
         });
         // Persist each completed step atomically so restarts/approvals never lose prior tool steps.

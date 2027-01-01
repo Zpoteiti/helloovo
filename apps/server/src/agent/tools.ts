@@ -45,6 +45,7 @@ import {
   SKILLS_DIR,
   cloudWorkingDirectory,
   homeRelativePath,
+  parseCloudPath,
   isHomeFile,
   type FolderMount,
   MAX_TODO_ITEMS,
@@ -575,6 +576,9 @@ async function executeWithPolicy(
   if (decision.verdict === "deny") return fail("forbidden", decision.reason);
   let virtual: Awaited<ReturnType<typeof prepareSettingsFile>> | undefined;
   if (targetDevice === CLOUD_TARGET && ["read_file", "write_file", "edit_file"].includes(toolName) && isSettingsFile(policyArgs.path)) {
+    if (typeof policyArgs.path !== "string" || parseCloudPath(policyArgs.path) === null) {
+      return fail("invalid_path", "Choose the settings file directly in your home.");
+    }
     if (ctx.isGroupChannel || ctx.isSubagent || ctx.unattended || (toolName !== "read_file" && ctx.permissionMode === "plan")) {
       return fail("forbidden", "Settings require an interactive private chat.");
     }

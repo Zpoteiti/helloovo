@@ -8,7 +8,7 @@ import {
   ModelCapabilitySchema,
   TestConnectionSchema,
   UpdateProviderCredentialSchema,
-  findProviderPresetForCredential,
+  isCustomModelEndpoint,
   type ConcreteReasoningTier,
   type ModelEndpointConfig,
   type UsageBucket,
@@ -57,8 +57,17 @@ interface SanitizedModelEndpoint {
   supportsVision: boolean;
   contextWindow: number | null;
   reasoningLevels: ConcreteReasoningTier[] | null;
+  inputCostPerMillion?: number | null;
+  outputCostPerMillion?: number | null;
+  cacheReadCostPerMillion?: number | null;
+  cacheWriteCostPerMillion?: number | null;
+  customPricingUpdatedAt?: Date | null;
   dailyTokenLimit?: number;
   dailyTokensUsed?: number;
+}
+
+function toFiniteCost(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 function toSanitizedEndpoints(
@@ -67,7 +76,13 @@ function toSanitizedEndpoints(
     supportsVision: boolean;
     contextWindow: number | null;
     reasoningLevelsJson: string | null;
+    inputCostPerMillion?: number | null;
+    outputCostPerMillion?: number | null;
+    cacheReadCostPerMillion?: number | null;
+    cacheWriteCostPerMillion?: number | null;
+    customPricingUpdatedAt?: Date | null;
   }>,
+  isCustom = false,
 ): SanitizedModelEndpoint[] {
   return rows
     .filter((ep) => ep.modelId !== "*")
@@ -76,6 +91,15 @@ function toSanitizedEndpoints(
       supportsVision: ep.supportsVision,
       contextWindow: ep.contextWindow ?? null,
       reasoningLevels: parseReasoningLevelsJson(ep.reasoningLevelsJson),
+      ...(isCustom
+        ? {
+            inputCostPerMillion: toFiniteCost(ep.inputCostPerMillion),
+            outputCostPerMillion: toFiniteCost(ep.outputCostPerMillion),
+            cacheReadCostPerMillion: toFiniteCost(ep.cacheReadCostPerMillion),
+            cacheWriteCostPerMillion: toFiniteCost(ep.cacheWriteCostPerMillion),
+            customPricingUpdatedAt: ep.customPricingUpdatedAt ?? null,
+          }
+        : {}),
     }));
 }
 
@@ -94,6 +118,10 @@ function normalizeEndpointInputs(
         ep.reasoningLevels && ep.reasoningLevels.length > 0
           ? Array.from(new Set(ep.reasoningLevels))
           : null,
+      ...(ep.inputCostPerMillion !== undefined ? { inputCostPerMillion: ep.inputCostPerMillion } : {}),
+      ...(ep.outputCostPerMillion !== undefined ? { outputCostPerMillion: ep.outputCostPerMillion } : {}),
+      ...(ep.cacheReadCostPerMillion !== undefined ? { cacheReadCostPerMillion: ep.cacheReadCostPerMillion } : {}),
+      ...(ep.cacheWriteCostPerMillion !== undefined ? { cacheWriteCostPerMillion: ep.cacheWriteCostPerMillion } : {}),
     });
   }
   return Array.from(deduped.values());
@@ -108,6 +136,11 @@ async function fetchEndpointRowsForCredentials(credentialIds: string[]) {
       supportsVision: modelEndpoints.supportsVision,
       contextWindow: modelEndpoints.contextWindow,
       reasoningLevelsJson: modelEndpoints.reasoningLevelsJson,
+      inputCostPerMillion: modelEndpoints.inputCostPerMillion,
+      outputCostPerMillion: modelEndpoints.outputCostPerMillion,
+      cacheReadCostPerMillion: modelEndpoints.cacheReadCostPerMillion,
+      cacheWriteCostPerMillion: modelEndpoints.cacheWriteCostPerMillion,
+      customPricingUpdatedAt: modelEndpoints.customPricingUpdatedAt,
     })
     .from(modelEndpoints)
     .where(inArray(modelEndpoints.credentialId, credentialIds));
@@ -214,11 +247,13 @@ modelRoutes.get("/api/models/credentials", async (c) => {
     list.push(ep);
     endpointsByCred.set(ep.credentialId, list);
   }
-  const formatCred = (row: typeof providerCredentials.$inferSelect) =>
-    sanitizeCredential(row, {
+  const formatCred = (row: typeof providerCredentials.$inferSelect) => {
+    const isCustom = isCustomModelEndpoint(row.provider, row.baseUrl);
+    return sanitizeCredential(row, {
       supportsVision: visionByCred.get(row.id),
-      endpoints: toSanitizedEndpoints(endpointsByCred.get(row.id) ?? []),
+      endpoints: toSanitizedEndpoints(endpointsByCred.get(row.id) ?? [], isCustom),
     });
+  };
   const orgs = orgMemberships.map((org) => ({
     orgId: org.orgId,
     orgName: org.orgName,
@@ -229,7 +264,7 @@ modelRoutes.get("/api/models/credentials", async (c) => {
   const global = await Promise.all(
     globalRows.map(async (row) => {
       const isSystemFree = isSystemFreeCredentialId(row.id);
-      const baseEndpoints = toSanitizedEndpoints(endpointsByCred.get(row.id) ?? []);
+      const baseEndpoints = toSanitizedEndpoints(endpointsByCred.get(row.id) ?? [], false);
       const endpoints = isSystemFree
         ? await (async () => {
             const quotas = await getGlobalFreeModelQuotas(user.id, row.id);
@@ -416,8 +451,9 @@ modelRoutes.get("/api/models/openrouter/callback", async (c) => {
 modelRoutes.post("/api/models/credentials", async (c) => {
   const user = await requireUser(c);
   const body = await parseJsonBody(c, CreateProviderCredentialSchema);
-  if (body.orgId) {
-    const isAdmin = await requireOrgAdmin(user.id, body.orgId);
+  const orgId = body.orgId?.trim() || null;
+  if (orgId) {
+    const isAdmin = await requireOrgAdmin(user.id, orgId);
     if (!isAdmin) {
       throw new ApiHttpError(403, ErrorCodes.FORBIDDEN, "Organization admin required");
     }
@@ -425,9 +461,7 @@ modelRoutes.post("/api/models/credentials", async (c) => {
   if (body.baseUrl) {
     assertSafeOutboundUrl(body.baseUrl);
   }
-  const isCustom = Boolean(
-    findProviderPresetForCredential(body.provider, body.baseUrl)?.isCustom,
-  );
+  const isCustom = isCustomModelEndpoint(body.provider, body.baseUrl);
   const normalizedEndpoints = body.endpoints
     ? normalizeEndpointInputs(body.endpoints)
     : undefined;
@@ -437,7 +471,7 @@ modelRoutes.post("/api/models/credentials", async (c) => {
       : Array.from(new Set(body.modelIds.map((id) => id.trim()).filter(Boolean)));
   const created = await createProviderCredential({
     userId: user.id,
-    orgId: body.orgId ?? null,
+    orgId,
     label: body.label,
     provider: body.provider,
     baseUrl: body.baseUrl ?? null,
@@ -456,7 +490,7 @@ modelRoutes.post("/api/models/credentials", async (c) => {
     sanitizeCredential(created, {
       supportsVision:
         savedRows.length > 0 ? hasVision : body.supportsVision,
-      endpoints: toSanitizedEndpoints(savedRows),
+      endpoints: toSanitizedEndpoints(savedRows, isCustom),
     }),
     201,
   );
@@ -477,9 +511,8 @@ modelRoutes.patch("/api/models/credentials/:id", async (c) => {
     : undefined;
   const nextProvider = body.provider ?? existing.provider;
   const nextBaseUrl = body.baseUrl !== undefined ? body.baseUrl : existing.baseUrl;
-  const isCustom = Boolean(
-    findProviderPresetForCredential(nextProvider, nextBaseUrl)?.isCustom,
-  );
+  const wasCustom = isCustomModelEndpoint(existing.provider, existing.baseUrl);
+  const isCustom = isCustomModelEndpoint(nextProvider, nextBaseUrl);
   const updates: Record<string, unknown> = { updatedAt: new Date() };
   if (body.label !== undefined) updates.label = body.label;
   if (body.provider !== undefined) updates.provider = body.provider;
@@ -498,6 +531,20 @@ modelRoutes.patch("/api/models/credentials/:id", async (c) => {
     .set(updates)
     .where(eq(providerCredentials.id, id))
     .returning();
+  if (!wasCustom && isCustom) {
+    const now = new Date();
+    await db
+      .update(modelEndpoints)
+      .set({
+        inputCostPerMillion: null,
+        outputCostPerMillion: null,
+        cacheReadCostPerMillion: null,
+        cacheWriteCostPerMillion: null,
+        customPricingUpdatedAt: now,
+        updatedAt: now,
+      })
+      .where(eq(modelEndpoints.credentialId, id));
+  }
   if (normalizedEndpoints !== undefined) {
     const existingRows = await db
       .select({ id: modelEndpoints.id, modelId: modelEndpoints.modelId })
@@ -534,7 +581,7 @@ modelRoutes.patch("/api/models/credentials/:id", async (c) => {
     sanitizeCredential(updated!, {
       supportsVision:
         savedRows.length > 0 ? hasVision : body.supportsVision,
-      endpoints: toSanitizedEndpoints(savedRows),
+      endpoints: toSanitizedEndpoints(savedRows, isCustom),
     }),
   );
 });

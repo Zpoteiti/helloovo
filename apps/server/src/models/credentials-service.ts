@@ -22,6 +22,15 @@ export async function findManageableProviderCredential(
   return denied ?? { ok: true, credential: row };
 }
 
+function hasEndpointPricingInput(ep: ModelEndpointConfig): boolean {
+  return (
+    ep.inputCostPerMillion !== undefined ||
+    ep.outputCostPerMillion !== undefined ||
+    ep.cacheReadCostPerMillion !== undefined ||
+    ep.cacheWriteCostPerMillion !== undefined
+  );
+}
+
 export async function upsertNormalizedEndpoints(
   credentialId: string,
   capability: typeof modelEndpoints.$inferInsert.capability,
@@ -29,6 +38,7 @@ export async function upsertNormalizedEndpoints(
   endpoints: readonly ModelEndpointConfig[],
   database: DbSession = db,
 ): Promise<void> {
+  const now = new Date();
   for (const ep of endpoints) {
     const catalog = isCustom ? undefined : findCatalogEntry(ep.modelId);
     const reasoningLevelsJson = serializeReasoningLevelsJson(ep.reasoningLevels);
@@ -37,6 +47,16 @@ export async function upsertNormalizedEndpoints(
     const supportsReasoning = Boolean(
       (ep.reasoningLevels && ep.reasoningLevels.length > 0) || (!isCustom && catalog?.supportsReasoning),
     );
+    const customPricingSet =
+      isCustom && hasEndpointPricingInput(ep)
+        ? {
+            inputCostPerMillion: ep.inputCostPerMillion ?? null,
+            outputCostPerMillion: ep.outputCostPerMillion ?? null,
+            cacheReadCostPerMillion: ep.cacheReadCostPerMillion ?? null,
+            cacheWriteCostPerMillion: ep.cacheWriteCostPerMillion ?? null,
+            customPricingUpdatedAt: now,
+          }
+        : null;
     await database
       .insert(modelEndpoints)
       .values({
@@ -49,14 +69,25 @@ export async function upsertNormalizedEndpoints(
         supportsTools: isCustom ? true : (catalog?.supportsTools ?? true),
         supportsReasoning,
         reasoningLevelsJson,
-        inputCostPerMillion: isCustom ? null : (catalog?.inputCostPerMillion ?? null),
-        outputCostPerMillion: isCustom ? null : (catalog?.outputCostPerMillion ?? null),
-        cacheReadCostPerMillion: isCustom ? null : (catalog?.cacheReadCostPerMillion ?? null),
-        cacheWriteCostPerMillion: isCustom ? null : (catalog?.cacheWriteCostPerMillion ?? null),
+        ...(customPricingSet ?? {
+          inputCostPerMillion: isCustom ? null : (catalog?.inputCostPerMillion ?? null),
+          outputCostPerMillion: isCustom ? null : (catalog?.outputCostPerMillion ?? null),
+          cacheReadCostPerMillion: isCustom ? null : (catalog?.cacheReadCostPerMillion ?? null),
+          cacheWriteCostPerMillion: isCustom ? null : (catalog?.cacheWriteCostPerMillion ?? null),
+          customPricingUpdatedAt: null,
+        }),
       })
       .onConflictDoUpdate({
         target: [modelEndpoints.credentialId, modelEndpoints.modelId],
-        set: { capability, contextWindow, supportsVision, supportsReasoning, reasoningLevelsJson, updatedAt: new Date() },
+        set: {
+          capability,
+          contextWindow,
+          supportsVision,
+          supportsReasoning,
+          reasoningLevelsJson,
+          ...(customPricingSet ?? {}),
+          updatedAt: now,
+        },
       });
   }
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildModelOptions, findPickerCredential, mergeCatalogModels } from "../src/lib/modelPicker";
-import { addModels, credentialToDrafts, draftPrices, draftsToEndpoints } from "../src/lib/modelProvider";
+import { addModels, credentialToDrafts, draftPrices, draftsToEndpoints, legacyOverridesForCredential } from "../src/lib/modelProvider";
 import type { CatalogEntry, ProviderCredential } from "../src/lib/types";
 
 const deepseek: ProviderCredential = {
@@ -92,5 +92,50 @@ describe("custom model editor", () => {
     expect(draftPrices({ ...draft, inputCostRaw: "", cacheWriteRaw: "-0.5" })).toBeNull();
     expect(draftPrices(addModels([], [{ id: "unpriced" }], prices)[0]!)).toBeNull();
     expect(draftsToEndpoints([{ ...draft, contextWindowRaw: "12345678" }])[0]?.contextWindow).toBe(10000000);
+  });
+
+  it("scopes legacy overrides safely and prefers explicit endpoint prices or clears", () => {
+    const relayA: ProviderCredential = { ...relay, id: "cred-a", label: "Relay", baseUrl: "https://a.test/v1" };
+    const relayB: ProviderCredential = { ...relay, id: "cred-b", label: "Relay", baseUrl: "https://b.test/v1" };
+    const orgRelay: ProviderCredential = { ...relay, id: "cred-org", label: "Relay", orgId: "org-1" };
+    const overrides = [{ id: "ov-1", modelId: "deepseek-chat", provider: "Relay", inputCostPerMillion: 9, outputCostPerMillion: 18 }];
+
+    // Ambiguous duplicate personal labels and org credentials never load personal overrides
+    expect(legacyOverridesForCredential(relayA, [relayA, relayB], overrides).size).toBe(0);
+    expect(legacyOverridesForCredential(orgRelay, [relayA, orgRelay], overrides).size).toBe(0);
+    const unique = legacyOverridesForCredential(relayA, [relayA, orgRelay], overrides);
+    expect(unique.get("deepseek-chat")?.id).toBe("ov-1");
+    expect(credentialToDrafts(orgRelay, unique)[0]!.inputCostRaw).toBe("");
+    expect(credentialToDrafts(relayA, unique)[0]!.inputCostRaw).toBe("9");
+
+    // Explicit endpoint pricing (including 0) and explicit clears suppress stale personal overrides
+    const cleared: ProviderCredential = {
+      ...relayA,
+      endpoints: [{
+        modelId: "deepseek-chat", supportsVision: false, contextWindow: null, reasoningLevels: null,
+        inputCostPerMillion: null, outputCostPerMillion: null, cacheReadCostPerMillion: null, cacheWriteCostPerMillion: null,
+        customPricingUpdatedAt: "2027-01-01T00:00:00.000Z",
+      }],
+    };
+    const priced: ProviderCredential = {
+      ...relayA,
+      endpoints: [{
+        modelId: "deepseek-chat", supportsVision: false, contextWindow: null, reasoningLevels: null,
+        inputCostPerMillion: 0, outputCostPerMillion: 2.5, cacheReadCostPerMillion: null, cacheWriteCostPerMillion: null,
+        customPricingUpdatedAt: "2027-01-01T00:00:00.000Z",
+      }],
+    };
+    const clearedDraft = credentialToDrafts(cleared, unique)[0]!;
+    expect(clearedDraft.inputCostRaw).toBe("");
+    expect(clearedDraft.pricingOverrideId).toBeUndefined();
+    expect(draftsToEndpoints([clearedDraft], true)[0]).toMatchObject({
+      inputCostPerMillion: null, outputCostPerMillion: null, cacheReadCostPerMillion: null, cacheWriteCostPerMillion: null,
+    });
+    const pricedDraft = credentialToDrafts(priced, unique)[0]!;
+    expect(pricedDraft.inputCostRaw).toBe("0");
+    expect(pricedDraft.outputCostRaw).toBe("2.5");
+    expect(draftsToEndpoints([pricedDraft], true)[0]).toMatchObject({
+      inputCostPerMillion: 0, outputCostPerMillion: 2.5, cacheReadCostPerMillion: null, cacheWriteCostPerMillion: null,
+    });
   });
 });

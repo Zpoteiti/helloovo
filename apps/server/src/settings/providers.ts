@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import type { z } from "zod";
-import { findProviderPresetForCredential, type ReasoningTierSchema } from "@helloovo/shared";
+import { isCustomModelEndpoint, type ReasoningTierSchema } from "@helloovo/shared";
 import { db, type DbSession } from "../db/index.js";
 import { modelEndpoints, providerCredentials } from "../db/schema.js";
 import { findCatalogEntry } from "../models/catalog.js";
@@ -99,9 +99,7 @@ export async function resolveAccessibleChatModelRef(
   if (!(await canAccessModelCredential(userId, cred, database))) {
     return fail("forbidden", "Credential is not accessible");
   }
-  const isCustom = Boolean(
-    findProviderPresetForCredential(cred.provider, cred.baseUrl)?.isCustom,
-  );
+  const isCustom = isCustomModelEndpoint(cred.provider, cred.baseUrl);
   const [ep] = await database
     .select({ reasoningLevelsJson: modelEndpoints.reasoningLevelsJson })
     .from(modelEndpoints)

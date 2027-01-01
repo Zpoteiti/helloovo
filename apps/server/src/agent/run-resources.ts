@@ -9,6 +9,7 @@ import {
 } from "../db/schema.js";
 import {
   findProviderPresetForCredential,
+  isCustomModelEndpoint,
   stripLitellmProviderPrefix,
   type ConcreteReasoningTier,
   type ModelRef,
@@ -231,15 +232,87 @@ export async function resolveChatCredential(
   });
 }
 
-export async function fetchPricingOverride(modelId: string, userId?: string) {
-  const conditions = [eq(modelPricingOverrides.modelId, modelId)];
-  if (userId) conditions.push(eq(modelPricingOverrides.userId, userId));
+export interface PricingOverrideLookup {
+  modelId: string;
+  userId?: string | null;
+  orgId?: string | null;
+  provider?: string | null;
+}
+
+export function resolvePricingOverrideKeys(credential: {
+  id?: string | null;
+  userId?: string | null;
+  orgId?: string | null;
+  provider: string;
+  baseUrl?: string | null;
+  label?: string | null;
+}): { userId: string; orgId: null; providers: string[] } | null {
+  if (isSystemFreeCredentialId(credential.id)) return null;
+  const orgId = credential.orgId?.trim() || null;
+  const userId = credential.userId?.trim() || null;
+  // Org-owned keys must not read a user's personal override; global/ownerless keys have no user owner.
+  // model_pricing_overrides currently has no org_id column, so org keys fail closed here.
+  if (orgId || !userId) return null;
+  const preset = findProviderPresetForCredential(
+    credential.provider,
+    credential.baseUrl,
+  );
+  const label = credential.label?.trim() || "";
+  if (isCustomModelEndpoint(credential.provider, credential.baseUrl)) {
+    return label ? { userId, orgId: null, providers: [label] } : null;
+  }
+  const presetProvider = preset?.id ?? credential.provider;
+  const providers = Array.from(
+    new Set([label, presetProvider].filter((value) => value.length > 0)),
+  );
+  if (providers.length === 0) return null;
+  return { userId, orgId: null, providers };
+}
+
+export async function fetchPricingOverride(lookup: PricingOverrideLookup) {
+  const modelId = lookup.modelId.trim();
+  const userId = lookup.userId?.trim() || null;
+  const orgId = lookup.orgId?.trim() || null;
+  const provider = lookup.provider?.trim() || null;
+  if (!modelId || !userId || orgId || !provider) {
+    return null;
+  }
   const [row] = await db
     .select()
     .from(modelPricingOverrides)
-    .where(and(...conditions))
+    .where(
+      and(
+        eq(modelPricingOverrides.userId, userId),
+        eq(modelPricingOverrides.modelId, modelId),
+        eq(modelPricingOverrides.provider, provider),
+      ),
+    )
     .limit(1);
   return row ?? null;
+}
+
+export async function fetchPricingOverrideForCredential(
+  credential: Parameters<typeof resolvePricingOverrideKeys>[0],
+  modelId: string,
+) {
+  const trimmedModelId = modelId.trim();
+  const key = resolvePricingOverrideKeys(credential);
+  if (!trimmedModelId || !key) return null;
+  for (const provider of key.providers) {
+    const match = await fetchPricingOverride({ userId: key.userId, modelId: trimmedModelId, provider });
+    if (!match) continue;
+    // Legacy overrides were stored by display name. Neither duplicate may
+    // inherit an ambiguous price. New prices use the credential ID directly.
+    if (provider === credential.label?.trim()) {
+      const siblings = await db.select({ id: providerCredentials.id }).from(providerCredentials).where(and(
+        eq(providerCredentials.userId, key.userId), eq(providerCredentials.label, provider),
+        isNull(providerCredentials.orgId),
+      )).limit(2);
+      if (siblings.some(row => row.id !== credential.id)) continue;
+    }
+    return match;
+  }
+  return null;
 }
 
 export function validateReasoningForModel(

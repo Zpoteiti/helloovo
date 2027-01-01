@@ -46,11 +46,17 @@ const ConcreteReasoningLevelsSchema = z
   .array(ConcreteReasoningTierSchema)
   .transform((tiers) => Array.from(new Set(tiers)));
 
+const NullableCostPerMillionSchema = z.number().finite().nonnegative().nullable().optional();
+
 export const ModelEndpointConfigSchema = z.object({
   modelId: z.string().trim().min(1).max(200),
   supportsVision: z.boolean().optional(),
   contextWindow: z.number().int().positive().max(10_000_000).nullable().optional(),
   reasoningLevels: ConcreteReasoningLevelsSchema.nullable().optional(),
+  inputCostPerMillion: NullableCostPerMillionSchema,
+  outputCostPerMillion: NullableCostPerMillionSchema,
+  cacheReadCostPerMillion: NullableCostPerMillionSchema,
+  cacheWriteCostPerMillion: NullableCostPerMillionSchema,
 });
 export type ModelEndpointConfig = z.infer<typeof ModelEndpointConfigSchema>;
 

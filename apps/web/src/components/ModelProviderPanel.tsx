@@ -18,8 +18,8 @@ import { isEnter } from "../lib/keyboard";
 import {
   addModels,
   credentialToDrafts,
-  draftPrices,
   draftsToEndpoints,
+  legacyOverridesForCredential,
   type CustomEndpointDraft,
 } from "../lib/modelProvider";
 import { useI18n } from "../lib/i18n";
@@ -137,14 +137,10 @@ export function ModelProviderPanel({
   const overridesQuery = useQuery({
     queryKey: ["pricing-overrides"],
     queryFn: api.getPricingOverrides,
-    enabled: !isVoice,
+    enabled: !isVoice && !orgId,
     staleTime: 30_000,
     retry: false,
   });
-  const overrideByModelId = useMemo(
-    () => new Map(overridesQuery.data?.map((row) => [row.modelId.toLowerCase(), row])),
-    [overridesQuery.data],
-  );
 
   const grouped = useMemo(() => {
     const map = new Map<string, ProviderCredential[]>();
@@ -183,7 +179,11 @@ export function ModelProviderPanel({
     setLabel(cred?.label ?? "");
     setBaseUrl(cred?.baseUrl ?? "");
     setModelIdsRaw(cred?.modelIds?.join(", ") ?? "");
-    setCustomEndpoints(custom && cred ? credentialToDrafts(cred, overrideByModelId) : []);
+    const legacyOverrides =
+      custom && cred && !orgId && !cred.orgId
+        ? legacyOverridesForCredential(cred, credentials, overridesQuery.data ?? [])
+        : undefined;
+    setCustomEndpoints(custom && cred ? credentialToDrafts(cred, legacyOverrides) : []);
     setNewModelId("");
     connection.reset();
     setFormError(null);
@@ -191,7 +191,7 @@ export function ModelProviderPanel({
   };
 
   const addCustomModel = (model: DiscoveredModel) => {
-    setCustomEndpoints((prev) => addModels(prev, [model], overrideByModelId));
+    setCustomEndpoints((prev) => addModels(prev, [model]));
   };
 
   const addManualModel = () => {
@@ -218,7 +218,7 @@ export function ModelProviderPanel({
 
   const handleSave = async () => {
     if (!validateConnection(!isEditing)) return;
-    const endpoints = isCustom ? draftsToEndpoints(customEndpoints) : undefined;
+    const endpoints = isCustom ? draftsToEndpoints(customEndpoints, true) : undefined;
     const fields = {
       label: label.trim() || preset.label,
       provider: preset.provider,
@@ -233,23 +233,8 @@ export function ModelProviderPanel({
       const saved = editingId
         ? await api.updateCredential(editingId, { ...fields, ...(trimmedKey && { apiKey: trimmedKey }) })
         : await api.createCredential({ ...fields, apiKey: trimmedKey, orgId: orgId ?? null });
-      if (isCustom && customEndpoints.length) {
-        for (const draft of customEndpoints) {
-          const modelId = draft.modelId.trim();
-          if (!modelId) continue;
-          const prices = draftPrices(draft);
-          if (prices) {
-            await api.putPricingOverride({ modelId, provider: fields.label, ...prices, contextWindow: null });
-          } else if (draft.pricingOverrideId) {
-            await api.deletePricingOverride(draft.pricingOverrideId).catch((error) => {
-              console.warn("Failed to clear custom model price", error);
-            });
-          }
-        }
-        await Promise.all([
-          queryClient.invalidateQueries({ queryKey: ["pricing-overrides"] }),
-          queryClient.invalidateQueries({ queryKey: ["usage"] }),
-        ]);
+      if (isCustom) {
+        await queryClient.invalidateQueries({ queryKey: ["usage"] });
       }
       resetForm();
       setShowForm(false);
