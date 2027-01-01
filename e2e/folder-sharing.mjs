@@ -234,6 +234,15 @@ try {
     return result;
   };
   const execFolder = (args) => tool("owner", "ovo_folder", { workspaceId: root, ...args });
+  const registry = await import("../apps/server/src/agent/sandbox-registry.ts");
+  const evicted = [];
+  const register = (runId, userId, mount) => registry.registerActiveSandbox({
+    runId, userId, mountedWorkspaceIds: new Set([mount]), evict: async () => { evicted.push(runId); },
+  });
+  register("personal-shell", "owner", root);
+  const privateDir = await execFolder({ action: "create", path: "Projects" });
+  assert.equal((await execFolder({ action: "move", path: "Projects", to: "Renamed projects" })).folderId, privateDir.folderId);
+  assert.deepEqual(evicted, []);
   const newly = await execFolder({ action: "create", path: "new folder" });
   const items = await tool("owner", "ovo_workspace_list", {});
   assert(items.ownedFolders.some((r) => r.id === newly.folderId));
@@ -246,7 +255,10 @@ try {
   assert.equal((await grants()).length, 2);
   await tool("editor", "ovo_folder", { action: "place", folderId: newly.folderId, path: "Client/Design" });
   assert.equal((await list("editor", recipient, "Client"))[0].folderId, newly.folderId);
+  register("shared-shell", "editor", newly.folderId);
   assert.equal((await execFolder({ action: "move", path: "new folder", to: "renamed" })).folderId, newly.folderId);
+  assert.deepEqual(evicted, ["shared-shell"]);
+  registry.unregisterActiveSandbox("personal-shell");
   await tool("editor", "ovo_folder", { action: "unmount", folderId: newly.folderId });
   await editGrant({ action: "revoke", targetType: "user", targetId: "editor" });
   assert.deepEqual((await grants()).map((r) => r.targetId), ["team"]);

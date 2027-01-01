@@ -400,7 +400,8 @@ export function createManagedSandbox(input: {
       if (ctrl.sandbox && ctrl.ready) {
         const handle = ctrl.sandbox;
         if (scope) {
-          await ctrl.syncSession?.refreshFromRemote();
+          const refreshed = await ctrl.syncSession?.refreshFromRemote();
+          if (refreshed?.incomplete) throw Object.assign(new Error("Cloud file refresh incomplete."), { code: "sync_failed" });
           await assertAccess();
           await requireComputeTime(scope.userId, handle.id);
           if (!ctrl.ready || ctrl.sandbox !== handle) throw new Error("This computer lease has ended");
@@ -741,6 +742,7 @@ export function createManagedSandbox(input: {
       await assertAccess();
       if (!ctrl.ready || ctrl.syncSession !== session) return;
       const res = await session.refreshFromRemote();
+      if (res.incomplete) throw Object.assign(new Error("Cloud file refresh incomplete."), { code: "sync_failed" });
       if (res.warnings.length > 0) {
         console.warn(`${logPrefix} refresh warnings`, res.warnings);
       }

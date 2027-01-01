@@ -220,7 +220,8 @@ export async function moveFolder(userId: string, workspaceId: string, rawPath: s
       }
     }
   });
-  await evictSandboxesForWorkspace(workspaceId);
+  // File edits and ordinary renames are refreshed by generation. Only a
+  // changed grant or shortcut invalidates another computer's mount topology.
   for (const row of change.moved) {
     await evictSandboxesForWorkspace(row.id);
     await deleteWorkspaceArchiveCache(change.prefix + "/" + row.path, workspaceStorage);

@@ -286,7 +286,7 @@ function sendWorkspaceRawBody(c: Context, relPath: string, data: Uint8Array) {
 workspaceRoutes.get("/api/attachments/raw", async (c) => {
   const user = await requireUser(c);
   const key = (c.req.query("key") ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
-  if (!key || key.includes("..") || key.includes("\0")) {
+  if (!key || key.split("/").includes("..") || key.includes("\0")) {
     throw new ApiHttpError(400, ErrorCodes.VALIDATION_ERROR, "Invalid attachment key");
   }
   const accessible = await listAccessibleWorkspacesForUser(user.id);

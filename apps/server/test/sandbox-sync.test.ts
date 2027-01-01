@@ -1,3 +1,4 @@
+import { config } from "../src/config.js";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -657,5 +658,75 @@ describe("sandbox workspace sync", () => {
     await session.pushAll();
     expect(probeCalls).toBe(3);
     expect(session.isDirectTransferEnabled).toBe(true);
+  });
+});
+
+describe("durable file sync failures", () => {
+  it.each(["upload", "quota"])("preserves a rename source after %s failure and completes on retry", async cause => {
+    const prefix = "users/u1/workspace";
+    let fail = cause === "upload";
+    const { store, storage } = createFakeStorage({
+      initial: { [prefix + "/a.txt"]: "old" },
+      onWrite: () => { if (fail) throw new Error("Failed upload"); },
+    });
+    const { fs, sandbox } = createFakeSandbox();
+    const session = new SandboxSyncSession(sandbox, storage, [makeTestMountPlan({ storagePrefix: prefix })]);
+    await session.pullAll();
+    fs.delete("/home/ovo/a.txt");
+    fs.set("/home/ovo/b.txt", Buffer.from("changed"));
+    const before = config.workspaceQuotaBytes;
+    try {
+      if (cause === "quota") Object.defineProperty(config, "workspaceQuotaBytes", { value: 7, configurable: true });
+      expect(await session.pushAll()).toMatchObject({ incomplete: true, pushedFiles: 0, deletedFiles: 0 });
+      expect(store.get(prefix + "/a.txt")?.toString()).toBe("old");
+    } finally { Object.defineProperty(config, "workspaceQuotaBytes", { value: before, configurable: true }); }
+    fail = false;
+    expect(await session.pushAll()).toMatchObject({ pushedFiles: 1, deletedFiles: 1 });
+    expect(store.has(prefix + "/a.txt")).toBe(false);
+    expect(store.get(prefix + "/b.txt")?.toString()).toBe("changed");
+  });
+
+  it("never publishes an empty baseline or a ready session after a listing failure", async () => {
+    const { storage } = createFakeStorage();
+    storage.list = async () => { throw new Error("temporary failure"); };
+    const { sandbox } = createFakeSandbox();
+    const session = new SandboxSyncSession(sandbox, storage, [makeTestMountPlan({ storagePrefix: "users/u1/workspace" })]);
+    await expect(session.initialize(false)).rejects.toMatchObject({ code: "sync_failed" });
+    expect(session.hasPulled).toBe(false);
+    expect((await session.pushAll()).deletedFiles).toBe(0);
+  });
+
+  it("reports a new oversized file without hashing or deleting its previous remote name", async () => {
+    const prefix = "users/u1/workspace";
+    const dir = mkdtempSync(join(tmpdir(), "ovo-large-"));
+    const { storage, store } = makeFakeStorage({ [prefix + "/previous"]: "prior" });
+    try {
+      const { sandbox } = createFakeSandbox({ extraExec(cmd) {
+        if (!cmd.includes(dir)) return;
+        const { status, stdout, stderr } = spawnSync("sh", ["-c", cmd], { encoding: "utf8" });
+        return { exitCode: status ?? 1, stdout, stderr };
+      } });
+      sandbox.writeFile = async (path, data) => writeFileSync(path, data);
+      const session = new SandboxSyncSession(sandbox, storage, [{ ...makeTestMountPlan({ storagePrefix: prefix }), mountPath: dir }]);
+      await session.pullAll();
+      rmSync(join(dir, "previous"));
+      writeFileSync(join(dir, "large"), "");
+      truncateSync(join(dir, "large"), 101 * 1024 * 1024);
+      const saved = await session.pushAll();
+      expect(saved).toMatchObject({ incomplete: true, skippedFiles: 1, deletedFiles: 0 });
+      expect(saved.warnings.join(" ")).toContain("/large");
+      expect(store.get(prefix + "/previous")?.toString()).toBe("prior");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("uses the cold file limit when deciding whether to refresh a warm computer", async () => {
+    const prefix = "users/u1/workspace";
+    const { storage } = createFakeStorage();
+    const { sandbox } = createFakeSandbox();
+    const session = new SandboxSyncSession(sandbox, storage, [makeTestMountPlan({ storagePrefix: prefix })]);
+    await session.initialize(false);
+    storage.list = async () => Array.from({ length: 10001 }, (_, i) => ({ key: prefix + "/f" + i, size: 1 }));
+    await invalidateWorkspaceArchive(prefix);
+    expect(await session.refreshFromRemote()).toMatchObject({ incomplete: true, pulledFiles: 0, skippedFiles: 1 });
   });
 });
